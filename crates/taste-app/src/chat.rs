@@ -1796,9 +1796,8 @@ fn send_ready(text: &str, attachments: usize) -> bool {
 ///
 /// **The gate is not "is it down" — it is "did a person just ask for
 /// something that needs it".** Nothing agent-triggered starts a container:
-/// a review state is never a reason to spend the user's machine
-/// (`Supervisor::apply_review_state` says so and starts nothing), and
-/// neither is an agent deciding it would like a shell. Sending a message
+/// an agent deciding it would like a shell is never a reason to spend the
+/// user's machine. Sending a message
 /// is the unmistakable user gesture, which is why [`ChatPane::send`] is
 /// the only caller that passes `user_initiated: true` — every other path
 /// into this chat leaves a stopped environment stopped.
@@ -1857,10 +1856,10 @@ fn first_brief(primary: bool, withheld: bool, session_has_content: bool) -> Firs
 /// environment is started again, rather than being reconnected: an issue
 /// environment's agent died with its container (`closed_by_environment`)
 /// and nothing is bringing one back — no rebuild, no move. The container
-/// was stopped on purpose — flagged for review, the user's Stop — and a
-/// reconnect could only spawn the agent outside it, which a host with no
-/// `npx` refuses and one with it should not do (2026-11-15: a review flag's
-/// stop answered with two refused launches and a note about them). The
+/// was stopped on purpose — the user's Stop — and a reconnect could only
+/// spawn the agent outside it, which a host with no `npx` refuses and one
+/// with it should not do (2026-11-15: a stop answered with two refused
+/// launches and a note about them). The
 /// primary is exempt, as [`container_gate`] exempts it: its chat is the
 /// coordinator, which has to be able to say why it is silent.
 fn parked_by_stop(
@@ -1882,21 +1881,13 @@ fn parks_spawn(gate: Gate, stopped: bool) -> bool {
     gate == Gate::StartThenHold && stopped
 }
 
-/// The transcript's line when an issue environment's container stopped
-/// under its agent: why, and nothing more. What a send does is the line
-/// above the composer's to say ("… is stopped — sending will start it"),
-/// and this one stays in the transcript after the environment is started
-/// again, where advice about starting it would be stale; said here too, it
-/// was the half a narrow column cut off (2026-11-16).
-fn stopped_note(review: taste_core::ReviewState) -> &'static str {
-    use taste_core::ReviewState as R;
-    match review {
-        R::FlaggedForReview => "flagged for review, so its container stopped",
-        R::Merged => "merged, so its container stopped",
-        R::Rejected => "rejected, so its container stopped",
-        R::Working => "its container stopped, and its agent with it",
-    }
-}
+/// The transcript's line when an environment's container stopped under its
+/// agent, and nothing more. What a send does is the line above the
+/// composer's to say ("… is stopped — sending will start it"), and this one
+/// stays in the transcript after the environment is started again, where
+/// advice about starting it would be stale; said here too, it was the half
+/// a narrow column cut off (2026-11-16).
+const CONTAINER_STOPPED_NOTE: &str = "its container stopped, and its agent with it";
 
 /// What the environment under a live session is doing, as far as the
 /// header is concerned.
@@ -4699,7 +4690,7 @@ impl ChatPane {
     /// Is this the workspace's coordinator? It is the primary environment's
     /// chat — the user's own — always, with nothing to configure (David,
     /// 2026-09-06). Its socket serves the orchestration tools, and the IDE
-    /// wakes it when an environment is flagged for review.
+    /// wakes it when an environment's move waits on its approval.
     pub fn is_orchestrator(&self) -> bool {
         self.environment.is_primary()
     }
@@ -4873,36 +4864,6 @@ impl ChatPane {
     /// queued (i-0011). What it still does not do is *start* anything: see
     /// [`delivery`].
     pub fn submit_prompt(
-        self: &Rc<Self>,
-        text: String,
-    ) -> Result<taste_core::orchestration::SendOutcome, String> {
-        let sent = self.submit_now(text);
-        if sent.is_ok() {
-            self.back_to_work();
-        }
-        sent
-    }
-
-    /// A prompt for this environment's agent, taken: if the environment
-    /// was flagged for review it is at work again
-    /// (`taste_core::review::ReviewBoard::reopen`), so the ready publish
-    /// that ends this work wakes the coordinator as the first one did, and
-    /// the stop that flag scheduled leaves it running.
-    fn back_to_work(&self) {
-        let review = self.workspace.review.clone();
-        if !review.state(&self.environment).flagged() {
-            return;
-        }
-        let env = self.environment.clone();
-        crate::runtime::runtime().spawn_blocking(move || {
-            if let Err(e) = review.reopen(&env) {
-                tracing::warn!("putting {env} back to work after a prompt: {e:#}");
-            }
-        });
-    }
-
-    /// [`ChatPane::submit_prompt`], before the review board hears of it.
-    fn submit_now(
         self: &Rc<Self>,
         text: String,
     ) -> Result<taste_core::orchestration::SendOutcome, String> {
@@ -5944,7 +5905,7 @@ impl ChatPane {
         // own state, which in a probe is not starting.
         if matches!(
             std::env::var("TASTE_PROBE_CHAT").as_deref(),
-            Ok("starting" | "loading-sent" | "reviewed")
+            Ok("starting" | "loading-sent" | "parked")
         ) {
             return;
         }
@@ -9831,19 +9792,6 @@ impl ChatPane {
         text: String,
         attachments: Vec<crate::composer::Attachment>,
     ) -> Result<(), String> {
-        let sent = self.send_composed(text, attachments);
-        if sent.is_ok() {
-            self.back_to_work();
-        }
-        sent
-    }
-
-    /// [`ChatPane::send_from`], before the review board hears of it.
-    fn send_composed(
-        self: &Rc<Self>,
-        text: String,
-        attachments: Vec<crate::composer::Attachment>,
-    ) -> Result<(), String> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err("nothing to send".into());
         }
@@ -10593,12 +10541,13 @@ impl ChatPane {
                 } else if self.closed_by_environment() {
                     // Stopped rather than rebuilt: the supervisor gives up
                     // the exec target before its teardown for exactly this
-                    // reading. An issue environment's says why, and what a
-                    // send does now; nothing reconnects it (below).
+                    // reading. Another environment's says so; the line above
+                    // the composer says what a send does, and nothing
+                    // reconnects it (below).
                     if self.environment.is_primary() {
                         self.note("the agent stopped with its container");
                     } else {
-                        self.note(stopped_note(self.workspace.review.state(&self.environment)));
+                        self.note(CONTAINER_STOPPED_NOTE);
                     }
                 } else if let Some(e) = error {
                     self.notify(crate::notify::Moment::AgentDisconnected {
@@ -13050,26 +12999,25 @@ impl ChatPane {
         self.sync_loading();
     }
 
-    /// TASTE_PROBE_CHECK only: `TASTE_PROBE_CHAT=reviewed`. The turn that
-    /// flagged the work, then what the chat says once the container stopped
-    /// — the note the connection's close writes (`stopped_note`) and the
-    /// line `sync_revive_bar` draws for a stopped environment, posed since
-    /// a probe's environment has no supervisor to be stopped.
+    /// TASTE_PROBE_CHECK only: `TASTE_PROBE_CHAT=parked`. A finished turn,
+    /// then what the chat says once the container stopped — the note the
+    /// connection's close writes (`CONTAINER_STOPPED_NOTE`) and the line
+    /// `sync_revive_bar` draws for a stopped environment, posed since a
+    /// probe's environment has no supervisor to be stopped.
     #[doc(hidden)]
-    fn seed_reviewed_for_probe(self: &Rc<Self>) {
+    fn seed_parked_for_probe(self: &Rc<Self>) {
         use agent_client_protocol::schema::v1::ContentChunk;
         self.render_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
-            ContentBlock::Text(TextContent::new("That covers it. Publish it for review.")),
+            ContentBlock::Text(TextContent::new("That covers it. Publish it.")),
         )));
         self.render_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
             ContentBlock::Text(TextContent::new(
-                "Published to agents/i-0007 and flagged it for your review: the \
-                 composer keeps a half-typed follow-up per environment now, and the \
-                 switch test covers it.",
+                "Published to agents/i-0007: the composer keeps a half-typed \
+                 follow-up per environment now, and the switch test covers it.",
             )),
         )));
         self.finalize_stream();
-        self.note(stopped_note(taste_core::ReviewState::FlaggedForReview));
+        self.note(CONTAINER_STOPPED_NOTE);
         self.revive_label.set_label(&format!(
             "{} is stopped — sending will start it",
             self.environment
@@ -13099,12 +13047,12 @@ impl ChatPane {
             self.seed_loading_for_probe(&chat);
             return;
         }
-        // `TASTE_PROBE_CHAT=reviewed` is an issue environment's chat after
-        // its agent flagged the work for review and the container stopped
-        // under it: the note saying why, and the line above the composer
-        // saying what a send does. Nothing tries to spawn the agent again.
-        if chat == "reviewed" {
-            self.seed_reviewed_for_probe();
+        // `TASTE_PROBE_CHAT=parked` is an environment's chat after its
+        // container stopped under its agent: the note saying so, and the
+        // line above the composer saying what a send does. Nothing tries to
+        // spawn the agent again.
+        if chat == "parked" {
+            self.seed_parked_for_probe();
             return;
         }
         // `TASTE_PROBE_CHAT=acts` is the coordinator's transcript: the
@@ -19015,8 +18963,8 @@ mod tests {
 
     #[test]
     fn a_stopped_issue_environments_chat_does_not_spawn() {
-        // Its container stopped on purpose, flagged for review: the
-        // agent's connection closing is not reconnected...
+        // Its container stopped on purpose: the agent's connection closing
+        // is not reconnected...
         assert!(parked_by_stop(false, true, false, false));
         // ...where a rebuild or a move brings it back on its own, and the
         // coordinator speaks whatever its container is doing.
@@ -19058,21 +19006,13 @@ mod tests {
     }
 
     #[test]
-    fn the_stop_note_says_why_in_one_line() {
-        use taste_core::ReviewState as R;
-        assert_eq!(
-            stopped_note(R::FlaggedForReview),
-            "flagged for review, so its container stopped"
+    fn the_stop_note_says_it_in_one_line() {
+        assert!(CONTAINER_STOPPED_NOTE.contains("stopped"));
+        assert!(
+            !CONTAINER_STOPPED_NOTE.contains("sending"),
+            "the composer's line says that"
         );
-        for review in [R::Working, R::FlaggedForReview, R::Merged, R::Rejected] {
-            let note = stopped_note(review);
-            assert!(note.contains("stopped"), "{note}");
-            assert!(
-                !note.contains("sending"),
-                "the composer's line says that: {note}"
-            );
-            assert!(!note.contains('\n'), "one line: {note}");
-        }
+        assert!(!CONTAINER_STOPPED_NOTE.contains('\n'));
     }
 
     #[test]

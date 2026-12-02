@@ -5,19 +5,11 @@
 //! `docs/spikes/issue-is-the-environment.md`: an environment is an issue in
 //! progress, so an issue's row has one state, not an issue state beside an
 //! environment state. The issue store knows the durable half (open,
-//! completed, declined; started by whom); the supervisor and the review
-//! board know the runtime half (building, running, failed, stopped;
-//! flagged, merged, rejected). Neither crate sees the other, so the
-//! derivation lives here, over inputs both can produce, and the panel, the
-//! console's state line, and the publish gate all read this one
-//! function.
-//!
-//! The one meaning that must not merge is kept apart: a **rejected**
-//! attempt sends the issue back to the queue, and only a **decline** ends
-//! an issue without a merge. "Not this attempt" and "not this work" are
-//! different sentences.
-
-use crate::review::ReviewState;
+//! completed, declined; started by whom); the supervisor knows the runtime
+//! half (building, running, failed, stopped). Neither crate sees the
+//! other, so the derivation lives here, over inputs both can produce, and
+//! the panel, the console's state line, and the publish gate all read this
+//! one function.
 
 /// The durable half — the issue's resolution, as the store records it.
 /// Mirrors `taste_git::Resolution` without depending on it.
@@ -50,19 +42,15 @@ pub enum Runtime {
 /// them in when it sorts by state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WorkState {
-    /// Written down, not started — or started, then rejected and handed
-    /// back to the queue.
+    /// Written down, not started.
     Queued,
     Starting,
     Working,
     /// Stopped on the user.
     Waiting,
     Failed,
-    /// Started, and its container is off: paused, or finished but not
-    /// yet flagged.
+    /// Started, and its container is off: paused, or finished.
     Stopped,
-    /// Flagged: the branch is what the user reviews.
-    Review,
     Completed,
     Declined,
 }
@@ -76,7 +64,6 @@ impl WorkState {
             WorkState::Waiting => "waiting",
             WorkState::Failed => "failed",
             WorkState::Stopped => "stopped",
-            WorkState::Review => "review",
             WorkState::Completed => "completed",
             WorkState::Declined => "declined",
         }
@@ -96,25 +83,11 @@ impl WorkState {
 /// The derivation. `started` is the store's word — somebody started it —
 /// and `runtime` is what exists for it here; a started issue with no
 /// environment on this machine is still started (it may be on another).
-pub fn work_state(
-    outcome: Outcome,
-    started: bool,
-    runtime: Runtime,
-    review: ReviewState,
-) -> WorkState {
+pub fn work_state(outcome: Outcome, started: bool, runtime: Runtime) -> WorkState {
     match outcome {
         Outcome::Declined => return WorkState::Declined,
         Outcome::Completed => return WorkState::Completed,
         Outcome::Open => {}
-    }
-    match review {
-        // Merged is completed, whatever the store has caught up to.
-        ReviewState::Merged => return WorkState::Completed,
-        // Rejected is "not this attempt": back to the queue, environment or
-        // not. The environment stays until destroyed; the row says queued.
-        ReviewState::Rejected => return WorkState::Queued,
-        ReviewState::FlaggedForReview => return WorkState::Review,
-        ReviewState::Working => {}
     }
     match runtime {
         Runtime::Absent => {
@@ -138,8 +111,8 @@ pub fn work_state(
 mod tests {
     use super::*;
 
-    fn open(started: bool, runtime: Runtime, review: ReviewState) -> WorkState {
-        work_state(Outcome::Open, started, runtime, review)
+    fn open(started: bool, runtime: Runtime) -> WorkState {
+        work_state(Outcome::Open, started, runtime)
     }
 
     #[test]
@@ -150,72 +123,35 @@ mod tests {
             Runtime::Failed,
         ] {
             assert_eq!(
-                work_state(Outcome::Declined, true, runtime, ReviewState::Working),
+                work_state(Outcome::Declined, true, runtime),
                 WorkState::Declined
             );
             assert_eq!(
-                work_state(Outcome::Completed, true, runtime, ReviewState::Rejected),
+                work_state(Outcome::Completed, true, runtime),
                 WorkState::Completed
             );
         }
     }
 
     #[test]
-    fn a_rejected_attempt_returns_to_the_queue_and_a_merge_completes() {
-        assert_eq!(
-            open(true, Runtime::Off, ReviewState::Rejected),
-            WorkState::Queued,
-            "not this attempt is not not this work"
-        );
-        assert_eq!(
-            open(true, Runtime::Off, ReviewState::Merged),
-            WorkState::Completed
-        );
-        assert_eq!(
-            open(true, Runtime::Off, ReviewState::FlaggedForReview),
-            WorkState::Review
-        );
-    }
-
-    #[test]
     fn the_runtime_says_the_rest() {
+        assert_eq!(open(false, Runtime::Absent), WorkState::Queued);
         assert_eq!(
-            open(false, Runtime::Absent, ReviewState::Working),
-            WorkState::Queued
-        );
-        assert_eq!(
-            open(true, Runtime::Absent, ReviewState::Working),
+            open(true, Runtime::Absent),
             WorkState::Stopped,
             "started somewhere, not running here"
         );
+        assert_eq!(open(true, Runtime::Starting), WorkState::Starting);
         assert_eq!(
-            open(true, Runtime::Starting, ReviewState::Working),
-            WorkState::Starting
-        );
-        assert_eq!(
-            open(
-                true,
-                Runtime::Running { waiting: false },
-                ReviewState::Working
-            ),
+            open(true, Runtime::Running { waiting: false }),
             WorkState::Working
         );
         assert_eq!(
-            open(
-                true,
-                Runtime::Running { waiting: true },
-                ReviewState::Working
-            ),
+            open(true, Runtime::Running { waiting: true }),
             WorkState::Waiting
         );
-        assert_eq!(
-            open(true, Runtime::Failed, ReviewState::Working),
-            WorkState::Failed
-        );
-        assert_eq!(
-            open(true, Runtime::Off, ReviewState::Working),
-            WorkState::Stopped
-        );
+        assert_eq!(open(true, Runtime::Failed), WorkState::Failed);
+        assert_eq!(open(true, Runtime::Off), WorkState::Stopped);
     }
 
     #[test]

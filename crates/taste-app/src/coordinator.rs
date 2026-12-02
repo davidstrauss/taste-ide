@@ -1,15 +1,14 @@
 //! Waking the coordinator — the primary environment's chat — when there
 //! is something for it to do, and restarting it when it does not answer.
 //!
-//! Two things wake it ([`Errand`]): an environment flagged for review
-//! (David, 2026-09-06: "Wake up the chat to review the state of envs if
-//! they become available for review"), and an environment's move waiting
-//! on its approval. A new item on the backlog woke it too, until the
-//! backlog went (David, 2026-12-02).
+//! One thing wakes it ([`Errand`]): an environment's move waiting on its
+//! approval. An environment flagged for review and a new item on the
+//! backlog woke it too, until environments lost their review states and
+//! the backlog went (David, 2026-12-02).
 //!
 //! The coordinator's brief (taste-mcp's `initialize` instructions) already
-//! says what to do in both cases; this is the IDE telling it that there is
-//! a case, so the work is offered rather than waited for. Two things gate
+//! says what to do; this is the IDE telling it that there is a case, so
+//! the work is offered rather than waited for. Two things gate
 //! and follow the wake-up:
 //!
 //! - **An exhausted allowance stops it.** While the API is refusing turns
@@ -48,9 +47,9 @@ use crate::chats::Chats;
 /// How long a woken coordinator may be **silent** before the IDE restarts
 /// it. Silent, not busy: see [`verdict`].
 ///
-/// A real review reads a branch and runs nothing heavier than a diff; ten
-/// minutes of nothing at all is generous for that and short enough that a
-/// wedged agent is noticed within the hour.
+/// Approving a move reads the registry's evidence and runs nothing heavy;
+/// ten minutes of nothing at all is generous for that and short enough that
+/// a wedged agent is noticed within the hour.
 pub const ANSWER_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
 /// Restarts per wake-up before the IDE gives up and leaves a note.
@@ -59,8 +58,6 @@ pub const MAX_RESTARTS: u32 = 2;
 /// What the coordinator is being woken about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Errand {
-    /// An environment says its work is done and wants a review.
-    Review(EnvironmentId),
     /// An environment's move to a VM on the current guest release waits
     /// on the coordinator's approval, or failed; the words are the
     /// registry's (`taste_devcontainer::migration`), evidence included.
@@ -72,7 +69,6 @@ impl Errand {
     /// one toast here, which are sentences about it rather than to it.
     fn subject(&self) -> String {
         match self {
-            Errand::Review(env) => format!("the review of {env}"),
             Errand::Migration { env, .. } => format!("the move of {env}"),
         }
     }
@@ -82,15 +78,6 @@ impl Errand {
     /// agent does not have to look anything up to begin.
     fn prompt(&self) -> String {
         match self {
-            Errand::Review(env) => format!(
-                "Environment {env} is flagged for review: its agent says its work is done \
-                 and published to agents/{env}. Review it now. Call environment_list for \
-                 where it stands against the user's branch; read the branch against the \
-                 user's branch in your checkout (git log and git diff over agents/{env}). If \
-                 it passes, merge it with review_merge; if not, send the agent what to fix \
-                 with chat_send. Tell the user, briefly, what you found and did. Never push — \
-                 the remote is the user's."
-            ),
             Errand::Migration { text, .. } => text.clone(),
         }
     }
@@ -109,7 +96,6 @@ impl Errand {
     /// Why the user is being told the coordinator was not woken.
     fn toast(&self, reopens: &str) -> String {
         let what = match self {
-            Errand::Review(env) => format!("{env} is ready for review"),
             Errand::Migration { env, .. } => format!("{env}'s move to a new VM waits on approval"),
         };
         format!(
@@ -117,11 +103,6 @@ impl Errand {
              coordinator was not woken"
         )
     }
-}
-
-/// An environment was flagged for review: wake the coordinator about it.
-pub fn wake_for_review(chats: &Rc<Chats>, toasts: &adw::ToastOverlay, env: &EnvironmentId) {
-    wake_for(chats, toasts, Errand::Review(env.clone()));
 }
 
 /// An environment's move waits on the coordinator, or failed: wake it
@@ -434,20 +415,16 @@ mod tests {
 
     #[test]
     fn a_restart_carries_the_errand_it_still_owes() {
-        for errand in [
-            Errand::Review(EnvironmentId::parse("e-k3v9qa").unwrap()),
-            Errand::Migration {
-                env: EnvironmentId::parse("e-k3v9qa").unwrap(),
-                text: "Approve the move".into(),
-            },
-        ] {
-            let resumed = errand.resume_prompt("it had no live agent");
-            assert!(resumed.contains("environment_list"), "{resumed}");
-            assert!(resumed.contains("it had no live agent"), "{resumed}");
-            assert!(
-                resumed.ends_with(&errand.prompt()),
-                "the errand survives the restart: {resumed}"
-            );
-        }
+        let errand = Errand::Migration {
+            env: EnvironmentId::parse("e-k3v9qa").unwrap(),
+            text: "Approve the move".into(),
+        };
+        let resumed = errand.resume_prompt("it had no live agent");
+        assert!(resumed.contains("environment_list"), "{resumed}");
+        assert!(resumed.contains("it had no live agent"), "{resumed}");
+        assert!(
+            resumed.ends_with(&errand.prompt()),
+            "the errand survives the restart: {resumed}"
+        );
     }
 }

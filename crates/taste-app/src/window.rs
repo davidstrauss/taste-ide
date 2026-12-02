@@ -1179,8 +1179,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     }
     {
         // The window has ONE intervention slot — the bottom panel in the
-        // file tree's column — and the console's flows use it: rename, the
-        // destroy confirmation that enumerates first, and reject's note.
+        // file tree's column — and the console's flows use it: rename, and
+        // the destroy confirmation that enumerates first.
         // Never a modal (ARCHITECTURE.md → the intervention convention).
         let tree_for_open = filetree.clone();
         let tree_for_close = filetree.clone();
@@ -1190,9 +1190,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         );
     }
     {
-        // The judgment lives on the review tab, beside the diff it is
-        // about: the console computes the mergedness and does the merging,
-        // the editor draws it and asks.
+        // Merge lives on the review tab, beside the diff it is about: the
+        // console computes the mergedness and does the merging, the editor
+        // draws it and asks.
         let editor_for_review = editor.clone();
         console.set_on_review_facts(move |facts| editor_for_review.set_review_facts(facts));
         let console_for_judgment = console.clone();
@@ -2615,9 +2615,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 // environment's light and its actions, and it is the row
                 // the panes are aimed from, so "show me this environment"
                 // and "select it" are the same gesture.
-                crate::notify::Surface::Environment(env) | crate::notify::Surface::Review(env) => {
-                    aim_for_notice(Some(env.clone()))
-                }
+                crate::notify::Surface::Environment(env) => aim_for_notice(Some(env.clone())),
             }
         })
     };
@@ -2723,7 +2721,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 filetree_for_backlog.set_issues(issues);
             });
         }
-        console.set_on_fleet_changed(move |rows, open_issues| {
+        console.set_on_fleet_changed(move |rows| {
             // The environment panel is a fifth renderer of the same rows:
             // its lights and its names come from the assembly, never from
             // a second read of podman and git.
@@ -2731,7 +2729,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 .backlog()
                 .set_restored(environments_for_strip.restored());
             filetree_for_strip.set_fleet(rows);
-            let snapshot = crate::fleet::snapshot(rows, &workspace_name, open_issues);
+            let snapshot = crate::fleet::snapshot(rows, &workspace_name);
             service.publish(snapshot.clone());
             // ...and the same rows, for the agents' environment_list. One
             // assembly, four renderers now; the tools read what the user
@@ -2770,23 +2768,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         message: row.detail.clone(),
                     });
                 }
-            }
-            // Environments that have flagged themselves since the last
-            // assembly. Read off the FleetRows rather than off a branch
-            // list: publishing is a checkpoint and flagging is the
-            // submission, and only the second one is news.
-            let flagged: Vec<taste_core::environment::EnvironmentId> = rows
-                .iter()
-                .filter(|row| row.review.flagged())
-                .map(|row| row.env.clone())
-                .collect();
-            for env in digest.newly_flagged(&flagged) {
-                let name = rows
-                    .iter()
-                    .find(|row| row.env == env)
-                    .map(crate::backlog::title_of)
-                    .unwrap_or_else(|| env.to_string());
-                moments.push(crate::notify::Moment::ReadyForReview { env, name });
             }
             drop(digest);
             for moment in moments {
@@ -2985,8 +2966,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             "watching" => "i-0007",
             // The coordinator is the primary's chat, so its view is home.
             "orchestrator" => "primary",
-            // The review shots are of a FLAGGED environment's work, so the
-            // panes have to be aimed at one.
+            // The review shots are of a published environment's work, so
+            // the panes have to be aimed at one.
             "review" => "i-0002",
             // A review is read in the user's OWN checkout — that is where
             // published branches land — so this one stays home. The frame
@@ -3525,8 +3506,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             "review-diff" => 560,
             // The review LIST is the flank's, and the editor beside it is
             // where the reading happens; the console keeps a strip, because
-            // a flagged environment is a stopped one with no terminals to
-            // show and half a frame of that says nothing.
+            // the reviewed environment is a stopped one with no terminals
+            // to show and half a frame of that says nothing.
             "review" => 600,
             // The console used to be handed the height a LIST needs,
             // because it listed every environment. It does not any more —
@@ -5404,28 +5385,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         // As do the tabs it had stowed: they are views onto
                         // a checkout that is gone.
                         editor.forget_environment(&env);
-                        // ...and the fleet's caches, the review board's
-                        // verdict, its lifecycle stream, and the selection
-                        // if it was pointed here.
+                        // ...and the fleet's caches, its lifecycle stream,
+                        // and the selection if it was pointed here.
                         console.forget_environment(&env);
-                    }
-                    // Flagged for review, merged, rejected, or back at work:
-                    // the fleet row says which, and a flagged environment's
-                    // container is on its way down.
-                    Event::EnvironmentReviewChanged { env } => {
-                        tracing::info!("environment {env} moved along the review arc");
-                        console.refresh_environment_data(false);
-                        // An environment flagged for review wakes the
-                        // coordinator — the primary's chat — to look at it
-                        // (David, 2026-09-06: "Wake up the chat to review the
-                        // state of envs if they become available for
-                        // review"). Only when there IS a coordinator to wake:
-                        // no agent in the primary means the user reviews
-                        // alone, as they always could. Mid-turn, the prompt
-                        // queues like any other.
-                        if workspace.review.state(&env).flagged() {
-                            crate::coordinator::wake_for_review(&chats, &toast_overlay, &env);
-                        }
                     }
                     // Filed on the backlog: nothing wakes the coordinator
                     // for it any more (David, 2026-12-02).

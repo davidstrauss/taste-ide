@@ -1129,43 +1129,12 @@ fn main() -> glib::ExitCode {
                     level that was last seen is worth keeping on screen, \
                     and the tooltip says how old it is. */\n\
                  levelbar.usage-gauge.stale { opacity: 0.45; }\n\
-                 /* Flagged for review (fleet.rs → ReviewState). Neither \
-                    of the row's existing marks would do: amber is \"you \
-                    are the blocker\" and this environment is not blocked, \
-                    and the accent dot already means \"work only this \
-                    checkout has\". A rail on the leading edge marks the \
-                    row without moving it, without competing with the \
-                    selection, and without borrowing a hue that means \
-                    something else here. Order stays stable — a row that \
-                    jumped to the top when an agent finished would move \
-                    the list under the pointer. */\n\
-                 /* A background gradient rather than an inset shadow. An \
-                    inset shadow follows the row's 6px radius all the way \
-                    round, so a 2px rail on a 26px row curled in at both \
-                    ends and read as a stray parenthesis beside the name. \
-                    A background image is clipped by the same radius, but \
-                    a 14px rail centred in a 26px row never reaches a \
-                    corner to be bent by one — so it draws as the straight \
-                    rule it is meant to be. */\n\
-                 .backlog-panel .backlog-list > row.review-flagged { \
-                   background-image: linear-gradient(@accent_color, \
-                   @accent_color); \
-                   background-size: 2px 14px; \
-                   background-position: left center; \
-                   background-repeat: no-repeat; }\n\
-                 /* Settled: merged or rejected. The user has ruled, so \
-                    the row is history — dimmed, and the glyph says which \
-                    way it went. */\n\
-                 .backlog-panel .backlog-list > row.review-settled label { \
-                   opacity: 0.6; }\n\
-                 .env-review { color: @accent_color; }\n\
-                 /* Stalled (fleet.rs → ReviewMark, i-0009): still `Working`, \
-                    but holding commits nobody else has a copy of with \
+                 /* Stalled (fleet.rs → FleetRow::is_stalled, i-0009): \
+                    holding commits nobody else has a copy of with \
                     nothing at the keyboard for it — a warning, not a \
                     request, so it takes the same colour `.env-attention` \
-                    does but a triangle rather than a rail: nobody has \
-                    flagged this row, and a rail would say otherwise. */\n\
-                 .env-review-stalled { color: @warning_color; }\n\
+                    does, as a triangle. */\n\
+                 .env-stalled { color: @warning_color; }\n\
                  /* A transcript row a search hit was activated on, lit for \
                     a moment so the eye lands (chat.rs); its tint is the \
                     search hue's (search_css below). */\n\

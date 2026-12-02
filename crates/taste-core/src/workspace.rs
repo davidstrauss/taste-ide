@@ -10,7 +10,6 @@ use crate::environment::Checkout;
 use crate::files::Files;
 use crate::ide_state::IdeState;
 use crate::orchestration::OrchestrationProbe;
-use crate::review::ReviewBoard;
 use crate::shells::ShellRoster;
 use crate::standing::StandingAnswers;
 use crate::ui_probe::UiProbe;
@@ -72,21 +71,12 @@ pub struct Workspace {
     /// write to it are workspace-wide (one bus, one roster, one chat
     /// strip), and every read is already by environment.
     pub activity: Activity,
-    /// Where each environment stands in the review arc: which are waiting
-    /// on the user, which the user has settled.
-    ///
-    /// Workspace-wide and a handle, for the same reason the roster is one:
-    /// the MCP server writes it from tokio when an agent says it is ready,
-    /// the console reads it while drawing a row, and the supervisor asks it
-    /// whether a container should be down. A copy per environment would be
-    /// N answers to a question with one.
-    pub review: ReviewBoard,
     /// The permission questions this project has already settled
     /// ([`crate::standing`]) — "don't ask again", kept where every
     /// environment's chat reads it.
     ///
-    /// Workspace-wide and a handle, for the same reason the review board
-    /// is one, and here the reason is the whole feature: an answer held per
+    /// Workspace-wide and a handle, for the same reason the roster is
+    /// one, and here the reason is the whole feature: an answer held per
     /// chat would have to be given once per environment, and there are as
     /// many of those as there are issues in progress.
     pub standing: StandingAnswers,
@@ -120,8 +110,6 @@ impl Workspace {
         let events = EventBus::new();
         let activity = Activity::new();
         let root: PathBuf = root.into();
-        let review = ReviewBoard::new(&root);
-        review.attach_events(events.clone());
         let standing = StandingAnswers::new(&root);
         let imageless = crate::imageless::ImagelessModels::new(&root);
         let passkeys = crate::passkeys::Passkeys::new(&root);
@@ -143,7 +131,6 @@ impl Workspace {
             orchestration: OrchestrationProbe::new(),
             shells,
             activity,
-            review,
             standing,
             imageless,
             passkeys,

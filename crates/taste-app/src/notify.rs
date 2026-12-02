@@ -3,9 +3,8 @@
 //!
 //! ENVIRONMENTS.md → "Gadget mode": *glancing is ambient; action gets a
 //! notification.* The list is closed and short — a waiting permission
-//! prompt, a turn ended, a failed environment build, an environment
-//! flagging itself for review — because a notification the user learns to
-//! dismiss is worse than none.
+//! prompt, a turn ended, a failed environment build — because a
+//! notification the user learns to dismiss is worse than none.
 //!
 //! **One rule governs all of them: never notify about the surface the
 //! user is already looking at.** Looking at means both halves — the window
@@ -31,7 +30,7 @@
 //! moment, and the first sighting of anything is a baseline rather than
 //! news.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use gtk::gio::prelude::ApplicationExt;
 use gtk::glib::object::IsA;
@@ -53,15 +52,6 @@ pub enum Surface {
     Chat(String),
     /// An environment's fleet row.
     Environment(EnvironmentId),
-    /// An environment waiting for the user's judgment — its console
-    /// detail, where the review band is.
-    ///
-    /// Separate from [`Surface::Environment`] even though both land on an
-    /// environment, because they are different requests: one is "look at
-    /// this row", the other is "there is a decision here for you". The
-    /// routing is free to make them the same journey and the vocabulary
-    /// must not pretend they are the same news.
-    Review(EnvironmentId),
 }
 
 impl Surface {
@@ -73,7 +63,6 @@ impl Surface {
         match self {
             Surface::Chat(key) => format!("chat:{key}"),
             Surface::Environment(env) => format!("env:{env}"),
-            Surface::Review(env) => format!("review:{env}"),
         }
     }
 
@@ -81,7 +70,6 @@ impl Surface {
         match target.split_once(':') {
             Some(("chat", key)) if !key.is_empty() => Some(Surface::Chat(key.to_string())),
             Some(("env", slug)) => EnvironmentId::parse(slug).ok().map(Surface::Environment),
-            Some(("review", slug)) => EnvironmentId::parse(slug).ok().map(Surface::Review),
             _ => None,
         }
     }
@@ -118,13 +106,6 @@ pub enum Moment {
         name: String,
         message: String,
     },
-    /// An environment says it is done and is waiting for a judgment.
-    ///
-    /// One per environment, not one per branch: the environment IS the
-    /// unit of review (ENVIRONMENTS.md → "The review lifecycle"), so
-    /// there is exactly one thing to go and look at and exactly one
-    /// notification id it can occupy.
-    ReadyForReview { env: EnvironmentId, name: String },
 }
 
 /// The chat a moment came from: a stable key to route back to, and a label
@@ -145,10 +126,9 @@ pub struct Attention {
     /// [`Moment::TurnEnded`], which a focused window silences by itself —
     /// a caller with no chat in hand leaves it false.
     pub chat_on_screen: bool,
-    /// The fleet is the console's visible tab — which is where the
-    /// review band is, and where an environment's own row already carries
-    /// its accent rail. Consulted for review moments too, for exactly
-    /// that reason: the news is on screen.
+    /// The fleet is the console's visible tab, where an environment's own
+    /// row already carries its light. Consulted for a failed build for
+    /// exactly that reason: the news is on screen.
     pub fleet_on_screen: bool,
 }
 
@@ -296,25 +276,6 @@ pub fn decide(moment: &Moment, attention: &Attention, scope: &str) -> Option<Not
                 informational: false,
             })
         }
-        Moment::ReadyForReview { env, name } => {
-            if looking_at(attention.fleet_on_screen) {
-                return None;
-            }
-            Some(Notice {
-                // One per environment: flagging twice is one thing
-                // waiting, not two.
-                id: notification_id(scope, "review", env.as_str()),
-                title: format!("{name} is ready for review"),
-                body: "It published its branch, stopped its container, and is waiting \
-                       for you to merge or reject it."
-                    .into(),
-                surface: Surface::Review(env.clone()),
-                // Informational: coming back to the window does not
-                // decide anything, but the state is not lost — the row
-                // keeps its mark and the console keeps its band.
-                informational: true,
-            })
-        }
     }
 }
 
@@ -338,7 +299,6 @@ pub struct Digest {
     /// too, which costs nothing — a fresh clone starts unconfigured and
     /// reaches `failed`, if it does, by a transition this reports.
     states: BTreeMap<EnvironmentId, String>,
-    flagged: Option<BTreeSet<EnvironmentId>>,
 }
 
 impl Digest {
@@ -350,22 +310,6 @@ impl Digest {
     pub fn environment_moved(&mut self, env: &EnvironmentId, state: &str) -> bool {
         let previous = self.states.insert(env.clone(), state.to_string());
         previous.is_some_and(|previous| previous != state)
-    }
-
-    /// The fleet was re-assembled. Returns the environments that have
-    /// flagged themselves since last time, in a stable order.
-    ///
-    /// The flag is persisted, so a restarted IDE sees a fleet that was
-    /// already waiting — and must not announce it as if it had just
-    /// happened. The first read is a baseline, exactly as it is for
-    /// container states.
-    pub fn newly_flagged(&mut self, flagged: &[EnvironmentId]) -> Vec<EnvironmentId> {
-        let current: BTreeSet<EnvironmentId> = flagged.iter().cloned().collect();
-        let previous = self.flagged.replace(current.clone());
-        match previous {
-            None => Vec::new(),
-            Some(previous) => current.difference(&previous).cloned().collect(),
-        }
     }
 }
 
@@ -662,10 +606,6 @@ mod tests {
                 message: "podman build: no such image\ndetail".into(),
             },
             Moment::SignInRequired { chat: chat() },
-            Moment::ReadyForReview {
-                env: env("spry-2"),
-                name: "the refactor".into(),
-            },
         ]
     }
 
@@ -730,11 +670,9 @@ mod tests {
             ..Attention::default()
         };
         assert!(decide(&moments()[0], &looking_at_fleet, SCOPE).is_some());
-        // Both fleet-shaped moments consult the fleet: a failed build and
-        // an environment asking for a judgment are both already on screen
-        // when that tab is, and the row's own mark says so.
+        // The fleet-shaped moment consults the fleet: a failed build is
+        // already on screen when that tab is, and the row's light says so.
         assert_eq!(decide(&moments()[3], &looking_at_fleet, SCOPE), None);
-        assert_eq!(decide(&moments()[5], &looking_at_fleet, SCOPE), None);
         // The exception, stated from this side too: the fleet is forward,
         // so no chat is on screen, and a turn ending still says nothing.
         assert_eq!(decide(&moments()[1], &looking_at_fleet, SCOPE), None);
@@ -745,9 +683,8 @@ mod tests {
             ..Attention::default()
         };
         assert_eq!(decide(&moments()[0], &looking_at_chat, SCOPE), None);
-        assert!(decide(&moments()[3], &looking_at_chat, SCOPE).is_some());
         assert!(
-            decide(&moments()[5], &looking_at_chat, SCOPE).is_some(),
+            decide(&moments()[3], &looking_at_chat, SCOPE).is_some(),
             "staring at a conversation is not seeing the fleet behind it"
         );
     }
@@ -803,7 +740,7 @@ mod tests {
     }
 
     /// Ids are the coalescing mechanism, so they have to be scoped right:
-    /// per chat, per environment, per environment under review.
+    /// per chat, and per environment.
     #[test]
     fn ids_coalesce_per_chat_and_per_environment_never_globally() {
         let away = Attention::default();
@@ -837,23 +774,6 @@ mod tests {
             message: "boom".into(),
         });
         assert_ne!(one.id, two.id);
-
-        // The environment is the unit of review, so it is the unit of
-        // notification too: one id per environment, and two of them do
-        // not collide.
-        let calm = notice(Moment::ReadyForReview {
-            env: env("calm-1"),
-            name: "calm-1".into(),
-        });
-        let spry = notice(Moment::ReadyForReview {
-            env: env("spry-2"),
-            name: "the refactor".into(),
-        });
-        assert_eq!(calm.id, notification_id(SCOPE, "review", "calm-1"));
-        assert_ne!(calm.id, spry.id);
-        // It is named by what the USER calls it, not by its slug.
-        assert_eq!(spry.title, "the refactor is ready for review");
-        assert_eq!(spry.surface, Surface::Review(env("spry-2")));
     }
 
     /// N windows are open at once by design, and gio notification ids are
@@ -892,17 +812,9 @@ mod tests {
         };
         assert_ne!(here(build()).id, there(build()).id);
 
-        // ...and two windows can hold environments with the same slug,
-        // since slugs are minted per workspace.
-        let ready = || Moment::ReadyForReview {
-            env: env("calm-1"),
-            name: "calm-1".into(),
-        };
-        assert_ne!(here(ready()).id, there(ready()).id);
-
         // Within one window everything still coalesces exactly as before.
         assert_eq!(here(ask()).id, here(ask()).id);
-        assert_eq!(here(ready()).id, here(ready()).id);
+        assert_eq!(here(build()).id, here(build()).id);
     }
 
     /// The sender and the withdrawer name the same notification, or a
@@ -952,15 +864,6 @@ mod tests {
             Surface::parse("env:calm-1"),
             Some(Surface::Environment(env("calm-1")))
         );
-        assert_eq!(
-            Surface::parse("review:calm-1"),
-            Some(Surface::Review(env("calm-1")))
-        );
-        assert_ne!(
-            Surface::Review(env("calm-1")).target(),
-            Surface::Environment(env("calm-1")).target(),
-            "\"look at this row\" and \"there is a decision here\" are different news"
-        );
         // Junk from a stale desktop notification is dropped, not guessed.
         for bad in ["", "chat:", "env:NOT VALID", "env:", "whatever", "chat"] {
             assert_eq!(Surface::parse(bad), None, "{bad:?} was accepted");
@@ -983,10 +886,6 @@ mod tests {
             message: "boom".into(),
         }));
         assert!(informational(Moment::TurnEnded { chat: chat() }));
-        assert!(informational(Moment::ReadyForReview {
-            env: env("calm-1"),
-            name: "calm-1".into(),
-        }));
     }
 
     /// The digest is what keeps a coarse event bus from becoming a noisy
@@ -1008,36 +907,5 @@ mod tests {
         assert!(!digest.environment_moved(&env("wry-3"), "config-detected"));
         assert!(digest.environment_moved(&env("wry-3"), "building"));
         assert!(digest.environment_moved(&env("wry-3"), "failed"));
-    }
-
-    /// The flag is persisted, so an IDE that has just started opens on a
-    /// fleet that was already waiting. Announcing that as news would mean
-    /// every restart notified about every environment the user had already
-    /// seen — so the first read is a baseline, exactly as it is for
-    /// container states.
-    #[test]
-    fn only_environments_flagged_since_the_last_look_are_news() {
-        let mut digest = Digest::default();
-        // Two were already waiting when the window opened.
-        assert!(digest
-            .newly_flagged(&[env("calm-1"), env("spry-2")])
-            .is_empty());
-        assert_eq!(
-            digest.newly_flagged(&[env("calm-1"), env("spry-2"), env("wry-3")]),
-            [env("wry-3")]
-        );
-        // Merging one away is not news, and does not resurrect the others.
-        assert!(digest
-            .newly_flagged(&[env("calm-1"), env("wry-3")])
-            .is_empty());
-        // Two at once, in a stable order.
-        assert_eq!(
-            digest.newly_flagged(&[env("wry-3"), env("calm-1"), env("zippy-9"), env("brisk-4"),]),
-            [env("brisk-4"), env("zippy-9")]
-        );
-        // Nothing waiting on a primed digest is not a first sighting: the
-        // one after it is news again.
-        assert!(digest.newly_flagged(&[]).is_empty());
-        assert_eq!(digest.newly_flagged(&[env("calm-1")]), [env("calm-1")]);
     }
 }

@@ -32,9 +32,8 @@ use crate::environment::EnvironmentId;
 /// always, and needs no record — an old file's `role` key is ignored); v5
 /// made a chat's environment REQUIRED and
 /// unique — one chat per environment, which is what killed the chat tab
-/// strip (see [`WorkspaceState::set_chat`]); v6 added
-/// [`EnvironmentEntry::review`], the review lifecycle that replaced the
-/// inbox.
+/// strip (see [`WorkspaceState::set_chat`]); v6 added an environment's
+/// review state, the review lifecycle that replaced the inbox.
 ///
 /// [`ChatEntry::restart_when_silent`] (2026-09-09) deliberately does NOT
 /// bump. `#[serde(default)]` reads an older file back with the watchdog
@@ -56,6 +55,11 @@ use crate::environment::EnvironmentId;
 /// nobody has settled a question in, and a permission policy is the last
 /// thing that should arrive by inference from a missing key. Fail-closed
 /// costs one click and an invented policy costs trust.
+///
+/// The review state's removal (2026-12-02: environments no longer have
+/// one) does not bump: nothing here denies unknown fields, so an older
+/// file's `review` and `review_since` keys are read past, and its
+/// environments and chats load as they were.
 ///
 /// v7: an environment's id is its issue's id (`i-0007`), because an
 /// environment is an issue in progress and the one panel lists it under
@@ -140,16 +144,6 @@ pub struct EnvironmentEntry {
     /// RFC 3339 creation timestamp, for the fleet view's ordering.
     #[serde(default)]
     pub created_at: Option<String>,
-    /// Where this environment stands in the review arc
-    /// ([`crate::review`]). Persisted because a flag means a stopped
-    /// container: an IDE that forgot which environments were waiting on
-    /// the user would restart every one it had stopped to save them
-    /// resources.
-    #[serde(default)]
-    pub review: crate::review::ReviewState,
-    /// When it last changed, RFC 3339.
-    #[serde(default)]
-    pub review_since: Option<String>,
 }
 
 impl EnvironmentEntry {
@@ -160,50 +154,11 @@ impl EnvironmentEntry {
             id: id.clone(),
             display_name: None,
             created_at: None,
-            review: crate::review::ReviewState::default(),
-            review_since: None,
         }
     }
 }
 
 impl WorkspaceState {
-    /// Where an environment stands in the review arc. Unknown environments
-    /// are `Working` — an environment nobody has said anything about is
-    /// working, not missing.
-    pub fn review(&self, id: &EnvironmentId) -> crate::review::ReviewState {
-        self.environments
-            .iter()
-            .find(|entry| &entry.id == id)
-            .map(|entry| entry.review)
-            .unwrap_or_default()
-    }
-
-    /// Record where an environment stands, creating its entry if this is
-    /// the first thing the state file has had to say about it.
-    pub fn set_review(&mut self, id: &EnvironmentId, review: crate::review::ReviewState) {
-        match self.environments.iter_mut().find(|entry| &entry.id == id) {
-            Some(entry) => entry.review = review,
-            None => self.environments.push(EnvironmentEntry {
-                review,
-                ..EnvironmentEntry::bare(id)
-            }),
-        }
-    }
-
-    /// ...and when it last changed.
-    pub fn set_review_since(&mut self, id: &EnvironmentId, since: Option<String>) {
-        if let Some(entry) = self.environments.iter_mut().find(|entry| &entry.id == id) {
-            entry.review_since = since;
-        }
-    }
-
-    /// Every environment waiting on the user, in the order they are stored.
-    pub fn flagged_for_review(&self) -> Vec<&EnvironmentEntry> {
-        self.environments
-            .iter()
-            .filter(|entry| entry.review.flagged())
-            .collect()
-    }
     /// What the user calls this environment, if they have named it.
     ///
     /// `None` means "call it by its slug" — deliberately not filled in with
@@ -560,7 +515,7 @@ pub fn save(root: &Path, state: &WorkspaceState) -> Result<()> {
 
 /// One read-modify-write of the state file at a time, in this process.
 /// Every part of the IDE that keeps something here — the chats, the tabs,
-/// the standing answers, the reviews, the environments' names — reads the
+/// the standing answers, the environments' names — reads the
 /// file, changes its own field, and writes the file back, from whichever
 /// blocking thread it was given. Two at once each wrote the other's field
 /// back as it was before, and lost it; and with one temporary name per
@@ -1068,60 +1023,42 @@ mod tests {
         assert_eq!(state.version, STATE_VERSION);
     }
 
-    /// The review flag is what says "this environment is waiting on you",
-    /// and a stopped container is its consequence — so it has to come back
-    /// exactly as it went in.
+    /// A file written while environments had a review state still loads,
+    /// environments and chats alike: the keys are read past rather than
+    /// refused, which is why their removal did not bump the version.
     #[test]
-    fn the_review_state_round_trips() {
-        use crate::review::ReviewState;
+    fn a_file_with_review_states_still_loads() {
         let base = tempfile::tempdir().unwrap();
-        let root = Path::new("/work/review");
-        let (calm, spry, done) = (env("calm-1"), env("spry-2"), env("gone-3"));
-
-        let mut state = WorkspaceState {
-            root: root.to_path_buf(),
-            ..Default::default()
-        };
-        // An environment nobody has said anything about is working.
-        assert_eq!(state.review(&calm), ReviewState::Working);
-        state.note_environment_created(&calm, "2026-09-01T10:00:00Z".into());
-        state.set_review(&calm, ReviewState::FlaggedForReview);
-        state.set_review_since(&calm, Some("2026-09-01T11:00:00Z".into()));
-        // Setting a review state for an unknown environment creates its
-        // entry rather than dropping the flag on the floor.
-        state.set_review(&spry, ReviewState::Merged);
-        state.set_review(&done, ReviewState::Rejected);
-        save_to(base.path(), root, &state).unwrap();
-
-        let loaded = load_from(base.path(), root);
-        assert_eq!(loaded, state);
-        assert_eq!(loaded.review(&calm), ReviewState::FlaggedForReview);
-        assert_eq!(loaded.review(&spry), ReviewState::Merged);
-        assert_eq!(loaded.review(&done), ReviewState::Rejected);
-        let flagged: Vec<&EnvironmentId> =
-            loaded.flagged_for_review().iter().map(|e| &e.id).collect();
-        assert_eq!(flagged, vec![&calm], "merged and rejected are not waiting");
+        let root = Path::new("/work/older");
+        std::fs::create_dir_all(base.path()).unwrap();
+        std::fs::write(
+            file_for(base.path(), root),
+            format!(
+                r#"{{"version":{STATE_VERSION},"root":"/work/older",
+                     "chats":[{{"agent_id":"claude-code","session_id":"s","environment":"e-k3v9qa"}}],
+                     "environments":[{{"id":"e-k3v9qa","display_name":"the refactor",
+                         "created_at":"2026-11-30T10:00:00Z",
+                         "review":"flagged-for-review",
+                         "review_since":"2026-11-30T11:00:00Z"}}]}}"#
+            ),
+        )
+        .unwrap();
+        let (state, reset) = load_reporting_from(base.path(), root);
+        assert!(!reset, "nothing is discarded");
+        let calm = env("e-k3v9qa");
+        assert_eq!(state.environments.len(), 1);
+        assert_eq!(state.environments[0].id, calm);
+        assert_eq!(state.environment_name(&calm), Some("the refactor"));
         assert_eq!(
-            loaded
-                .environments
-                .iter()
-                .find(|e| e.id == calm)
-                .and_then(|e| e.review_since.clone())
-                .as_deref(),
-            Some("2026-09-01T11:00:00Z")
+            state.environments[0].created_at.as_deref(),
+            Some("2026-11-30T10:00:00Z")
         );
-        // Kebab-case on disk: read by humans debugging a workspace.
-        let written = std::fs::read_to_string(super::file_for(base.path(), root)).unwrap();
-        assert!(
-            written.contains("\"review\": \"flagged-for-review\""),
-            "{written}"
-        );
-
-        // Back to work: the flag clears, and the clearing persists.
-        let mut cleared = loaded;
-        cleared.set_review(&calm, ReviewState::Working);
-        save_to(base.path(), root, &cleared).unwrap();
-        assert!(load_from(base.path(), root).flagged_for_review().is_empty());
+        assert_eq!(state.chats().len(), 1);
+        assert_eq!(state.chats()[0].environment, calm);
+        // Written back, the keys are gone.
+        save_to(base.path(), root, &state).unwrap();
+        let written = std::fs::read_to_string(file_for(base.path(), root)).unwrap();
+        assert!(!written.contains("review"), "{written}");
     }
 
     /// A v5 file predates the review lifecycle AND the one-branch-per-

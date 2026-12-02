@@ -23,7 +23,6 @@ use std::collections::BTreeMap;
 use taste_core::environment::EnvironmentId;
 use taste_core::state::WorkspaceState;
 use taste_core::ConfigAuthority;
-use taste_core::ReviewState;
 use taste_devcontainer::{DiskUsage, SupervisorState};
 
 /// The chat bound to an environment, as a row says it.
@@ -140,10 +139,6 @@ pub struct EnvFacts {
     /// enough for a render, and the monitor's answer to "is anything
     /// happening in there".
     pub shells: usize,
-    /// Where this environment stands in the review arc
-    /// ([`taste_core::ReviewState`]) — working, waiting on the user, or
-    /// settled and safe to destroy.
-    pub review: ReviewState,
     /// The issues this environment has claimed: what it is working ON,
     /// as opposed to what it is doing. Read from the issues ref in the
     /// same off-thread pass as the git facts, so it is `Vec::new()` until
@@ -169,7 +164,6 @@ impl EnvFacts {
             disk: None,
             spend: Spend::default(),
             shells: 0,
-            review: taste_core::ReviewState::Working,
             working_on: Vec::new(),
         }
     }
@@ -225,60 +219,6 @@ impl Light {
     }
 }
 
-/// How an environment's place in the review arc marks it in a list.
-///
-/// Deliberately its own vocabulary rather than a fourth [`Light`]. The
-/// light answers "can work happen here", and a flagged environment's honest
-/// answer to that is *no* — its container was stopped because it is done.
-/// That is not the same fact as "this wants your judgment", and folding the
-/// second into the first would either lie about the container or spend the
-/// one hue this UI reserves for "you are the blocker" on an environment
-/// that is not blocking anything.
-///
-/// So it is a second mark on the same row, and it is a mark rather than a
-/// re-ordering: a row that jumped to the top when an agent finished would
-/// move the list under the pointer of the person reading it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReviewMark {
-    /// Working. Nothing to say — the ordinary case wears no mark.
-    None,
-    /// Waiting on the user. The unmissable one.
-    Flagged,
-    /// Merged or rejected: the user has ruled, and what is left is
-    /// history. Quieter than flagged, and still worth saying, because it
-    /// is the difference between a fleet that drains and one that
-    /// accumulates.
-    Settled,
-    /// Still `Working`, and nobody has said otherwise, but it is holding
-    /// commits its branch of record does not have and no chat is at the
-    /// keyboard for it — indistinguishable, before this mark existed, from
-    /// one still thinking (i-0009). Never persisted: [`FleetRow::is_stalled`]
-    /// asks the same question the mark answers on every read, so this
-    /// variant can never go stale the way a stored guess could.
-    Stalled,
-}
-
-impl ReviewMark {
-    pub fn of(state: ReviewState) -> Self {
-        match state {
-            ReviewState::Working => ReviewMark::None,
-            ReviewState::FlaggedForReview => ReviewMark::Flagged,
-            ReviewState::Merged | ReviewState::Rejected => ReviewMark::Settled,
-        }
-    }
-
-    /// The class on the row (see the `.review-*` rules in main.rs), or
-    /// `None` for the ordinary case.
-    pub fn css(self) -> Option<&'static str> {
-        match self {
-            ReviewMark::None => None,
-            ReviewMark::Flagged => Some("review-flagged"),
-            ReviewMark::Settled => Some("review-settled"),
-            ReviewMark::Stalled => Some("review-stalled"),
-        }
-    }
-}
-
 /// One environment, ready to render.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FleetRow {
@@ -308,13 +248,9 @@ pub struct FleetRow {
     pub spend: Spend,
     /// Live shells in this environment. See [`EnvFacts::shells`].
     pub shells: usize,
-    /// See [`EnvFacts::review`].
-    pub review: ReviewState,
     /// See [`EnvFacts::working_on`].
     /// Zero or one now: the issue this environment IS the environment of
-    /// (`taste_git::GitWorkspace::started_issues_for`). A `Vec` because the
-    /// fleet wire carries one, and the wire's shape is not moved for a
-    /// count that only ever reads 0 or 1.
+    /// (`taste_git::GitWorkspace::started_issues_for`).
     pub working_on: Vec<taste_git::Claim>,
 }
 
@@ -513,43 +449,25 @@ impl FleetRow {
     /// Never true of the primary: its uncommitted files are the user's own
     /// working tree, which is not "unpublished work at risk" — it is what
     /// they are doing right now, and nothing here can destroy it.
-    ///
-    /// Never true of a SETTLED environment either. Once the user has merged
-    /// or rejected it they have looked at its branch and ruled on it, so
-    /// the leftovers in its clone are not work at risk — they are what the
-    /// user already decided against, and warning about them again would
-    /// make the one warning that matters look like noise.
     pub fn has_unpublished_work(&self) -> bool {
         !self.primary
-            && !self.review.settled()
             && self
                 .git
                 .as_ref()
                 .is_some_and(|git| git.unpublished > 0 || git.dirty > 0)
     }
 
-    /// Whether this row looks abandoned mid-issue rather than merely quiet
-    /// (i-0009): still `Working`, holding commits its branch of record does
-    /// not have, and no chat busy at the keyboard for it. Deliberately
-    /// narrower than [`Self::has_unpublished_work`] — a dirty working tree
-    /// with nothing committed is not this; an environment can be safely
-    /// destroyed either way, so this is only ever a stronger warning about
+    /// Whether this row looks abandoned rather than merely quiet (i-0009):
+    /// holding commits its branch of record does not have, and no chat busy
+    /// at the keyboard for it. Never persisted — asked fresh from live git
+    /// and chat facts on every read, so a stale answer can never be the
+    /// thing a coordinator trusts. Deliberately narrower than
+    /// [`Self::has_unpublished_work`] — a dirty working tree with nothing
+    /// committed is not this — so it is only ever a stronger warning about
     /// the same fact, never a second one.
     pub fn is_stalled(&self) -> bool {
-        taste_core::review::is_stalled(
-            self.review,
-            self.git.as_ref().is_some_and(|git| git.unpublished > 0),
-            self.chat.as_ref().is_some_and(|chat| chat.busy),
-        )
-    }
-
-    /// Where this row stands in the review arc, as a list marks it.
-    pub fn review_mark(&self) -> ReviewMark {
-        if self.is_stalled() {
-            ReviewMark::Stalled
-        } else {
-            ReviewMark::of(self.review)
-        }
+        self.git.as_ref().is_some_and(|git| git.unpublished > 0)
+            && !self.chat.as_ref().is_some_and(|chat| chat.busy)
     }
 
     /// The one-line answer to "what is this environment working on", or
@@ -639,7 +557,6 @@ pub fn assemble(
                 disk: facts.disk,
                 spend: facts.spend,
                 shells: facts.shells,
-                review: facts.review,
                 working_on: facts.working_on,
             }
         })
@@ -663,27 +580,13 @@ pub fn assemble(
 /// *render* of the fleet, not a second model of it, and the surest way to
 /// keep it one is to give it the same struct a stranger on a socket gets.
 ///
-/// Nothing is computed here that is not already in a row. The aggregates
-/// the card shows — how many environments are waiting on a judgment, the
-/// fuel gauge — are sums the snapshot itself takes
-/// ([`taste_fleetlink::Snapshot::flagged_for_review`],
-/// [`taste_fleetlink::Snapshot::spend`]), so the number in the card and
+/// Nothing is computed here that is not already in a row. The aggregate
+/// the card shows — the fuel gauge — is a sum the snapshot itself takes
+/// ([`taste_fleetlink::Snapshot::spend`]), so the number in the card and
 /// the number on the wire cannot differ.
-///
-/// `open_issues` is the exception, and is passed in rather than derived:
-/// the queue lives on one ref for the whole workspace, and an unclaimed
-/// issue belongs to no environment, so no sum over these rows could find
-/// it. It joins the projection anyway, because a fourth surface with its
-/// own count of the same ref is exactly the drift this function exists to
-/// prevent.
-pub fn snapshot(
-    rows: &[FleetRow],
-    workspace: &str,
-    open_issues: usize,
-) -> taste_fleetlink::Snapshot {
+pub fn snapshot(rows: &[FleetRow], workspace: &str) -> taste_fleetlink::Snapshot {
     taste_fleetlink::Snapshot {
         workspace: workspace.to_string(),
-        open_issues: open_issues as u64,
         rows: rows
             .iter()
             .map(|row| taste_fleetlink::Row {
@@ -716,22 +619,10 @@ pub fn snapshot(
                     input_tokens: row.spend.input_tokens,
                     output_tokens: row.spend.output_tokens,
                 },
-                // The arc, as the token `ReviewState` already spells. A
-                // second spelling on the wire would be a second thing to
-                // keep in agreement with the state file.
-                review: row.review.as_str().to_string(),
                 // Computed, not stored: see `FleetRow::is_stalled`. A
                 // client asks this instead of walking `unpublished`/`dirty`
                 // and `chat.busy` itself and risking a different answer.
                 stalled: row.is_stalled(),
-                working_on: row
-                    .working_on
-                    .iter()
-                    .map(|claim| taste_fleetlink::Claim {
-                        id: claim.id.clone(),
-                        title: claim.title.clone(),
-                    })
-                    .collect(),
             })
             .collect(),
     }
@@ -796,7 +687,6 @@ mod tests {
             disk: None,
             spend: Spend::default(),
             shells: 0,
-            review: taste_core::ReviewState::Working,
             working_on: Vec::new(),
         }
     }
@@ -909,81 +799,12 @@ mod tests {
         assert_eq!(counts.len(), 2);
     }
 
-    /// The review arc, as the row reports it: a settled environment has
-    /// nothing to warn about, even holding work its clone never published
-    /// — the user already ruled on it.
+    /// i-0009: an environment holding commits its branch of record does
+    /// not have, with nobody at the keyboard for it, reads identically to
+    /// one still thinking unless something asks about the commits and the
+    /// chat together. `is_stalled` is that ask.
     #[test]
-    fn a_settled_environment_has_nothing_left_to_warn_about() {
-        let state = WorkspaceState::default();
-        let with = |review| {
-            let mut facts = facts("calm-1", running());
-            facts.review = review;
-            facts.git = Some(EnvGit {
-                branch: Some("work".into()),
-                unpublished: 2,
-                dirty: 3,
-            });
-            assemble(vec![facts], &state, &[]).remove(0)
-        };
-        let working = with(taste_core::ReviewState::Working);
-        assert!(working.has_unpublished_work());
-        assert!(with(taste_core::ReviewState::FlaggedForReview).has_unpublished_work());
-        for settled in [
-            taste_core::ReviewState::Merged,
-            taste_core::ReviewState::Rejected,
-        ] {
-            let row = with(settled);
-            assert!(
-                !row.has_unpublished_work(),
-                "{settled:?} means the user has already looked"
-            );
-        }
-    }
-
-    /// The review arc as a list marks it: three states of mark over four
-    /// states of arc, with the two settled ones deliberately sharing one.
-    /// The user has ruled either way, and a list does not need to shout the
-    /// difference — the console's detail says which way it went.
-    #[test]
-    fn the_review_arc_marks_a_row_without_moving_it() {
-        let state = WorkspaceState::default();
-        let mark = |review| {
-            let mut facts = facts("calm-1", running());
-            facts.review = review;
-            assemble(vec![facts], &state, &[]).remove(0).review_mark()
-        };
-        assert_eq!(mark(ReviewState::Working), ReviewMark::None);
-        assert_eq!(mark(ReviewState::FlaggedForReview), ReviewMark::Flagged);
-        assert_eq!(mark(ReviewState::Merged), ReviewMark::Settled);
-        assert_eq!(mark(ReviewState::Rejected), ReviewMark::Settled);
-
-        // The ordinary case wears nothing at all: a mark on every row is
-        // not a mark.
-        assert_eq!(ReviewMark::None.css(), None);
-        // ...and the two that do wear something wear different things, or
-        // the mark says nothing.
-        assert_ne!(ReviewMark::Flagged.css(), ReviewMark::Settled.css());
-        // There is no icon here any more: "waiting for your review" is a
-        // stage and wears the eye in the row's leading slot, and the row
-        // showed both until it was noticed (backlog.rs → `Stage`).
-
-        // The mark is NOT the light. A flagged environment's container was
-        // stopped because it is done, so the light is honestly off — and
-        // off is not what "this wants your judgment" looks like, which is
-        // the whole reason there are two marks and not one.
-        let mut facts = facts("calm-1", SupervisorState::Stopped);
-        facts.review = ReviewState::FlaggedForReview;
-        let row = assemble(vec![facts], &state, &[]).remove(0);
-        assert_eq!(row.light(), Light::Off);
-        assert_eq!(row.review_mark(), ReviewMark::Flagged);
-    }
-
-    /// i-0009: a `Working` environment holding commits its branch of record
-    /// does not have, with nobody at the keyboard for it, reads identically
-    /// to one still thinking unless something asks about the commits and
-    /// the chat apart from the persisted state. `Stalled` is that ask.
-    #[test]
-    fn a_working_row_with_unpublished_commits_and_no_busy_chat_reads_as_stalled() {
+    fn a_row_with_unpublished_commits_and_no_busy_chat_reads_as_stalled() {
         let state = WorkspaceState::default();
         let row = |chat: Option<ChatBinding>, git: Option<EnvGit>| {
             let mut facts = facts("calm-1", running());
@@ -1017,8 +838,6 @@ mod tests {
 
         let stalled = row(None, unpublished());
         assert!(stalled.is_stalled());
-        assert_eq!(stalled.review_mark(), ReviewMark::Stalled);
-        assert_eq!(stalled.review_mark().css(), Some("review-stalled"));
 
         assert!(
             row(idle_chat(), unpublished()).is_stalled(),
@@ -1031,11 +850,6 @@ mod tests {
         assert!(
             !row(None, None).is_stalled(),
             "nothing committed is nothing to lose"
-        );
-        assert_eq!(
-            row(None, None).review_mark(),
-            ReviewMark::None,
-            "the ordinary case is unaffected"
         );
 
         // A dirty tree with nothing committed is not this — that is
@@ -1160,13 +974,9 @@ mod tests {
             &state,
             &["agents/calm-1".into(), "agents/spry-2".into()],
         );
-        let snapshot = super::snapshot(&rows, "taste-ide", 5);
+        let snapshot = super::snapshot(&rows, "taste-ide");
 
         assert_eq!(snapshot.workspace, "taste-ide");
-        // The queue is the workspace's: it rides the projection, but no
-        // sum over these rows could produce it — an unclaimed issue has no
-        // environment to be counted under.
-        assert_eq!(snapshot.open_issues, 5);
         assert_eq!(
             snapshot
                 .rows
@@ -1178,11 +988,6 @@ mod tests {
         );
         // The aggregates the gadget's header and gauge show are sums the
         // snapshot takes, not numbers this function made up.
-        assert_eq!(
-            snapshot.flagged_for_review(),
-            0,
-            "publishing is a checkpoint, not a request for judgment"
-        );
         assert_eq!(snapshot.spend().input_tokens, 42_000);
         assert_eq!(snapshot.spend().requests, 13);
         assert_eq!(snapshot.running(), 2, "building is not running");

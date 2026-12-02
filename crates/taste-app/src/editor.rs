@@ -4247,11 +4247,11 @@ impl Editor {
             // where Merge sat one click from a row and none from the diff —
             // you could rule on work without having looked at any of it.
             // Here it is unreachable until a file of the branch is open,
-            // which is the order this lifecycle wants: look, then rule.
+            // which is the order this wants: look, then merge.
             //
-            // Both buttons are on every file of the review, because the
-            // judgment is on the BRANCH and any of its files is a place to
-            // finish reading. Nothing here is per-file.
+            // Merge is on every file of the review, because it acts on the
+            // BRANCH and any of its files is a place to finish reading.
+            // Nothing here is per-file.
             let judgment_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             judgment_bar.add_css_class("review-bar");
             let detail = gtk::Label::builder()
@@ -4273,27 +4273,19 @@ impl Editor {
                 .css_classes(["suggested-action"])
                 .valign(gtk::Align::Center)
                 .tooltip_text(
-                    "Merge this branch into your checkout and record the decision.                      A conflict changes nothing and leaves it waiting.",
-                )
-                .build();
-            let reject = gtk::Button::builder()
-                .label("Reject")
-                .css_classes(["flat"])
-                .valign(gtk::Align::Center)
-                .tooltip_text(
-                    "Record that this work is not wanted. Its branch stays where it is —                      rejecting is a decision, not a delete — and the panel asks for a                      note to leave on the issue.",
+                    "Fast-forward this branch into your checkout. A branch your \
+                     checkout has moved past changes nothing.",
                 )
                 .build();
             judgment_bar.append(&merge);
-            judgment_bar.append(&reject);
-            for (button, action) in [(&merge, "merge"), (&reject, "reject")] {
+            {
                 let weak = Rc::downgrade(self);
                 let branch = source.branch.clone();
-                button.connect_clicked(move |_| {
+                merge.connect_clicked(move |_| {
                     let Some(editor) = weak.upgrade() else { return };
                     let hook = editor.on_review_judgment.borrow();
                     if let Some(hook) = hook.as_ref() {
-                        hook(branch.clone(), action);
+                        hook(branch.clone(), "merge");
                     }
                 });
             }
@@ -4894,10 +4886,10 @@ impl Editor {
 
     /// Close every review tab.
     ///
-    /// Leaving a review — going home, or merge/reject settling the
-    /// environment — takes its tabs with it. They are views of a branch in
-    /// a state the user has just finished ruling on, and a diff left behind
-    /// would keep answering a question nobody is asking any more.
+    /// Leaving a review — going home, or a merge landing the branch —
+    /// takes its tabs with it. They are views of a branch the user has just
+    /// finished with, and a diff left behind would keep answering a
+    /// question nobody is asking any more.
     pub fn close_review_tabs(self: &Rc<Self>) {
         let keys: Vec<PathBuf> = self
             .pages

@@ -17,7 +17,7 @@
 //!
 //! The second thing here is [`Mergedness`]: "is this branch's work already
 //! in the merge target". It is one query with two callers that must never
-//! disagree — the issue close gate and the review lifecycle — so it is one
+//! disagree — the issue close gate and the review surfaces — so it is one
 //! function, not two implementations of `ahead == 0`.
 //!
 //! The third is how a branch is *read*: [`GitWorkspace::changed_since_base`]
@@ -45,7 +45,7 @@ pub const ENV_BRANCH_PREFIX: &str = "agents/";
 /// The branch of record for an environment: `agents/<env>`.
 ///
 /// Deterministic and total — there is no per-publish naming decision to
-/// make, which is exactly the property that lets the review lifecycle key
+/// make, which is exactly the property that lets the review surfaces key
 /// on the environment instead of on whatever an agent felt like calling its
 /// work today.
 pub fn env_branch(env: &str) -> String {
@@ -62,7 +62,7 @@ pub fn env_branch_ref(env: &str) -> String {
 ///
 /// A nested name (`agents/calm-1/topic`) answers `None` on purpose: that is
 /// the dead generation, and calling it "calm-1's branch" would let a stale
-/// ref masquerade as the one the review lifecycle tracks.
+/// ref masquerade as the one the review surfaces track.
 pub fn env_of_branch(branch: &str) -> Option<&str> {
     let rest = branch
         .strip_prefix("refs/heads/")
@@ -95,8 +95,8 @@ fn check_env(env: &str) -> Result<()> {
 /// already in".
 ///
 /// The single mergedness fact in the codebase. The issue close gate asks it
-/// about a claiming environment's branch; the review lifecycle asks it
-/// about the same branch to decide whether a flagged environment has landed.
+/// about a claiming environment's branch; the review surfaces ask it about
+/// the same branch to say whether an environment's work has landed.
 /// Two answers to that question is one answer too many.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mergedness {

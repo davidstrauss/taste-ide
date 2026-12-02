@@ -104,7 +104,7 @@ pub struct StandingRecord {
 /// anywhere.
 ///
 /// A cloneable handle on the [`crate::Workspace`], like
-/// [`crate::review::ReviewBoard`] and for the same reason: the readers and
+/// [`crate::ide_state::IdeState`] and for the same reason: the readers and
 /// the writers are in different crates and on different threads — a chat
 /// pane answers a card on the GTK main thread, every other chat pane reads
 /// the answer while deciding whether to raise a card of its own, and the
@@ -182,7 +182,7 @@ impl StandingAnswers {
     /// Answered from memory, which is why this is callable on every
     /// permission request. It is also why the handle rather than the file
     /// is what the panes share: a second handle sees the file as of its own
-    /// first read, exactly as [`crate::review::ReviewBoard`] does. Two
+    /// first read, as every reader of the workspace state file does. Two
     /// windows on one workspace therefore each keep their own view until
     /// one is restarted — the same bargain that state file has everywhere
     /// else, and the reason one window holds the supervision claim.

@@ -9,7 +9,7 @@
 //!
 //! **The card is gone, and that is the point.** This used to be a bespoke
 //! render of [`taste_fleetlink::Snapshot`]: its own list of environments,
-//! its own state glyphs, its own spend bars, its own review count. It drew
+//! its own state glyphs, its own spend bars, its own counts. It drew
 //! the same facts as the environment panel in the file-tree flank and drew
 //! them differently — a second widget tree to keep in agreement with the
 //! first, and the one that went stale was always whichever the developer
@@ -25,8 +25,8 @@
 //!   sparkline history and its selection because the widgets are never
 //!   taken apart.
 //! - **Everything the card had, the panel already has.** The traffic
-//!   lights, the live sparklines, the waiting-on-you marks, the review
-//!   rails. The one exception is the subscription gauge, which used to
+//!   lights, the live sparklines, the waiting-on-you marks. The one
+//!   exception is the subscription gauge, which used to
 //!   ride along in the backlog header and since 2026-09-12 lives beside
 //!   the context gauge in the chat's (i-0020) — so gadget mode, which has
 //!   no chat in it, does not show how much of the allowance is left. It

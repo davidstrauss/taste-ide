@@ -168,11 +168,8 @@ pub type ChatLookup = Box<dyn Fn(&EnvironmentId) -> Option<ChatBinding>>;
 /// how to show one.
 /// Takes the branch of record and the branch it is read against.
 pub type OpenReviewHook = Box<dyn Fn(String, String)>;
-/// How the assembled fleet reaches its other renderers: the rows, the
-/// `agents/*` branch names behind their published counts, and the number
-/// of open issues — which is not derivable from the rows, because an
-/// unclaimed issue belongs to no environment.
-pub type FleetChangedHook = Box<dyn Fn(&[FleetRow], usize)>;
+/// How the assembled fleet reaches its other renderers: the rows.
+pub type FleetChangedHook = Box<dyn Fn(&[FleetRow])>;
 
 /// What the review band knows about one environment's branch: the single
 /// mergedness fact ([`taste_git::Mergedness`]) plus the target it was asked
@@ -276,7 +273,7 @@ pub type IssuesChangedHook = Box<dyn Fn(&[taste_git::Issue])>;
 /// times.
 pub type PoolChangedHook = Box<dyn Fn(&PoolFacts)>;
 
-/// How this pane raises an intervention — rename, destroy, reject — in the
+/// How this pane raises an intervention — rename or destroy — in the
 /// backlog's panel, under the row the environment is. Returns the panel's
 /// content box.
 ///
@@ -475,13 +472,13 @@ pub struct Console {
     /// Which chat is bound where, asked of the chat strip at render time.
     chat_lookup: RefCell<Option<ChatLookup>>,
     on_open_review: RefCell<Option<OpenReviewHook>>,
-    /// Leaving the review, when a judgment has settled the environment.
+    /// Leaving the review, when a merge has landed its branch.
     on_close_review: RefCell<Option<Box<dyn Fn()>>>,
     /// Who draws the mergedness and the judgment: the editor's review
     /// tabs, which is where the user is when they are looking at the work.
     on_review_facts: RefCell<Option<Box<dyn Fn(&[ReviewFacts])>>>,
-    /// The window's one intervention slot (`filetree.rs`), for rename,
-    /// destroy and reject.
+    /// The window's one intervention slot (`filetree.rs`), for rename and
+    /// destroy.
     on_open_intervention: RefCell<Option<OpenInterventionHook>>,
     on_close_intervention: RefCell<Option<Box<dyn Fn()>>>,
     /// Who else renders this fleet: gadget mode and the varlink service.
@@ -1539,7 +1536,7 @@ impl Console {
         }
     }
 
-    pub fn set_on_fleet_changed(&self, hook: impl Fn(&[FleetRow], usize) + 'static) {
+    pub fn set_on_fleet_changed(&self, hook: impl Fn(&[FleetRow]) + 'static) {
         *self.on_fleet_changed.borrow_mut() = Some(Box::new(hook));
     }
 
@@ -1555,21 +1552,11 @@ impl Console {
     fn announce_fleet(&self) {
         let hook = self.on_fleet_changed.borrow();
         if let Some(hook) = hook.as_ref() {
-            hook(&self.rows.borrow(), self.open_issues());
+            hook(&self.rows.borrow());
         }
     }
 
     // --- the issue queue ---------------------------------------------------
-
-    /// Issues nobody has finished. The number the gadget card and the
-    /// varlink service publish, taken from the one list the queue renders.
-    pub fn open_issues(&self) -> usize {
-        self.issues
-            .borrow()
-            .iter()
-            .filter(|issue| !issue.resolution.is_resolved())
-            .count()
-    }
 
     /// Re-read `refs/issues/queue` from the user's main checkout, in the
     /// order the `order` file puts it in.
@@ -1735,7 +1722,6 @@ impl Console {
                         ..Default::default()
                     })
             }),
-            review: self.workspace.review.state(&env),
             working_on: self
                 .claim_facts
                 .borrow()
@@ -1805,11 +1791,7 @@ impl Console {
     /// Open the review of one environment's branch: the git views aimed at
     /// its branch of record, against the branch it would be merged into.
     ///
-    /// The backlog row's `⋮` menu is what asks. It replaced a banner in the
-    /// console that announced the flag and carried this as its own button —
-    /// a second rendering of a fact the row already draws (the accent rail
-    /// and the review glyph), on a surface the user had to be looking at
-    /// for it to say anything.
+    /// The backlog row's `⋮` menu is what asks.
     pub fn open_review_for(self: &Rc<Self>, env: &EnvironmentId) {
         let facts = self.review_facts.borrow().get(env).cloned();
         if let Some(facts) = facts {
@@ -1817,13 +1799,12 @@ impl Console {
         }
     }
 
-    /// Merge or reject the branch a review tab is showing.
+    /// Merge the branch a review tab is showing.
     ///
     /// The tab knows the branch; the console knows which environment that
-    /// branch belongs to, and owns the git. Every one of these is
-    /// USER-initiated — a button on the review tab is the only thing that
-    /// presses them — which is what makes Merge's host-side libgit2 fine
-    /// here.
+    /// branch belongs to, and owns the git. USER-initiated — a button on
+    /// the review tab is the only thing that presses it — which is what
+    /// makes Merge's host-side libgit2 fine here.
     pub fn rule_on_review(self: &Rc<Self>, branch: &str, action: &str) {
         let found = self
             .review_facts
@@ -1831,11 +1812,9 @@ impl Console {
             .iter()
             .find(|(_, facts)| facts.branch == branch)
             .map(|(env, facts)| (env.clone(), facts.clone()));
-        let Some((env, facts)) = found else { return };
-        match action {
-            "merge" => self.clone().merge_review(env, facts),
-            "reject" => self.clone().reject_intervention(&env),
-            _ => {}
+        let Some((_, facts)) = found else { return };
+        if action == "merge" {
+            self.clone().merge_review(facts);
         }
     }
 
@@ -1852,19 +1831,18 @@ impl Console {
             hook(branch.to_string(), target.to_string());
         }
     }
-    /// The environment has been ruled on: take its review off the panes.
+    /// The branch has been merged: take its review off the panes.
     ///
-    /// Merging or rejecting is the end of the question the review was
-    /// asking, and a changed-files list left standing over a settled branch
-    /// invites a second judgment on work already judged.
+    /// Merging is the end of the question the review was asking, and a
+    /// changed-files list left standing over a merged branch invites a
+    /// second judgment on work already in.
     fn close_review(&self) {
         if let Some(hook) = self.on_close_review.borrow().as_ref() {
             hook();
         }
     }
 
-    /// Merge an environment's branch into the user's checkout, then record
-    /// the decision.
+    /// Merge an environment's branch into the user's checkout.
     ///
     /// Host-side libgit2 (`fast_forward_branch`), which runs no hooks and
     /// touches no container — the same mediation publish uses in the other
@@ -1872,17 +1850,13 @@ impl Console {
     /// is this button. Fast-forward only: a branch the target has moved
     /// past is refused, nothing is written, and the toast says what the
     /// environment has to do (docs/ENVIRONMENTS.md → "Review is
-    /// fast-forward only").
-    ///
-    /// The state moves only if the merge actually advanced or was already
-    /// in: recording "merged" over a merge that refused would be exactly
-    /// the latch this lifecycle is built to avoid.
-    fn merge_review(self: &Rc<Self>, env: EnvironmentId, facts: ReviewFacts) {
+    /// fast-forward only"). Nothing is recorded either way: whether the
+    /// work is in is `taste_git::Mergedness`, asked fresh.
+    fn merge_review(self: &Rc<Self>, facts: ReviewFacts) {
         let root = self.workspace.root().to_path_buf();
         let branch = facts.branch.clone();
         let target = facts.target.clone();
         let events = self.workspace.events.clone();
-        let review = self.workspace.review.clone();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let merging = branch.clone();
@@ -1896,14 +1870,7 @@ impl Console {
             match outcome {
                 // `clean()` covers both landings that count: the merge
                 // moved the branch, or the target already had the work.
-                // Either way the user has ruled and the environment is
-                // settled; only a conflict leaves it still asking.
                 Ok(outcome) if outcome.clean() => {
-                    // The record, not the fact: whether the work is IN the
-                    // target stays a fresh query every time it is asked.
-                    let recorded = crate::runtime::runtime()
-                        .spawn_blocking(move || review.set(&env, taste_core::ReviewState::Merged));
-                    let _ = recorded.await;
                     events.publish(taste_core::Event::Toast(format!("Merged {branch}")));
                     events.publish(taste_core::Event::FileTreeChanged);
                     // The question is answered: the review list and its
@@ -1915,9 +1882,8 @@ impl Console {
                 }
                 Ok(outcome) if outcome.status == taste_git::MergeStatus::NotFastForward => {
                     // The target moved past this branch. Nothing was
-                    // written, and nothing is recorded: the work is not
-                    // wrong, it is stale, and the environment is the one
-                    // that can fix that.
+                    // written: the work is not wrong, it is stale, and the
+                    // environment is the one that can fix that.
                     let behind = outcome.behind;
                     events.publish(taste_core::Event::Toast(format!(
                         "{branch} is {behind} commit{} behind {target} and merging is \
@@ -1927,13 +1893,11 @@ impl Console {
                     )));
                 }
                 Ok(outcome) => {
-                    // A conflict. Nothing was written, and nothing is
-                    // recorded — the environment is still waiting for a
-                    // judgment it has not received.
+                    // A conflict. Nothing was written.
                     let files = outcome.conflicts.len();
                     events.publish(taste_core::Event::Toast(format!(
                         "{branch} does not merge cleanly — {files} conflicting file{}. \
-                         Nothing was changed, and it is still waiting for review.",
+                         Nothing was changed.",
                         if files == 1 { "" } else { "s" }
                     )));
                 }
@@ -1942,117 +1906,6 @@ impl Console {
             if let Some(console) = weak.upgrade() {
                 console.refresh_environment_data(false);
             }
-        });
-    }
-
-    /// Reject an environment: record the decision, and optionally say why
-    /// on the issue it claimed.
-    ///
-    /// The comment is the point of the panel. A rejection with no reason
-    /// leaves the next environment to pick that issue up with no idea what
-    /// was already tried, and the claim is exactly the link that knows
-    /// where to put the note.
-    fn reject_intervention(self: &Rc<Self>, env: &EnvironmentId) {
-        let row = self
-            .rows
-            .borrow()
-            .iter()
-            .find(|row| row.env == *env)
-            .cloned();
-        let name = row
-            .as_ref()
-            .map(crate::backlog::title_of)
-            .unwrap_or_else(|| env.to_string());
-        let claim = row.as_ref().and_then(|row| row.working_on.first().cloned());
-
-        let content = self.open_intervention(&format!("Reject {name}?"));
-        content.append(
-            &gtk::Label::builder()
-                .label(match &claim {
-                    Some(claim) => format!(
-                        "Its branch stays where it is — rejecting is a decision, not a \
-                         delete. The note below is posted to {}, so whoever picks it up \
-                         next knows what was already tried.",
-                        claim.id
-                    ),
-                    None => "Its branch stays where it is — rejecting is a decision, not a \
-                             delete. It claimed no issue, so there is nowhere to leave a \
-                             note; the environment becomes safe to destroy."
-                        .to_string(),
-                })
-                .css_classes(["caption", "dim-label"])
-                .xalign(0.0)
-                .wrap(true)
-                .max_width_chars(40)
-                .build(),
-        );
-        let comment = gtk::Entry::builder()
-            .placeholder_text("Why (optional)")
-            .hexpand(true)
-            .visible(claim.is_some())
-            .build();
-        let reject = gtk::Button::builder()
-            .label("Reject")
-            .css_classes(["destructive-action"])
-            .build();
-        let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        row_box.append(&comment);
-        row_box.append(&reject);
-        content.append(&row_box);
-
-        let env = env.clone();
-        let weak = Rc::downgrade(self);
-        reject.connect_clicked(move |button| {
-            let Some(console) = weak.upgrade() else {
-                return;
-            };
-            button.set_sensitive(false);
-            let text = comment.text().trim().to_string();
-            let issue = claim.as_ref().map(|claim| claim.id.clone());
-            let root = console.workspace.root().to_path_buf();
-            let review = console.workspace.review.clone();
-            let events = console.workspace.events.clone();
-            let env = env.clone();
-            let weak = Rc::downgrade(&console);
-            glib::spawn_future_local(async move {
-                let recorded = env.clone();
-                let handle = crate::runtime::runtime().spawn_blocking(move || {
-                    review.set(&recorded, taste_core::ReviewState::Rejected)?;
-                    // The note, when there is one and somewhere to put it.
-                    if let (Some(issue), false) = (issue, text.is_empty()) {
-                        let git = taste_git::GitWorkspace::discover(&root)
-                            .ok_or_else(|| anyhow::anyhow!("no git repository"))?;
-                        let target = git.target_branch();
-                        let change = taste_git::IssueChange {
-                            comment: Some(text),
-                            ..Default::default()
-                        };
-                        git.issue_update(&issue, &change, &target, "primary")?;
-                    }
-                    Ok::<(), anyhow::Error>(())
-                });
-                let settled = match handle.await {
-                    Ok(Ok(())) => {
-                        events.publish(taste_core::Event::Toast(format!("Rejected {env}")));
-                        true
-                    }
-                    Ok(Err(e)) => {
-                        events.publish(taste_core::Event::Toast(format!("Reject failed: {e:#}")));
-                        false
-                    }
-                    Err(_) => return,
-                };
-                if let Some(console) = weak.upgrade() {
-                    // Ruled on: the review leaves the panes with it. A
-                    // failed reject settles nothing and leaves it up.
-                    if settled {
-                        console.close_review();
-                    }
-                    console.close_intervention();
-                    console.refresh_environment_data(false);
-                    console.refresh_issues();
-                }
-            });
         });
     }
 
@@ -2181,16 +2034,6 @@ impl Console {
             .iter()
             .map(|supervisor| (supervisor.id().clone(), supervisor.peer().to_path_buf()))
             .collect();
-        // Which environments have left `Working`, so the merge-base
-        // question is asked about those and no others. Asking it for every
-        // environment on every pass would be a revwalk per row for a
-        // judgment nobody is making.
-        let review = self.workspace.review.clone();
-        let under_review: Vec<EnvironmentId> = clones
-            .iter()
-            .map(|(env, _)| env.clone())
-            .filter(|env| review.state(env) != taste_core::ReviewState::Working)
-            .collect();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let handle = crate::runtime::runtime().spawn_blocking(move || {
@@ -2203,21 +2046,6 @@ impl Console {
                     .as_ref()
                     .map(|git| git.target_branch())
                     .unwrap_or_else(|| "HEAD".to_string());
-                let mut review_facts: Vec<(EnvironmentId, ReviewFacts)> = Vec::new();
-                for env in under_review {
-                    let mergedness = hub
-                        .as_ref()
-                        .and_then(|git| git.env_mergedness(env.as_str(), &target).ok())
-                        .flatten();
-                    review_facts.push((
-                        env.clone(),
-                        ReviewFacts {
-                            branch: taste_git::env_branch(env.as_str()),
-                            target: target.clone(),
-                            mergedness,
-                        },
-                    ));
-                }
                 let published = hub
                     .as_ref()
                     .and_then(|git| git.branches_matching(taste_git::ENV_BRANCH_PREFIX).ok())
@@ -2225,6 +2053,29 @@ impl Console {
                     .into_iter()
                     .map(|branch| branch.name)
                     .collect::<Vec<String>>();
+                // Every environment with a branch of record is one the
+                // review can be opened on, so the merge-base question is
+                // asked about those and no others: an environment that has
+                // never published has nothing to compare.
+                let mut review_facts: Vec<(EnvironmentId, ReviewFacts)> = Vec::new();
+                for (env, _) in &clones {
+                    let branch = taste_git::env_branch(env.as_str());
+                    if env.is_primary() || !published.contains(&branch) {
+                        continue;
+                    }
+                    let mergedness = hub
+                        .as_ref()
+                        .and_then(|git| git.env_mergedness(env.as_str(), &target).ok())
+                        .flatten();
+                    review_facts.push((
+                        env.clone(),
+                        ReviewFacts {
+                            branch,
+                            target: target.clone(),
+                            mergedness,
+                        },
+                    ));
+                }
                 // No walk of the issues ref here. It used to be read a
                 // second time on this pass, for the claims — which meant
                 // "what is this environment working on" was only as fresh
@@ -2277,9 +2128,9 @@ impl Console {
                 cache.insert(env, git);
             }
             drop(cache);
-            // Replaced wholesale: an environment that went back to
-            // Working, or was destroyed, must not keep a stale branch
-            // comparison the band would go on drawing.
+            // Replaced wholesale: an environment whose branch is gone, or
+            // that was destroyed, must not keep a stale branch comparison
+            // the band would go on drawing.
             //
             // ...except under a probe, whose fabricated fleet has no
             // environments the real checkout knows about — clearing here
@@ -3064,9 +2915,6 @@ impl Console {
         self.claim_facts.borrow_mut().remove(env);
         self.review_facts.borrow_mut().remove(env);
         self.announce_review_facts();
-        // ...and the board's own cache, so a slug that comes round again
-        // does not inherit the last tenant's verdict.
-        self.workspace.review.forget(env);
         self.disk_facts.borrow_mut().remove(env);
         if let Some(sink) = self.lifecycle.borrow_mut().remove(env) {
             sink.remove();
@@ -3825,8 +3673,8 @@ impl Console {
                 "Decide what a stopped environment costs",
                 taste_git::Resolution::Open,
                 // Started, and its environment (the fleet row with this id)
-                // has flagged itself for review: the two fixtures have to
-                // agree, or the row contradicts itself in one frame.
+                // has published its branch: the two fixtures have to agree,
+                // or the row contradicts itself in one frame.
                 Some("david@atelier"),
                 52_000,
                 "Idle-stop keeps the clone and the volumes, so the footprint does not \
@@ -3909,7 +3757,6 @@ impl Console {
                     disk_mib: (u64, u64),
                     spend,
                     shells,
-                    review,
                     working_on| EnvFacts {
             cloud: false,
             env: EnvironmentId::parse(slug).expect("valid probe slug"),
@@ -3926,7 +3773,6 @@ impl Console {
                 orchestrator,
             }),
             git: Some(git),
-            review,
             working_on,
             disk: Some(taste_devcontainer::DiskUsage {
                 checkout_bytes: 1024 * 1024 * disk_mib.0,
@@ -3938,8 +3784,8 @@ impl Console {
             shells,
         };
         // One of every state a fleet is actually found in: the orchestrator
-        // working, a worker mid-build, a worker with work waiting for review,
-        // and one stopped by the idle sweep. Safe mode is not a fourth state —
+        // working, a worker mid-build, a worker stopped with its branch
+        // published, and one waiting on a permission. Safe mode is not a fourth state —
         // it is what every non-running row already says it is in.
         *self.probe_rows.borrow_mut() = vec![
             make(
@@ -3960,7 +3806,6 @@ impl Console {
                     output_tokens: 21_400,
                 },
                 3,
-                taste_core::ReviewState::Working,
                 vec![claim(
                     "i-0007",
                     "The composer loses a half-typed follow-up on switch",
@@ -3986,13 +3831,9 @@ impl Console {
                     output_tokens: 2_800,
                 },
                 0,
-                taste_core::ReviewState::Working,
                 vec![claim("i-0005", "Serve the fleet over varlink")],
             ),
-            // Done, and waiting on the user. Its container is stopped
-            // because flagging stops it — which is why the row's light is
-            // grey and its rail is accent, and why the shot has to show
-            // both at once.
+            // Done, its branch published and its container stopped.
             make(
                 "i-0002",
                 SupervisorState::Stopped,
@@ -4009,7 +3850,6 @@ impl Console {
                     output_tokens: 5_100,
                 },
                 0,
-                taste_core::ReviewState::FlaggedForReview,
                 vec![claim("i-0002", "Decide what a stopped environment costs")],
             ),
             make(
@@ -4030,7 +3870,6 @@ impl Console {
                     output_tokens: 9_600,
                 },
                 2,
-                taste_core::ReviewState::Working,
                 vec![claim(
                     "i-0004",
                     "Terminal tabs should keep their output after the process exits",
@@ -4061,7 +3900,7 @@ impl Console {
         for row in self.probe_rows.borrow_mut().iter_mut() {
             row.pending_rebuild = row.env.as_str() == "i-0007";
         }
-        // What the review band knows about the flagged one. A probe has no
+        // What the review band knows about the published one. A probe has no
         // branches to walk, so the mergedness is fabricated — and it is
         // the honest interesting case: published, ahead, and not yet in.
         if let Ok(env) = EnvironmentId::parse("i-0002") {
@@ -4116,7 +3955,6 @@ impl Console {
                 unpublished: 0,
                 dirty: 0,
             }),
-            review: taste_core::ReviewState::Working,
             working_on: Vec::new(),
             disk: None,
             spend: fleet::Spend::default(),
@@ -4543,7 +4381,6 @@ mod tests {
             disk: None,
             spend: fleet::Spend::default(),
             shells: 0,
-            review: taste_core::ReviewState::Working,
             working_on: Vec::new(),
         }
     }

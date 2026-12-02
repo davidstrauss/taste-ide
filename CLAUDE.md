@@ -136,11 +136,10 @@ spawn is now held for —, `agent`, or `conversation`; `chat.rs`'s
 waiting, its held card and the `starting` line under it —,
 `loading-kept` — a conversation still on screen while its agent comes
 back, the phase said on the working line rather than over the rows —,
-`reviewed` — an issue environment's chat after its agent flagged the work
-for review and the container stopped under it: the one-line note saying
-why and what a send does (`chat::stopped_note`), and the line above the
-composer saying the environment is stopped — nothing respawns the agent
-(`chat::parked_by_stop`) —, `replies` — the turn over on a question, the agent's suggested replies
+`parked` — an environment's chat after its container stopped under its
+agent: the one-line note saying so (`chat::CONTAINER_STOPPED_NOTE`), and
+the line above the composer saying the environment is stopped and that a
+send starts it — nothing respawns the agent (`chat::parked_by_stop`) —, `replies` — the turn over on a question, the agent's suggested replies
 under it as the question card's radios and Send (`TASTE_PROBE_REPLIES=several`: replies that combine, as checkboxes) —, `restored` — the same conversation as a restore
 replays it, the buttons read back from the `suggest_replies` call's input
 because the IDE's own event is not part of any replay —, `answered` — the
@@ -256,7 +255,7 @@ messages waiting behind the turn;
 `TASTE_PROBE_GUEST_FETCH=612/976` poses the backlog header's guest image
 indicator that far into a fetch (MiB), rate and time left in its tooltip
 — a download is a minute of a machine's life and a shot has none of it;
-`TASTE_PROBE_BACKLOG_FILTER=done` (or `all`, `active`, `live`, `review`)
+`TASTE_PROBE_BACKLOG_FILTER=done` (or `all`, `active`, `live`)
 poses the backlog's status filter on that button, through the toggle
 itself — the filtered list, and the panel's height, which a filter must
 not move;

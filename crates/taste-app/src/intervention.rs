@@ -5,7 +5,7 @@
 //! list — a discard to confirm, a stash to name, the checked files' bulk
 //! ops, the Staged view's commit composer. The backlog's opens under its
 //! list — a new issue, an edit of an existing one, the console's questions
-//! about an environment (rename, destroy, reject), because an environment
+//! about an environment (rename, destroy), because an environment
 //! is a backlog row. One slot for the whole column put a question about a
 //! file under the Logs section and a question about an issue above the
 //! backlog rather than in it (David, 2026-09-06: "The intervention panels

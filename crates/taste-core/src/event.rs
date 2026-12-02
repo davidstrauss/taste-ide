@@ -272,10 +272,6 @@ pub enum Event {
         checkout: crate::environment::Checkout,
         files: crate::files::Files,
     },
-    /// An environment moved along the review arc (`taste_core::review`) —
-    /// flagged for review, merged, rejected, or put back to work. The fleet
-    /// view redraws on this rather than polling the board.
-    EnvironmentReviewChanged { env: EnvironmentId },
     /// An item was filed on the backlog (`refs/issues/queue`), by an agent
     /// through `issue_create` or by the user in the IDE's own composer.
     ///
@@ -492,14 +488,11 @@ impl Event {
             // environment and belongs to no row.
             Event::IssueFiled { by, .. } => by.as_ref(),
             // Named, but not activity: nothing is happening in an
-            // environment that has just stopped existing — nor in one that
-            // has just been flagged for review, which is precisely the
-            // announcement that it has *stopped* happening.
+            // environment that has just stopped existing.
             // Nor is the IDE telling an agent the user wants a turn: the
             // tool call that carried it was the activity.
             Event::EnvironmentRemoved { .. }
             | Event::MoveFailed { .. }
-            | Event::EnvironmentReviewChanged { .. }
             | Event::NudgeDelivered(_)
             | Event::CheckoutMoved { .. } => None,
             // Untagged. A workspace-wide fact belongs to no row, and

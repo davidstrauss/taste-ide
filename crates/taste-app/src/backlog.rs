@@ -8,7 +8,7 @@
 //! has an environment, which the row shows the way the Environments panel
 //! used to: a traffic light for what the container is doing, a sparkline
 //! for the last five minutes, an amber mark when its chat is waiting on
-//! the user, an accent rail when it is flagged for review. Selecting such
+//! the user, a warning when it holds commits nobody else has. Selecting such
 //! a row aims the panes at it; the selection IS the aim, and the panel is
 //! still the single namer of the selected environment.
 //!
@@ -27,7 +27,7 @@
 //! opens the composer (`composer.rs`, the chat's own) — the first line the
 //! title, the rest the body, the pill **Create** — where the row menu's
 //! Edit opens a composer with the issue's text and a **Save** pill, and
-//! where the console asks about an environment (rename, destroy, reject).
+//! where the console asks about an environment (rename, destroy).
 //! What happens to an issue that exists is done from the header — Start,
 //! Stop, Delete act on the selected row — and from the row's menu.
 //! Selecting a row with an environment aims the panes at it.
@@ -52,7 +52,7 @@ use taste_core::Workspace;
 use taste_devcontainer::SupervisorState;
 use taste_git::{Issue, IssueMove, IssueState, NewAttachment};
 
-use crate::fleet::{FleetRow, Light, ReviewMark};
+use crate::fleet::{FleetRow, Light};
 use crate::hover::FullTextOnHover;
 use crate::sparkline::Sparkline;
 
@@ -96,7 +96,12 @@ pub struct Live {
     pub busy: bool,
     pub awaits_user: bool,
     pub unpublished: bool,
-    pub review: ReviewMark,
+    /// Holding commits its branch of record does not have, and nobody at
+    /// the keyboard ([`FleetRow::is_stalled`]).
+    pub stalled: bool,
+    /// Its branch of record (`agents/<env>`) exists, so there is a review
+    /// to open.
+    pub published: bool,
     /// The panes are aimed here. Drawn as the list's selection.
     pub current: bool,
     /// The fleet row's state line, for the tooltip.
@@ -239,13 +244,8 @@ impl Row {
         } else if live.busy {
             parts.push("its chat is working".into());
         }
-        match live.review {
-            ReviewMark::Flagged => parts.push("done, waiting for your review".into()),
-            ReviewMark::Settled => parts.push("ruled on — safe to destroy".into()),
-            ReviewMark::Stalled => {
-                parts.push("unpublished commits — check before destroying".into())
-            }
-            ReviewMark::None => {}
+        if live.stalled {
+            parts.push("unpublished commits — check before destroying".into());
         }
         if !live.publish.is_empty() {
             parts.push(live.publish.clone());
@@ -378,7 +378,8 @@ fn live_of(row: &FleetRow, current: Option<&EnvironmentId>) -> Live {
         busy: row.chat.as_ref().is_some_and(|chat| chat.busy),
         awaits_user: row.awaits_user(),
         unpublished: row.has_unpublished_work(),
-        review: row.review_mark(),
+        stalled: row.is_stalled(),
+        published: !row.primary && row.published > 0,
         current: is_current(&row.env, current),
         detail: row.state_text(),
         working_on: row.primary.then(|| row.working_on_text()).flatten(),
@@ -408,7 +409,8 @@ fn primary_row(fleet: &[FleetRow], current: Option<&EnvironmentId>) -> Row {
                 busy: false,
                 awaits_user: false,
                 unpublished: false,
-                review: ReviewMark::None,
+                stalled: false,
+                published: false,
                 detail: "state not known yet".to_string(),
                 working_on: None,
                 publish: String::new(),
@@ -448,14 +450,11 @@ pub fn rows(issues: &[Issue], fleet: &[FleetRow], current: Option<&EnvironmentId
                 IssueState::Declined => Outcome::Declined,
                 IssueState::Queued | IssueState::Started => Outcome::Open,
             };
-            let (runtime, review) = match env {
-                Some(row) => (runtime_of(row), row.review),
-                None => (Runtime::Absent, taste_core::ReviewState::Working),
-            };
+            let runtime = env.map(runtime_of).unwrap_or(Runtime::Absent);
             Row {
                 id: issue.id.clone(),
                 title: issue.title.clone(),
-                work: work_state(outcome, issue.started_by.is_some(), runtime, review),
+                work: work_state(outcome, issue.started_by.is_some(), runtime),
                 started_by: issue.started_by.clone(),
                 updated: issue.updated,
                 note: decline_note(issue),
@@ -489,7 +488,7 @@ pub fn rows(issues: &[Issue], fleet: &[FleetRow], current: Option<&EnvironmentId
         issues.push(Row {
             id: row.env.to_string(),
             title: row.name.clone(),
-            work: work_state(Outcome::Open, true, runtime_of(row), row.review),
+            work: work_state(Outcome::Open, true, runtime_of(row)),
             started_by: None,
             updated: 0,
             note: None,
@@ -543,18 +542,16 @@ fn targets_of(
 
 /// Where a piece of work has got to, as one line of a pipeline.
 ///
-/// The happy path is New → Approved → Starting → Working → Review →
-/// Finished, with Declined the one offramp (David, 2026-09-09). Rejecting
-/// a branch at review is deliberately NOT a transition: "retracted at
-/// review just leaves an item in review … if I want to revise it or
-/// request changes, I'll just ask for that" — asking is a conversation,
-/// not a state.
+/// The happy path is New → Approved → Starting → Working → Finished, with
+/// Declined the one offramp (David, 2026-09-09). Review was a stage between
+/// Working and Finished until environments lost their review states
+/// (2026-12-02).
 ///
 /// **A stage is a position, never a condition.** Whether the container is
 /// healthy and whether the agent is stuck on the user are two separate
 /// axes ([`Standing`]), because they are true or false at almost any
 /// stage. The old `WorkState` mixed all three into one enum, which is why
-/// `Waiting`, `Failed` and `Stopped` sat in a list beside `Review` as
+/// `Waiting`, `Failed` and `Stopped` sat in a list beside the stages as
 /// though they were somewhere the work had got to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -566,8 +563,6 @@ pub enum Stage {
     Starting,
     /// An agent is working in it.
     Working,
-    /// The agent says it is done; the branch is the user's to judge.
-    Review,
     /// Merged, and so verified — this project has no "done but not in".
     Finished,
     /// Decided against.
@@ -591,7 +586,6 @@ impl Stage {
             Stage::Approved => "go-next-symbolic",
             Stage::Starting => "content-loading-symbolic",
             Stage::Working => "system-run-symbolic",
-            Stage::Review => "view-reveal-symbolic",
             Stage::Finished => "object-select-symbolic",
             Stage::Declined => "action-unavailable-symbolic",
         }
@@ -603,7 +597,6 @@ impl Stage {
             Stage::Approved => "approved",
             Stage::Starting => "starting",
             Stage::Working => "working",
-            Stage::Review => "review",
             Stage::Finished => "finished",
             Stage::Declined => "declined",
         }
@@ -632,15 +625,14 @@ impl Stage {
 /// set at the top of the backlog listing that lets me filter by status.
 /// Use the same widget as the filter for files by git status").
 ///
-/// Five buckets rather than one per [`Stage`], because the flank is
-/// 335px wide and the counts ride on the buttons — six did not fit.
-/// After All comes Active, everything not finished or declined (David,
-/// 2026-09-16: "The active filter should show anything not completed or
-/// declined"); then the two slices of it worth reaching for on their
-/// own — what is live (starting and working) and what waits on the user
-/// (review) — and Done, which is finished and declined together (the
-/// rows themselves still tell those apart). The queue is Active with
-/// nothing live or in review, and sorts first there. The primary row and
+/// Four buckets rather than one per [`Stage`], because the flank is
+/// 335px wide and the counts ride on the buttons. After All comes Active,
+/// everything not finished or declined (David, 2026-09-16: "The active
+/// filter should show anything not completed or declined"); then the slice
+/// of it worth reaching for on its own — what is live (starting and
+/// working) — and Done, which is finished and declined together (the rows
+/// themselves still tell those apart). The queue is Active with nothing
+/// live, and sorts first there. The primary row and
 /// the row the panes are aimed at are never filtered out, for the reason
 /// the search never hides them: home stays put whatever the question is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -649,16 +641,14 @@ pub enum StatusFilter {
     All,
     Active,
     Live,
-    Review,
     Done,
 }
 
 impl StatusFilter {
-    pub const ALL: [StatusFilter; 5] = [
+    pub const ALL: [StatusFilter; 4] = [
         StatusFilter::All,
         StatusFilter::Active,
         StatusFilter::Live,
-        StatusFilter::Review,
         StatusFilter::Done,
     ];
 
@@ -667,7 +657,6 @@ impl StatusFilter {
             StatusFilter::All => "All",
             StatusFilter::Active => "Active",
             StatusFilter::Live => "Live",
-            StatusFilter::Review => "Review",
             StatusFilter::Done => "Done",
         }
     }
@@ -677,7 +666,6 @@ impl StatusFilter {
             StatusFilter::All => "Every issue",
             StatusFilter::Active => "Everything not finished or declined",
             StatusFilter::Live => "An environment is starting or an agent is working",
-            StatusFilter::Review => "The agent says it is done — waiting on your review",
             StatusFilter::Done => "Finished or declined",
         }
     }
@@ -687,7 +675,6 @@ impl StatusFilter {
             StatusFilter::All => true,
             StatusFilter::Active => !stage.settled(),
             StatusFilter::Live => matches!(stage, Stage::Starting | Stage::Working),
-            StatusFilter::Review => stage == Stage::Review,
             StatusFilter::Done => stage.settled(),
         }
     }
@@ -700,8 +687,8 @@ impl StatusFilter {
 /// counted either, or "All 32" sits over a list of two (David,
 /// 2026-09-16: "The counts look correct, but the list isn't showing them
 /// when selected").
-pub fn filter_counts<'a>(rows: impl IntoIterator<Item = &'a Row>) -> [usize; 5] {
-    let mut counts = [0usize; 5];
+pub fn filter_counts<'a>(rows: impl IntoIterator<Item = &'a Row>) -> [usize; 4] {
+    let mut counts = [0usize; 4];
     for row in rows.into_iter().filter(|row| row.is_issue()) {
         let stage = standing_of(row, row.approved).stage;
         for (slot, filter) in counts.iter_mut().zip(StatusFilter::ALL) {
@@ -738,7 +725,6 @@ pub fn standing_of(row: &Row, approved: bool) -> Standing {
     let stage = match row.work {
         WorkState::Completed => Stage::Finished,
         WorkState::Declined => Stage::Declined,
-        WorkState::Review => Stage::Review,
         WorkState::Starting => Stage::Starting,
         // Working, Waiting and Failed are all "an agent has this": the
         // last two say something about its condition, not its position.
@@ -1844,9 +1830,9 @@ impl BacklogPanel {
     }
 
     /// Open this panel's intervention slot with a title, replacing whatever
-    /// was up; the content box comes back. The console's rename, destroy
-    /// and reject come through here (via the file tree), because they are
-    /// about an environment and an environment is a row above the slot.
+    /// was up; the content box comes back. The console's rename and destroy
+    /// come through here (via the file tree), because they are about an
+    /// environment and an environment is a row above the slot.
     pub fn open_panel(self: &Rc<Self>, title: &str) -> gtk::Box {
         self.close_context_menu();
         let content = self.slot.open(title, true);
@@ -1974,7 +1960,7 @@ impl BacklogPanel {
     }
 
     /// `TASTE_PROBE_BACKLOG_FILTER=<label>`: pose the status filter on the
-    /// button with that label (`all`, `active`, `live`, `review`, `done`),
+    /// button with that label (`all`, `active`, `live`, `done`),
     /// through the toggle itself, so what the shot shows is the filtered
     /// list as a click would leave it — and the panel's height with it,
     /// which is the thing a filter must not move.
@@ -2044,9 +2030,9 @@ impl BacklogPanel {
     /// Is the list itself on screen — not folded away, not in a closed
     /// flank?
     ///
-    /// The notifier asks, through the tree: an environment that failed or
-    /// is asking for review IS a row here, with its own light and its own
-    /// accent rail, so a visible list is already the news.
+    /// The notifier asks, through the tree: an environment that failed IS
+    /// a row here, with its own light, so a visible list is already the
+    /// news.
     pub fn list_is_on_screen(&self) -> bool {
         self.list.is_mapped()
     }
@@ -2708,24 +2694,14 @@ impl BacklogPanel {
                         .build(),
                 );
             }
-            // Only the STALLED warning survives here. "Waiting for your
-            // review" is a stage now and wears the eye in the leading slot
-            // (David, 2026-09-09: "'needs review' is a primary state that
-            // should have its own icon … there should be no need for an
-            // eye icon elsewhere on the row"), and "you have ruled on this
-            // one" is what Finished and Declined already say — its glyph
-            // was `emblem-ok-symbolic`, which this icon theme does not
-            // even have, so it had been drawing nothing at all.
-            //
-            // Stalled is none of those: it is not a review state anybody
-            // asked for, it is "idle, holding commits nobody else has a
-            // copy of" — a warning about destroying it, and the one thing
-            // on this row that no stage carries.
-            if live.review == ReviewMark::Stalled {
+            // Stalled: "idle, holding commits nobody else has a copy of" —
+            // a warning about destroying it, and the one thing on this row
+            // that no stage carries.
+            if live.stalled {
                 marks.append(
                     &gtk::Image::builder()
                         .icon_name("dialog-warning-symbolic")
-                        .css_classes(["env-review-stalled"])
+                        .css_classes(["env-stalled"])
                         .pixel_size(12)
                         .valign(gtk::Align::Center)
                         .tooltip_text(
@@ -2747,25 +2723,6 @@ impl BacklogPanel {
             .activatable(row.is_issue())
             .selectable(true)
             .build();
-        // The review rail follows the STAGE, not the raw mark. An
-        // environment can be flagged while its issue has already been
-        // completed, and the row then wore the "waiting for your review"
-        // rail over a finished tick — two contradictory claims about the
-        // same work (David, 2026-09-09: "they shouldn't be marked for
-        // review if they're marked complete").
-        let rail = match standing.stage {
-            Stage::Review => Some("review-flagged"),
-            Stage::Finished | Stage::Declined => Some("review-settled"),
-            _ => row
-                .live
-                .as_ref()
-                .filter(|live| live.review == ReviewMark::Stalled)
-                .and_then(|live| live.review.css()),
-        };
-        if let Some(class) = rail {
-            widget.add_css_class(class);
-        }
-
         if row.reorderable() {
             let source = gtk::DragSource::builder()
                 .actions(gtk::gdk::DragAction::MOVE)
@@ -3051,19 +3008,15 @@ impl BacklogPanel {
         // The environment section, for any row that HAS one — the primary
         // included, which is the row with an environment and no issue.
         //
-        // Open Review leads it: judging before looking is the thing the
-        // whole review lifecycle exists to prevent, so the way TO the work
-        // sits above the ways of ending it. It is offered only once the
-        // environment has left `Working`, because that is when a branch of
-        // record exists to review. Destroy is not here — it is the header's
+        // Open Review leads it: merging before looking is the thing the
+        // review exists to prevent, so the way TO the work sits above the
+        // ways of ending it. It is offered once the environment has a
+        // branch of record to review. Destroy is not here — it is the header's
         // Delete on a row with an environment, and one gesture per action
         // is this panel's rule.
         if let Some(live) = environment {
             let env_section = gio::Menu::new();
-            // Not `!= ReviewMark::None`: `Stalled` is still `Working` under
-            // the persisted state, so there is no flagged or settled branch
-            // of record yet to open a review against.
-            if matches!(live.review, ReviewMark::Flagged | ReviewMark::Settled) {
+            if live.published {
                 env_section.append(Some("Open Review"), Some("row.open-review"));
                 let panel = self.clone();
                 let env = live.env.clone();
@@ -4223,18 +4176,12 @@ mod tests {
     }
 
     /// The buckets partition the stages the way the buttons promise:
-    /// Active is everything not settled, Live and Review are slices of
-    /// it, Done is the rest, and the counts on the buttons say so.
+    /// Active is everything not settled, Live is a slice of it, Done is
+    /// the rest, and the counts on the buttons say so.
     #[test]
     fn the_status_filter_buckets_and_counts_the_stages() {
         use StatusFilter as F;
-        for stage in [
-            Stage::New,
-            Stage::Approved,
-            Stage::Starting,
-            Stage::Working,
-            Stage::Review,
-        ] {
+        for stage in [Stage::New, Stage::Approved, Stage::Starting, Stage::Working] {
             assert!(F::Active.admits(stage), "{stage:?}");
             assert!(!F::Done.admits(stage), "{stage:?}");
         }
@@ -4243,8 +4190,7 @@ mod tests {
             assert!(F::Done.admits(stage));
         }
         assert!(F::Live.admits(Stage::Working) && F::Live.admits(Stage::Starting));
-        assert!(!F::Live.admits(Stage::Review) && !F::Live.admits(Stage::New));
-        assert!(F::Review.admits(Stage::Review) && !F::Review.admits(Stage::Working));
+        assert!(!F::Live.admits(Stage::New));
         assert_eq!(F::ALL[0], F::All);
         assert_eq!(F::ALL[1], F::Active, "Active is second, after All");
 
@@ -4255,7 +4201,6 @@ mod tests {
         let mut declined = target_row("i-3");
         declined.work = WorkState::Declined;
         let working = staged(WorkState::Working, Some(Light::Green));
-        let review = staged(WorkState::Review, Some(Light::Off));
         let mut home = target_row("primary");
         home.issue = false;
         home.live = Some(Live {
@@ -4266,17 +4211,18 @@ mod tests {
             busy: false,
             awaits_user: false,
             unpublished: false,
-            review: ReviewMark::None,
+            stalled: false,
+            published: false,
             current: true,
             detail: String::new(),
             publish: String::new(),
             spend: String::new(),
             working_on: None,
         });
-        let rows = vec![home, queued, working, review, done, declined];
-        // All 5 · Active 3 · Live 1 · Review 1 · Done 2 — the primary is
-        // not an issue and is in none of them.
-        assert_eq!(filter_counts(&rows), [5, 3, 1, 1, 2]);
+        let rows = vec![home, queued, working, done, declined];
+        // All 4 · Active 2 · Live 1 · Done 2 — the primary is not an issue
+        // and is in none of them.
+        assert_eq!(filter_counts(&rows), [4, 2, 1, 2]);
     }
 
     fn checks(ids: &[&str]) -> std::collections::HashSet<String> {
@@ -4294,7 +4240,8 @@ mod tests {
             busy: false,
             awaits_user: false,
             unpublished: false,
-            review: ReviewMark::None,
+            stalled: false,
+            published: false,
             current: false,
             detail: String::new(),
             publish: String::new(),
@@ -4341,9 +4288,7 @@ mod tests {
     }
 
     /// The pipeline, as positions: New → Approved → Starting → Working →
-    /// Review → Finished, with Declined the one offramp (David,
-    /// 2026-09-09). Rejecting at review is deliberately not a transition —
-    /// "retracted at review just leaves an item in review".
+    /// Finished, with Declined the one offramp (David, 2026-09-09).
     #[test]
     fn a_stage_is_a_position_and_never_a_condition() {
         // Filed, and nobody has decided anything: New. Never created
@@ -4360,8 +4305,8 @@ mod tests {
 
         // Waiting and Failed are CONDITIONS of an agent working, not
         // places the work has got to. This is the whole point of the
-        // split: the old enum listed them beside Review as though they
-        // were stages.
+        // split: the old enum listed them beside the stages as though they
+        // were stages too.
         for work in [WorkState::Working, WorkState::Waiting, WorkState::Failed] {
             assert_eq!(
                 standing_of(&staged(work, Some(Light::Green)), false).stage,
@@ -4380,10 +4325,6 @@ mod tests {
             Stage::New
         );
 
-        assert_eq!(
-            standing_of(&staged(WorkState::Review, Some(Light::Off)), false).stage,
-            Stage::Review
-        );
         // Finished IS merged: this project has no "done but not in"
         // (David, 2026-09-09: "merging and finished should be combined").
         assert_eq!(
@@ -4413,12 +4354,7 @@ mod tests {
         for stage in [Stage::New, Stage::Finished, Stage::Declined] {
             assert!(stage.dim(), "{stage:?}");
         }
-        for stage in [
-            Stage::Approved,
-            Stage::Starting,
-            Stage::Working,
-            Stage::Review,
-        ] {
+        for stage in [Stage::Approved, Stage::Starting, Stage::Working] {
             assert!(!stage.dim(), "{stage:?} is live work");
         }
     }
@@ -4427,7 +4363,7 @@ mod tests {
     #[test]
     fn attention_is_badged_only_when_the_agent_is_waiting_on_a_person() {
         assert!(standing_of(&staged(WorkState::Waiting, Some(Light::Amber)), false).attention);
-        for work in [WorkState::Working, WorkState::Failed, WorkState::Review] {
+        for work in [WorkState::Working, WorkState::Failed, WorkState::Stopped] {
             assert!(
                 !standing_of(&staged(work, Some(Light::Amber)), false).attention,
                 "{work:?} is not the user's turn"
@@ -4556,7 +4492,6 @@ mod tests {
             disk: None,
             spend: Spend::default(),
             shells: 0,
-            review: taste_core::ReviewState::Working,
             working_on: Vec::new(),
         }
     }
@@ -4695,7 +4630,11 @@ mod tests {
     #[test]
     fn a_tooltip_is_two_lines_at_most() {
         let mut waiting = facts("i-0007", running());
-        waiting.review = taste_core::ReviewState::FlaggedForReview;
+        waiting.git = Some(crate::fleet::EnvGit {
+            branch: Some("work".into()),
+            unpublished: 3,
+            dirty: 1,
+        });
         let rows = rows(
             &issues(),
             &fleet(vec![facts("primary", running()), waiting]),
@@ -4707,28 +4646,32 @@ mod tests {
         }
     }
 
+    /// Commits nobody else has, and nobody at the keyboard: the row warns,
+    /// and its menu's Open Review waits for a branch of record to exist.
     #[test]
-    fn a_flagged_row_is_in_review_and_a_rejected_one_is_queued_again() {
-        let mut flagged = facts("i-0007", SupervisorState::Stopped);
-        flagged.review = taste_core::ReviewState::FlaggedForReview;
-        let mut rejected = facts("i-0002", SupervisorState::Stopped);
-        rejected.review = taste_core::ReviewState::Rejected;
-        let fleet = fleet(vec![facts("primary", running()), flagged, rejected]);
+    fn a_stalled_row_warns_and_a_published_one_can_be_reviewed() {
+        let mut stalled = facts("i-0007", SupervisorState::Stopped);
+        stalled.git = Some(crate::fleet::EnvGit {
+            branch: Some("work".into()),
+            unpublished: 2,
+            dirty: 0,
+        });
+        let fleet = crate::fleet::assemble(
+            vec![facts("primary", running()), stalled],
+            &taste_core::state::WorkspaceState::default(),
+            &["agents/i-0007".into()],
+        );
         let rows = rows(&issues(), &fleet, None);
-        let flagged = rows.iter().find(|row| row.id == "i-0007").unwrap();
-        assert_eq!(flagged.work, WorkState::Review);
-        assert_eq!(flagged.live.as_ref().unwrap().review, ReviewMark::Flagged);
-        assert!(flagged.tooltip().contains("waiting for your review"));
-        let rejected = rows.iter().find(|row| row.id == "i-0002").unwrap();
-        assert_eq!(
-            rejected.work,
-            WorkState::Queued,
-            "not this attempt is not not this work"
-        );
+        let row = rows.iter().find(|row| row.id == "i-0007").unwrap();
+        let live = row.live.as_ref().unwrap();
+        assert!(live.stalled && live.published);
         assert!(
-            rejected.live.is_some(),
-            "its environment is still here to destroy"
+            row.tooltip().contains("unpublished commits"),
+            "{}",
+            row.tooltip()
         );
+        let home = rows[0].live.as_ref().unwrap();
+        assert!(!home.stalled && !home.published);
     }
 
     #[test]
@@ -4900,7 +4843,6 @@ mod tests {
             Stage::Approved,
             Stage::Starting,
             Stage::Working,
-            Stage::Review,
             Stage::Finished,
             Stage::Declined,
         ]

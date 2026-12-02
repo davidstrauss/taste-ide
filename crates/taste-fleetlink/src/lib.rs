@@ -73,7 +73,14 @@ pub const INTERFACE: &str = "net.davidstrauss.taste.Fleet";
 /// `review` (the arc, as a token) and `workingOn` (the issue a row
 /// claimed), so a client can render the same fleet the IDE does rather
 /// than a fleet with the state that matters left out.
-pub const VERSION: u64 = 4;
+///
+/// **5** takes the review lifecycle and the issues back out (2026-12-02:
+/// environments no longer have review states, and the local issue system
+/// is dropped). `flaggedForReview` and `openIssues` leave both replies, and
+/// `review` and `workingOn` leave the rows, with the `Claim` type. `stalled`
+/// stays: commits nobody else has, and no chat busy, is a live fact about
+/// any environment.
+pub const VERSION: u64 = 5;
 
 /// The interface description, verbatim — the same bytes
 /// `GetInterfaceDescription` returns.
@@ -105,15 +112,6 @@ impl Spend {
     pub fn is_zero(&self) -> bool {
         *self == Spend::default()
     }
-}
-
-/// An issue an environment has claimed off the backlog — what it is
-/// working ON, as opposed to what it is doing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Claim {
-    /// `i-0001`.
-    pub id: String,
-    pub title: String,
 }
 
 /// The chat working in an environment.
@@ -158,64 +156,27 @@ pub struct Row {
     pub shells: u64,
     pub disk_bytes: Option<u64>,
     pub spend: Spend,
-    /// Where this environment stands in the review arc, as a stable token:
-    /// `working`, `flagged-for-review`, `merged` or `rejected`.
-    ///
-    /// Spelled rather than derived from anything else here, because it is
-    /// not derivable: a stopped container is a stopped container whether
-    /// its agent finished or the idle sweep took it down, and only this
-    /// says which.
-    pub review: String,
-    /// Still `working`, and holding commits its branch of record does not
-    /// have, with no chat busy for it — indistinguishable from an
-    /// environment still thinking unless something asks this separately
-    /// (i-0009). Computed fresh on every snapshot, never a fifth `review`
-    /// value: `review` stays the persisted state; this is a live fact about
-    /// it.
+    /// Holding commits its branch of record does not have, with no chat
+    /// busy for it — indistinguishable from an environment still thinking
+    /// unless something asks this separately (i-0009). Computed fresh on
+    /// every snapshot.
     pub stalled: bool,
-    /// The issues this environment has claimed, in backlog order. Empty
-    /// when it has claimed nothing — which is not the same as the queue
-    /// being empty, and a client should not read it as one.
-    pub working_on: Vec<Claim>,
 }
 
 /// The whole fleet at one instant.
 ///
-/// The aggregates are computed, never stored: `inbox` and the total spend
-/// are sums over these rows, so there is exactly one place they can be
-/// wrong, and the gadget card and this service read the same one.
+/// The aggregates are computed, never stored: the total spend is a sum
+/// over these rows, so there is exactly one place it can be wrong, and
+/// every reader reads the same one.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     /// The open workspace's directory name.
     pub workspace: String,
-    /// Open issues on `refs/issues/queue`.
-    ///
-    /// The one number here that is *not* a sum over the rows, and it is
-    /// stored rather than derived for a reason: issues belong to the
-    /// workspace, not to an environment, and an unclaimed issue belongs to
-    /// no environment at all. Deriving it from the rows would mean either
-    /// inventing a home for unclaimed work or losing it.
-    pub open_issues: u64,
     /// Primary first, then by the name the user reads.
     pub rows: Vec<Row>,
 }
 
 impl Snapshot {
-    /// Environments that have said they are done and are waiting on the
-    /// user.
-    ///
-    /// This replaced a sum of `published`, and the difference is the whole
-    /// of version 4: publishing is a checkpoint an agent makes many times,
-    /// and flagging is the one sentence that asks for a judgment. Counting
-    /// the former and calling it a review queue was counting the wrong
-    /// thing — it went up every time an agent saved its work.
-    pub fn flagged_for_review(&self) -> u64 {
-        self.rows
-            .iter()
-            .filter(|row| row.review == "flagged-for-review")
-            .count() as u64
-    }
-
     /// The fleet's fuel gauge: every environment's spend, added up.
     pub fn spend(&self) -> Spend {
         let mut total = Spend::default();
@@ -254,9 +215,7 @@ impl Snapshot {
             "version": VERSION,
             "workspace": self.workspace,
             "workspaceRoot": workspace_root,
-            "flaggedForReview": self.flagged_for_review(),
             "spend": self.spend(),
-            "openIssues": self.open_issues,
             "rows": self.rows,
         })
     }
@@ -607,9 +566,7 @@ mod tests {
             shells: 0,
             disk_bytes: None,
             spend: Spend::default(),
-            review: "working".into(),
             stalled: false,
-            working_on: Vec::new(),
         }
     }
 
@@ -629,13 +586,10 @@ mod tests {
         };
         let mut spry = row("spry-2", "safe");
         spry.published = 1;
-        // Done, and waiting on the user. The one row in this fleet that is
-        // asking for anything.
-        spry.review = "flagged-for-review".into();
-        spry.working_on = vec![Claim {
-            id: "i-0003".into(),
-            title: "The parser drops commas".into(),
-        }];
+        // Commits nobody else has, and nobody at the keyboard.
+        spry.unpublished = 2;
+        spry.git_known = true;
+        spry.stalled = true;
         spry.spend = Spend {
             requests: 3,
             input_tokens: 1_000,
@@ -643,7 +597,6 @@ mod tests {
         };
         Snapshot {
             workspace: "taste-ide".into(),
-            open_issues: 4,
             rows: vec![row("primary", "container"), calm, spry],
         }
     }
@@ -653,11 +606,6 @@ mod tests {
     #[test]
     fn the_aggregates_are_sums_of_the_rows_and_nothing_else() {
         let fleet = fleet();
-        assert_eq!(
-            fleet.flagged_for_review(),
-            1,
-            "publishing is a checkpoint; exactly one row asked for a judgment"
-        );
         assert_eq!(
             fleet.spend(),
             Spend {
@@ -669,15 +617,12 @@ mod tests {
         assert_eq!(fleet.running(), 2);
         assert_eq!(fleet.busy(), 1);
         assert_eq!(Snapshot::default().spend(), Spend::default());
-        // The one number that is not a sum: the queue is the workspace's,
-        // and no row can account for an unclaimed issue.
-        assert_eq!(fleet.parameters(ROOT)["openIssues"], 4);
-        assert_eq!(fleet.parameters(ROOT)["version"], 4);
-        assert_eq!(fleet.parameters(ROOT)["flaggedForReview"], 1);
-        assert!(
-            fleet.parameters(ROOT).get("inbox").is_none(),
-            "v4 removed it; a client switching on it must be updated, not degraded"
-        );
+        assert_eq!(fleet.parameters(ROOT)["version"], 5);
+        // v4 removed `inbox`, and v5 the review count and the issue count: a
+        // client switching on any of them must be updated, not degraded.
+        for gone in ["inbox", "flaggedForReview", "openIssues"] {
+            assert!(fleet.parameters(ROOT).get(gone).is_none(), "{gone}");
+        }
         // The window's identity, in full — a basename cannot separate
         // `~/work/api` from `~/archive/api`, and N windows are open at once
         // by design.
@@ -721,25 +666,6 @@ mod tests {
             sample.get("chat").is_some_and(Value::is_null),
             "optional fields serialise as null, not as absent keys"
         );
-
-        // The type v4 added, checked the same way as the rest.
-        let mut declared: Vec<String> = interface
-            .type_named("Claim")
-            .expect("type Claim")
-            .field_names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let mut serialised = keys(
-            &serde_json::to_value(Claim {
-                id: "i-0001".into(),
-                title: "x".into(),
-            })
-            .unwrap(),
-        );
-        declared.sort();
-        serialised.sort();
-        assert_eq!(declared, serialised, "Claim: IDL vs serde");
 
         let mut declared: Vec<String> = interface
             .type_named("Spend")
@@ -794,9 +720,9 @@ mod tests {
         let service = FleetService::new(ROOT, fleet());
         assert!(!service.publish(fleet()), "nothing moved");
         let mut changed = fleet();
-        changed.rows[1].review = "flagged-for-review".into();
+        changed.rows[1].stalled = true;
         assert!(service.publish(changed));
-        assert_eq!(service.snapshot().flagged_for_review(), 2);
+        assert!(service.snapshot().rows[1].stalled);
     }
 
     // --- the wire --------------------------------------------------------
@@ -939,15 +865,10 @@ mod tests {
         assert_eq!(body["version"], VERSION);
         assert_eq!(body["workspace"], "taste-ide");
         assert_eq!(body["workspaceRoot"], ROOT);
-        assert_eq!(body["flaggedForReview"], 1);
         assert_eq!(body["spend"]["inputTokens"], 42_000);
-        assert_eq!(body["rows"][2]["review"], "flagged-for-review");
-        assert_eq!(body["rows"][2]["workingOn"][0]["id"], "i-0003");
-        assert_eq!(
-            body["rows"][1]["workingOn"].as_array().unwrap().len(),
-            0,
-            "claimed nothing is an empty list, not a null"
-        );
+        assert_eq!(body["rows"][2]["stalled"], true);
+        assert_eq!(body["rows"][2]["unpublished"], 2);
+        assert_eq!(body["rows"][1]["stalled"], false);
         assert_eq!(body["rows"].as_array().unwrap().len(), 3);
         assert_eq!(body["rows"][0]["environment"], "primary");
         assert_eq!(body["rows"][1]["chat"]["busy"], true);
@@ -1045,8 +966,8 @@ mod tests {
             .await;
         let reply = client.reply().await.unwrap();
         assert_eq!(
-            reply.parameters.unwrap()["flaggedForReview"],
-            1,
+            reply.parameters.unwrap()["workspaceRoot"],
+            ROOT,
             "the oneway call produced no reply to confuse this one"
         );
 

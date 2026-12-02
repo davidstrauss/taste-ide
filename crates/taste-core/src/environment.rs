@@ -42,8 +42,7 @@ pub const MAX_ID_LEN: usize = 24;
 /// process and a share of the user's subscription; six of them is already
 /// more than a laptop enjoys, and an orchestrator that fans out to twenty
 /// has not planned, it has thrashed. All three of those are released the
-/// moment the environment stops, which is what flagging one for review
-/// does: what survives a stop is the clone on disk, the cheapest of the
+/// moment the environment stops: what survives a stop is the clone on disk, the cheapest of the
 /// four and the one least in need of a hard stop at six. Counting clones
 /// meant a workspace whose every piece of work was finished and merged
 /// could not start anything until the user destroyed some by hand.
@@ -664,7 +663,7 @@ impl Host {
 /// Every environment has one checkout and one **peer**. The checkout is the
 /// tree its container mounts and its agent edits; the peer is a repository
 /// on this host that holds the environment's refs — branches, snapshot
-/// refs, the review verdicts — and is what the review surfaces read.
+/// refs — and is what the review surfaces read.
 /// For a checkout on this host the two are the same directory. For a
 /// checkout in a VM (docs/ENVIRONMENTS.md → "The topology: remote by
 /// default"), they are not: the VM has the files and the host has the

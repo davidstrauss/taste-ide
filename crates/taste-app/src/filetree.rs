@@ -600,11 +600,9 @@ pub struct FileTree {
     conflicts_toggle: gtk::ToggleButton,
     /// The branch these views are aimed at for review, if any.
     ///
-    /// ENVIRONMENTS.md → "The review lifecycle: environments, not an
-    /// inbox". This pane used to carry an Inbox filter listing every
-    /// published branch; it does not, because review is a state an
-    /// *environment* is in and the fleet is already the list. What
-    /// survived the deletion is the half worth keeping — one branch's
+    /// This pane used to carry an Inbox filter listing every published
+    /// branch; it does not, because an environment has one branch and the
+    /// fleet is already the list. What survived the deletion is the half worth keeping — one branch's
     /// changed files against the merge base — and the console's review
     /// band is what aims it here.
     review: RefCell<Option<ReviewAim>>,
@@ -3071,8 +3069,8 @@ impl FileTree {
     ///
     /// This is the console review band's Open Review, and it is all that
     /// the deleted Inbox filter is replaced by *here*. The band asks the
-    /// judgment questions — how far ahead, already merged, merge or reject
-    /// — because those are questions about an environment; this pane
+    /// branch's questions — how far ahead, already merged, merge — because
+    /// those are questions about an environment; this pane
     /// answers the only one that is about files.
     pub fn open_review(self: &Rc<Self>, branch: String, target: String) {
         // Whatever filter was on stays on underneath: a review is a view
@@ -3087,8 +3085,8 @@ impl FileTree {
     /// Leave the review, if there is one, and tell whoever cares.
     ///
     /// Every way out goes through here — the Close Review row, entering a
-    /// filter, aiming the panes elsewhere, and the console settling the
-    /// environment — because the review's *tabs* have to leave with it, and
+    /// filter, aiming the panes elsewhere, and the console landing the
+    /// merge — because the review's *tabs* have to leave with it, and
     /// a second way out would be the one that forgot to close them.
     fn leave_review(&self) -> bool {
         if self.review.borrow_mut().take().is_none() {
@@ -3100,8 +3098,8 @@ impl FileTree {
         true
     }
 
-    /// Leave the review and repaint — the console's way out, for when
-    /// merging or rejecting has settled the environment being reviewed.
+    /// Leave the review and repaint — the console's way out, for when a
+    /// merge has landed the branch being reviewed.
     pub fn close_review(self: &Rc<Self>) {
         if !self.leave_review() {
             return;
@@ -3187,7 +3185,7 @@ impl FileTree {
     }
 
     /// The backlog's intervention panel, for a flow this column does not
-    /// own — the console's rename, destroy and reject. They are about an
+    /// own — the console's rename and destroy. They are about an
     /// environment, and an environment is a backlog row, so they open
     /// under the backlog's list. Opening replaces whatever was in it.
     pub fn open_named_intervention(self: &Rc<Self>, title: &str) -> gtk::Box {
@@ -7615,8 +7613,8 @@ impl FileTree {
             .activatable(true)
             .tooltip_text(
                 "Back to the file tree, and the diffs this review opened close with it. \
-                 The environment's review state is unchanged — merging and rejecting \
-                 happen in the console, where the branch's mergedness is.",
+                 Nothing is merged — Merge is on the review's diff tabs, beside the \
+                 branch's mergedness.",
             )
             .build();
         back.add_prefix(&gtk::Image::from_icon_name("go-previous-symbolic"));

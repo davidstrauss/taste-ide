@@ -7023,8 +7023,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
-        let (server, workspace, _environments) = build_test_server(root);
-        let env = EnvironmentId::parse("worker").unwrap();
+        let (server, _workspace, _environments) = build_test_server(root);
         let hub = GitWorkspace::discover(root).unwrap();
         {
             let repo = git2::Repository::open(root).unwrap();
@@ -7090,11 +7089,6 @@ mod tests {
         assert_eq!(landed["merged"], true, "{landed}");
         assert_eq!(landed["target"], target.as_str(), "{landed}");
         assert_eq!(hub.read_ref("HEAD").unwrap(), Some(tip));
-        assert_eq!(
-            workspace.review.state(&env),
-            taste_core::ReviewState::Working,
-            "a merge is a merge, not a review state"
-        );
 
         // The user's checkout borrowed for the branch: not where it lands.
         git2::Repository::open(root)
@@ -7124,7 +7118,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
-        let (server, workspace, environments) = build_test_server(root);
+        let (server, _workspace, environments) = build_test_server(root);
         let env = EnvironmentId::parse("worker").unwrap();
         let supervisor = environments.create(env.clone()).unwrap();
         let clone_root = supervisor.checkout().path().to_path_buf();
@@ -7151,7 +7145,6 @@ mod tests {
 
         let socket = serve_on(&server, env.clone(), root.join("worker.sock")).await;
         let mut stream = UnixStream::connect(&socket).await.unwrap();
-        let events = workspace.events.subscribe();
         let published = call_tool(
             &mut stream,
             "publish",
@@ -7168,19 +7161,9 @@ mod tests {
             "{published}"
         );
         assert!(hub.read_ref("refs/heads/agents/worker").unwrap().is_some());
-        assert_eq!(
-            workspace.review.state(&env),
-            taste_core::ReviewState::Working
-        );
         // Nothing is scheduled to stop it: a beat later it stands as it did.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(supervisor_state_word(&supervisor.state()), state_before);
-        while let Ok(event) = events.try_recv() {
-            assert!(
-                !matches!(event, Event::EnvironmentReviewChanged { .. }),
-                "a publish announced a review"
-            );
-        }
         let tools = server.tool_list(&env);
         let publish = tools.iter().find(|t| t["name"] == "publish").unwrap();
         assert!(
@@ -8263,9 +8246,9 @@ mod tests {
                     container_id: format!("container-{n}"),
                 });
         }
-        // The caller: an environment whose container was stopped when it was
-        // flagged for review. Its agent is still there — it respawns outside
-        // the container — and this is the call it makes to get a shell back.
+        // The caller: an environment whose container was stopped. Its agent
+        // is still there — it respawns outside the container — and this is
+        // the call it makes to get a shell back.
         let stopped = EnvironmentId::parse("calm-9").unwrap();
         let supervisor = environments.create(stopped.clone()).unwrap();
         supervisor.set_state_for_tests(SupervisorState::Stopped);
@@ -9966,11 +9949,6 @@ mod tests {
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
-        // Recorded as merged: no shortcut. What is in the clone decides.
-        workspace
-            .review
-            .set(&worker, taste_core::ReviewState::Merged)
-            .unwrap();
 
         // 1. No force: refused, with the branch, the count, and the summary
         //    — the same facts the panel's dialog reads off the clone before
