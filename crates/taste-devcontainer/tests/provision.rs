@@ -587,7 +587,7 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         "the domain is gone"
     );
     assert!(!vm.disk_path().exists(), "the disk is gone");
-    assert!(!vm.ignition_path().exists(), "the ignition is gone");
+    assert!(!vm.credentials_dir().exists(), "the credentials are gone");
     let connections = tokio::process::Command::new("podman")
         .args(["system", "connection", "list", "--format", "{{.Name}}"])
         .output()

@@ -1,13 +1,13 @@
 //! **The golden base: what every VM of a release boots from.**
 //!
 //! Fedora CoreOS as it ships is a base image a VM spends its first boot
-//! making into one of the IDE's: Ignition writes everything
-//! [`provision::ignition`] says, the root filesystem grows, and then the
-//! keeper's first act is to build the files service's image in it. Every
-//! VM did that work again, and every VM's disk held its own copy of what
-//! came of it. So the first VM of a release prepares a **golden base**
-//! once instead: the base image booted in a VM of its own with that same
-//! Ignition, the baseline image built in it and the agent's runtime
+//! making into one of the IDE's: tmpfiles writes everything
+//! [`provision::guest_credentials`] says, the root filesystem grows, and
+//! then the keeper's first act is to build the files service's image in
+//! it. Every VM did that work again, and every VM's disk held its own copy
+//! of what came of it. So the first VM of a release prepares a **golden
+//! base** once instead: the base image booted in a VM of its own with those
+//! same credentials, the baseline image built in it and the agent's runtime
 //! installed (`crate::agentnode`), everything that would make it
 //! one machine rather than another removed ([`GENERALISE_SCRIPT`]), and the
 //! disk flattened and compressed into a standalone qcow2 (David,
@@ -18,11 +18,12 @@
 //!
 //! # A VM made from it
 //!
-//! has been through Ignition already, and Ignition does not run twice, so
-//! what makes it this VM — its hostname, the IDE's key, its host key —
-//! arrives as systemd system credentials ([`provision::guest_credentials`],
-//! [`provision::GuestBoot::Credentials`]), the interface systemd's IMDS
-//! import fills on a cloud too.
+//! has everything else on its disk already, so its credentials say only
+//! what makes it this VM — its hostname, the IDE's key, its host key
+//! ([`provision::GuestBase::Golden`]) — through the interface systemd's
+//! IMDS import fills on a cloud too. No Ignition is involved at either end:
+//! the builder boots Fedora CoreOS with no Ignition config at all, which it
+//! comes up fine without (docs/spikes/vmspawn.md, finding 7).
 //!
 //! # Why the builder is nobody's
 //!
@@ -43,7 +44,8 @@
 //! tune_guest_shutdown`). The base image it was prepared from is pruned
 //! once no VM overlays it (`guest::prune_unused_bases`), so a new golden
 //! base is a new download. One that cannot be prepared leaves that VM on
-//! the base image with an Ignition, as every VM was before.
+//! the base image as it ships, told the whole guest by its credentials
+//! ([`provision::GuestBase::AsShipped`]), as the builder is.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,12 +56,18 @@ use taste_core::{GuestImageFetch, GuestImagePhase};
 
 use crate::guest::GuestImage;
 use crate::keys::Keys;
-use crate::provision::{self, DomainSpec, DomainState, GuestBoot, GuestSpec, LibvirtSession, Vm};
+use crate::provision::{
+    self, DomainSpec, DomainState, GuestBase, GuestBoot, GuestSpec, LibvirtSession, Vm,
+};
 
 /// What a golden base is made by. Raised when what goes into one, or how
 /// it is generalised, changes, so every release's is made again. 2: the
-/// agent's runtime, its node and its adapter, went in.
-pub const REVISION: u32 = 2;
+/// agent's runtime, its node and its adapter, went in. 3: the builder
+/// boots Fedora CoreOS with no Ignition config, told everything by systemd
+/// credentials, so what is on the disk is what tmpfiles wrote rather than
+/// what Ignition did, and the vsock policy is in it from the builder's
+/// first boot rather than from the tuning.
+pub const REVISION: u32 = 3;
 
 /// What a builder's domain is named under.
 pub const BUILDER_PREFIX: &str = "taste-golden-";
@@ -208,7 +216,7 @@ async fn prepare(
     let disk = builder_disk(image);
     let outcome = build(session, image, source, golden, &keys, &vm, &disk).await;
     // Whatever happened, the builder goes: its domain, its disk, its
-    // Ignition, its connection, and its known_hosts line. Its console log
+    // credentials, its connection, and its known_hosts line. Its console log
     // is kept for a failure to be read from, and the next build replaces
     // it.
     if let Err(e) = discard(session, &vm, &disk, &keys).await {
@@ -253,22 +261,26 @@ async fn build(
         )
         .await
         .context("creating the builder's disk")?;
-    // The same Ignition as any VM of a workspace, so the base carries
-    // what every one of them would have been given at its first boot.
-    let ignition = provision::ignition(&GuestSpec {
-        ssh_public_key: keys.identity_public()?,
-        hostname: domain.clone(),
-        deny_private_networks: true,
-        host_key: Some(keys.host_key()?),
-        metadata_server: false,
-    })?;
-    provision::write_private(&vm.ignition_path(), &ignition)?;
+    // The whole guest, as a VM of a workspace on the base image as it
+    // ships is told it, so the base carries what every one of them would
+    // otherwise be given at its first boot.
+    let credentials = provision::guest_credentials(
+        &GuestSpec {
+            ssh_public_key: keys.identity_public()?,
+            hostname: domain.clone(),
+            deny_private_networks: true,
+            host_key: Some(keys.host_key()?),
+            metadata_server: false,
+        },
+        GuestBase::AsShipped,
+    )?;
+    let boot = GuestBoot::place(credentials, &vm.credentials_dir())?;
     let xml = provision::domain_xml(&DomainSpec {
         name: domain.clone(),
         vcpus: crate::sizing::Sizing::for_host().vcpus.min(BUILDER_VCPUS),
         memory_mib: BUILDER_MEMORY_MIB,
         disk: disk.display().to_string(),
-        boot: GuestBoot::Ignition(vm.ignition_path().display().to_string()),
+        boot,
         ssh_port: vm.ssh_port,
         workspace_root: vm.workspace_root.display().to_string(),
         serial_log: vm.serial_log_path().display().to_string(),
@@ -381,7 +393,7 @@ async fn generalise(keys: &Keys, vm: &Vm) -> Result<()> {
     Ok(())
 }
 
-/// The builder removed: stopped, undefined, its disk and Ignition deleted,
+/// The builder removed: stopped, undefined, its disk and credentials deleted,
 /// its podman connection and `known_hosts` line forgotten.
 async fn discard(session: &LibvirtSession, vm: &Vm, disk: &Path, keys: &Keys) -> Result<()> {
     if session
@@ -392,13 +404,12 @@ async fn discard(session: &LibvirtSession, vm: &Vm, disk: &Path, keys: &Keys) ->
         let _ = session.virsh(&["destroy", &vm.domain]).await;
     }
     let _ = session.virsh(&["undefine", &vm.domain]).await;
-    for path in [disk.to_path_buf(), vm.ignition_path()] {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!("removing {}: {e}", path.display()),
-        }
+    match std::fs::remove_file(disk) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("removing {}: {e}", disk.display()),
     }
+    let _ = std::fs::remove_dir_all(vm.credentials_dir());
     let podman = taste_core::podman::PodmanTarget::local(session.sandboxed);
     let (program, args) = podman.argv(["system", "connection", "remove", &vm.domain]);
     let _ = tokio::process::Command::new(program)

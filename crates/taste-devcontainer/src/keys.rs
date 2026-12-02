@@ -3,12 +3,12 @@
 //! Two key pairs, both made by the IDE and both the project's:
 //!
 //! - the **identity** the IDE logs into the guest with (`id_ed25519`). Its
-//!   public half goes into the guest's Ignition; its private half never
+//!   public half goes into the guest's credentials; its private half never
 //!   leaves the host, and the guest never holds a credential of the user's.
 //!   That is the boundary this whole design defends (CLAUDE.md → "The
 //!   boundary is the host, not the agent").
 //! - the guest's own **host key** (`host_ed25519`), installed into the
-//!   guest by Ignition. Generating it here rather than letting sshd mint one
+//!   guest by its credentials. Generating it here rather than letting sshd mint one
 //!   on first boot means the IDE knows the key before the VM exists, so
 //!   `known_hosts` can be written ahead of the first connection and a VM
 //!   recreated at the same port is not a "REMOTE HOST IDENTIFICATION HAS
@@ -91,7 +91,7 @@ impl Keys {
         self.dir.join("id_ed25519")
     }
 
-    /// Its public half, one line, for Ignition.
+    /// Its public half, one line, for the guest's credentials.
     pub fn identity_public(&self) -> Result<String> {
         let path = self.identity().with_extension("pub");
         let text = std::fs::read_to_string(&path)

@@ -140,7 +140,35 @@ What was not checked: the vmgenid/clock behaviour after a host suspend.
    Flatpak path is unchanged.
 3. **The golden base without Ignition.** The builder boots stock CoreOS
    with what `provision::ignition` says turned into credentials, as
-   finding 7 did by hand.
+   finding 7 did by hand. **Done, ahead of step 2, under libvirt
+   (2026-12-01).** `provision::guest_credentials` is the one builder:
+   on a golden base only who the VM is, and on CoreOS as it ships — the
+   builder, and a VM whose golden base could not be prepared — the whole
+   guest, in two layers, because PID 1 has loaded its units before
+   tmpfiles runs where Ignition wrote before PID 1 started: everything
+   written to the disk by `tmpfiles.extra` (files, units, `systemctl`'s
+   links and masks, a preset, core's lingering and podman socket), and what must
+   hold on that boot as `systemd.extra-unit.*` (the IDE's units, the
+   vsock policy's installer) and `systemd.unit-dropin.*`
+   (`multi-user.target~taste` wanting the timers and nftables,
+   `sockets.target~taste` the installer, and a drop-in on each masked
+   unit skipping it once tmpfiles has written its mask), with
+   `sysctl.extra`. An empty `systemd.extra-unit.zincati.service`, which
+   systemd-debug-generator(8) documents as a mask, is not one in 262: it
+   arrived empty and was written out as a one-byte unit, `bad-setting`
+   rather than masked, and first boot's preset-all logged a refusal.
+   The preset is load-bearing: a golden base's machine-id is
+   `uninitialized`, so every VM made from it applies the preset policy at
+   its first boot, and without `20-taste.preset` Fedora's `disable *`
+   turned nftables and the IDE's timers off — the first live run's
+   container reached 192.168.1.1. Ignition had been writing the same, as
+   `20-ignition.preset`. libvirt
+   passes them as SMBIOS OEM strings — any name, but on qemu's command
+   line — except the private host key, the one secret, which goes as a
+   `fw_cfg` file named `tmpfiles.ssh-host-key` and is written by an
+   `f+^` line. `golden::REVISION` is 3. A cloud host keeps Ignition
+   (`provision::cloud_ignition`), since Compute Engine has no credential
+   channel; a test holds it to the credentials' files.
 4. **Moving the VMs people have.** Each libvirt domain the IDE made
    (`made_here`) has its disk adopted — its XML read into `machine.json`,
    any managed save discarded, the domain undefined, the disk kept — and

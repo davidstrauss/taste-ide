@@ -314,7 +314,7 @@ impl CloudSession {
         keys.ensure().await?;
         let name = ws.name(&format!("env-{}", short_suffix()))?;
         let release = crate::guest::image()?.release;
-        let user_data = crate::provision::ignition(&GuestSpec {
+        let user_data = crate::provision::cloud_ignition(&GuestSpec {
             ssh_public_key: keys.identity_public()?,
             hostname: name.clone(),
             deny_private_networks: true,
@@ -631,7 +631,7 @@ mod tests {
 
     #[test]
     fn a_cloud_guest_keeps_its_lease_and_clock_but_not_the_metadata_http() {
-        let text = crate::provision::ignition(&GuestSpec {
+        let text = crate::provision::cloud_ignition(&GuestSpec {
             ssh_public_key: "ssh-ed25519 AAAA test".into(),
             hostname: "taste-x".into(),
             deny_private_networks: true,

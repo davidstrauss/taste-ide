@@ -7,8 +7,8 @@
 //! implementation, a **user-session libvirt** on the machine the IDE is
 //! running on: the two documents every provisioner has to produce whatever
 //! it provisions into — what the machine IS ([`domain_xml`]) and what the
-//! guest does on first boot ([`ignition`]) — and the lifecycle that turns
-//! them into a running guest with a registered connection
+//! guest is told when it boots ([`guest_credentials`]) — and the lifecycle
+//! that turns them into a running guest with a registered connection
 //! ([`LibvirtSession`]).
 //!
 //! # A pool per workspace, named with entropy
@@ -52,8 +52,8 @@
 //! the substrate spike measured and the one `podman machine` uses — so the
 //! supervisor's `--userns=keep-id` mapping and everything else it does with
 //! a checkout's ownership are unchanged when the checkout is over there.
-//! Ignition arranges it: `core` lingers, and the user `podman.socket` is
-//! enabled, which is the socket `podman --connection` over ssh talks to.
+//! Its credentials arrange it: `core` lingers, and the user `podman.socket`
+//! is enabled, which is the socket `podman --connection` over ssh talks to.
 //!
 //! # The guest is never updated; it is replaced
 //!
@@ -99,13 +99,13 @@ pub const GUEST_PODMAN_SOCKET: &str = "/run/user/1000/podman/podman.sock";
 pub const METADATA_NS: &str = "https://taste-ide.dev/xmlns/vm/1";
 /// Characters of entropy in a domain name's slug.
 pub const NAME_ENTROPY: usize = 6;
-/// How long a guest gets from `start` to a podman that answers over ssh.
-/// A first boot runs Ignition and grows its root filesystem before sshd is
-/// up, and podman's user socket comes after login.
 /// How long a VM found "in shutdown" is given to finish stopping before
 /// the ladder gives up on it.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(90);
 
+/// How long a guest gets from `start` to a podman that answers over ssh.
+/// A first boot grows its root filesystem before sshd is up, and podman's
+/// user socket comes after login.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// `taste-<workspace-key>-` — what every VM of a workspace is named under.
@@ -185,25 +185,64 @@ pub struct DomainSpec {
     pub serial_log: String,
 }
 
-/// What a guest is told when it boots, always through `fw_cfg` and always
-/// as files: a value on a qemu command line is readable by every user of
-/// this host in `/proc`, and both of these carry the guest's private host
-/// key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GuestBoot {
-    /// An Ignition config, read once on the guest's first boot: a VM made
-    /// from Fedora CoreOS as it ships, and the VM a golden base is prepared
-    /// in (`crate::golden`).
-    Ignition(String),
-    /// systemd system credentials, `(name, file)`, each read as
-    /// `opt/io.systemd.credentials/<name>`: a VM made from a golden base,
-    /// which has been through Ignition already ([`guest_credentials`]).
-    Credentials(Vec<(String, String)>),
+/// What a guest is told when it boots: systemd system credentials
+/// ([`guest_credentials`]), placed for libvirt by whether they are secret
+/// ([`GuestBoot::place`]).
+///
+/// libvirt has two ways in, and each is right for half of them. **SMBIOS
+/// type 11 OEM strings** take any credential name, which the drop-ins and
+/// extra units need — `fw_cfg` names are 55 bytes, 28 of them left after
+/// `opt/io.systemd.credentials/`, and `systemd.unit-dropin.multi-user.
+/// target~taste` is 43 — but libvirt has them only inline, so they go on
+/// qemu's command line, and a value there is readable by every user of
+/// this host in `/proc`. **`fw_cfg` files** are read from a file `0600`,
+/// so the one secret, the guest's private host key, goes there under a
+/// short name. Neither is Ignition, which no VM on this machine is given.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuestBoot {
+    /// `(name, value)`, each an OEM string
+    /// `io.systemd.credential.binary:<name>=<base64 of value>`, which
+    /// systemd imports at boot with no unit of ours.
+    pub strings: Vec<(String, String)>,
+    /// `(name, file)`, each read as `opt/io.systemd.credentials/<name>`.
+    pub files: Vec<(String, String)>,
+}
+
+impl GuestBoot {
+    /// `credentials` placed: the secret ones written `0600` into `dir`, a
+    /// file each, and the rest kept as strings.
+    pub fn place(credentials: Vec<Credential>, dir: &Path) -> Result<Self> {
+        let mut boot = GuestBoot::default();
+        for credential in credentials {
+            if credential.secret {
+                let file = dir.join(&credential.name);
+                write_private(&file, &credential.value)?;
+                boot.files
+                    .push((credential.name, file.display().to_string()));
+            } else {
+                boot.strings.push((credential.name, credential.value));
+            }
+        }
+        Ok(boot)
+    }
 }
 
 /// The longest credential name `fw_cfg` carries: its names are 55 bytes,
 /// and `opt/io.systemd.credentials/` takes 27 of them.
 const FW_CFG_CREDENTIAL_NAME_MAX: usize = 55 - "opt/io.systemd.credentials/".len();
+
+/// Whether `name` is one a credential can have: systemd's own rule (a file
+/// name, printable, no `:`) narrowed to what needs no quoting anywhere it
+/// travels — an XML attribute, an OEM string, a tmpfiles line — and kept
+/// to a length a person can read.
+pub fn credential_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-~@".contains(&b))
+}
 
 /// The guest's balloon, there to give memory back rather than to take
 /// it: never inflated, it carries **free page reporting**, the guest
@@ -224,15 +263,17 @@ pub const GUEST_BALLOON: &str = "<memballoon model='virtio' freePageReporting='o
 ///
 /// Three things in here are load-bearing and easy to lose:
 ///
-/// - **`<sysinfo type='fwcfg'>`** is how Fedora CoreOS is configured. The
-///   guest reads `opt/com.coreos/config` off the firmware config device on
-///   first boot; there is no cloud-init and no image customisation step.
+/// - **`<sysinfo>`** is how Fedora CoreOS is configured: systemd system
+///   credentials, as SMBIOS OEM strings and, for the secret, a `fw_cfg`
+///   file ([`GuestBoot`]). There is no cloud-init, no Ignition, and no
+///   image customisation step.
 /// - **`<interface type='user'>` with the passt backend** puts the network
 ///   stack in a host process rather than in the guest.
 /// - **`<portForward>`** is the only way in: host loopback to the guest's
 ///   port 22. It is inbound forwarding and says nothing about egress —
 ///   see [`GuestSpec::deny_private_networks`] for where that lives.
 pub fn domain_xml(spec: &DomainSpec) -> Result<String> {
+    use base64::Engine as _;
     if spec.name.is_empty() || spec.name.contains(|c: char| c.is_whitespace()) {
         bail!(
             "a domain name may not be empty or contain whitespace: {:?}",
@@ -247,6 +288,16 @@ pub fn domain_xml(spec: &DomainSpec) -> Result<String> {
             "the ssh forward must be an unprivileged port, not {}",
             spec.ssh_port
         );
+    }
+    for (name, _) in &spec.boot.strings {
+        if !credential_name_valid(name) {
+            bail!("{name:?} cannot be a credential's name");
+        }
+    }
+    for (name, _) in &spec.boot.files {
+        if !credential_name_valid(name) || name.len() > FW_CFG_CREDENTIAL_NAME_MAX {
+            bail!("{name:?} cannot be a credential's name in fw_cfg");
+        }
     }
     let mut xml = String::new();
     let name = escape(&spec.name);
@@ -280,34 +331,39 @@ pub fn domain_xml(spec: &DomainSpec) -> Result<String> {
         std::env::consts::ARCH
     )?;
     writeln!(xml, "    <boot dev='hd'/>")?;
-    writeln!(xml, "  </os>")?;
-    // What the guest is told, handed to it through firmware config.
-    writeln!(xml, "  <sysinfo type='fwcfg'>")?;
-    match &spec.boot {
-        GuestBoot::Ignition(file) => writeln!(
-            xml,
-            "    <entry name='opt/com.coreos/config' file='{}'/>",
-            escape(file)
-        )?,
-        GuestBoot::Credentials(credentials) => {
-            for (name, file) in credentials {
-                if name.is_empty()
-                    || name.len() > FW_CFG_CREDENTIAL_NAME_MAX
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                {
-                    bail!("{name:?} cannot be a credential's name in fw_cfg");
-                }
-                writeln!(
-                    xml,
-                    "    <entry name='opt/io.systemd.credentials/{name}' file='{}'/>",
-                    escape(file)
-                )?;
-            }
-        }
+    // The SMBIOS tables from the <sysinfo> below, which is what puts its
+    // OEM strings in front of the guest; libvirt passes none otherwise.
+    if !spec.boot.strings.is_empty() {
+        writeln!(xml, "    <smbios mode='sysinfo'/>")?;
     }
-    writeln!(xml, "  </sysinfo>")?;
+    writeln!(xml, "  </os>")?;
+    // What the guest is told: its credentials, each base64 so nothing in a
+    // value needs quoting in XML or on qemu's command line (whose OEM
+    // strings split at a comma). libvirt puts them all in one argument.
+    if !spec.boot.strings.is_empty() {
+        writeln!(xml, "  <sysinfo type='smbios'>")?;
+        writeln!(xml, "    <oemStrings>")?;
+        for (name, value) in &spec.boot.strings {
+            writeln!(
+                xml,
+                "      <entry>io.systemd.credential.binary:{name}={}</entry>",
+                base64::engine::general_purpose::STANDARD.encode(value)
+            )?;
+        }
+        writeln!(xml, "    </oemStrings>")?;
+        writeln!(xml, "  </sysinfo>")?;
+    }
+    if !spec.boot.files.is_empty() {
+        writeln!(xml, "  <sysinfo type='fwcfg'>")?;
+        for (name, file) in &spec.boot.files {
+            writeln!(
+                xml,
+                "    <entry name='opt/io.systemd.credentials/{name}' file='{}'/>",
+                escape(file)
+            )?;
+        }
+        writeln!(xml, "  </sysinfo>")?;
+    }
     writeln!(xml, "  <features>")?;
     writeln!(xml, "    <acpi/>")?;
     writeln!(xml, "    <apic/>")?;
@@ -405,16 +461,8 @@ pub struct GuestSpec {
     pub metadata_server: bool,
 }
 
-/// The Ignition config that makes a Fedora CoreOS guest into something the
-/// IDE can use.
-///
-/// Deliberately small. Podman is already in FCOS, and the guest updates
-/// itself, so what is said here is who may log in, what the machine is
-/// called, that `core` runs podman rootless and reachable, and what the
-/// guest may not talk to. Every additional thing here is a thing that has
-/// to keep working across a guest release.
 /// The systemd drop-ins that make the guest stop in seconds rather than
-/// in minutes: written by Ignition for a new VM, and by
+/// in minutes: written by a new VM's credentials, and by
 /// [`LibvirtSession::tune_guest_shutdown`] into one that predates them.
 pub const GUEST_STOP_DROPINS: [(&str, &str); 3] = [
     (
@@ -439,7 +487,7 @@ pub const GUEST_STOP_DROPINS: [(&str, &str); 3] = [
 /// file watch limits high. It's a common issue agents are running
 /// into"). The VM is the environment's own machine, and a watch costs
 /// about a kilobyte of kernel memory, so a million of them is a gigabyte
-/// at the very worst. Written by Ignition for a new VM, and by
+/// at the very worst. Written by a new VM's credentials, and by
 /// [`LibvirtSession::tune_guest_shutdown`] — and applied at once — into
 /// one that predates it.
 pub const GUEST_INOTIFY_SYSCTL: (&str, &str) = (
@@ -460,7 +508,7 @@ pub const GUEST_INOTIFY_SYSCTL: (&str, &str) = (
 /// connection would refuse the eleventh outright rather than queue it. The door is loopback on the host and a
 /// key only the workspace holds, so neither limit guards anything here.
 /// Read before Fedora's own drop-ins (sshd takes the first value it sees).
-/// Written by Ignition for a new VM, and into one that predates it at
+/// Written by a new VM's credentials, and into one that predates it at
 /// bring-up ([`LibvirtSession::tune_guest_shutdown`]), sshd reloaded.
 pub const GUEST_SSHD_CONF: (&str, &str) = (
     "/etc/ssh/sshd_config.d/10-taste-ide.conf",
@@ -474,7 +522,7 @@ pub const GUEST_SSHD_CONF: (&str, &str) = (
 /// starts takes the score the service started with, so whatever an
 /// environment runs is what the killer takes first, and the IDE's own
 /// processes lower themselves out of its way (`taste_core::oom`). Written
-/// by Ignition for a new VM, and into one that predates it at bring-up
+/// by a new VM's credentials, and into one that predates it at bring-up
 /// ([`LibvirtSession::tune_guest_shutdown`]), the service restarted then
 /// — before the IDE has anything attached to it — since it reads the
 /// score once, when it starts.
@@ -490,7 +538,7 @@ pub const GUEST_PODMAN_OOM: (&str, &str) = (
 /// running its close handler (a crash, a kill, a logout) still costs the
 /// host its VM's memory for minutes rather than for good (David,
 /// 2026-09-22: "How can we ensure the VMs shut down when closing the
-/// IDE"). Written by Ignition for a new VM, and into one that predates it
+/// IDE"). Written by a new VM's credentials, and into one that predates it
 /// at bring-up ([`LibvirtSession::tune_guest_shutdown`]).
 pub const GUEST_IDLE_OFF_SCRIPT_PATH: &str = "/usr/local/bin/taste-idle-off";
 pub const GUEST_IDLE_OFF_SCRIPT: &str = r#"#!/bin/sh
@@ -538,8 +586,9 @@ pub const GUEST_IDLE_OFF_TIMER: &str = "[Unit]\nDescription=Check every minute w
 /// a run on a guest already compact takes 15–20 ms (2026-10-26). Measured
 /// beside it on three idle agents, for comparison: KSM merged 50 MiB at
 /// the cost of a scanner waking fifty times a second, and zram took 40 MiB
-/// net, half of what it compressed coming back within ninety seconds. Written by Ignition for a new VM, and into one that predates
-/// it at bring-up ([`LibvirtSession::tune_guest_shutdown`]).
+/// net, half of what it compressed coming back within ninety seconds.
+/// Written by a new VM's credentials, and into one that predates it at
+/// bring-up ([`LibvirtSession::tune_guest_shutdown`]).
 pub const GUEST_RECLAIM_SCRIPT_PATH: &str = "/usr/local/bin/taste-reclaim";
 pub const GUEST_RECLAIM_SCRIPT: &str = r#"#!/bin/sh
 # Hand the host back the page cache this guest has not touched lately: the
@@ -599,7 +648,19 @@ pub const GUEST_MASKED_UNITS: [&str; 4] = [
 /// shutdown and the boot after it.
 pub const CLOSE_SHUTDOWN_GRACE: Duration = Duration::from_secs(120);
 
-pub fn ignition(spec: &GuestSpec) -> Result<String> {
+/// A cloud host's Ignition config, handed to Compute Engine as the
+/// instance's `user-data` (`crate::cloud`). The one guest still configured
+/// by Ignition, because a cloud instance has no credential channel this
+/// release of Fedora CoreOS reads: no SMBIOS strings a project can set, and
+/// no `fw_cfg`. It says what [`guest_credentials`] says to a VM on this
+/// machine, and a test holds the two to the same files.
+///
+/// Deliberately small. Podman is already in FCOS, so what is said here is
+/// who may log in, what the machine is called, that `core` runs podman
+/// rootless and reachable, and what the guest may not talk to. Every
+/// additional thing here is a thing that has to keep working across a
+/// guest release.
+pub fn cloud_ignition(spec: &GuestSpec) -> Result<String> {
     if spec.ssh_public_key.trim().is_empty() {
         bail!("a guest with no ssh key is a guest the IDE cannot reach");
     }
@@ -759,32 +820,198 @@ pub fn ignition(spec: &GuestSpec) -> Result<String> {
     serde_json::to_string_pretty(&config).context("serialising the ignition config")
 }
 
-/// What makes a VM booted from a golden base this VM, as systemd system
-/// credentials: its hostname, the key the IDE logs in with, and its ssh
-/// host key. Everything else a VM of the IDE's carries is in the golden
-/// base already, put there by [`ignition`] (`crate::golden`).
+/// What a VM's disk has been made into already, which is what decides how
+/// much of the guest its credentials have to say ([`guest_credentials`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestBase {
+    /// A golden base (`crate::golden`): everything but what makes one
+    /// machine rather than another is on the disk, so that is all its
+    /// credentials say.
+    Golden,
+    /// Fedora CoreOS as it ships: the VM a golden base is prepared in, and
+    /// a VM whose release has no golden base. Told everything.
+    AsShipped,
+}
+
+/// A systemd system credential: a name one of systemd's own units reads,
+/// and its value. A `secret` one is kept off every command line
+/// ([`GuestBoot`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credential {
+    pub name: String,
+    pub value: String,
+    pub secret: bool,
+}
+
+impl Credential {
+    fn public(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Credential {
+            name: name.into(),
+            value: value.into(),
+            secret: false,
+        }
+    }
+}
+
+/// The credential the guest's private host key travels in: apart from the
+/// rest because it is the one secret, named short enough for `fw_cfg`, and
+/// in the `tmpfiles.` namespace `systemd-tmpfiles-setup.service` imports,
+/// so a `^` line in `tmpfiles.extra` writes it where sshd reads it.
+pub const GUEST_HOST_KEY_CREDENTIAL: &str = "tmpfiles.ssh-host-key";
+
+/// The IDE's own units in every guest, `(name, contents)`: the idle
+/// power-off, the cache reclaim, and the tidy, each a timer and the
+/// service it runs.
+pub const GUEST_UNITS: [(&str, &str); 6] = [
+    ("taste-idle-off.service", GUEST_IDLE_OFF_SERVICE),
+    ("taste-idle-off.timer", GUEST_IDLE_OFF_TIMER),
+    ("taste-reclaim.service", GUEST_RECLAIM_SERVICE),
+    ("taste-reclaim.timer", GUEST_RECLAIM_TIMER),
+    ("taste-tidy.service", GUEST_TIDY_SERVICE),
+    ("taste-tidy.timer", GUEST_TIDY_TIMER),
+];
+
+/// The timers among [`GUEST_UNITS`], enabled in every guest.
+pub const GUEST_TIMERS: [&str; 3] = [
+    "taste-idle-off.timer",
+    "taste-reclaim.timer",
+    "taste-tidy.timer",
+];
+
+/// Where a new VM's credentials put [`GUEST_VSOCK_SSH_POLICY`], named for
+/// the module, since `semodule -i` names a module for its file.
+pub fn guest_vsock_policy_path() -> String {
+    format!("/etc/taste/{}.cil", GUEST_VSOCK_SSH_POLICY.0)
+}
+
+/// The unit that installs [`GUEST_VSOCK_SSH_POLICY`] on a new VM's first
+/// boot, `(name, contents)`, as finding 7 of docs/spikes/vmspawn.md did by
+/// hand: early, with no default dependencies, once the root is mounted
+/// and tmpfiles has written the policy, and before `sshd-vsock.socket`
+/// tries to listen, which without the module it fails to. Skipped where
+/// the module is in already — the policy store is on the disk, so a golden
+/// base has it — and in the initrd, which the extra units reach too.
+pub fn guest_vsock_policy_unit() -> (&'static str, String) {
+    let name = GUEST_VSOCK_SSH_POLICY.0;
+    (
+        "taste-vsock-policy.service",
+        format!(
+            "[Unit]\nDescription=Let systemd's vsock ssh through SELinux\n\
+             DefaultDependencies=no\nConditionPathExists=!/etc/initrd-release\n\
+             After=local-fs.target systemd-tmpfiles-setup.service\n\
+             Before=sshd-vsock.socket\n\n\
+             [Service]\nType=oneshot\nRemainAfterExit=yes\n\
+             ExecCondition=/bin/sh -c '! semodule -l | grep -qx {name}'\n\
+             ExecStart=semodule -i {path}\n",
+            path = guest_vsock_policy_path(),
+        ),
+    )
+}
+
+/// The preset that keeps what a guest enables enabled: `enable` lines for
+/// the IDE's timers, and for nftables when the guest is kept off the
+/// user's network. A golden base is generalised to `uninitialized`
+/// (`crate::golden::GENERALISE_SCRIPT`), so systemd treats every VM's
+/// first boot as a first boot and applies the preset policy, whose last
+/// word on Fedora is `disable *`: without this, a VM made from the golden
+/// base came up with its egress ruleset and its timers disabled, and a
+/// container in it reached the user's router (2026-12-01, the live test).
+/// Ignition wrote the same, as `20-ignition.preset`. A mask needs none: a
+/// preset does not unmask.
+pub const GUEST_PRESET_PATH: &str = "/etc/systemd/system-preset/20-taste.preset";
+
+fn guest_preset(spec: &GuestSpec) -> String {
+    let mut units: Vec<&str> = GUEST_TIMERS.to_vec();
+    if spec.deny_private_networks {
+        units.push("nftables.service");
+    }
+    units
+        .iter()
+        .map(|unit| format!("enable {unit}\n"))
+        .collect()
+}
+
+/// Every file a VM of the IDE's carries beyond who it is, `(path, mode,
+/// contents)`: the stop timeouts, the inotify limits, sshd's settings,
+/// podman's out-of-memory score, the egress ruleset when asked for, the
+/// scripts, the IDE's units, the preset that keeps them enabled, and the
+/// vsock policy.
+fn guest_files(spec: &GuestSpec) -> Vec<(String, u32, String)> {
+    let mut files: Vec<(String, u32, String)> = GUEST_STOP_DROPINS
+        .into_iter()
+        .chain([GUEST_INOTIFY_SYSCTL, GUEST_SSHD_CONF, GUEST_PODMAN_OOM])
+        .map(|(path, contents)| (path.to_string(), 0o644, contents.to_string()))
+        .collect();
+    if spec.deny_private_networks {
+        files.push((
+            "/etc/sysconfig/nftables.conf".into(),
+            0o644,
+            egress_ruleset(spec.metadata_server),
+        ));
+    }
+    for (path, contents) in [
+        (GUEST_IDLE_OFF_SCRIPT_PATH, GUEST_IDLE_OFF_SCRIPT),
+        (GUEST_RECLAIM_SCRIPT_PATH, GUEST_RECLAIM_SCRIPT),
+        (GUEST_PRUNE_SCRIPT_PATH, GUEST_PRUNE_SCRIPT),
+    ] {
+        files.push((path.to_string(), 0o755, contents.to_string()));
+    }
+    for (name, contents) in GUEST_UNITS {
+        files.push((
+            format!("/etc/systemd/system/{name}"),
+            0o644,
+            contents.to_string(),
+        ));
+    }
+    files.push((GUEST_PRESET_PATH.into(), 0o644, guest_preset(spec)));
+    files.push((
+        guest_vsock_policy_path(),
+        0o644,
+        GUEST_VSOCK_SSH_POLICY.1.to_string(),
+    ));
+    files
+}
+
+/// The guest as systemd system credentials, read by systemd's own units
+/// and nothing of ours: on Fedora CoreOS as it ships, the whole of it, and
+/// on a golden base only what makes it this VM ([`GuestBase`]).
 ///
 /// **The credentials are the interface, not the transport.** Here they
-/// travel as `fw_cfg` files ([`GuestBoot::Credentials`]). systemd's IMDS
+/// travel through libvirt ([`GuestBoot`]); under systemd-vmspawn they are
+/// its `--load-credential`s (docs/spikes/vmspawn.md); and systemd's IMDS
 /// support (`systemd-imds-import.service`, systemd 261) imports a cloud
-/// instance's userdata `systemd.credentials` the same way, so a cloud host
-/// whose guest has it would be handed these same two in its userdata, and
-/// nothing in the guest would change (docs/spikes/golden-base.md). The
-/// guest consumes them with systemd's own units and nothing of ours:
+/// instance's userdata `systemd.credentials` the same way. Who the VM is:
 ///
 /// - `system.hostname`: PID 1 sets the hostname from it at the earliest
 ///   point. A transient name alone lost to DHCP a minute in, and DHCP
 ///   through passt carries the host's own hostname, so the same name is
 ///   written to `/etc/hostname` below as well.
 /// - `tmpfiles.extra`: `systemd-tmpfiles-setup` writes `/etc/hostname`,
-///   core's authorized key, and the host key. The initrd's run of it fails
-///   on `core`, who does not exist there, and the real root's writes it all
-///   a moment later; numeric ids would quiet that by writing the host key
+///   core's authorized key, and the public host key, and the private one
+///   out of [`GUEST_HOST_KEY_CREDENTIAL`]. The initrd's run of it fails on
+///   `core`, who does not exist there, and the real root's writes it all a
+///   moment later; numeric ids would quiet that by writing the host key
 ///   into the initrd's tmpfs.
 ///
-/// `metadata_server` and `deny_private_networks` are the golden base's,
-/// fixed when it was made, so they are not said here.
-pub fn guest_credentials(spec: &GuestSpec) -> Result<Vec<(&'static str, String)>> {
+/// The rest, on Fedora CoreOS as it ships, comes in two layers, because
+/// systemd has loaded its units before tmpfiles runs, where Ignition wrote
+/// everything before PID 1 started:
+///
+/// - **On the disk, for every boot after this one**: every file, unit,
+///   enabling link, and mask, written by `tmpfiles.extra` where `systemctl
+///   enable` and `mask` would put them, a preset that keeps the enabled
+///   ones so through the first boot of every VM made from the disk
+///   ([`GUEST_PRESET_PATH`]), and core's lingering and podman socket. This
+///   is what a golden base carries.
+/// - **In force on this boot**, for the VM a golden base is prepared in
+///   and a VM with no golden base: a drop-in on each masked unit that
+///   skips it once its mask is on the disk (zincati would otherwise reboot
+///   the builder mid-build to update it), the IDE's units as
+///   `systemd.extra-unit.*`, `systemd.unit-dropin.multi-user.target~
+///   taste` wanting the timers and the egress ruleset, `sysctl.extra` for
+///   the inotify limits, and the vsock policy's installer
+///   ([`guest_vsock_policy_unit`]), wanted by `sockets.target`.
+pub fn guest_credentials(spec: &GuestSpec, base: GuestBase) -> Result<Vec<Credential>> {
     use base64::Engine as _;
     if spec.ssh_public_key.trim().is_empty() {
         bail!("a guest with no ssh key is a guest the IDE cannot reach");
@@ -793,32 +1020,126 @@ pub fn guest_credentials(spec: &GuestSpec) -> Result<Vec<(&'static str, String)>
         bail!("{:?} cannot be a guest's hostname", spec.hostname);
     }
     let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
-    let home = format!("/var/home/{GUEST_USER}");
+    let user = GUEST_USER;
+    let home = format!("/var/home/{user}");
     let mut lines = vec![
         format!("f+ /etc/hostname 0644 root root - {}", spec.hostname),
-        format!("d {home}/.ssh 0700 {GUEST_USER} {GUEST_USER} -"),
-        format!("d {home}/.ssh/authorized_keys.d 0700 {GUEST_USER} {GUEST_USER} -"),
+        format!("d {home}/.ssh 0700 {user} {user} -"),
+        format!("d {home}/.ssh/authorized_keys.d 0700 {user} {user} -"),
         format!(
-            "f+~ {home}/.ssh/authorized_keys.d/taste 0600 {GUEST_USER} {GUEST_USER} - {}",
+            "f+~ {home}/.ssh/authorized_keys.d/taste 0600 {user} {user} - {}",
             b64(&format!("{}\n", spec.ssh_public_key.trim()))
         ),
     ];
+    let mut credentials = vec![Credential::public("system.hostname", spec.hostname.clone())];
     if let Some(host_key) = &spec.host_key {
         lines.push(format!(
-            "f+~ /etc/ssh/ssh_host_ed25519_key 0600 root root - {}",
-            b64(&host_key.private)
+            "f+^ /etc/ssh/ssh_host_ed25519_key 0600 root root - {GUEST_HOST_KEY_CREDENTIAL}"
         ));
         lines.push(format!(
             "f+~ /etc/ssh/ssh_host_ed25519_key.pub 0644 root root - {}",
             b64(&host_key.public)
         ));
+        credentials.push(Credential {
+            name: GUEST_HOST_KEY_CREDENTIAL.into(),
+            value: host_key.private.clone(),
+            secret: true,
+        });
+    }
+    if base == GuestBase::AsShipped {
+        // core's home and the user units' directories, core's — tmpfiles
+        // would otherwise make the parents of a link it is asked for as
+        // root, inside core's own home — and the user podman.socket
+        // enabled in them, as `systemctl --user enable` would. Lingering,
+        // so core's user manager, and the socket under it, is up from boot
+        // rather than from a login nobody performs: what `loginctl
+        // enable-linger core` writes.
+        let user_units = format!("{home}/.config/systemd/user");
+        lines.push(format!("d {home} 0700 {user} {user} -"));
+        for dir in [
+            format!("{home}/.config"),
+            format!("{home}/.config/systemd"),
+            user_units.clone(),
+            format!("{user_units}/sockets.target.wants"),
+        ] {
+            lines.push(format!("d {dir} 0755 {user} {user} -"));
+        }
+        lines.push(format!(
+            "L+ {user_units}/sockets.target.wants/podman.socket - {user} {user} - \
+             /usr/lib/systemd/user/podman.socket"
+        ));
+        lines.push(format!(
+            "f+ /var/lib/systemd/linger/{user} 0644 root root -"
+        ));
+        for (path, mode, contents) in guest_files(spec) {
+            lines.push(format!(
+                "f+~ {path} {mode:04o} root root - {}",
+                b64(&contents)
+            ));
+        }
+        // No self-updates: an update reboots the guest, and a reboot kills
+        // every container in it. Fresh releases arrive as fresh VMs.
+        // zincati is masked with the rest of what a throwaway VM has no use
+        // for.
+        for unit in GUEST_MASKED_UNITS {
+            lines.push(format!("L+ /etc/systemd/system/{unit} - - - - /dev/null"));
+        }
+        for timer in GUEST_TIMERS {
+            lines.push(format!(
+                "L+ /etc/systemd/system/timers.target.wants/{timer} - - - - \
+                 /etc/systemd/system/{timer}"
+            ));
+        }
+        let mut wanted: Vec<&str> = GUEST_TIMERS.to_vec();
+        if spec.deny_private_networks {
+            lines.push(
+                "L+ /etc/systemd/system/multi-user.target.wants/nftables.service - - - - \
+                 /usr/lib/systemd/system/nftables.service"
+                    .into(),
+            );
+            wanted.push("nftables.service");
+        }
+
+        // This boot's half, which systemd reads before it loads a unit.
+        credentials.push(Credential::public("sysctl.extra", GUEST_INOTIFY_SYSCTL.1));
+        for unit in GUEST_MASKED_UNITS {
+            // Kept from starting by the mask tmpfiles has written by then,
+            // which systemd, having loaded the unit, does not see. Not an
+            // empty extra unit, which systemd-debug-generator(8) calls a
+            // mask: systemd 262 wrote it as a one-byte file, a unit with
+            // a bad setting rather than a mask, and first boot's
+            // preset-all refused the generated file (2026-12-01).
+            credentials.push(Credential::public(
+                format!("systemd.unit-dropin.{unit}~taste"),
+                format!("[Unit]\nConditionPathIsSymbolicLink=!/etc/systemd/system/{unit}\n"),
+            ));
+        }
+        for (name, contents) in GUEST_UNITS {
+            credentials.push(Credential::public(
+                format!("systemd.extra-unit.{name}"),
+                contents,
+            ));
+        }
+        let (policy, policy_unit) = guest_vsock_policy_unit();
+        credentials.push(Credential::public(
+            format!("systemd.extra-unit.{policy}"),
+            policy_unit,
+        ));
+        // Wanted by multi-user.target rather than timers.target, which the
+        // initrd reaches too, and the extra units are there as well.
+        credentials.push(Credential::public(
+            "systemd.unit-dropin.multi-user.target~taste",
+            format!("[Unit]\nWants={}\n", wanted.join(" ")),
+        ));
+        credentials.push(Credential::public(
+            "systemd.unit-dropin.sockets.target~taste",
+            format!("[Unit]\nWants={policy}\n"),
+        ));
     }
     let mut tmpfiles = lines.join("\n");
     tmpfiles.push('\n');
-    Ok(vec![
-        ("system.hostname", spec.hostname.clone()),
-        ("tmpfiles.extra", tmpfiles),
-    ])
+    credentials.insert(1, Credential::public("tmpfiles.extra", tmpfiles));
+    Ok(credentials)
 }
 
 /// The ruleset that keeps a guest off the user's network.
@@ -923,8 +1244,9 @@ pub const GUEST_VSOCK: &str = "<vsock model='virtio'><cid auto='yes'/></vsock>";
 /// listening on and accepting from its vsock socket, and sshd's two
 /// processes using the connection handed to them. Exactly what a real
 /// session needed with dontaudit off and nothing more
-/// (docs/spikes/vmspawn.md, finding 5). Installed by the guest tuning, so
-/// a VM gets it at its next bring-up, and the golden base with it.
+/// (docs/spikes/vmspawn.md, finding 5). Installed at a new VM's first boot
+/// by its credentials ([`guest_vsock_policy_unit`]), so the golden base has
+/// it, and into a VM that predates them by the guest tuning.
 pub const GUEST_VSOCK_SSH_POLICY: (&str, &str) = (
     "taste_vsock_ssh",
     "(allow init_t self (vsock_socket (listen accept)))\n\
@@ -985,7 +1307,7 @@ pub fn disk_from_xml(xml: &str) -> Option<PathBuf> {
 /// [`disks_dir`]. Every install of the IDE on a machine — the Flatpak, a
 /// build run from a checkout — talks to the one user-session libvirt, and
 /// the domains are named for the workspace's folder, so the name alone
-/// cannot say whose a VM is; its ssh key, its Ignition, and its
+/// cannot say whose a VM is; its ssh key, its credentials, and its
 /// supervision lock are in the state of whichever install made it, and
 /// another's cannot reach it. The disk is in that install's data
 /// directory, and the domain records where (2026-10-06: the Flatpak, on
@@ -1141,12 +1463,8 @@ impl Vm {
             .to_path_buf()
     }
 
-    pub fn ignition_path(&self) -> PathBuf {
-        self.guest_dir().join(format!("{}.ign", self.domain))
-    }
-
-    /// Where a VM made from a golden base keeps the credentials it boots
-    /// with ([`guest_credentials`]), one file each, as `fw_cfg` reads them.
+    /// Where a VM keeps the secret credentials it boots with
+    /// ([`GuestBoot::place`]), one file each, as `fw_cfg` reads them.
     pub fn credentials_dir(&self) -> PathBuf {
         self.guest_dir()
             .join(format!("{}.credentials", self.domain))
@@ -1471,7 +1789,7 @@ impl LibvirtSession {
         self.list_prefixed("taste-", Made::Anywhere).await
     }
 
-    /// Make a VM for a workspace: the disk, the Ignition, the definition.
+    /// Make a VM for a workspace: the disk, the credentials, the definition.
     /// Defined and shut off; [`Self::start`] and [`Self::wait_ready`] bring
     /// it up.
     ///
@@ -1489,7 +1807,7 @@ impl LibvirtSession {
         // new disk is judged against is what is left after it. A release's
         // first VM prepares its golden base from it; one that cannot be
         // prepared leaves this VM on the base image as Fedora ships it,
-        // with an Ignition, as every VM was before.
+        // told the whole guest by its credentials.
         let image = crate::guest::image()?;
         let mut base = image.ensure_base(self.sandboxed, report.clone()).await?;
         if base != image.golden_path() {
@@ -1501,7 +1819,7 @@ impl LibvirtSession {
                         "substrate",
                         &format!(
                             "the golden base for {} could not be prepared ({e:#}); this VM \
-                             boots the base image with an Ignition instead",
+                             boots the base image as it ships instead",
                             image.release
                         ),
                     );
@@ -1544,19 +1862,12 @@ impl LibvirtSession {
             host_key: Some(keys.host_key()?),
             metadata_server: false,
         };
-        let boot = if golden {
-            let dir = vm.credentials_dir();
-            let mut files = Vec::new();
-            for (name, value) in guest_credentials(&guest)? {
-                let file = dir.join(name);
-                write_private(&file, &value)?;
-                files.push((name.to_string(), file.display().to_string()));
-            }
-            GuestBoot::Credentials(files)
+        let made_from = if golden {
+            GuestBase::Golden
         } else {
-            write_private(&vm.ignition_path(), &ignition(&guest)?)?;
-            GuestBoot::Ignition(vm.ignition_path().display().to_string())
+            GuestBase::AsShipped
         };
+        let boot = GuestBoot::place(guest_credentials(&guest, made_from)?, &vm.credentials_dir())?;
 
         let disk = vm.disk_path();
         std::fs::create_dir_all(disks_dir())
@@ -1601,7 +1912,6 @@ impl LibvirtSession {
         let _ = std::fs::remove_file(&xml_path);
         if let Err(e) = defined {
             let _ = std::fs::remove_file(&disk);
-            let _ = std::fs::remove_file(vm.ignition_path());
             let _ = std::fs::remove_dir_all(vm.credentials_dir());
             return Err(e);
         }
@@ -2253,8 +2563,8 @@ impl LibvirtSession {
         }
     }
 
-    /// Remove a VM entirely: the domain, its disk, its Ignition, its log,
-    /// its connection, and its `known_hosts` line. The base image stays.
+    /// Remove a VM entirely: the domain, its disk, its credentials, its
+    /// log, its connection, and its `known_hosts` line. The base image stays.
     pub async fn destroy(&self, vm: &Vm) -> Result<()> {
         if self.state(vm).await? == DomainState::Running {
             let _ = self.virsh(&["destroy", &vm.domain]).await;
@@ -2267,7 +2577,6 @@ impl LibvirtSession {
             vm.release_path(),
             crate::disposable::marker_path(&vm.domain),
             crate::disposable::recheck_path(&vm.domain),
-            vm.ignition_path(),
             vm.serial_log_path(),
         ] {
             match std::fs::remove_file(&path) {
@@ -2287,7 +2596,7 @@ impl LibvirtSession {
         Keys::for_workspace(&vm.workspace_root).forget_host(vm.ssh_port)?;
         self.say(
             &vm.domain,
-            "destroyed — the domain, its disk, its Ignition or credentials, its console log, and its connection are gone",
+            "destroyed — the domain, its disk, its credentials, its console log, and its connection are gone",
         );
         // The base it overlaid may have been the last of a release: gone
         // with it, rather than at whatever prunes next (David, 2026-12-02:
@@ -2460,7 +2769,7 @@ const GUEST_PODMAN_RESTART: &str =
     "systemctl --user reset-failed podman.socket podman.service; systemctl --user start podman.socket";
 
 /// The script `tune_guest_shutdown` runs as root in the guest: every
-/// file the Ignition would have written — the stop timeouts, the idle
+/// file a new VM's credentials write — the stop timeouts, the idle
 /// power-off, the cache reclaim, and the tidy, scripts and units — written
 /// where it differs, then systemd reloaded, the timers enabled, and the
 /// units a throwaway VM has no use for masked. Each file travels in a
@@ -2470,38 +2779,20 @@ fn guest_tuning_script() -> String {
         "set -e\nchanged=0\nput() { if ! cmp -s \"$1\" \"$2\"; then mkdir -p \"$(dirname \"$2\")\"; \
          cp \"$1\" \"$2\"; chmod \"$3\" \"$2\"; changed=1; fi; rm -f \"$1\"; }\n",
     );
-    let mut files: Vec<(&str, &str, &str)> = GUEST_STOP_DROPINS
-        .iter()
-        .map(|(path, contents)| (*path, *contents, "644"))
+    let mut files: Vec<(String, &str, &str)> = GUEST_STOP_DROPINS
+        .into_iter()
+        .chain([GUEST_INOTIFY_SYSCTL, GUEST_SSHD_CONF])
+        .map(|(path, contents)| (path.to_string(), contents, "644"))
         .collect();
-    files.push((GUEST_INOTIFY_SYSCTL.0, GUEST_INOTIFY_SYSCTL.1, "644"));
-    files.push((GUEST_SSHD_CONF.0, GUEST_SSHD_CONF.1, "644"));
-    files.push((GUEST_IDLE_OFF_SCRIPT_PATH, GUEST_IDLE_OFF_SCRIPT, "755"));
-    files.push((
-        "/etc/systemd/system/taste-idle-off.service",
-        GUEST_IDLE_OFF_SERVICE,
-        "644",
-    ));
-    files.push((
-        "/etc/systemd/system/taste-idle-off.timer",
-        GUEST_IDLE_OFF_TIMER,
-        "644",
-    ));
-    files.push((GUEST_RECLAIM_SCRIPT_PATH, GUEST_RECLAIM_SCRIPT, "755"));
-    files.push((GUEST_PRUNE_SCRIPT_PATH, GUEST_PRUNE_SCRIPT, "755"));
     for (path, contents) in [
-        (
-            "/etc/systemd/system/taste-reclaim.service",
-            GUEST_RECLAIM_SERVICE,
-        ),
-        (
-            "/etc/systemd/system/taste-reclaim.timer",
-            GUEST_RECLAIM_TIMER,
-        ),
-        ("/etc/systemd/system/taste-tidy.service", GUEST_TIDY_SERVICE),
-        ("/etc/systemd/system/taste-tidy.timer", GUEST_TIDY_TIMER),
+        (GUEST_IDLE_OFF_SCRIPT_PATH, GUEST_IDLE_OFF_SCRIPT),
+        (GUEST_RECLAIM_SCRIPT_PATH, GUEST_RECLAIM_SCRIPT),
+        (GUEST_PRUNE_SCRIPT_PATH, GUEST_PRUNE_SCRIPT),
     ] {
-        files.push((path, contents, "644"));
+        files.push((path.to_string(), contents, "755"));
+    }
+    for (name, contents) in GUEST_UNITS {
+        files.push((format!("/etc/systemd/system/{name}"), contents, "644"));
     }
     for (index, (path, contents, mode)) in files.iter().enumerate() {
         script.push_str(&format!(
@@ -2547,12 +2838,12 @@ fn guest_tuning_script() -> String {
              systemctl mask --now {unit} >/dev/null 2>&1 && changed=1; fi\n"
         ));
     }
-    script.push_str(
+    script.push_str(&format!(
         "if [ \"$changed\" = 1 ]; then systemctl daemon-reload; \
-         systemctl enable --now taste-idle-off.timer taste-reclaim.timer taste-tidy.timer \
-         >/dev/null 2>&1 || true; \
+         systemctl enable --now {} >/dev/null 2>&1 || true; \
          sshd -t && systemctl reload sshd.service >/dev/null 2>&1 || true; echo changed; fi\n",
-    );
+        GUEST_TIMERS.join(" "),
+    ));
     script
 }
 
@@ -2572,7 +2863,7 @@ fn serial_tail(path: &Path, lines: usize) -> String {
     }
 }
 
-/// Written `0600` from the first byte: the Ignition carries the guest's
+/// Written `0600` from the first byte: a credential may carry the guest's
 /// private host key.
 pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::io::Write as _;
@@ -2759,6 +3050,83 @@ mod tests {
         assert_eq!(super::release_from_base_name("/tmp/other.qcow2"), None);
     }
 
+    /// A guest's credentials by name, `tmpfiles.extra` among them.
+    fn credentials(
+        spec: &super::GuestSpec,
+        base: super::GuestBase,
+    ) -> std::collections::BTreeMap<String, super::Credential> {
+        super::guest_credentials(spec, base)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.name.clone(), c))
+            .collect()
+    }
+
+    /// One line of `tmpfiles.extra`, its argument decoded where it is
+    /// base64 (`~`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Line {
+        kind: String,
+        mode: String,
+        user: String,
+        group: String,
+        argument: String,
+    }
+
+    /// `tmpfiles.extra` as `path → line`. A path said twice would be a
+    /// guest told two things, so it fails here.
+    fn tmpfiles(
+        credentials: &std::collections::BTreeMap<String, super::Credential>,
+    ) -> std::collections::BTreeMap<String, Line> {
+        use base64::Engine as _;
+        let text = &credentials["tmpfiles.extra"].value;
+        assert!(text.ends_with('\n'));
+        let mut lines = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let fields: Vec<&str> = line.splitn(7, ' ').collect();
+            assert!(fields.len() >= 6, "{line}");
+            let argument = fields.get(6).copied().unwrap_or("");
+            let argument = if fields[0].contains('~') {
+                String::from_utf8(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(argument)
+                        .unwrap(),
+                )
+                .unwrap()
+            } else {
+                argument.to_string()
+            };
+            let parsed = Line {
+                kind: fields[0].into(),
+                mode: fields[2].into(),
+                user: fields[3].into(),
+                group: fields[4].into(),
+                argument,
+            };
+            assert!(
+                lines.insert(fields[1].to_string(), parsed).is_none(),
+                "{} is said twice",
+                fields[1]
+            );
+        }
+        lines
+    }
+
+    /// The whole guest, as Fedora CoreOS as it ships is told it.
+    fn whole(spec: &super::GuestSpec) -> std::collections::BTreeMap<String, Line> {
+        tmpfiles(&credentials(spec, super::GuestBase::AsShipped))
+    }
+
+    fn isolated() -> super::GuestSpec {
+        super::GuestSpec {
+            ssh_public_key: "ssh-ed25519 AAAA test".into(),
+            hostname: "taste-x".into(),
+            deny_private_networks: true,
+            host_key: None,
+            metadata_server: false,
+        }
+    }
+
     /// What an environment runs is the out-of-memory killer's first
     /// choice in a new VM and in an old one alike, and an old one's podman
     /// service is restarted to take it only when the drop-in is new.
@@ -2772,15 +3140,11 @@ mod tests {
                 taste_core::oom::WORKLOAD_SCORE
             )
         );
-        let text = super::ignition(&super::GuestSpec {
-            ssh_public_key: "ssh-ed25519 AAAA test".into(),
-            hostname: "taste-x".into(),
-            deny_private_networks: true,
-            host_key: None,
-            metadata_server: false,
-        })
-        .unwrap();
-        assert!(text.contains(path), "{path} missing from the Ignition");
+        assert_eq!(
+            whole(&isolated())[path].argument,
+            contents,
+            "{path} missing from the credentials"
+        );
         let tuning = super::guest_tuning_script();
         let restart = tuning.find("try-restart podman.service").unwrap();
         let compared = tuning
@@ -2800,40 +3164,63 @@ mod tests {
         );
     }
 
+    /// The stop timeouts, the dead man's switch, the cache reclaim, and the
+    /// tidy: written to the disk, the timers enabled there and in force on
+    /// the boot that writes them, and the same in the tuning an older VM
+    /// is given.
     #[test]
     fn the_guest_is_told_to_stop_in_seconds() {
-        let text = super::ignition(&super::GuestSpec {
-            ssh_public_key: "ssh-ed25519 AAAA test".into(),
-            hostname: "taste-x".into(),
-            deny_private_networks: true,
-            host_key: None,
-            metadata_server: false,
-        })
-        .unwrap();
-        for (path, _) in super::GUEST_STOP_DROPINS {
-            assert!(text.contains(path), "{path} missing from the Ignition");
+        let told = credentials(&isolated(), super::GuestBase::AsShipped);
+        let files = tmpfiles(&told);
+        for (path, contents) in super::GUEST_STOP_DROPINS {
+            assert_eq!(files[path].argument, contents, "{path}");
+            assert_eq!(files[path].mode, "0644", "{path}");
         }
-        // ...and the dead man's switch, script and enabled timer.
-        assert!(text.contains(super::GUEST_IDLE_OFF_SCRIPT_PATH));
-        assert!(text.contains("taste-idle-off.timer"));
+        assert!(files["/etc/systemd/system.conf.d/10-taste-stop.conf"]
+            .argument
+            .contains("DefaultTimeoutStopSec=10s"));
+        for path in [
+            super::GUEST_IDLE_OFF_SCRIPT_PATH,
+            super::GUEST_RECLAIM_SCRIPT_PATH,
+            super::GUEST_PRUNE_SCRIPT_PATH,
+        ] {
+            assert_eq!(files[path].mode, "0755", "{path}");
+        }
+        assert_eq!(
+            files[super::GUEST_IDLE_OFF_SCRIPT_PATH].argument,
+            super::GUEST_IDLE_OFF_SCRIPT
+        );
+        let wanted = &told["systemd.unit-dropin.multi-user.target~taste"].value;
+        for (name, contents) in super::GUEST_UNITS {
+            assert_eq!(
+                files[&format!("/etc/systemd/system/{name}")].argument,
+                contents
+            );
+            assert_eq!(told[&format!("systemd.extra-unit.{name}")].value, contents);
+        }
+        for timer in super::GUEST_TIMERS {
+            let link = &files[&format!("/etc/systemd/system/timers.target.wants/{timer}")];
+            assert_eq!(link.kind, "L+");
+            assert_eq!(link.argument, format!("/etc/systemd/system/{timer}"));
+            assert!(wanted.contains(timer), "{timer} is not in force: {wanted}");
+            assert!(
+                files[super::GUEST_PRESET_PATH]
+                    .argument
+                    .lines()
+                    .any(|line| line == format!("enable {timer}")),
+                "{timer} is not kept enabled through a first boot's presets"
+            );
+        }
         let tuning = super::guest_tuning_script();
         assert!(tuning.contains("taste-idle-off.timer"));
         assert!(tuning.contains("sport = :22"));
         assert!(tuning.contains("enable --now taste-idle-off.timer"));
-        // ...and the cache reclaim and the tidy, in both.
         for timer in ["taste-reclaim.timer", "taste-tidy.timer"] {
-            assert!(text.contains(timer), "{timer} missing from the Ignition");
             assert!(tuning.contains(timer), "{timer} missing from the tuning");
         }
-        assert!(text.contains(super::GUEST_RECLAIM_SCRIPT_PATH));
-        assert!(text.contains(super::GUEST_PRUNE_SCRIPT_PATH));
         assert!(tuning.contains("/sys/fs/cgroup/memory.reclaim"));
         assert!(tuning.contains("/proc/sys/vm/compact_memory"));
         assert!(tuning.contains("--apply --dangling"));
-        assert!(
-            text.contains("DefaultTimeoutStopSec%3D10s")
-                || text.contains("DefaultTimeoutStopSec=10s")
-        );
     }
 
     use super::*;
@@ -2865,9 +3252,20 @@ mod tests {
             vcpus: 8,
             memory_mib: 10240,
             disk: "/home/dev/.local/share/taste-ide/guests/machines/ws.qcow2".into(),
-            boot: GuestBoot::Ignition(
-                "/home/dev/.local/state/taste-ide/workspaces/ws/guest/ws.ign".into(),
-            ),
+            boot: GuestBoot {
+                strings: vec![
+                    ("system.hostname".into(), "taste-sb".into()),
+                    (
+                        "tmpfiles.extra".into(),
+                        "f+ /etc/hostname 0644 root root - taste-sb\n".into(),
+                    ),
+                ],
+                files: vec![(
+                    "tmpfiles.ssh-host-key".into(),
+                    "/home/dev/.local/state/taste-ide/workspaces/ws/guest/ws.credentials/tmpfiles.ssh-host-key"
+                        .into(),
+                )],
+            },
             ssh_port: 40022,
             workspace_root: "/home/dev/Projects/ws".into(),
             serial_log: "/home/dev/.local/state/taste-ide/workspaces/ws/guest/ws.serial.log".into(),
@@ -2895,26 +3293,47 @@ mod tests {
     /// virsh -c qemu:///session define /tmp/domain.xml   # then undefine
     /// ```
     ///
-    /// libvirt 12.0.0 accepts it and keeps the passt backend, the fwcfg
-    /// entry, the CPU mode, the port forward, and the metadata through its
-    /// own normalisation, which is what their being load-bearing means in
-    /// practice.
+    /// libvirt 12.0.0 accepts it and keeps the passt backend, the CPU
+    /// mode, the port forward, and the metadata through its own
+    /// normalisation, which is what their being load-bearing means in
+    /// practice. The credentials printed are a whole guest's, the largest
+    /// a VM is told: libvirt 12.6.0 keeps both tables, and `virsh
+    /// domxml-to-native qemu-argv` shows the OEM strings as `-smbios
+    /// type=11,value=io.systemd.credential.binary:…` and the secret as a
+    /// `-fw_cfg name=…,file=…` (2026-12-01).
     #[test]
     fn dump_xml_for_validation() {
+        let told = GuestSpec {
+            deny_private_networks: true,
+            host_key: Some(HostKey {
+                private: "-----PRIVATE-----\n".into(),
+                public: "ssh-ed25519 HOSTKEY\n".into(),
+            }),
+            ..guest()
+        };
+        let mut boot = GuestBoot::default();
+        for credential in guest_credentials(&told, GuestBase::AsShipped).unwrap() {
+            if credential.secret {
+                let file = format!("/tmp/{}", credential.name);
+                boot.files.push((credential.name, file));
+            } else {
+                boot.strings.push((credential.name, credential.value));
+            }
+        }
         println!("---XML-BEGIN---");
-        print!("{}", domain_xml(&spec()).unwrap());
+        print!("{}", domain_xml(&DomainSpec { boot, ..spec() }).unwrap());
         println!("---XML-END---");
     }
 
     /// The two things a CoreOS guest will not come up without.
     #[test]
-    fn the_domain_carries_its_ignition_and_a_user_mode_network() {
+    fn the_domain_carries_its_credentials_and_a_user_mode_network() {
         let xml = domain_xml(&spec()).unwrap();
         assert!(
-            xml.contains("<sysinfo type='fwcfg'>")
-                && xml.contains("opt/com.coreos/config")
-                && xml.contains("ws.ign"),
-            "ignition is delivered through fw_cfg:\n{xml}"
+            xml.contains("<sysinfo type='smbios'>")
+                && xml.contains("<smbios mode='sysinfo'/>")
+                && xml.contains("io.systemd.credential.binary:tmpfiles.extra="),
+            "the credentials are delivered as SMBIOS strings:\n{xml}"
         );
         assert!(
             xml.contains("<interface type='user'>") && xml.contains("<backend type='passt'/>"),
@@ -3039,68 +3458,58 @@ mod tests {
     /// runs podman rootless and reachable — and nothing else that has to
     /// survive a release.
     #[test]
-    fn the_ignition_config_is_a_key_a_name_and_a_rootless_podman() {
-        let config = ignition(&guest()).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&config).unwrap();
-        assert_eq!(parsed["ignition"]["version"], "3.4.0");
-        assert_eq!(parsed["passwd"]["users"][0]["name"], "core");
-        assert_eq!(
-            parsed["passwd"]["users"][0]["sshAuthorizedKeys"][0],
-            "ssh-ed25519 AAAAC3Nz taste@host"
-        );
-        let files = parsed["storage"]["files"].as_array().unwrap();
-        let hostname = files
-            .iter()
-            .find(|f| f["path"] == "/etc/hostname")
-            .expect("a hostname")["contents"]["source"]
-            .as_str()
-            .unwrap();
-        assert!(hostname.starts_with("data:,taste-sb"), "{hostname}");
+    fn the_whole_guest_is_a_key_a_name_and_a_rootless_podman() {
+        let told = credentials(&guest(), GuestBase::AsShipped);
+        assert_eq!(told["system.hostname"].value, "taste-sb");
+        let files = tmpfiles(&told);
+        assert_eq!(files["/etc/hostname"].argument, "taste-sb");
+        let key = &files["/var/home/core/.ssh/authorized_keys.d/taste"];
+        assert_eq!(key.argument, "ssh-ed25519 AAAAC3Nz taste@host\n");
+        assert_eq!((key.mode.as_str(), key.user.as_str()), ("0600", "core"));
         // Rootless as core: linger, and the USER socket, not root's.
+        assert_eq!(files["/var/lib/systemd/linger/core"].kind, "f+");
         assert!(
-            files
-                .iter()
-                .any(|f| f["path"] == "/var/lib/systemd/linger/core"),
-            "core must linger for its podman socket to be up from boot"
-        );
-        assert!(
-            files.iter().any(|f| f["path"] == GUEST_INOTIFY_SYSCTL.0),
+            files.contains_key(GUEST_INOTIFY_SYSCTL.0),
             "the raised inotify limits are in every new guest"
         );
-        assert!(
-            files.iter().any(|f| f["path"] == GUEST_SSHD_CONF.0),
+        assert_eq!(told["sysctl.extra"].value, GUEST_INOTIFY_SYSCTL.1);
+        assert_eq!(
+            files[GUEST_SSHD_CONF.0].argument, GUEST_SSHD_CONF.1,
             "sshd sized for the IDE in every new guest"
         );
-        let links = parsed["storage"]["links"].as_array().unwrap();
-        let socket = links
-            .iter()
-            .find(|l| l["target"] == "/usr/lib/systemd/user/podman.socket")
-            .expect("the user podman.socket is enabled");
+        let user_units = "/var/home/core/.config/systemd/user";
+        let socket = &files[&format!("{user_units}/sockets.target.wants/podman.socket")];
+        assert_eq!(socket.kind, "L+");
+        assert_eq!(socket.argument, "/usr/lib/systemd/user/podman.socket");
         assert!(
-            socket["path"]
-                .as_str()
-                .unwrap()
-                .starts_with("/var/home/core/.config/systemd/user/sockets.target.wants/"),
-            "{socket}"
+            !files
+                .keys()
+                .any(|path| path.ends_with("/podman.socket")
+                    && path.starts_with("/etc/systemd/system")),
+            "root's podman socket is not the one the IDE talks to"
         );
-        assert_eq!(socket["user"]["name"], "core");
-        let system_units: Vec<&str> = parsed["systemd"]["units"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|u| u["name"].as_str())
-            .collect();
-        assert!(
-            !system_units.contains(&"podman.socket"),
-            "root's podman socket is not the one the IDE talks to: {system_units:?}"
-        );
-        // The directories in core's home are core's, not root's.
-        for dir in parsed["storage"]["directories"].as_array().unwrap() {
-            assert_eq!(dir["user"]["name"], "core", "{dir}");
+        // The directories in core's home are core's, not root's, the
+        // parents of the socket's link among them.
+        for dir in [
+            "/var/home/core",
+            "/var/home/core/.ssh",
+            "/var/home/core/.config",
+            "/var/home/core/.config/systemd",
+            user_units,
+            "/var/home/core/.config/systemd/user/sockets.target.wants",
+        ] {
+            let line = &files[dir];
+            assert_eq!(line.kind, "d", "{dir}");
+            assert_eq!(
+                (line.user.as_str(), line.group.as_str()),
+                ("core", "core"),
+                "{dir}"
+            );
         }
     }
 
-    /// The guest's identity is decided before it boots.
+    /// The guest's identity is decided before it boots, and its private
+    /// half is the one credential kept off qemu's command line.
     #[test]
     fn a_minted_host_key_is_installed_for_sshd() {
         let mut spec = guest();
@@ -3110,84 +3519,119 @@ mod tests {
                     .into(),
             public: "ssh-ed25519 AAAAhost taste-ide guest host key".into(),
         });
-        let parsed: serde_json::Value = serde_json::from_str(&ignition(&spec).unwrap()).unwrap();
-        let files = parsed["storage"]["files"].as_array().unwrap();
-        let private = files
-            .iter()
-            .find(|f| f["path"] == "/etc/ssh/ssh_host_ed25519_key")
-            .expect("the private host key");
-        assert_eq!(private["mode"], 0o600);
-        assert!(
-            private["contents"]["source"]
-                .as_str()
-                .unwrap()
-                .contains("BEGIN%20OPENSSH%20PRIVATE%20KEY"),
-            "{private}"
+        for base in [GuestBase::Golden, GuestBase::AsShipped] {
+            let told = credentials(&spec, base);
+            let secret = &told[GUEST_HOST_KEY_CREDENTIAL];
+            assert!(secret.secret);
+            assert_eq!(&secret.value, &spec.host_key.as_ref().unwrap().private);
+            assert_eq!(
+                told.values().filter(|c| c.secret).count(),
+                1,
+                "the private key is the only secret"
+            );
+            let files = tmpfiles(&told);
+            let private = &files["/etc/ssh/ssh_host_ed25519_key"];
+            assert_eq!(private.kind, "f+^");
+            assert_eq!(private.mode, "0600");
+            assert_eq!(private.argument, GUEST_HOST_KEY_CREDENTIAL);
+            let public = &files["/etc/ssh/ssh_host_ed25519_key.pub"];
+            assert_eq!(public.mode, "0644");
+            assert_eq!(
+                public.argument,
+                "ssh-ed25519 AAAAhost taste-ide guest host key"
+            );
+            assert!(!told["tmpfiles.extra"].value.contains("PRIVATE KEY"));
+        }
+        // Placed, it is a file of its own, 0600, and every other credential
+        // is a string.
+        let dir = tempfile::tempdir().unwrap();
+        let boot = GuestBoot::place(
+            guest_credentials(&spec, GuestBase::Golden).unwrap(),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(boot.files.len(), 1);
+        let file = std::path::Path::new(&boot.files[0].1);
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
         );
-        let public = files
+        assert!(boot
+            .strings
             .iter()
-            .find(|f| f["path"] == "/etc/ssh/ssh_host_ed25519_key.pub")
-            .expect("the public host key");
-        assert_eq!(public["mode"], 0o644);
+            .all(|(name, _)| name != GUEST_HOST_KEY_CREDENTIAL));
         // Without one, nothing is installed and sshd mints its own.
-        assert!(!ignition(&guest()).unwrap().contains("ssh_host_ed25519_key"));
+        let told = credentials(&guest(), GuestBase::AsShipped);
+        assert!(!told["tmpfiles.extra"]
+            .value
+            .contains("ssh_host_ed25519_key"));
+        assert!(told.values().all(|c| !c.secret));
     }
 
-    /// The denial the standard needs, in the one place it can be made.
+    /// The denial the standard needs, in the one place it can be made:
+    /// written to the disk and enabled there, and in force on the boot
+    /// that writes it, since a VM with no golden base runs a project's code
+    /// on its first boot.
     #[test]
     fn a_guest_can_be_kept_off_the_users_network() {
         let mut spec = guest();
         spec.deny_private_networks = true;
-        let parsed: serde_json::Value = serde_json::from_str(&ignition(&spec).unwrap()).unwrap();
-        let rules = parsed["storage"]["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["path"] == "/etc/sysconfig/nftables.conf")
-            .expect("no ruleset was written")["contents"]["source"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        // Percent-encoded in the data URL, so match on that spelling.
-        for private in ["10.0.0.0%2F8", "192.168.0.0%2F16", "fe80%3A%3A%2F10"] {
+        let told = credentials(&spec, GuestBase::AsShipped);
+        let files = tmpfiles(&told);
+        let rules = &files["/etc/sysconfig/nftables.conf"].argument;
+        for private in ["10.0.0.0/8", "192.168.0.0/16", "fe80::/10"] {
             assert!(rules.contains(private), "{private} missing from {rules}");
         }
         // Replies come before the denial, or the IDE's own ssh through
         // passt never completes (the first boot found out).
         let accept = rules
-            .find("established%2Crelated%20accept")
+            .find("established,related accept")
             .expect("replies to inbound connections are accepted");
         let reject = rules.find("reject").expect("the denial is there");
         assert!(accept < reject, "the accept must come first: {rules}");
         // ...and so does DNS, which passt answers at the gateway address.
         let dns = rules
-            .find("dport%2053%20accept")
+            .find("dport 53 accept")
             .expect("DNS is allowed through");
         assert!(dns < reject, "DNS must come before the denial: {rules}");
-        let units: Vec<&str> = parsed["systemd"]["units"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|u| u["name"].as_str().unwrap())
-            .collect();
-        assert!(units.contains(&"nftables.service"), "{units:?}");
+        let enabled = &files["/etc/systemd/system/multi-user.target.wants/nftables.service"];
+        assert_eq!(enabled.argument, "/usr/lib/systemd/system/nftables.service");
+        assert!(told["systemd.unit-dropin.multi-user.target~taste"]
+            .value
+            .contains("nftables.service"));
+        // ...and kept enabled through a golden VM's first boot, which
+        // applies the preset policy.
+        assert!(files[GUEST_PRESET_PATH]
+            .argument
+            .lines()
+            .any(|line| line == "enable nftables.service"));
     }
 
     /// The guest never updates itself: an update is a reboot, and a reboot
     /// is every container in it killed. Fresh releases are fresh VMs. So
-    /// zincati is masked, with the rest a throwaway VM has no use for, in
-    /// a new VM's Ignition and in the tuning an older one is given.
+    /// zincati is masked, with the rest a throwaway VM has no use for, on
+    /// the disk, kept from starting on the boot that writes the mask, and
+    /// in the tuning an older one is given.
     #[test]
     fn the_guest_has_auto_updates_switched_off() {
-        let parsed: serde_json::Value = serde_json::from_str(&ignition(&guest()).unwrap()).unwrap();
-        let units = parsed["systemd"]["units"].as_array().unwrap();
+        let told = credentials(&guest(), GuestBase::AsShipped);
+        let files = tmpfiles(&told);
         let tuning = guest_tuning_script();
         for name in GUEST_MASKED_UNITS {
+            let mask = &files[&format!("/etc/systemd/system/{name}")];
+            assert_eq!(
+                (mask.kind.as_str(), mask.argument.as_str()),
+                ("L+", "/dev/null")
+            );
+            assert_eq!(
+                told[&format!("systemd.unit-dropin.{name}~taste")].value,
+                format!("[Unit]\nConditionPathIsSymbolicLink=!/etc/systemd/system/{name}\n"),
+                "{name}"
+            );
             assert!(
-                units
-                    .iter()
-                    .any(|u| u["name"] == name && u["mask"] == serde_json::json!(true)),
-                "{name} is not masked in the Ignition"
+                !told.contains_key(&format!("systemd.extra-unit.{name}")),
+                "{name}"
             );
             assert!(
                 tuning.contains(&format!("systemctl mask --now {name}")),
@@ -3197,44 +3641,72 @@ mod tests {
         assert!(GUEST_MASKED_UNITS.contains(&"zincati.service"));
     }
 
-    /// A VM made from a golden base is told who it is through fw_cfg files
-    /// under systemd's credential names, and never through an Ignition.
+    /// The credentials go in as SMBIOS strings, base64 so nothing in them
+    /// needs quoting, and the secret as a fw_cfg file under systemd's
+    /// credential name.
     #[test]
-    fn a_golden_vm_boots_with_credentials_in_fw_cfg() {
+    fn a_vm_boots_with_its_credentials_in_smbios_and_its_secret_in_fw_cfg() {
+        use base64::Engine as _;
+        let value = "line one, with a comma\n<and> 'quotes' & \"more\"\n";
         let xml = domain_xml(&DomainSpec {
-            boot: GuestBoot::Credentials(vec![
-                (
-                    "system.hostname".into(),
-                    "/s/x.credentials/system.hostname".into(),
-                ),
-                (
-                    "tmpfiles.extra".into(),
-                    "/s/x.credentials/tmpfiles.extra".into(),
-                ),
-            ]),
+            boot: GuestBoot {
+                strings: vec![("tmpfiles.extra".into(), value.into())],
+                files: vec![(
+                    "tmpfiles.ssh-host-key".into(),
+                    "/s/x.credentials/tmpfiles.ssh-host-key".into(),
+                )],
+            },
             ..spec()
         })
         .unwrap();
+        assert!(
+            xml.contains(&format!(
+                "<entry>io.systemd.credential.binary:tmpfiles.extra={}</entry>",
+                base64::engine::general_purpose::STANDARD.encode(value)
+            )),
+            "{xml}"
+        );
         assert!(xml.contains(
-            "<entry name='opt/io.systemd.credentials/tmpfiles.extra' file='/s/x.credentials/tmpfiles.extra'/>"
-        ));
-        assert!(xml.contains("opt/io.systemd.credentials/system.hostname"));
-        assert!(!xml.contains("com.coreos"), "{xml}");
+            "<entry name='opt/io.systemd.credentials/tmpfiles.ssh-host-key' file='/s/x.credentials/tmpfiles.ssh-host-key'/>"
+        ), "{xml}");
+        assert!(!xml.contains("with a comma"), "{xml}");
         // fw_cfg names are 55 bytes, and a name could otherwise inject.
         for bad in ["", "a'/><x", &"n".repeat(29)] {
             let spec = DomainSpec {
-                boot: GuestBoot::Credentials(vec![(bad.to_string(), "/f".into())]),
+                boot: GuestBoot {
+                    strings: vec![],
+                    files: vec![(bad.to_string(), "/f".into())],
+                },
                 ..spec()
             };
             assert!(domain_xml(&spec).is_err(), "{bad:?}");
         }
+        for bad in ["", "a=b", "a:b", "a b", "</entry>"] {
+            let spec = DomainSpec {
+                boot: GuestBoot {
+                    strings: vec![(bad.to_string(), "v".into())],
+                    files: vec![],
+                },
+                ..spec()
+            };
+            assert!(domain_xml(&spec).is_err(), "{bad:?}");
+        }
+        // A VM told nothing has neither table.
+        let bare = domain_xml(&DomainSpec {
+            boot: GuestBoot::default(),
+            ..spec()
+        })
+        .unwrap();
+        assert!(
+            !bare.contains("<sysinfo") && !bare.contains("<smbios"),
+            "{bare}"
+        );
     }
 
     /// What a golden VM is given: its name, statically, the IDE's key for
-    /// core, and its host key, every file in one tmpfiles credential.
+    /// core, and its host key — and nothing the golden base has already.
     #[test]
     fn a_golden_vms_credentials_carry_its_name_and_keys() {
-        use base64::Engine as _;
         let spec = GuestSpec {
             host_key: Some(crate::keys::HostKey {
                 private: "-----PRIVATE-----\n".into(),
@@ -3242,34 +3714,337 @@ mod tests {
             }),
             ..guest()
         };
-        let credentials = guest_credentials(&spec).unwrap();
-        let names: Vec<&str> = credentials.iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["system.hostname", "tmpfiles.extra"]);
-        assert_eq!(credentials[0].1, spec.hostname);
-        let tmpfiles = &credentials[1].1;
-        let b64 = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
+        let list = guest_credentials(&spec, GuestBase::Golden).unwrap();
+        let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "system.hostname",
+                "tmpfiles.extra",
+                GUEST_HOST_KEY_CREDENTIAL
+            ]
+        );
+        let told = credentials(&spec, GuestBase::Golden);
+        assert_eq!(told["system.hostname"].value, spec.hostname);
+        let files = tmpfiles(&told);
+        let paths: Vec<&str> = files.keys().map(String::as_str).collect();
+        assert_eq!(
+            paths,
+            [
+                "/etc/hostname",
+                "/etc/ssh/ssh_host_ed25519_key",
+                "/etc/ssh/ssh_host_ed25519_key.pub",
+                "/var/home/core/.ssh",
+                "/var/home/core/.ssh/authorized_keys.d",
+                "/var/home/core/.ssh/authorized_keys.d/taste",
+            ]
+        );
+        assert!(guest_credentials(
+            &GuestSpec {
+                ssh_public_key: " ".into(),
+                ..guest()
+            },
+            GuestBase::Golden
+        )
+        .is_err());
+    }
+
+    /// The vsock policy's installer runs early, after tmpfiles has written
+    /// the policy and before systemd's vsock ssh tries to listen, is
+    /// wanted by `sockets.target` on the boot that writes it, and is
+    /// skipped in the initrd and where the module is in already.
+    #[test]
+    fn the_vsock_policy_is_installed_before_sshd_listens() {
+        let told = credentials(&guest(), GuestBase::AsShipped);
+        let (name, unit) = guest_vsock_policy_unit();
+        assert_eq!(told[&format!("systemd.extra-unit.{name}")].value, unit);
+        assert_eq!(
+            told["systemd.unit-dropin.sockets.target~taste"].value,
+            format!("[Unit]\nWants={name}\n")
+        );
+        let directives: Vec<&str> = unit.lines().collect();
         for line in [
-            format!("f+ /etc/hostname 0644 root root - {}", spec.hostname),
-            format!(
-                "f+~ /var/home/core/.ssh/authorized_keys.d/taste 0600 core core - {}",
-                b64(&format!("{}\n", spec.ssh_public_key.trim()))
-            ),
-            format!(
-                "f+~ /etc/ssh/ssh_host_ed25519_key 0600 root root - {}",
-                b64("-----PRIVATE-----\n")
-            ),
+            "DefaultDependencies=no",
+            "After=local-fs.target systemd-tmpfiles-setup.service",
+            "Before=sshd-vsock.socket",
+            "ConditionPathExists=!/etc/initrd-release",
+            "Type=oneshot",
+            "ExecCondition=/bin/sh -c '! semodule -l | grep -qx taste_vsock_ssh'",
         ] {
-            assert!(
-                tmpfiles.lines().any(|l| l == line),
-                "{line}\nin\n{tmpfiles}"
+            assert!(directives.contains(&line), "{line} missing from\n{unit}");
+        }
+        let path = guest_vsock_policy_path();
+        assert!(directives.contains(&format!("ExecStart=semodule -i {path}").as_str()));
+        // semodule names the module for its file.
+        assert!(path.ends_with(&format!("/{}.cil", GUEST_VSOCK_SSH_POLICY.0)));
+        assert_eq!(tmpfiles(&told)[&path].argument, GUEST_VSOCK_SSH_POLICY.1);
+        // The golden base has it installed; a VM made from it is not told.
+        assert!(!credentials(&guest(), GuestBase::Golden)
+            .keys()
+            .any(|name| name.starts_with("systemd.")));
+    }
+
+    /// Every name the guest is told under is one systemd takes and that
+    /// travels unquoted, the secret's short enough for fw_cfg.
+    #[test]
+    fn every_credential_name_is_valid_where_it_travels() {
+        let told = GuestSpec {
+            deny_private_networks: true,
+            host_key: Some(crate::keys::HostKey {
+                private: "p\n".into(),
+                public: "q\n".into(),
+            }),
+            ..guest()
+        };
+        for base in [GuestBase::Golden, GuestBase::AsShipped] {
+            let list = guest_credentials(&told, base).unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            for credential in &list {
+                assert!(
+                    credential_name_valid(&credential.name),
+                    "{}",
+                    credential.name
+                );
+                assert!(seen.insert(&credential.name), "{} twice", credential.name);
+                if credential.secret {
+                    assert!(credential.name.len() <= FW_CFG_CREDENTIAL_NAME_MAX);
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let boot = GuestBoot::place(list, dir.path()).unwrap();
+            assert!(domain_xml(&DomainSpec { boot, ..spec() }).is_ok());
+        }
+        for bad in ["", ".hidden", "a:b", "a=b", "a/b", "a b", &"n".repeat(65)] {
+            assert!(!credential_name_valid(bad), "{bad:?}");
+        }
+    }
+
+    /// libvirt hands qemu every OEM string in ONE argument (`-smbios
+    /// type=11,value=…,value=…`), and the kernel refuses an argument past
+    /// 128 KiB — qemu would not start. A whole guest's is about 27 KiB;
+    /// this fails well before it could matter.
+    #[test]
+    fn a_whole_guests_strings_fit_in_one_argument() {
+        use base64::Engine as _;
+        let told = GuestSpec {
+            deny_private_networks: true,
+            ..guest()
+        };
+        let argument: usize = guest_credentials(&told, GuestBase::AsShipped)
+            .unwrap()
+            .iter()
+            .filter(|c| !c.secret)
+            .map(|c| {
+                ",value=io.systemd.credential.binary:=".len()
+                    + c.name.len()
+                    + base64::engine::general_purpose::STANDARD
+                        .encode(&c.value)
+                        .len()
+            })
+            .sum();
+        assert!(argument < 64 * 1024, "{argument} bytes in one argument");
+    }
+
+    /// No VM on this machine is configured through Ignition's fw_cfg file,
+    /// and neither the domain nor the code that writes one names it.
+    #[test]
+    fn nothing_here_is_handed_an_ignition() {
+        let ignition = concat!("opt/com.", "coreos/config");
+        for base in [GuestBase::Golden, GuestBase::AsShipped] {
+            let dir = tempfile::tempdir().unwrap();
+            let boot =
+                GuestBoot::place(guest_credentials(&guest(), base).unwrap(), dir.path()).unwrap();
+            let xml = domain_xml(&DomainSpec { boot, ..spec() }).unwrap();
+            assert!(!xml.contains("com.coreos"), "{xml}");
+        }
+        for (file, source) in [
+            ("provision.rs", include_str!("provision.rs")),
+            ("golden.rs", include_str!("golden.rs")),
+        ] {
+            assert!(!source.contains(ignition), "{file} names {ignition}");
+        }
+    }
+
+    /// systemd-tmpfiles itself, where it is installed, reads the whole
+    /// guest's `tmpfiles.extra` without a complaint and writes what was
+    /// meant: into a scratch root whose core is this test's own user, with
+    /// root's lines made the invoking user's (tmpfiles knows `root` without
+    /// asking the root's passwd), so every chown it makes is one it may,
+    /// and with the secret in a credentials directory, as
+    /// `systemd-tmpfiles-setup` imports it.
+    #[test]
+    fn systemd_tmpfiles_writes_the_whole_guest() {
+        use std::os::unix::fs::MetadataExt as _;
+        let Ok(version) = std::process::Command::new("systemd-tmpfiles")
+            .arg("--version")
+            .output()
+        else {
+            eprintln!("SKIP: no systemd-tmpfiles here");
+            return;
+        };
+        assert!(version.status.success());
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("root");
+        let creds = scratch.path().join("credentials");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(&creds).unwrap();
+        let me = std::fs::metadata(scratch.path()).unwrap();
+        let (uid, gid) = (me.uid(), me.gid());
+        std::fs::write(
+            root.join("etc/passwd"),
+            format!("core:x:{uid}:{gid}::/var/home/core:/bin/sh\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join("etc/group"), format!("core:x:{gid}:\n")).unwrap();
+        let spec = GuestSpec {
+            deny_private_networks: true,
+            host_key: Some(crate::keys::HostKey {
+                private: "-----PRIVATE-----\nkey\n".into(),
+                public: "ssh-ed25519 HOSTKEY\n".into(),
+            }),
+            ..guest()
+        };
+        let told = credentials(&spec, GuestBase::AsShipped);
+        std::fs::write(
+            creds.join(GUEST_HOST_KEY_CREDENTIAL),
+            &told[GUEST_HOST_KEY_CREDENTIAL].value,
+        )
+        .unwrap();
+        let config = scratch.path().join("taste.conf");
+        let lines = &told["tmpfiles.extra"].value;
+        assert!(lines.contains(" root root "));
+        std::fs::write(&config, lines.replace(" root root ", " - - ")).unwrap();
+        let ran = std::process::Command::new("systemd-tmpfiles")
+            .arg(format!("--root={}", root.display()))
+            .arg("--create")
+            .arg(&config)
+            .env("CREDENTIALS_DIRECTORY", &creds)
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let at = |path: &str| root.join(path.trim_start_matches('/'));
+        assert_eq!(
+            std::fs::read_to_string(at("/etc/ssh/ssh_host_ed25519_key")).unwrap(),
+            "-----PRIVATE-----\nkey\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(at("/var/home/core/.ssh/authorized_keys.d/taste")).unwrap(),
+            "ssh-ed25519 AAAAC3Nz taste@host\n"
+        );
+        for (path, mode, contents) in guest_files(&spec) {
+            let written = at(&path);
+            assert_eq!(
+                std::fs::read_to_string(&written).unwrap(),
+                contents,
+                "{path}"
+            );
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&written).unwrap().permissions().mode() & 0o7777,
+                mode,
+                "{path}"
             );
         }
-        assert!(tmpfiles.ends_with('\n'));
-        assert!(guest_credentials(&GuestSpec {
-            ssh_public_key: " ".into(),
+        assert_eq!(
+            std::fs::read_link(at("/etc/systemd/system/zincati.service")).unwrap(),
+            std::path::Path::new("/dev/null")
+        );
+        assert_eq!(
+            std::fs::read_link(at(
+                "/var/home/core/.config/systemd/user/sockets.target.wants/podman.socket"
+            ))
+            .unwrap(),
+            std::path::Path::new("/usr/lib/systemd/user/podman.socket")
+        );
+        assert!(at("/var/lib/systemd/linger/core").is_file());
+    }
+
+    /// A cloud host is still configured by Ignition — Compute Engine has
+    /// no credential channel — and says the same things as a VM's
+    /// credentials: every file it writes is written by them, with the same
+    /// contents and mode, every unit it enables is enabled, and every unit
+    /// it masks is masked.
+    #[test]
+    fn a_cloud_hosts_ignition_says_what_the_credentials_say() {
+        let spec = GuestSpec {
+            deny_private_networks: true,
+            metadata_server: true,
+            host_key: Some(crate::keys::HostKey {
+                private: "-----PRIVATE-----\n".into(),
+                public: "ssh-ed25519 HOSTKEY\n".into(),
+            }),
             ..guest()
-        })
-        .is_err());
+        };
+        let told = credentials(&spec, GuestBase::AsShipped);
+        let files = tmpfiles(&told);
+        let config: serde_json::Value =
+            serde_json::from_str(&cloud_ignition(&spec).unwrap()).unwrap();
+        let decode = |url: &str| {
+            let text = url.strip_prefix("data:,").unwrap();
+            let bytes = text.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap());
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8(out).unwrap()
+        };
+        for file in config["storage"]["files"].as_array().unwrap() {
+            let path = file["path"].as_str().unwrap();
+            let contents = decode(file["contents"]["source"].as_str().unwrap());
+            let line = &files[path];
+            if line.kind == "f+^" {
+                assert_eq!(told[&line.argument].value, contents, "{path}");
+            } else {
+                // A data URL ends with exactly one newline; a hostname or
+                // an empty linger file is said without one here.
+                assert_eq!(line.argument.trim_end(), contents.trim_end(), "{path}");
+            }
+            let mode = file["mode"].as_u64().unwrap();
+            assert_eq!(line.mode, format!("{mode:04o}"), "{path}");
+        }
+        for unit in config["systemd"]["units"].as_array().unwrap() {
+            let name = unit["name"].as_str().unwrap();
+            if let Some(contents) = unit["contents"].as_str() {
+                assert_eq!(
+                    files[&format!("/etc/systemd/system/{name}")].argument,
+                    contents
+                );
+            }
+            if unit["mask"] == serde_json::json!(true) {
+                assert_eq!(
+                    files[&format!("/etc/systemd/system/{name}")].argument,
+                    "/dev/null"
+                );
+            }
+            if unit["enabled"] == serde_json::json!(true) {
+                assert!(
+                    files
+                        .keys()
+                        .any(|path| path.starts_with("/etc/systemd/system/")
+                            && path.contains(".wants/")
+                            && path.ends_with(&format!("/{name}"))),
+                    "{name} is not enabled by the credentials"
+                );
+            }
+        }
+        for link in config["storage"]["links"].as_array().unwrap() {
+            let path = link["path"].as_str().unwrap();
+            assert_eq!(files[path].argument, link["target"].as_str().unwrap());
+        }
+        for dir in config["storage"]["directories"].as_array().unwrap() {
+            assert_eq!(files[dir["path"].as_str().unwrap()].kind, "d");
+        }
     }
 
     /// A VM made before the balloon gets it in place of the no-balloon it
@@ -3319,17 +4094,22 @@ mod tests {
     /// than an empty one that reads like a policy.
     #[test]
     fn a_guest_not_asked_to_be_isolated_carries_no_ruleset() {
-        assert!(!ignition(&guest()).unwrap().contains("nftables"));
+        let told = guest_credentials(&guest(), GuestBase::AsShipped).unwrap();
+        assert!(told.iter().all(|c| !c.value.contains("nftables")));
+        assert!(!cloud_ignition(&guest()).unwrap().contains("nftables"));
     }
 
     #[test]
     fn a_guest_with_no_key_is_refused() {
         let mut spec = guest();
         spec.ssh_public_key = "  ".into();
-        assert!(
-            ignition(&spec).is_err(),
-            "the IDE could never reach that VM"
-        );
+        for base in [GuestBase::Golden, GuestBase::AsShipped] {
+            assert!(
+                guest_credentials(&spec, base).is_err(),
+                "the IDE could never reach that VM"
+            );
+        }
+        assert!(cloud_ignition(&spec).is_err());
     }
 
     /// A data URL ends the text with one newline, whether or not the text
@@ -3438,6 +4218,8 @@ mod tests {
         assert!(vm
             .disk_path()
             .ends_with("guests/machines/taste-799f-k7m2qx.qcow2"));
-        assert!(vm.ignition_path().ends_with("guest/taste-799f-k7m2qx.ign"));
+        assert!(vm
+            .credentials_dir()
+            .ends_with("guest/taste-799f-k7m2qx.credentials"));
     }
 }

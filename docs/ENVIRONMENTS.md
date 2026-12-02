@@ -1514,7 +1514,7 @@ want my IDE client to be able to access it").
 - **The guest is the pool's guest.** Fedora CoreOS from the same pinned
   stream the local pool boots (`taste_devcontainer::guest`; the stream
   metadata already carries the GCP image ID for the release), configured
-  by Ignition through `provision::ignition`'s builder, never
+  by Ignition through `provision::cloud_ignition`'s builder, never
   self-updating (Zincati off — and with no egress it could not anyway).
   Its units pull the weights into a tmpfs through the window, check them,
   load the image and check its ID, wait for the window to shut and prove
@@ -2999,7 +2999,7 @@ is shouted, but nothing runs either. The rows say what is missing, and
   from a checkout keep their own state — the Flatpak under
   `~/.var/app/net.davidstrauss.Taste/`, as Flatpak apps do — and talk to
   the one user-session libvirt, where a domain's name says which folder
-  it serves but not which install made it. Its ssh key, Ignition, and
+  it serves but not which install made it. Its ssh key, credentials, and
   supervision lock are in the maker's state, out of the other's reach, so
   each install takes for its pool, sweeps, and reports only the domains
   whose disk is in its own `guests/machines` (`provision::made_here`),
@@ -3035,7 +3035,7 @@ is shouted, but nothing runs either. The rows say what is missing, and
   has been established for five minutes, the IDE holding one for as long
   as it lives, so a crash, a kill, or a logout that ran no close handler
   still ends in a stopped VM ("How can we ensure the VMs shut down when
-  closing the IDE"). The guest stops in seconds: Ignition sets systemd's
+  closing the IDE"). The guest stops in seconds: its credentials set systemd's
   stop timeouts to ten seconds per unit and fifteen for the user manager;
   a VM that predates any of this gets the files over ssh at bring-up.
   Reconcile starts the VMs again next launch, and a guest that goes down
@@ -3068,8 +3068,8 @@ is shouted, but nothing runs either. The rows say what is missing, and
   first, synced to its peer, and say in that story when a snapshot
   failed and the peer's last one restores the environment instead.
 - **What the guest is**: Fedora CoreOS, pinned by release and digest
-  (`taste_devcontainer::guest`), configured by Ignition
-  (`provision::ignition`) once per release, into the golden base its VMs
+  (`taste_devcontainer::guest`), configured by systemd credentials
+  (`provision::guest_credentials`) once per release, into the golden base its VMs
   boot (`taste_devcontainer::golden`, "The guest, concretely" below):
   rootless podman as `core`, ssh in on a loopback
   forward passt provides, the IDE-minted host key so the VM is known
@@ -3905,7 +3905,7 @@ environment, migrate it."
 
 - **A cloud host is a pool VM made elsewhere.** The same Fedora CoreOS
   release the local pool boots (the stream's own GCP image for it), the
-  same Ignition (`provision::ignition`, handed in as `user-data`) with the
+  same guest as Ignition (`provision::cloud_ignition`, handed in as `user-data`) with the
   same workspace keys, so it holds environments exactly as a local VM
   does. It is a `Vm` whose `cloud` field says where it is; everything
   above the pool reads it as one more VM.
@@ -3983,11 +3983,11 @@ and grows as it fills to at most 64, and no VM created with under 20 GiB
 free. Podman in the guest is **rootless, as
 `core`** — the shape the spike measured and `podman machine` uses — so the
 supervisor's `--userns=keep-id` mapping is unchanged when a checkout is
-over there; Ignition makes `core` linger and enables its user
+over there; its credentials make `core` linger and enable its user
 `podman.socket`. The IDE reaches the guest with a per-workspace ssh
 identity (`keys`, under the workspace's state directory beside
 `anthropic.json`), and installs a per-workspace **host key** through
-Ignition so the guest's identity is known before it boots and survives
+its credentials so the guest's identity is known before it boots and survives
 recreation. The one inbound door is that ssh forward, on the host's
 loopback; the podman connection is registered against it as
 `ssh://core@127.0.0.1:<port>/run/user/1000/podman/podman.sock`, named for
@@ -3997,22 +3997,30 @@ come up is read rather than guessed at.
 **A release's VMs boot its golden base** (2026-10-26,
 `taste_devcontainer::golden`; docs/spikes/golden-base.md). The first VM
 of a release prepares it: the base image booted once in a builder VM that
-belongs to no workspace, with the same Ignition every VM was given, the
+belongs to no workspace, told the whole guest by systemd credentials and
+given no Ignition config at all (2026-12-01, docs/spikes/vmspawn.md), the
 baseline image built in it, everything that makes it one machine removed,
 and the disk flattened and zstd-compressed into a standalone qcow2, about
 1.2 GiB with the baseline image in it where the base image alone was 1.8.
 The base image is then pruned as soon as no VM overlays it, so the next
-golden base is a fresh download. A VM made from it boots past Ignition in
-seconds with the files service's image already there, and is told who it
-is through **systemd system credentials** in `fw_cfg` files
-(`provision::guest_credentials`): `system.hostname`, and a
-`tmpfiles.extra` that writes `/etc/hostname`, core's key, and the host
-key. They are files, never values on qemu's command line, which every
-user of the host can read. Credentials are also what systemd's IMDS
-import fills from a cloud instance's userdata, so a cloud host whose
-guest has it takes the same two, and nothing in the guest changes. Until
-then a cloud host boots Fedora CoreOS with Ignition, as does a local VM
-whose golden base could not be prepared. Being nobody's is what lets the
+golden base is a fresh download. A VM made from it boots in seconds with
+the files service's image already there, and is told only who it is
+through **systemd system credentials** (`provision::guest_credentials`,
+`GuestBase::Golden`): `system.hostname`, and a `tmpfiles.extra` that
+writes `/etc/hostname`, core's key, and the host key. The builder, and a
+local VM whose golden base could not be prepared, are told everything
+(`GuestBase::AsShipped`): every file and unit, written by tmpfiles to
+the disk for the boots after with a preset that keeps them enabled
+through each golden VM's first boot, and what must hold on the boot that writes
+it — the masks, the timers, the egress ruleset, the vsock policy — as
+`systemd.extra-unit.*` and `systemd.unit-dropin.*`. libvirt passes them
+as SMBIOS OEM strings, which take any name, and the private host key,
+the one secret, as a `fw_cfg` file, never a value on qemu's command line,
+which every user of the host can read. Credentials are also what
+systemd's IMDS import fills from a cloud instance's userdata, so a cloud
+host whose guest has it could take the same ones; until then a cloud
+host boots Fedora CoreOS with Ignition (`provision::cloud_ignition`),
+which a test holds to the same files. Being nobody's is what lets the
 builder's baseline image go under every project's checkouts, where a copy
 saved out of a workspace's VM may not. A local VM made before its
 release's golden base is outdated as one behind the release is
@@ -4039,7 +4047,7 @@ excludes both.
 (David, 2026-09-20: "instead of ever updating the VMs, leveraging backup +
 restore to move envs to new hosts"). Fedora CoreOS would update itself
 through zincati, and zincati reboots the guest to apply an update — every
-container in it killed at a moment nobody chose — so Ignition switches
+container in it killed at a moment nobody chose — so its credentials switch
 auto-updates off, and a VM runs the release it was built from for its
 whole life. **New VMs follow the stable stream** (David, 2026-09-22):
 each reconcile, and every six hours after, reads Fedora CoreOS's stream

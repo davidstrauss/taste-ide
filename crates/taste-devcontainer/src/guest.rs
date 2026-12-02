@@ -44,7 +44,7 @@
 //! A running guest does **not** update itself. FCOS would, through
 //! zincati, and it reboots to do so — every container in the guest killed
 //! at a moment nobody chose — so `crate::provision` switches auto-updates
-//! off in Ignition. A VM keeps the release it was built from for its whole
+//! off in the guest's credentials. A VM keeps the release it was built from for its whole
 //! life; an environment gets a newer guest by moving to a fresh VM through
 //! backup and restore, never by the VM changing under it (David,
 //! 2026-09-20). A VM whose release is behind the stream is flagged, and its
