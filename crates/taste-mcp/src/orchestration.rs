@@ -133,7 +133,8 @@ pub(crate) fn tools() -> Vec<Value> {
     vec![
         crate::protocol::tool(
             "issue_start",
-            "Start an issue: clone the user's checkout into an environment named by the \
+            "Start an issue: only when the user has asked for another environment. \
+             Clone the user's checkout into an environment named by the \
              issue's id, open a chat there, and hand it the issue as its first prompt. \
              The container starts first and the prompt waits for it; chat_status says \
              when it has gone. Needs an issue: issue_create first. Safe to call again \

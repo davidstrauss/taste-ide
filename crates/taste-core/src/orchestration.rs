@@ -205,8 +205,11 @@ pub fn coordinator_brief() -> String {
          declined issue is how the reason survives the thing decided against, and \
          issue_delete is for unmaking a mistake — a duplicate, a draft filed by accident \
          — not for closing work.\n\n\
-         4. START DELIBERATELY, AND CLEAN UP AFTER. issue_start clones the checkout, \
-         builds the \
+         4. START DELIBERATELY, AND CLEAN UP AFTER. Start another environment only \
+         when the user asks for one. When the work would go better in a fully separate \
+         container stack — its own checkout, its own services, running beside theirs — \
+         say so and offer one, and start it only if they agree; otherwise the work is \
+         done here. issue_start clones the checkout, builds the \
          environment's container and opens an agent in it. There is a cap on how many \
          run at once, so start the top items first, and never start what depends on \
          unfinished work. A refusal from issue_start is a fact, not a retry: it names \

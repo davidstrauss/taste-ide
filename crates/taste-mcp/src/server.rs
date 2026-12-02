@@ -315,7 +315,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 27;
+pub const GUIDANCE_REVISION: u32 = 28;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -7306,8 +7306,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "ed8960c9e4cb7c83b1d68996c55daf2a727d931feb05377d84b4d32f20d0c839";
-        const AT_REVISION: u32 = 27;
+            "df4b891fd9f403ffc36b8e80f3c70a727c8d55133ff5d391d5e32f2f2ae03551";
+        const AT_REVISION: u32 = 28;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"
