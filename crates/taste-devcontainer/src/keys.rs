@@ -276,36 +276,86 @@ impl Keys {
     /// Appending twice writes once.
     pub fn record_host(&self, addr: SshAddr) -> Result<()> {
         let line = self.known_hosts_line(addr)?;
-        let path = self.known_hosts();
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        if existing.lines().any(|l| l == line) {
-            return Ok(());
-        }
-        let mut text = existing;
-        if !text.is_empty() && !text.ends_with('\n') {
+        self.edit_known_hosts(|existing| {
+            if existing.lines().any(|l| l == line) {
+                return None;
+            }
+            let mut text = existing.to_string();
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&line);
             text.push('\n');
-        }
-        text.push_str(&line);
-        text.push('\n');
-        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+            Some(text)
+        })
     }
 
     /// Forget the VM at `addr` — its line goes, nothing else does.
     pub fn forget_host(&self, addr: SshAddr) -> Result<()> {
+        let prefix = format!("{} ", addr.known_hosts_name());
+        self.edit_known_hosts(|existing| {
+            if !existing.lines().any(|l| l.starts_with(&prefix)) {
+                return None;
+            }
+            let kept: Vec<&str> = existing
+                .lines()
+                .filter(|l| !l.starts_with(&prefix))
+                .collect();
+            let mut text = kept.join("\n");
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            Some(text)
+        })
+    }
+
+    /// `known_hosts` read, changed by `edit` — `None` for nothing to
+    /// change — and written back whole, under an exclusive lock beside it
+    /// that every window's IDE takes for the same file. Read-modify-write
+    /// without one lost lines: two VMs made or removed together each read
+    /// the file, each wrote its own version, and the VM whose line was in
+    /// the version that lost had no pinned host key — every ssh to it
+    /// refused as an unknown host, and every bring-up waited out its whole
+    /// timeout. Written to a part file, synced, and renamed into place, so
+    /// a crash leaves the old file or the new one, never half of one.
+    fn edit_known_hosts(&self, edit: impl FnOnce(&str) -> Option<String>) -> Result<()> {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
         let path = self.known_hosts();
-        let Ok(existing) = std::fs::read_to_string(&path) else {
+        let dir = path.parent().context("known_hosts has no directory")?;
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .with_context(|| format!("opening {}'s lock", path.display()))?;
+        // SAFETY: flock on a descriptor this function owns, released when
+        // `lock` is dropped at the end of it.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("locking {}", path.display()));
+        }
+        let existing = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let Some(text) = edit(&existing) else {
             return Ok(());
         };
-        let prefix = format!("{} ", addr.known_hosts_name());
-        let kept: Vec<&str> = existing
-            .lines()
-            .filter(|l| !l.starts_with(&prefix))
-            .collect();
-        let mut text = kept.join("\n");
-        if !text.is_empty() {
-            text.push('\n');
+        let part = path.with_extension("part");
+        let mut file =
+            std::fs::File::create(&part).with_context(|| format!("writing {}", part.display()))?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("writing {}", part.display()))?;
+        std::fs::rename(&part, &path).with_context(|| format!("writing {}", path.display()))?;
+        if let Ok(dir) = std::fs::File::open(dir) {
+            let _ = dir.sync_all();
         }
-        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+        drop(lock);
+        Ok(())
     }
 
     /// `ssh` to the VM at `addr`, with this workspace's identity and
@@ -700,6 +750,47 @@ mod tests {
         assert!(text.contains("[127.0.0.1]:40001 "), "{text}");
         // Forgetting an address that was never there is not an error.
         keys.forget_host(SshAddr::Vsock(1)).unwrap();
+    }
+
+    /// Writers at once lose no line: each VM made or removed together
+    /// with others keeps or loses its own line and no one else's, and the
+    /// file is never seen half written.
+    #[test]
+    fn known_hosts_writers_at_once_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = keys_with_host_key(dir.path());
+        keys.record_host(SshAddr::Vsock(7)).unwrap();
+        let threads: Vec<_> = (0..16u32)
+            .map(|n| {
+                let keys = Keys {
+                    dir: keys.dir.clone(),
+                    sandboxed: false,
+                    ssh: None,
+                };
+                std::thread::spawn(move || {
+                    for round in 0..8u32 {
+                        let cid = 1000 + n * 100 + round;
+                        keys.record_host(SshAddr::Vsock(cid)).unwrap();
+                        if round % 2 == 1 {
+                            keys.forget_host(SshAddr::Vsock(cid)).unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let text = std::fs::read_to_string(keys.known_hosts()).unwrap();
+        assert_eq!(text.lines().count(), 1 + 16 * 4, "{text}");
+        assert!(text.contains("vsock%7 "), "{text}");
+        for n in 0..16u32 {
+            for round in 0..8u32 {
+                let line = format!("vsock%{} ", 1000 + n * 100 + round);
+                assert_eq!(text.contains(&line), round % 2 == 0, "{line} in {text}");
+            }
+        }
+        assert!(!keys.known_hosts().with_extension("part").exists());
     }
 
     /// No ssh the IDE runs reads a configuration but its own command line,
