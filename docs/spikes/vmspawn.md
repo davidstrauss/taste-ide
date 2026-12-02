@@ -81,10 +81,31 @@ guest systemd 262-3), and the plan it leads to.
    to `vsock/CID` through the proxy directly, with the IDE's own key; ssh
    stays end to end, and no TCP port is open for any of it.
 
-What was not checked, and is a phase of its own below: a stock Fedora
-CoreOS image booting with **no** Ignition config, made into the golden
-base by credentials alone (the golden base used here had been through
-Ignition already), and the vmgenid/clock behaviour after a host suspend.
+7. **Stock Fedora CoreOS needs no Ignition at all** (checked the next
+   day against `fedora-coreos-45.20261030.3.1-qemu.x86_64.qcow2`, verified
+   against the stream's sums). Booted with no Ignition config, it came up
+   with SELinux enforcing, configured entirely by credentials:
+   `tmpfiles.extra` set the hostname, wrote core's key into
+   `.ssh/authorized_keys.d/`, made core linger, enabled core's
+   `podman.socket` with an `L+` symlink into `sockets.target.wants`
+   (directories owned by core), masked zincati with an `L+` to
+   `/dev/null`, and wrote the vsock policy's CIL; a
+   `systemd.extra-unit.taste-vsock-policy.service` (`DefaultDependencies=
+   no`, after `local-fs.target` and the tmpfiles setup, before
+   `sshd-vsock.socket`), pulled in by a `systemd.unit-dropin.sockets.
+   target`, installed the module, so ssh over vsock worked on the very
+   first boot. ssh in as core took 42 s from the start, and a rootless
+   container ran as core. So the golden base's builder can drop Ignition
+   as VMs already have.
+
+   One thing vmspawn must be told: **`--pass-ssh-key=no`.** Its own
+   `systemd.unit-dropin.sshd-vsock@.service`, sent unless told not to,
+   runs sshd with `AuthorizedKeysFile=/run/sshd-vsock-%i/authorized_keys
+   .ssh/authorized_keys`, which drops the `.ssh/authorized_keys.d/*` that
+   CoreOS adds and the IDE writes into. Without it, the guest's own
+   drop-in applies, and core's key works.
+
+What was not checked: the vmgenid/clock behaviour after a host suspend.
 
 ## What maps to what
 
@@ -118,8 +139,8 @@ Ignition already), and the vmgenid/clock behaviour after a host suspend.
    host through `taste_core::podman::host_argv`, as `virsh` is now, so the
    Flatpak path is unchanged.
 3. **The golden base without Ignition.** The builder boots stock CoreOS
-   with what `provision::ignition` says turned into credentials; this is
-   the unproved part, and it is spiked before it is built.
+   with what `provision::ignition` says turned into credentials, as
+   finding 7 did by hand.
 4. **Moving the VMs people have.** Each libvirt domain the IDE made
    (`made_here`) has its disk adopted — its XML read into `machine.json`,
    any managed save discarded, the domain undefined, the disk kept — and
@@ -132,6 +153,9 @@ Ignition already), and the vmgenid/clock behaviour after a host suspend.
    `io.systemd.MachineInstance` refuses with the reason, as a host with
    no VM support does now; 262 is what this was proved on.
 
-Open, for the doing: whether disks grow at the next start or are made
-larger and sparse up front; and where network counters come from if the
-guest's are not enough.
+Disks, settled by David on 2026-12-02: large and auto-growing, but not
+reserved on the host up front ("Giving them large disks that auto-grow is
+fine. I just don't want it all reserved on my host machine up front") —
+so a qcow2 with a large virtual size, sparse, its file growing as the
+guest writes. Open, for the doing: where network counters come from if
+the guest's are not enough.
