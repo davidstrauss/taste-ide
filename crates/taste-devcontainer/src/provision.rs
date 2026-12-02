@@ -311,6 +311,18 @@ fn podman_runtime_dir(name: &str) -> String {
     format!("taste-ide/vm-{name}")
 }
 
+/// The VM's unit's `/var/tmp`: a tmpfs of the unit's own, the user's
+/// alone (`TemporaryFileSystem=`, which a user unit is given by a user
+/// namespace of its own). Where vmspawn puts its copies of the
+/// credentials ([`vmspawn_argv`]).
+pub const VMSPAWN_TMP: &str = "/var/tmp:mode=0700";
+
+/// How large a VM's serial log may grow before the IDE empties it: a
+/// boot writes a few hundred KiB, and a guest that writes its console
+/// without end fills no disk. The console's follower empties it, and
+/// reads the emptied file as "the guest's console starts over".
+pub const SERIAL_LOG_CAP: u64 = 32 * 1024 * 1024;
+
 fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -328,10 +340,22 @@ fn runtime_dir() -> PathBuf {
 ///   unit to be cleared before the next start; the serial log keeps what
 ///   it said.
 /// - **`--expand-environment=no`**, so a `$` in a path is a `$`.
-/// - **stdout to the serial log, truncated each start** — the console is
-///   read-only on the serial port, which is where Fedora CoreOS writes —
-///   and stderr with it, so vmspawn's own refusal is read in the same
-///   place as a guest's.
+/// - **stdout to the serial log** — the console is read-only on the
+///   serial port, which is where Fedora CoreOS writes — and stderr with
+///   it, so vmspawn's own refusal is read in the same place as a guest's.
+///   Appended (`O_APPEND`), not `truncate:`, so that the IDE may cut the
+///   file short under a running VM and the next write lands at its new
+///   end rather than past a hole: the IDE empties it before each start
+///   ([`VmSession::start`]), and again whenever it passes
+///   [`SERIAL_LOG_CAP`], since what a guest writes to its console is
+///   otherwise without limit.
+/// - **A `/var/tmp` of its own, in memory** ([`VMSPAWN_TMP`]): vmspawn
+///   copies each credential into `/var/tmp/vmspawn-smbios-XXXXXX` for
+///   qemu to read — the guest's private host key among them — and on the
+///   host's `/var/tmp` a crash or a power cut left the copy on the disk
+///   for good. The path is vmspawn's own, not `$TMPDIR`'s (262 ignores
+///   it, measured), so the unit is given its own mount namespace with a
+///   tmpfs there instead, which goes with the unit however it ends.
 /// - **`IOAccounting=yes`**, for the disk's sparkline ([`VmSession::vm_stats`]).
 /// - **[`RECORD_ENV`]**, the record's path, so a running VM is attributed
 ///   to it by whichever install of the IDE asks ([`VmSession::running_memory`]).
@@ -375,13 +399,15 @@ pub fn vmspawn_argv(record: &MachineRecord, record_path: &Path) -> Result<Vec<St
             record.workspace_root.display()
         ),
         "-p".into(),
-        format!("StandardOutput=truncate:{}", record.serial_log.display()),
+        format!("StandardOutput=append:{}", record.serial_log.display()),
         "-p".into(),
         "StandardError=inherit".into(),
         "-p".into(),
         "IOAccounting=yes".into(),
         "-p".into(),
         format!("Environment=\"{RECORD_ENV}={}\"", record_path.display()),
+        "-p".into(),
+        format!("TemporaryFileSystem={VMSPAWN_TMP}"),
         "--".into(),
         "systemd-vmspawn".into(),
         "--user".into(),
@@ -482,20 +508,42 @@ pub fn disks_dir() -> PathBuf {
     crate::guest::images_dir().join("machines")
 }
 
-/// The networks a guest may not reach: RFC1918 and link-local.
+/// The networks a guest may not reach: RFC1918, link-local, and the
+/// carrier-grade NAT range, which is where every Tailscale address is.
 ///
-/// A random VM on the internet cannot reach the user's router, NAS or
-/// printer. A VM on their laptop can, and that is the one place the
-/// standard this design is held to leaks (docs/ENVIRONMENTS.md →
-/// "Isolation").
-pub const PRIVATE_NETWORKS: [&str; 4] = [
+/// A random VM on the internet cannot reach the user's router, NAS,
+/// printer, or tailnet. A VM on their laptop can, and that is the one
+/// place the standard this design is held to leaks (docs/ENVIRONMENTS.md
+/// → "Isolation").
+pub const PRIVATE_NETWORKS: [&str; 5] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
     "169.254.0.0/16",
+    "100.64.0.0/10",
 ];
-/// The IPv6 half of the same.
+/// The IPv6 half of the same, for what is neither TCP nor UDP. Those two
+/// are held to [`GLOBAL_UNICAST_V6`] instead, which is narrower; ICMPv6 is
+/// let through everywhere, since neighbour discovery is ICMPv6 to
+/// link-local and multicast addresses, and the guest's IPv6 is nothing
+/// without it.
 pub const PRIVATE_NETWORKS_V6: [&str; 2] = ["fc00::/7", "fe80::/10"];
+/// The only IPv6 a guest's TCP and UDP may reach: global unicast. qemu's
+/// user-mode network gives the guest IPv6 in `fec0::/64`, outside both of
+/// [`PRIVATE_NETWORKS_V6`], and answers at `fec0::2` with this host's own
+/// `::1` — where the IDE's port tunnels and relays listen, other projects'
+/// among them. A list of ranges to refuse is a list that misses one, so
+/// for the two protocols anything is reached by, it is a list of the one
+/// range to allow.
+pub const GLOBAL_UNICAST_V6: &str = "2000::/3";
+/// Where a guest on this machine resolves names: qemu's user-mode
+/// network answers DNS at these two addresses of its own, and passes the
+/// queries to this host's resolver. The only private addresses DNS is let
+/// through to.
+pub const USER_MODE_RESOLVERS: [&str; 2] = ["10.0.2.3", "fec0::3"];
+/// A cloud guest's metadata server, which is also its resolver, its DHCP
+/// server, and its clock.
+pub const METADATA_SERVER: &str = "169.254.169.254";
 
 /// What the guest is, on first boot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -813,7 +861,7 @@ pub fn cloud_ignition(spec: &GuestSpec) -> Result<String> {
     }
     if spec.deny_private_networks {
         files.push(serde_json::json!({
-            "path": "/etc/sysconfig/nftables.conf",
+            "path": GUEST_EGRESS_RULES_PATH,
             "mode": 420,
             "overwrite": true,
             "contents": { "source": data_url(&egress_ruleset(spec.metadata_server)) },
@@ -906,7 +954,8 @@ pub fn cloud_ignition(spec: &GuestSpec) -> Result<String> {
 pub enum GuestBase {
     /// A golden base (`crate::golden`): everything but what makes one
     /// machine rather than another is on the disk, so that is all its
-    /// credentials say.
+    /// credentials say — that, and the egress ruleset, which is the IDE's
+    /// of the day rather than the base's.
     Golden,
     /// Fedora CoreOS as it ships: the VM a golden base is prepared in, and
     /// a VM whose release has no golden base. Told everything.
@@ -989,6 +1038,9 @@ pub fn guest_vsock_policy_unit() -> (&'static str, String) {
     )
 }
 
+/// Where the guest's egress ruleset is, which `nftables.service` loads.
+pub const GUEST_EGRESS_RULES_PATH: &str = "/etc/sysconfig/nftables.conf";
+
 /// The preset that keeps what a guest enables enabled: `enable` lines for
 /// the IDE's timers, and for nftables when the guest is kept off the
 /// user's network. A golden base is generalised to `uninitialized`
@@ -1025,7 +1077,7 @@ fn guest_files(spec: &GuestSpec) -> Vec<(String, u32, String)> {
         .collect();
     if spec.deny_private_networks {
         files.push((
-            "/etc/sysconfig/nftables.conf".into(),
+            GUEST_EGRESS_RULES_PATH.into(),
             0o644,
             egress_ruleset(spec.metadata_server),
         ));
@@ -1113,6 +1165,17 @@ pub fn guest_credentials(spec: &GuestSpec, base: GuestBase) -> Result<Vec<Creden
         ),
     ];
     let mut credentials = vec![Credential::public("system.hostname", spec.hostname.clone())];
+    if base == GuestBase::Golden && spec.deny_private_networks {
+        // The egress ruleset of the IDE that made the VM, over the golden
+        // base's, which is the ruleset of the day the base was made:
+        // written before nftables.service loads it (tmpfiles runs before
+        // sysinit.target), so a change to it holds from a new VM's first
+        // boot without a golden base made again.
+        lines.push(format!(
+            "f+~ {GUEST_EGRESS_RULES_PATH} 0644 root root - {}",
+            b64(&egress_ruleset(spec.metadata_server))
+        ));
+    }
     if let Some(host_key) = &spec.host_key {
         lines.push(format!(
             "f+^ /etc/ssh/ssh_host_ed25519_key 0600 root root - {GUEST_HOST_KEY_CREDENTIAL}"
@@ -1226,8 +1289,10 @@ pub fn guest_credentials(spec: &GuestSpec, base: GuestBase) -> Result<Vec<Creden
 /// The ruleset that keeps a guest off the user's network.
 ///
 /// Output filtering, so it covers everything in the guest including every
-/// container in it, and written as one set per family so a reader can see
-/// at a glance that nothing is missing.
+/// container in it — a rootless container's traffic leaves through pasta,
+/// a process of the guest's, so it is the guest's own output — and
+/// written as one set per family so a reader can see at a glance that
+/// nothing is missing.
 fn egress_ruleset(metadata_server: bool) -> String {
     let v4 = PRIVATE_NETWORKS.join(", ");
     let v6 = PRIVATE_NETWORKS_V6.join(", ");
@@ -1237,37 +1302,75 @@ fn egress_ruleset(metadata_server: bool) -> String {
     // gateway, and without this the first real boot sat at "defined" until
     // the deadline (2026-09-21); the IDE's ssh comes over vsock now, which
     // no IP rule sees, and a cloud host's through its tunnel, and the rule
-    // stays for whatever else is answered. What the rules deny is exactly
-    // what they should: connections the guest INITIATES to the user's
-    // network — and to this host's own loopback, which qemu's user-mode
-    // network puts at the guest's gateway, 10.0.2.2 — with one exception,
-    // DNS. A user-mode network answers the guest's lookups at an address of
-    // its own inside the ranges refused below (10.0.2.3 in qemu's), so
-    // without the exception nothing in the guest resolved a name, and
-    // `podman pull` failed on the first real boot (2026-09-21). What it
-    // lets through to anything else private is a DNS query, and no more.
-    // A cloud guest leases its address from the metadata server and keeps
-    // its clock by it; a lease that cannot be renewed is a guest that
-    // drops off its network a day later.
-    let metadata = if metadata_server {
-        "\t\tip daddr 169.254.169.254 udp dport { 67, 123 } accept\n"
+    // stays for whatever else is answered. Then the loopback: what goes out
+    // on `lo` is delivered inside the guest and nowhere else — sshd making
+    // a forwarded port's connection to `[::1]` is one, and the IPv6 rule
+    // below would refuse it otherwise.
+    //
+    // What the rules deny is exactly what they should: connections the
+    // guest INITIATES to the user's network — and to this host's own
+    // loopback, which qemu's user-mode network puts at the guest's
+    // gateway, 10.0.2.2 and fec0::2 — with one exception, DNS to the
+    // resolver the guest was given. A user-mode network answers the guest's
+    // lookups at addresses of its own inside the ranges refused below
+    // ([`USER_MODE_RESOLVERS`]), so without the exception nothing in the
+    // guest resolved a name, and `podman pull` failed on the first real
+    // boot (2026-09-21). It names those addresses and no others: port 53
+    // let through to ANY address was a way to any private service that
+    // listens there, and a DNS query is all it should carry. A cloud guest
+    // asks its metadata server instead, and the user-mode addresses mean
+    // nothing in a cloud network — where 10.0.2.3 may well be a machine —
+    // so it is given that one alone. It also leases its address from the
+    // metadata server and keeps its clock by it; a lease that cannot be
+    // renewed is a guest that drops off its network a day later.
+    //
+    // IPv6 is held tighter than IPv4, because its private space is not
+    // two ranges: qemu's user-mode network numbers the guest in fec0::/64,
+    // site-local, which neither of `PRIVATE_NETWORKS_V6` covers, and a
+    // container reached the host's `[::1]` at fec0::2 through it — the
+    // port tunnels and relays of every project open on this machine. So
+    // TCP and UDP go to global unicast ([`GLOBAL_UNICAST_V6`]) or nowhere,
+    // and the rest keeps the two-range refusal, ICMPv6 apart, since
+    // neighbour discovery is how the guest finds its router at all.
+    let dns = if metadata_server {
+        format!("\t\tip daddr {METADATA_SERVER} meta l4proto {{ tcp, udp }} th dport 53 accept\n")
     } else {
-        ""
+        let [v4_dns, v6_dns] = USER_MODE_RESOLVERS;
+        format!(
+            "\t\tip daddr {v4_dns} meta l4proto {{ tcp, udp }} th dport 53 accept\n\
+             \t\tip6 daddr {v6_dns} meta l4proto {{ tcp, udp }} th dport 53 accept\n"
+        )
+    };
+    //
+    // The file declares the table, deletes it, and defines it again, so
+    // that loading it a second time — the tuning does, into a VM made
+    // before a change to it ([`VmSession::tune_guest`]) — replaces the
+    // rules in one transaction rather than adding them twice, and touches
+    // no other table: nftables.service's reload flushes the whole
+    // ruleset, the ports' counters and podman's own rules with it.
+    let metadata = if metadata_server {
+        format!("\t\tip daddr {METADATA_SERVER} udp dport {{ 67, 123 }} accept\n")
+    } else {
+        String::new()
     };
     format!(
         "#!/usr/sbin/nft -f\n\
          # Written by taste-ide. The internet is allowed; the machine this\n\
          # VM runs on, and everything else on its network, is not — except\n\
-         # in reply to a connection made to this VM, and for DNS, which the\n\
-         # user-mode network answers from the host's resolver.\n\
+         # in reply to a connection made to this VM, and for DNS to the\n\
+         # resolver this VM was given. Replaced whole when loaded again.\n\
+         table inet taste_egress\n\
+         delete table inet taste_egress\n\
          table inet taste_egress {{\n\
          \tchain output {{\n\
          \t\ttype filter hook output priority 0; policy accept;\n\
          \t\tct state established,related accept\n\
-         \t\tmeta l4proto {{ tcp, udp }} th dport 53 accept\n\
+         \t\toif lo accept\n\
+         {dns}\
          {metadata}\
          \t\tip daddr {{ {v4} }} reject\n\
-         \t\tip6 daddr {{ {v6} }} reject\n\
+         \t\tip6 daddr != {GLOBAL_UNICAST_V6} meta l4proto {{ tcp, udp }} reject\n\
+         \t\tip6 daddr {{ {v6} }} meta l4proto != ipv6-icmp reject\n\
          \t}}\n\
          }}\n"
     )
@@ -1403,13 +1506,15 @@ pub fn parse_net_dev(text: &str) -> (u64, u64) {
         if name.trim() == "lo" {
             continue;
         }
+        // The guest's numbers, so summed without trusting them: one past
+        // `u64` is zero rather than a panic, and a sum past it stays there.
         let fields: Vec<u64> = counters
             .split_whitespace()
             .map(|f| f.parse().unwrap_or(0))
             .collect();
         if fields.len() >= 9 {
-            totals.0 += fields[0];
-            totals.1 += fields[8];
+            totals.0 = totals.0.saturating_add(fields[0]);
+            totals.1 = totals.1.saturating_add(fields[8]);
         }
     }
     totals
@@ -2051,6 +2156,8 @@ impl VmSession {
         let path = vm.record_path();
         let record = MachineRecord::read(&path)?;
         let argv = vmspawn_argv(&record, &path)?;
+        // Each start's console from its first line: the unit appends.
+        empty_serial_log(&record.serial_log)?;
         self.say(
             &vm.domain,
             format!(
@@ -2446,7 +2553,8 @@ impl VmSession {
 
     /// Bring a running VM up to what a new VM's credentials write — the
     /// stop timeouts, the idle power-off, sshd's limits, the cache
-    /// reclaim, the tidy, the masks, the vsock policy — and grow its root
+    /// reclaim, the tidy, the masks, the vsock policy, the egress
+    /// ruleset — and grow its root
     /// filesystem to fill its disk ([`guest_tuning_script`]). Idempotent,
     /// and run at every bring-up.
     pub async fn tune_guest(&self, vm: &Vm) -> Result<()> {
@@ -2484,8 +2592,8 @@ impl VmSession {
                  limits sized for the IDE, what containers run first in the out-of-memory \
                  killer's way, cold page cache handed back and memory compacted every \
                  minute, stale images collected and the disk trimmed every six hours, \
-                 zincati and Fedora's countme, firmware, and RAID timers masked, and \
-                 systemd's vsock ssh let through SELinux",
+                 zincati and Fedora's countme, firmware, and RAID timers masked, \
+                 systemd's vsock ssh let through SELinux, and the egress rules current",
             );
         }
         Ok(())
@@ -2885,6 +2993,20 @@ fn guest_tuning_script() -> String {
         name = GUEST_VSOCK_SSH_POLICY.0,
         cil = GUEST_VSOCK_SSH_POLICY.1,
     ));
+    // The egress ruleset, current: a VM made before a change to it — from
+    // a golden base, whose disk holds the ruleset of the day it was made —
+    // is held to today's from this bring-up on, loaded at once (the file
+    // replaces its own table, [`egress_ruleset`]) and written for its next
+    // boot only once it has loaded. A VM here always denies the private
+    // networks, and this runs only here, never on a cloud host.
+    script.push_str(&format!(
+        "cat > /tmp/taste-tune-nft <<'TASTE_EOF'\n{rules}TASTE_EOF\n\
+         if cmp -s /tmp/taste-tune-nft {path}; then rm -f /tmp/taste-tune-nft; \
+         elif nft -f /tmp/taste-tune-nft; then put /tmp/taste-tune-nft {path} 644; \
+         else rm -f /tmp/taste-tune-nft; fi\n",
+        rules = egress_ruleset(false),
+        path = GUEST_EGRESS_RULES_PATH,
+    ));
     // The limits apply now, not at the next boot: a VM already running
     // is where an agent is hitting them. Idempotent, so every time.
     script.push_str(&format!(
@@ -2919,9 +3041,47 @@ fn guest_tuning_script() -> String {
     script
 }
 
+/// Empty a VM's serial log, or make it: `0600`, since what a guest says
+/// on its console is the guest's business and this machine's user's.
+/// Truncated in place rather than replaced, so a unit still appending to
+/// it goes on writing to the file the IDE reads.
+pub fn empty_serial_log(path: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map(drop)
+        .with_context(|| format!("emptying {}", path.display()))
+}
+
+/// How much of a serial log's end [`serial_tail`] reads: the lines a
+/// failure quotes are the last few, and a guest decides how long the file
+/// is.
+const SERIAL_TAIL_BYTES: u64 = 64 * 1024;
+
 /// The last `lines` of the serial console, or a note that there is none.
+/// Read from the file's last [`SERIAL_TAIL_BYTES`] alone, with the line
+/// that read cut into dropped.
 fn serial_tail(path: &Path, lines: usize) -> String {
-    match std::fs::read_to_string(path) {
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> std::io::Result<String> {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let from = len.saturating_sub(SERIAL_TAIL_BYTES);
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.take(SERIAL_TAIL_BYTES).read_to_end(&mut bytes)?;
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if from > 0 {
+            let cut = text.find('\n').map_or(text.len(), |at| at + 1);
+            text.drain(..cut);
+        }
+        Ok(text)
+    };
+    match read() {
         Ok(text) => {
             let all: Vec<&str> = text.lines().collect();
             let start = all.len().saturating_sub(lines);
@@ -3347,6 +3507,45 @@ mod tests {
                    enp2s0: 500 23 0 0 0 0 0 0 700 43 0 0 0 0 0 0\n\
                    podman0: 10 1 0 0 0 0 0 0 20 1 0 0 0 0 0 0\n";
         assert_eq!(parse_net_dev(dev), (510, 720));
+        // A guest's counters are its own to make up, and summing them
+        // past `u64` is no panic.
+        let huge = format!(
+            "eth0: {max} 1 0 0 0 0 0 0 {max} 1 0 0 0 0 0 0\n\
+             eth1: {max} 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n\
+             eth2: 99999999999999999999999 1 0 0 0 0 0 0 -5 1 0 0 0 0 0 0\n",
+            max = u64::MAX
+        );
+        assert_eq!(parse_net_dev(&huge), (u64::MAX, u64::MAX));
+    }
+
+    /// A serial log's tail is read from its end alone, whatever a guest
+    /// has made of its length, and empties in place for the next start.
+    #[test]
+    fn a_serial_logs_tail_is_read_from_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm.serial.log");
+        let mut text = "x".repeat(3 * SERIAL_TAIL_BYTES as usize);
+        for n in 0..30 {
+            text.push_str(&format!("\nline {n}"));
+        }
+        text.push('\n');
+        std::fs::write(&path, &text).unwrap();
+        let tail = serial_tail(&path, 3);
+        assert!(tail.ends_with("\nline 27\nline 28\nline 29"), "{tail}");
+        assert!(!tail.contains("xxx"), "{}", &tail[..200.min(tail.len())]);
+        // A file shorter than what is read is read whole.
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        assert!(serial_tail(&path, 20).ends_with(":\none\ntwo"));
+        empty_serial_log(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        use std::os::unix::fs::PermissionsExt;
+        let fresh = dir.path().join("new.serial.log");
+        empty_serial_log(&fresh).unwrap();
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(serial_tail(&dir.path().join("none"), 3).starts_with("no serial console"));
     }
 
     fn record() -> MachineRecord {
@@ -3397,7 +3596,10 @@ mod tests {
             "--unit=taste-vm-taste-799fd7acd369bf5c-k7m2qx.service",
             "--collect",
             "--expand-environment=no",
-            "StandardOutput=truncate:/home/dev/.local/state/taste-ide/workspaces/ws/guest/ws.serial.log",
+            "StandardOutput=append:/home/dev/.local/state/taste-ide/workspaces/ws/guest/ws.serial.log",
+            // vmspawn's copies of the credentials, the private host key
+            // among them, in memory and gone with the unit.
+            "TemporaryFileSystem=/var/tmp:mode=0700",
             "IOAccounting=yes",
             "Environment=\"TASTE_VM_RECORD=/d/ws.machine.json\"",
         ] {
@@ -3752,11 +3954,60 @@ mod tests {
             .expect("replies to inbound connections are accepted");
         let reject = rules.find("reject").expect("the denial is there");
         assert!(accept < reject, "the accept must come first: {rules}");
-        // ...and so does DNS, which passt answers at the gateway address.
+        // ...and so does DNS, which the user-mode network answers at
+        // addresses of its own — those addresses, and no others.
         let dns = rules
             .find("dport 53 accept")
             .expect("DNS is allowed through");
         assert!(dns < reject, "DNS must come before the denial: {rules}");
+        let to_53: Vec<&str> = rules.lines().filter(|l| l.contains("dport 53")).collect();
+        assert_eq!(
+            to_53,
+            [
+                "\t\tip daddr 10.0.2.3 meta l4proto { tcp, udp } th dport 53 accept",
+                "\t\tip6 daddr fec0::3 meta l4proto { tcp, udp } th dport 53 accept",
+            ],
+            "{rules}"
+        );
+        // The tailnet is the user's network too.
+        assert!(rules.contains("100.64.0.0/10"), "{rules}");
+        // IPv6's TCP and UDP reach global unicast or nothing: the
+        // user-mode network's fec0::2 is this host's `::1`, and neither
+        // private range covers it. ICMPv6 is spared, for neighbour
+        // discovery; the guest's own loopback is let through ahead of it.
+        assert!(
+            rules.contains("\t\tip6 daddr != 2000::/3 meta l4proto { tcp, udp } reject\n"),
+            "{rules}"
+        );
+        assert!(
+            rules.contains(
+                "\t\tip6 daddr { fc00::/7, fe80::/10 } meta l4proto != ipv6-icmp reject\n"
+            ),
+            "{rules}"
+        );
+        let lo = rules
+            .find("oif lo accept")
+            .expect("the loopback is the guest's");
+        assert!(lo < reject, "{rules}");
+        assert!(!rules.contains("169.254.169.254"), "{rules}");
+
+        // A cloud guest resolves through its metadata server, and only
+        // there: 10.0.2.3 is nothing of its own in a cloud network.
+        let cloud = egress_ruleset(true);
+        let to_53: Vec<&str> = cloud.lines().filter(|l| l.contains("dport 53")).collect();
+        assert_eq!(
+            to_53,
+            ["\t\tip daddr 169.254.169.254 meta l4proto { tcp, udp } th dport 53 accept"],
+            "{cloud}"
+        );
+        assert!(
+            cloud.find("dport 53 accept").unwrap() < cloud.find("reject").unwrap(),
+            "{cloud}"
+        );
+        assert!(
+            cloud.contains("ip daddr 169.254.169.254 udp dport { 67, 123 } accept"),
+            "{cloud}"
+        );
         let enabled = &files["/etc/systemd/system/multi-user.target.wants/nftables.service"];
         assert_eq!(enabled.argument, "/usr/lib/systemd/system/nftables.service");
         assert!(told["systemd.unit-dropin.multi-user.target~taste"]
@@ -3847,6 +4098,43 @@ mod tests {
             GuestBase::Golden
         )
         .is_err());
+    }
+
+    /// The egress ruleset is the IDE's, not the golden base's: a VM made
+    /// from a golden base is told it at every boot, and one made before a
+    /// change to it is given it by the tuning, loaded at once into its own
+    /// table and written for the next boot only once it has loaded.
+    #[test]
+    fn the_egress_ruleset_follows_the_ide_not_the_golden_base() {
+        let spec = GuestSpec {
+            deny_private_networks: true,
+            ..guest()
+        };
+        let told = credentials(&spec, GuestBase::Golden);
+        let files = tmpfiles(&told);
+        let rules = &files[GUEST_EGRESS_RULES_PATH];
+        assert_eq!((rules.kind.as_str(), rules.mode.as_str()), ("f+~", "0644"));
+        assert_eq!(rules.argument, egress_ruleset(false));
+        // Loading it again replaces it whole, and no other table.
+        let ruleset = egress_ruleset(false);
+        assert!(
+            ruleset.contains(
+                "table inet taste_egress\ndelete table inet taste_egress\ntable inet taste_egress {"
+            ),
+            "{ruleset}"
+        );
+        assert!(!ruleset.contains("flush ruleset"), "{ruleset}");
+        let tuning = guest_tuning_script();
+        assert!(tuning.contains(&ruleset), "{tuning}");
+        let apply = tuning
+            .lines()
+            .find(|line| line.contains("nft -f /tmp/taste-tune-nft"))
+            .expect("the tuning loads the ruleset");
+        let (loads, writes) = (
+            apply.find("nft -f").unwrap(),
+            apply.find("put /tmp/taste-tune-nft").unwrap(),
+        );
+        assert!(loads < writes, "written only once it has loaded: {apply}");
     }
 
     /// The vsock policy's installer runs early, after tmpfiles has written

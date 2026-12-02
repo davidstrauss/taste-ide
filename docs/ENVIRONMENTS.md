@@ -3093,7 +3093,8 @@ is shouted, but nothing runs either. The rows say what is missing, and
   rootless podman as `core`, ssh in on a loopback
   forward passt provides, the IDE-minted host key so the VM is known
   before first boot, and nftables on the guest's own egress — internet
-  allowed, RFC1918 and link-local rejected — because host-side
+  allowed; RFC1918, link-local, CGNAT, and every IPv6 TCP or UDP
+  destination outside global unicast rejected — because host-side
   enforcement needs root this design has nowhere (see "Egress policy" in
   the plan).
 
@@ -4756,10 +4757,18 @@ backend, before it, had none either — read off libvirt 12.0.0's own
 root, which this design has nowhere.
 
 So it is **nftables inside the guest**, delivered by its systemd
-credentials (`taste_devcontainer::provision`): internet allowed, RFC1918
-and link-local rejected on output — 10.0.0.0/8 among them, which is also
-where qemu's user-mode network puts this host's own loopback, at the
-guest's gateway — which covers every container in the guest.
+credentials (`taste_devcontainer::provision`): internet allowed, and
+rejected on output RFC1918, link-local, and CGNAT's `100.64.0.0/10` (a
+tailnet) — 10.0.0.0/8 among them, which is also where qemu's user-mode
+network puts this host's own loopback, at the guest's gateway, 10.0.2.2.
+The same network gives the guest IPv6 in site-local `fec0::/64` and this
+host's `::1` at `fec0::2`, which no private range covers — a container
+reached the host's `[::1]`, where every project's forwarded ports
+listen, until IPv6 TCP and UDP were held to global unicast, `2000::/3`,
+alone (2026-12-02; ICMPv6 is spared, for neighbour discovery). DNS goes
+through to the resolver the guest was given and nowhere else private:
+the user-mode network's `10.0.2.3` and `fec0::3`, or a cloud host's
+metadata server. That covers every container in the guest.
 What that stops is the threat that exists — project code in a container
 reaching the user's router, NAS or printer, since containers get no
 `NET_ADMIN` and a repo-supplied config asking for it is refused. What it

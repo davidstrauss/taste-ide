@@ -1090,9 +1090,14 @@ impl EnvironmentRegistry {
     /// vmspawn's, read from the file its unit writes them to, a second at a
     /// time, off the main thread (David, 2026-09-21: "a Logs entry for the
     /// setup/boot activity for the VM"). A console file that is rewritten
-    /// (truncated on every start, `provision::vmspawn_argv`) is read from its top again,
-    /// with a line saying so; one that disappears (the VM was destroyed)
-    /// ends the follower.
+    /// (emptied on every start, `provision::VmSession::start`) is read
+    /// from its top again, with a line saying so; one that disappears (the
+    /// VM was destroyed) ends the follower. What a guest writes there is
+    /// its own to make as long as it likes, so it is read a bounded chunk
+    /// a second ([`CONSOLE_CHUNK`]), made lines no longer than
+    /// `console::LINE_CAP`, and the file emptied whenever it passes
+    /// `provision::SERIAL_LOG_CAP` — the unit appends, so the guest's next
+    /// line lands at the top, which reads as the console starting over.
     fn follow_vm_consoles(&self, vms: &[Vm]) {
         for vm in vms {
             if !self
@@ -1110,7 +1115,7 @@ impl EnvironmentRegistry {
             let path = vm.serial_log_path();
             tokio::spawn(async move {
                 let mut cursor: u64 = 0;
-                let mut carry = String::new();
+                let mut lines = crate::console::ConsoleLines::default();
                 let mut seen = false;
                 // systemd's two lines per event made one (`crate::console`).
                 let mut fold = crate::console::ConsoleFold::default();
@@ -1125,7 +1130,7 @@ impl EnvironmentRegistry {
                         Ok(Some((next, bytes))) => {
                             seen = true;
                             if next < cursor {
-                                carry.clear();
+                                lines.restart();
                                 boot.restart();
                                 push_vm_log(
                                     &logs,
@@ -1142,10 +1147,8 @@ impl EnvironmentRegistry {
                                     push_vm_log(&logs, &events, &domain, line);
                                 }
                             }
-                            carry.push_str(&String::from_utf8_lossy(&bytes));
-                            while let Some(end) = carry.find('\n') {
-                                let line = clean_console_line(&carry[..end]);
-                                carry.drain(..=end);
+                            for line in lines.push(&bytes) {
+                                let line = clean_console_line(&line);
                                 if line.trim().is_empty() {
                                     continue;
                                 }
@@ -1656,13 +1659,15 @@ impl EnvironmentRegistry {
                                 (now.saturating_sub(before) as f64 / 1024.0 / seconds).round()
                                     as u32
                             };
+                            // Saturating: the network's are the guest's
+                            // own numbers, which it may make anything.
                             let disk = per_second(
-                                stats.read_bytes + stats.written_bytes,
-                                before.read_bytes + before.written_bytes,
+                                stats.read_bytes.saturating_add(stats.written_bytes),
+                                before.read_bytes.saturating_add(before.written_bytes),
                             );
                             let network = per_second(
-                                stats.received_bytes + stats.sent_bytes,
-                                before.received_bytes + before.sent_bytes,
+                                stats.received_bytes.saturating_add(stats.sent_bytes),
+                                before.received_bytes.saturating_add(before.sent_bytes),
                             );
                             let memory_mib =
                                 u32::try_from(stats.rss_kib / 1024).unwrap_or(u32::MAX);
@@ -6306,21 +6311,36 @@ fn push_vm_log(
     });
 }
 
+/// The most of a serial console [`read_console_from`] reads at once: a
+/// boot's whole console is a few hundred KiB, read in a second or two, and
+/// a guest that writes faster than this is read this fast.
+const CONSOLE_CHUNK: u64 = 256 * 1024;
+
 /// What a serial console file has past `cursor`: the new position and
-/// the bytes, `None` while there is no file yet (the VM has not started),
-/// and a position below the cursor when the file was rewritten.
+/// the bytes, at most [`CONSOLE_CHUNK`] of them, `None` while there is no
+/// file yet (the VM has not started), and a position below the cursor
+/// when the file was rewritten. A file past `provision::SERIAL_LOG_CAP` is
+/// emptied first, and so read as rewritten.
 fn read_console_from(path: &Path, cursor: u64) -> std::io::Result<Option<(u64, Vec<u8>)>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = match std::fs::File::open(path) {
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let len = file.metadata()?.len();
+    let mut len = file.metadata()?.len();
+    if len > crate::provision::SERIAL_LOG_CAP {
+        file.set_len(0)?;
+        len = 0;
+    }
     let from = if len < cursor { 0 } else { cursor };
     file.seek(SeekFrom::Start(from))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(CONSOLE_CHUNK).read_to_end(&mut bytes)?;
     Ok(Some((from + bytes.len() as u64, bytes)))
 }
 
@@ -6553,6 +6573,28 @@ mod tests {
             "\u{1b}[0;32m  OK  \u{1b}[0m] Reached target \u{1b}[0;1;39mMulti-User System\u{1b}[0m."
         );
         assert_eq!(super::clean_console_line("plain\ttabbed"), "plain\ttabbed");
+    }
+
+    /// A console is read a bounded chunk at a time, and one past its cap
+    /// is emptied — read as rewritten, a position below the cursor — so a
+    /// guest that writes without end fills neither memory nor the disk.
+    #[test]
+    fn a_console_is_read_in_chunks_and_emptied_past_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm.serial.log");
+        assert!(super::read_console_from(&path, 0).unwrap().is_none());
+        let chunk = super::CONSOLE_CHUNK as usize;
+        std::fs::write(&path, vec![b'a'; chunk + 10]).unwrap();
+        let (next, bytes) = super::read_console_from(&path, 0).unwrap().unwrap();
+        assert_eq!((next, bytes.len()), (chunk as u64, chunk));
+        let (next, bytes) = super::read_console_from(&path, next).unwrap().unwrap();
+        assert_eq!((next, bytes.len()), (chunk as u64 + 10, 10));
+        // Past the cap: emptied in place, and the cursor told to go back.
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(crate::provision::SERIAL_LOG_CAP + 1).unwrap();
+        let (back, bytes) = super::read_console_from(&path, next).unwrap().unwrap();
+        assert!(back < next && bytes.is_empty(), "{back}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     }
 
     use super::*;

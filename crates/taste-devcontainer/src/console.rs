@@ -21,6 +21,67 @@
 //! show and the one the agents' log tool returns are the same, and both
 //! are half the lines.
 
+/// The longest console line kept whole. A guest decides what it writes to
+/// its console, and a line it never ends must not grow in the IDE's
+/// memory until it does: past this, the rest of that line is dropped, and
+/// the line says so.
+pub const LINE_CAP: usize = 16 * 1024;
+
+/// The console's bytes, as they are read a chunk at a time, made lines:
+/// split at each newline, whatever chunk it came in, each line decoded
+/// whole — a character split between two reads is one character — and
+/// cut at [`LINE_CAP`].
+#[derive(Debug, Default)]
+pub struct ConsoleLines {
+    carry: Vec<u8>,
+    /// Inside a line that was cut: what comes before its newline is dropped.
+    cut: bool,
+}
+
+impl ConsoleLines {
+    /// The lines `bytes` ended, in order; what it did not end is kept for
+    /// the next push.
+    pub fn push(&mut self, mut bytes: &[u8]) -> Vec<String> {
+        let mut lines = Vec::new();
+        while !bytes.is_empty() {
+            let end = bytes.iter().position(|b| *b == b'\n');
+            let (part, rest) = match end {
+                Some(at) => (&bytes[..at], &bytes[at + 1..]),
+                None => (bytes, &[][..]),
+            };
+            bytes = rest;
+            if !self.cut {
+                let room = LINE_CAP - self.carry.len();
+                self.carry.extend_from_slice(&part[..part.len().min(room)]);
+                if part.len() > room {
+                    self.cut = true;
+                    let mut line = String::from_utf8_lossy(&self.carry).into_owned();
+                    line.push_str(&format!(
+                        " [taste-ide: the rest of this line, past {} KiB, left out]",
+                        LINE_CAP / 1024
+                    ));
+                    lines.push(line);
+                    self.carry.clear();
+                }
+            }
+            if end.is_some() {
+                if !self.cut {
+                    lines.push(String::from_utf8_lossy(&self.carry).into_owned());
+                }
+                self.carry.clear();
+                self.cut = false;
+            }
+        }
+        lines
+    }
+
+    /// Forget a line begun: the console started over.
+    pub fn restart(&mut self) {
+        self.carry.clear();
+        self.cut = false;
+    }
+}
+
 /// The SGR systemd opens a unit name with on the console.
 const BOLD: &str = "\u{1b}[0;1;39m";
 const RESET: &str = "\u{1b}[0m";
@@ -270,6 +331,46 @@ fn strip_sgr(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lines are split at newlines across reads, a character split between
+    /// two reads comes out whole, and a line that never ends is cut at the
+    /// cap — said once — with the rest of it dropped up to its newline.
+    #[test]
+    fn console_bytes_become_lines_of_bounded_length() {
+        let mut lines = ConsoleLines::default();
+        assert_eq!(lines.push(b"one\ntw"), vec!["one".to_string()]);
+        let e_acute = "é".as_bytes();
+        assert!(lines.push(&[b'o', e_acute[0]]).is_empty());
+        assert_eq!(
+            lines.push(&[e_acute[1], b'\n', b'\n']),
+            vec!["twoé".to_string(), String::new()]
+        );
+        let flood = vec![b'x'; LINE_CAP / 2];
+        let mut said = Vec::new();
+        for _ in 0..8 {
+            said.extend(lines.push(&flood));
+        }
+        assert_eq!(said.len(), 1, "the cut is said once");
+        assert!(
+            said[0].starts_with(&"x".repeat(LINE_CAP)),
+            "kept up to the cap"
+        );
+        assert!(
+            said[0].ends_with("past 16 KiB, left out]"),
+            "{}",
+            &said[0][LINE_CAP..]
+        );
+        assert!(said[0].len() < LINE_CAP + 100);
+        // The cut line's end is dropped, and the next line is whole.
+        assert_eq!(lines.push(b"xxxx\nnext\n"), vec!["next".to_string()]);
+        // Exactly the cap is not cut.
+        let full = [vec![b'y'; LINE_CAP], b"\n".to_vec()].concat();
+        assert_eq!(lines.push(&full), vec!["y".repeat(LINE_CAP)]);
+        // A console that starts over forgets the line it was in.
+        assert!(lines.push(b"half").is_empty());
+        lines.restart();
+        assert_eq!(lines.push(b"whole\n"), vec!["whole".to_string()]);
+    }
 
     /// GRUB's screen and the firmware's lines are left out, said once in a
     /// line of how many, and everything from the kernel's first line on is

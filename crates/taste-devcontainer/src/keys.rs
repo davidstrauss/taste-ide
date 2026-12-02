@@ -131,6 +131,27 @@ const LIVENESS: [&str; 3] = [
     "ServerAliveCountMax=3",
 ];
 
+/// What no ssh to a VM passes through: the user's agent, or their X
+/// display. With the user's config unread ([`NO_CONFIG`]), these are
+/// ssh's defaults already, and said anyway, so that no change to the
+/// command line can bring either back by accident.
+const NOTHING_PASSED: [&str; 2] = ["ForwardAgent=no", "ForwardX11=no"];
+
+/// What an ssh that forwards nothing is told besides, so that it never
+/// does: no `LocalForward` or `RemoteForward` from anywhere. Not the
+/// tunnels', whose `-L` is the point of them.
+const NO_FORWARDS: &str = "ClearAllForwardings=yes";
+
+/// `-F none`: neither the user's `~/.ssh/config` nor the system's
+/// `/etc/ssh/ssh_config` is read by any ssh the IDE runs. A `Host *` there
+/// could add a `ProxyJump` through another machine, a `LocalForward`, an
+/// agent forward, a `RemoteCommand`, or a `ControlPath` another process
+/// owns — the user's configuration of their own ssh, which has no say in
+/// how the IDE reaches a VM of the project's. Everything the IDE needs is
+/// on its own command line, the vsock proxy included ([`SshAddr::route`]),
+/// which Fedora otherwise supplies from `ssh_config.d`.
+const NO_CONFIG: [&str; 2] = ["-F", "none"];
+
 impl Keys {
     /// Under the workspace's state directory: `<state>/guest/`.
     pub fn for_workspace(workspace_root: &Path) -> Self {
@@ -288,8 +309,9 @@ impl Keys {
     }
 
     /// `ssh` to the VM at `addr`, with this workspace's identity and
-    /// `known_hosts` and nothing of the user's: no agent, no default keys,
-    /// no `~/.ssh/known_hosts`. The command to run over there follows.
+    /// `known_hosts` and nothing of the user's: no `~/.ssh/config`, no
+    /// agent, no default keys, no `~/.ssh/known_hosts`, and nothing
+    /// forwarded either way. The command to run over there follows.
     pub fn ssh_argv<I, S>(&self, addr: SshAddr, remote: I) -> (String, Vec<String>)
     where
         I: IntoIterator<Item = S>,
@@ -306,7 +328,22 @@ impl Keys {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut args: Vec<String> = vec![
+        let mut args = self.trust();
+        args.push("-o".into());
+        args.push(NO_FORWARDS.into());
+        args.extend(addr.route());
+        args.push(addr.destination());
+        args.extend(remote.into_iter().map(Into::into));
+        args
+    }
+
+    /// The options every ssh to a VM starts with: no configuration but
+    /// its own ([`NO_CONFIG`]), this workspace's identity and
+    /// `known_hosts` alone, nothing of the user's passed through, never a
+    /// question, and a bound on how long it waits ([`LIVENESS`]).
+    fn trust(&self) -> Vec<String> {
+        let mut args: Vec<String> = NO_CONFIG.iter().map(|arg| arg.to_string()).collect();
+        args.extend([
             "-i".into(),
             self.identity().display().to_string(),
             "-o".into(),
@@ -319,16 +356,11 @@ impl Keys {
             "StrictHostKeyChecking=yes".into(),
             "-o".into(),
             "BatchMode=yes".into(),
-            "-o".into(),
-            LIVENESS[0].into(),
-            "-o".into(),
-            LIVENESS[1].into(),
-            "-o".into(),
-            LIVENESS[2].into(),
-        ];
-        args.extend(addr.route());
-        args.push(addr.destination());
-        args.extend(remote.into_iter().map(Into::into));
+        ]);
+        for option in NOTHING_PASSED.iter().chain(&LIVENESS) {
+            args.push("-o".into());
+            args.push((*option).into());
+        }
         args
     }
 }
@@ -404,29 +436,9 @@ impl Keys {
     /// service that forwards a VM's podman socket
     /// (`provision::podman_forward_argv`), which runs on the host already.
     pub fn forward_args(&self, addr: SshAddr, specs: &[String], options: &[&str]) -> Vec<String> {
-        let mut args: Vec<String> = vec![
-            "-N".into(),
-            "-o".into(),
-            "ExitOnForwardFailure=yes".into(),
-            "-i".into(),
-            self.identity().display().to_string(),
-            "-o".into(),
-            "IdentitiesOnly=yes".into(),
-            "-o".into(),
-            "IdentityAgent=none".into(),
-            "-o".into(),
-            format!("UserKnownHostsFile={}", self.known_hosts().display()),
-            "-o".into(),
-            "StrictHostKeyChecking=yes".into(),
-            "-o".into(),
-            "BatchMode=yes".into(),
-            "-o".into(),
-            LIVENESS[0].into(),
-            "-o".into(),
-            LIVENESS[1].into(),
-            "-o".into(),
-            LIVENESS[2].into(),
-        ];
+        let mut args: Vec<String> =
+            vec!["-N".into(), "-o".into(), "ExitOnForwardFailure=yes".into()];
+        args.extend(self.trust());
         for option in options {
             args.push("-o".into());
             args.push((*option).into());
@@ -534,35 +546,17 @@ impl Keys {
             })
             .into_iter()
             .flatten();
-        [
-            self.ssh.clone().unwrap_or_else(|| "ssh".to_string()),
-            "-i".into(),
-            quote(self.identity().display().to_string()),
-            "-o".into(),
-            "IdentitiesOnly=yes".into(),
-            "-o".into(),
-            "IdentityAgent=none".into(),
-            "-o".into(),
-            quote(format!(
-                "UserKnownHostsFile={}",
-                self.known_hosts().display()
-            )),
-            "-o".into(),
-            "StrictHostKeyChecking=yes".into(),
-            "-o".into(),
-            "BatchMode=yes".into(),
-            "-o".into(),
-            LIVENESS[0].into(),
-            "-o".into(),
-            LIVENESS[1].into(),
-            "-o".into(),
-            LIVENESS[2].into(),
-        ]
-        .into_iter()
-        .chain(route)
-        .chain(mux)
-        .collect::<Vec<_>>()
-        .join(" ")
+        let trust = self
+            .trust()
+            .into_iter()
+            .chain(["-o".to_string(), NO_FORWARDS.into()])
+            .map(quote);
+        std::iter::once(self.ssh.clone().unwrap_or_else(|| "ssh".to_string()))
+            .chain(trust)
+            .chain(route)
+            .chain(mux)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -708,6 +702,52 @@ mod tests {
         keys.forget_host(SshAddr::Vsock(1)).unwrap();
     }
 
+    /// No ssh the IDE runs reads a configuration but its own command line,
+    /// passes the user's agent or display, or forwards what it was not
+    /// told to: the commands, the tunnels, the podman forward, and git's.
+    #[test]
+    fn no_ssh_reads_the_users_config_or_passes_anything_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = keys_with_host_key(dir.path());
+        let addr = SshAddr::Vsock(40001);
+        let command = keys.ssh_args(addr, ["true"]);
+        let (_, tunnel) = keys.ssh_tunnel_argv(addr, &[8000]);
+        let forward = keys.forward_args(addr, &["/run/x.sock:/run/y.sock".into()], &[]);
+        for (what, args, forwards) in [
+            ("command", &command, false),
+            ("tunnel", &tunnel, true),
+            ("forward", &forward, true),
+        ] {
+            assert!(
+                args.windows(2).any(|pair| pair == ["-F", "none"]),
+                "{what}: {args:?}"
+            );
+            for option in ["ForwardAgent=no", "ForwardX11=no"] {
+                assert!(args.iter().any(|a| a == option), "{what}: {args:?}");
+            }
+            assert_eq!(
+                args.iter().any(|a| a == "ClearAllForwardings=yes"),
+                !forwards,
+                "{what}: {args:?}"
+            );
+            // What the user's config gave a vsock address, given here.
+            assert!(
+                args.iter()
+                    .any(|a| a == &format!("ProxyCommand={SSH_PROXY} %h %p")),
+                "{what}: {args:?}"
+            );
+        }
+        let git = keys.git_ssh_command(addr);
+        for option in [
+            "'-F' 'none'",
+            "'ForwardAgent=no'",
+            "'ForwardX11=no'",
+            "'ClearAllForwardings=yes'",
+        ] {
+            assert!(git.contains(option), "{git}");
+        }
+    }
+
     /// Nothing of the user's: not their agent, not their default keys, not
     /// their known_hosts. The VM is the project's, and so is the trust.
     #[test]
@@ -777,7 +817,7 @@ mod tests {
             "{vsock}"
         );
         assert!(!vsock.contains("vsock%"), "{vsock}");
-        assert!(command.starts_with("ssh -i '"), "{command}");
+        assert!(command.starts_with("ssh '-F' 'none' '-i' '"), "{command}");
         assert!(command.contains("IdentitiesOnly=yes"), "{command}");
         assert!(command.contains("'UserKnownHostsFile="), "{command}");
         assert!(command.contains("BatchMode=yes"), "{command}");

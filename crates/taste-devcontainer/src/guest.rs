@@ -72,17 +72,17 @@ pub const STREAM_URL: &str = "https://builds.coreos.fedoraproject.org/streams/st
 /// behind by a move made a verified download of the pin read as absent
 /// ([`GuestImage::is_present`]). It needs moving only so that a fresh
 /// machine offline does not start far behind.
-pub const RELEASE: &str = "44.20261023.3.1";
+pub const RELEASE: &str = "45.20261030.3.1";
 
-const QCOW_URL_X86_64: &str = "https://builds.coreos.fedoraproject.org/prod/streams/stable/builds/44.20261023.3.1/x86_64/fedora-coreos-44.20261023.3.1-qemu.x86_64.qcow2.xz";
-const QCOW_SHA256_X86_64: &str = "c759290b2c7f25dd304d55bfc67077e1bcc44ed82681d7db81c3abf53e873b0f";
+const QCOW_URL_X86_64: &str = "https://builds.coreos.fedoraproject.org/prod/streams/stable/builds/45.20261030.3.1/x86_64/fedora-coreos-45.20261030.3.1-qemu.x86_64.qcow2.xz";
+const QCOW_SHA256_X86_64: &str = "b104cbf4283a493b92ed82443f49ac4d998bcf5190c1523fb6568269803bbecf";
 const QCOW_UNCOMPRESSED_SHA256_X86_64: &str =
-    "d7f0a53e861968de47595d28a6e1b98b3cd288a6dd9bb9fe7f0c16ffa3b458f9";
-const QCOW_URL_AARCH64: &str = "https://builds.coreos.fedoraproject.org/prod/streams/stable/builds/44.20261023.3.1/aarch64/fedora-coreos-44.20261023.3.1-qemu.aarch64.qcow2.xz";
+    "5ca5895fbc3651bdf8be3091246d762d95ea49412356d4d5bde226b07a4bcb18";
+const QCOW_URL_AARCH64: &str = "https://builds.coreos.fedoraproject.org/prod/streams/stable/builds/45.20261030.3.1/aarch64/fedora-coreos-45.20261030.3.1-qemu.aarch64.qcow2.xz";
 const QCOW_SHA256_AARCH64: &str =
-    "b239866503802feabc9cb4ce99e7d1eec18811dd44b9fd33af4a29f8f588978b";
+    "a8719d75a3d8e83ae13137899de3167f545ea68c1af009e0614e2a019800d250";
 const QCOW_UNCOMPRESSED_SHA256_AARCH64: &str =
-    "9e35faa475db9dede69a81fb212cb6b6fe5bd7d753c2bb27df53666a16e445e9";
+    "f3b158ddaa8f2c72b6cd3ef0cbd734dc5bae5677f3ec88ba376e64cf590b40be";
 
 /// One architecture's qemu image: the stream's current release, or the
 /// release compiled in when the stream has never been read.
@@ -528,17 +528,17 @@ pub fn pinned_for(arch: &str) -> Result<GuestImage> {
             "x86_64",
             QCOW_URL_X86_64,
             QCOW_SHA256_X86_64,
-            925_430_176,
+            869_954_360,
             QCOW_UNCOMPRESSED_SHA256_X86_64,
-            1_998_913_536,
+            2_000_289_792,
         )),
         "aarch64" => Ok(image(
             "aarch64",
             QCOW_URL_AARCH64,
             QCOW_SHA256_AARCH64,
-            794_910_116,
+            774_224_900,
             QCOW_UNCOMPRESSED_SHA256_AARCH64,
-            2_060_779_520,
+            1_934_360_576,
         )),
         other => bail!("no guest image for {other}; this project runs on x86_64 and aarch64"),
     }
@@ -1182,7 +1182,7 @@ mod tests {
     #[test]
     fn the_release_names_its_day_and_a_unix_time_its_date() {
         let image = pinned_for("x86_64").unwrap();
-        assert_eq!(image.release_date().as_deref(), Some("2026-10-23"));
+        assert_eq!(image.release_date().as_deref(), Some("2026-10-30"));
         assert_eq!(civil_date(0), "1970-01-01");
         assert_eq!(civil_date(1_789_000_000), "2026-09-10");
     }
@@ -1198,14 +1198,14 @@ mod tests {
         "x86_64": {
           "artifacts": {
             "qemu": {
-              "release": "44.20261023.3.1",
+              "release": "45.20261030.3.1",
               "formats": {
                 "qcow2.xz": {
                   "disk": {
-                    "location": "https://builds.coreos.fedoraproject.org/prod/streams/stable/builds/44.20261023.3.1/x86_64/fedora-coreos-44.20261023.3.1-qemu.x86_64.qcow2.xz",
+                    "location": "https://builds.coreos.fedoraproject.org/prod/streams/stable/builds/45.20261030.3.1/x86_64/fedora-coreos-45.20261030.3.1-qemu.x86_64.qcow2.xz",
                     "signature": "https://example.invalid/sig",
-                    "sha256": "c759290b2c7f25dd304d55bfc67077e1bcc44ed82681d7db81c3abf53e873b0f",
-                    "uncompressed-sha256": "d7f0a53e861968de47595d28a6e1b98b3cd288a6dd9bb9fe7f0c16ffa3b458f9"
+                    "sha256": "b104cbf4283a493b92ed82443f49ac4d998bcf5190c1523fb6568269803bbecf",
+                    "uncompressed-sha256": "5ca5895fbc3651bdf8be3091246d762d95ea49412356d4d5bde226b07a4bcb18"
                   }
                 }
               }
@@ -1213,7 +1213,7 @@ mod tests {
           },
           "images": {
             "aws": { "regions": { "us-east-1": {}, "eu-west-1": {} } },
-            "gcp": { "image": "fedora-coreos-44-20261023-3-1-gcp-x86-64", "project": "fedora-coreos-cloud" },
+            "gcp": { "image": "fedora-coreos-45-20261030-3-1-gcp-x86-64", "project": "fedora-coreos-cloud" },
             "kubevirt": { "image": "quay.io/fedora/fedora-coreos-kubevirt:stable" }
           }
         }
@@ -1223,7 +1223,7 @@ mod tests {
     #[test]
     fn a_stream_document_yields_the_release_and_its_disk() {
         let stream = parse_stream(STREAM_FIXTURE, "x86_64").unwrap();
-        assert_eq!(stream.release, "44.20261023.3.1");
+        assert_eq!(stream.release, "45.20261030.3.1");
         assert!(
             stream.url.ends_with("qemu.x86_64.qcow2.xz"),
             "{}",
@@ -1231,7 +1231,7 @@ mod tests {
         );
         assert_eq!(
             stream.sha256,
-            "c759290b2c7f25dd304d55bfc67077e1bcc44ed82681d7db81c3abf53e873b0f"
+            "b104cbf4283a493b92ed82443f49ac4d998bcf5190c1523fb6568269803bbecf"
         );
     }
 
@@ -1243,7 +1243,7 @@ mod tests {
         let platforms: Vec<&str> = stream.cloud.iter().map(|c| c.platform.as_str()).collect();
         assert_eq!(platforms, vec!["aws", "gcp", "kubevirt"]);
         let gcp = stream.cloud.iter().find(|c| c.platform == "gcp").unwrap();
-        assert!(gcp.image.contains("44-20261023-3-1"), "{}", gcp.image);
+        assert!(gcp.image.contains("45-20261030-3-1"), "{}", gcp.image);
         // AWS is per-region, so the answer is a count and says so.
         let aws = stream.cloud.iter().find(|c| c.platform == "aws").unwrap();
         assert_eq!(aws.image, "2 region(s)");
@@ -1315,12 +1315,12 @@ mod tests {
     /// A pin that is behind is reported, not acted on.
     #[test]
     fn an_older_pin_is_simply_not_current() {
-        let moved = STREAM_FIXTURE.replace("44.20261023.3.1", "44.20261026.3.0");
+        let moved = STREAM_FIXTURE.replace("45.20261030.3.1", "45.20261113.3.0");
         let stream = parse_stream(&moved, "x86_64").unwrap();
         assert!(!pin_is_current(&stream));
         // ...and the constants have not moved, because nothing here moves
         // them.
-        assert_eq!(RELEASE, "44.20261023.3.1");
+        assert_eq!(RELEASE, "45.20261030.3.1");
     }
 
     #[test]

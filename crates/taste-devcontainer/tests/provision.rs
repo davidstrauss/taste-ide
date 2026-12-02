@@ -8,9 +8,16 @@
 //! are not.
 //!
 //! ```sh
-//! cargo test -p taste-devcontainer --test provision --no-run   # in the devcontainer
-//! TASTE_PROVISION_TESTS=1 ./target/debug/deps/provision-* --ignored --nocapture --test-threads=1
+//! # in the devcontainer: build it, and ask cargo where the binary is
+//! cargo test -p taste-devcontainer --test provision --no-run --message-format=json \
+//!   | grep -o '"executable":"[^"]*"'
+//! # on the host, the path it printed:
+//! TASTE_PROVISION_TESTS=1 target/debug/build/taste-devcontainer/<hash>/out/provision-<hash> \
+//!   --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! Ask rather than guess: the binary is not under `target/debug/deps/`
+//! with this toolchain's cargo (1.100), and where it is carries a hash.
 //!
 //! **This is the first real boot, and it is run by a person.** It fetches
 //! the pinned Fedora CoreOS image if this host has never had it (about a
@@ -66,8 +73,10 @@ impl Drop for Cleanup {
             // serial console is the one record of a boot that did not
             // reach sshd, so it is printed here before anything is removed.
             if std::thread::panicking() {
-                match std::fs::read_to_string(vm.serial_log_path()) {
-                    Ok(text) => {
+                // Lossily: the firmware's and GRUB's output is not UTF-8.
+                match std::fs::read(vm.serial_log_path()) {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes);
                         let lines: Vec<&str> = text.lines().collect();
                         let start = lines.len().saturating_sub(60);
                         eprintln!(
@@ -398,6 +407,121 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         "a container in the guest reached this host's loopback: {loopback}"
     );
     drop(listener);
+    // ...nor its IPv6 loopback, which the same network gives the guest at
+    // fec0::2: where the IDE's port tunnels and relays listen, every
+    // project's. Asked from a container and from the guest itself, the
+    // answers all printed before any is judged.
+    match std::net::TcpListener::bind(("::1", 0)) {
+        Ok(listener) => {
+            let port = listener.local_addr().unwrap().port();
+            let probe =
+                format!("timeout 5 bash -c 'echo > /dev/tcp/fec0::2/{port}' 2>&1; echo exit=$?");
+            eprintln!(
+                "guest IPv6: {}",
+                in_guest(&["ip", "-6", "-brief", "addr"]).replace('\n', "; ")
+            );
+            let from_container = podman_in(
+                &vm,
+                &[
+                    "run",
+                    "--rm",
+                    "registry.fedoraproject.org/fedora-minimal:44",
+                    "bash",
+                    "-c",
+                    &probe,
+                ],
+            )
+            .await
+            .expect("the probe runs");
+            // One argument: ssh hands the remote shell its arguments joined.
+            let from_guest = in_guest(&[&probe]);
+            eprintln!("host IPv6 loopback probe, from a container: {from_container}");
+            eprintln!(
+                "host IPv6 loopback probe, from the guest: {}",
+                from_guest.trim()
+            );
+            assert!(
+                !from_container.contains("exit=0"),
+                "a container in the guest reached this host's [::1]: {from_container}"
+            );
+            assert!(
+                !from_guest.contains("exit=0"),
+                "the guest reached this host's [::1]: {from_guest}"
+            );
+            drop(listener);
+        }
+        Err(e) => eprintln!("SKIP the IPv6 loopback probe: this host has no [::1] ({e})"),
+    }
+    // ...and with all of that refused, a container still resolves a name
+    // and reaches the internet: DNS goes through to the user-mode network's
+    // resolver, and no further.
+    let internet = podman_in(
+        &vm,
+        &[
+            "run",
+            "--rm",
+            "registry.fedoraproject.org/fedora-minimal:44",
+            "bash",
+            "-c",
+            "timeout 15 bash -c 'echo > /dev/tcp/registry.fedoraproject.org/443' 2>&1; echo exit=$?",
+        ],
+    )
+    .await
+    .expect("the probe runs");
+    eprintln!("DNS and internet probe: {internet}");
+    assert!(
+        internet.contains("exit=0"),
+        "a container in the guest could not resolve and reach the internet: {internet}"
+    );
+
+    // vmspawn's copies of the credentials — the guest's private host key
+    // among them — are in a /var/tmp of the unit's own, a tmpfs, never on
+    // this host's /var/tmp, where a crash left them for good.
+    let group = shown
+        .lines()
+        .find_map(|l| l.strip_prefix("ControlGroup="))
+        .expect("the unit has a control group");
+    let mut smbios = Vec::new();
+    let mut dirs = vec![std::path::PathBuf::from(format!("/sys/fs/cgroup{group}"))];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(entry.path());
+            }
+        }
+        let procs = std::fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
+        for pid in procs.lines() {
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            for arg in cmdline.split(|b| *b == 0) {
+                let arg = String::from_utf8_lossy(arg);
+                if let Some(path) = arg.strip_prefix("type=11,path=") {
+                    // Where /var/tmp is for that process, as its mount
+                    // table says.
+                    let mounts = std::fs::read_to_string(format!("/proc/{pid}/mountinfo"))
+                        .unwrap_or_default();
+                    let var_tmp = mounts
+                        .lines()
+                        .rfind(|line| line.split(' ').nth(4) == Some("/var/tmp"))
+                        .map(|line| line.split(" - ").nth(1).unwrap_or("").to_string());
+                    smbios.push((path.to_string(), var_tmp));
+                }
+            }
+        }
+    }
+    eprintln!("credentials handed to qemu from: {smbios:?}");
+    assert!(!smbios.is_empty(), "qemu was given no credential files");
+    for (path, var_tmp) in &smbios {
+        assert!(
+            var_tmp
+                .as_deref()
+                .is_some_and(|fs| fs.starts_with("tmpfs ")),
+            "{path}: qemu's /var/tmp is {var_tmp:?}, not a tmpfs of its own"
+        );
+        assert!(
+            !Path::new(path).exists(),
+            "{path} is on this host's /var/tmp"
+        );
+    }
 
     // The keeper: the baseline image built in the guest, its container
     // up with the workspace directory mounted, and a file written and read
@@ -717,6 +841,7 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         "the podman socket is gone"
     );
     assert!(!vm.credentials_dir().exists(), "the credentials are gone");
+
     let connections = tokio::process::Command::new("podman")
         .args(["system", "connection", "list", "--format", "{{.Name}}"])
         .output()

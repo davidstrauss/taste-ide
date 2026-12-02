@@ -224,3 +224,37 @@ fine. I just don't want it all reserved on my host machine up front") —
 so a qcow2 with a large virtual size, sparse, its file growing as the
 guest writes. Network counters come from the guest, over the same ssh
 the port counters take; they have been enough.
+
+## The review after (2026-12-02)
+
+A security review of part B found five things the move had brought in or
+left as they were, fixed the same day:
+
+- **IPv6 reached this host's loopback.** qemu's user-mode network has
+  IPv6 on, numbers the guest in site-local `fec0::/64`, and answers at
+  `fec0::2` with this host's `::1` — where every project's port tunnels
+  and relays listen. The egress ruleset refused only `fc00::/7` and
+  `fe80::/10`, so a container reached it. IPv6 TCP and UDP now go to
+  global unicast, `2000::/3`, or nowhere (ICMPv6 spared, for neighbour
+  discovery); `100.64.0.0/10` joined the refused IPv4 ranges; and DNS is
+  let through to the user-mode network's resolvers, `10.0.2.3` and
+  `fec0::3` (a cloud host's metadata server on a cloud host), rather than
+  to port 53 anywhere. The ruleset is the IDE's rather than the golden
+  base's: a VM made from a golden base is told it by its credentials at
+  every boot, and the tuning loads it into one made before. The live
+  test probes `[fec0::2]` from a container and from the guest.
+- **ssh read the user's own config.** Every ssh the IDE runs passes `-F
+  none`, `ForwardAgent=no`, and `ForwardX11=no`, and those that forward
+  nothing `ClearAllForwardings=yes` (`keys::Keys::trust`).
+- **vmspawn copied the credentials, the private host key among them,
+  under `/var/tmp`**, which outlives a crash. The path is vmspawn's own
+  (`/var/tmp/vmspawn-smbios-XXXXXX` is in the binary; `TMPDIR` was tried
+  and ignored), so the unit gets a `/var/tmp` of its own, a tmpfs
+  (`TemporaryFileSystem=`, a mount namespace that a user unit takes with
+  a user namespace), gone with the unit however it ends.
+- **The serial log had no bound**: the unit appends (`append:`, so the
+  IDE may cut it short under a running VM), the IDE empties it before
+  each start and past 32 MiB, and reads it a chunk at a time, in lines of
+  at most 16 KiB.
+- **A guest's network counters could overflow** the IDE's sums, a panic
+  in a debug build; they saturate.
