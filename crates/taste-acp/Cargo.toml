@@ -8,7 +8,6 @@ license.workspace = true
 tracing-mutex.workspace = true
 taste-authproxy.workspace = true
 taste-core.workspace = true
-taste-git.workspace = true
 # unstable_end_turn_token_usage: the utilization display needs per-turn
 # Usage; re-evaluate when it stabilizes.
 agent-client-protocol = { version = "3.6", features = ["unstable_end_turn_token_usage", "process"] }

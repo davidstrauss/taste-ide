@@ -3825,7 +3825,6 @@ dependencies = [
  "taste-core",
  "taste-devcontainer",
  "taste-flatpak",
- "taste-git",
  "taste-mcp",
  "tempfile",
  "tokio",
