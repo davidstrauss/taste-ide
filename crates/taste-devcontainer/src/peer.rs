@@ -547,14 +547,14 @@ pub const VM_BRANCH_NAMESPACE: &str = "refs/taste/vm/";
 /// ([`VM_SNAPSHOT_NAMESPACE`]).
 ///
 /// Nothing else comes from the VM, because nothing else is the
-/// checkout's: the backlog (`refs/issues/queue`) is filed in the folder, the other environments' snapshots come from their own VMs, and
-/// the mirror's baseline is the folder's alone. This fetched
-/// `+refs/taste/*` once, which put the checkout's seed-time copy of the
-/// backlog over the folder's on every sync — issues filed since, gone —
-/// and let the agent in the checkout rewrite any of them with plain git
-/// (review, 2026-09-23). Tags land apart and only a tag the folder does not
-/// have is made from one (`adopt_tags`): forced into `refs/tags`, the
-/// checkout could replace a release tag of the user's.
+/// checkout's: the other environments' snapshots come from their own VMs,
+/// and the mirror's baseline is the folder's alone. This fetched
+/// `+refs/taste/*` once, which put the checkout's seed-time copies of the
+/// folder's own refs over the folder's on every sync, and let the agent in
+/// the checkout rewrite any of them with plain git (review, 2026-09-23).
+/// Tags land apart and only a tag the folder does not have is made from
+/// one (`adopt_tags`): forced into `refs/tags`, the checkout could replace
+/// a release tag of the user's.
 pub const PRIMARY_SYNC_REFSPECS: [&str; 3] = [
     "+refs/heads/*:refs/taste/vm/*",
     "+refs/tags/*:refs/taste/vm-tags/*",

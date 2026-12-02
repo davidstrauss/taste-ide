@@ -70,10 +70,6 @@ pub struct DestroyReport {
     /// reason. The peer and the record on this host are gone regardless.
     pub kept_checkout: Option<String>,
     pub removed_clone: Option<PathBuf>,
-    /// Issues this environment held a claim on, handed back to the queue
-    /// with a comment saying why. Not "unsaved work" — nothing is lost —
-    /// but worth telling the user, because those issues are open again.
-    pub released_claims: Vec<String>,
 }
 
 impl DestroyReport {
@@ -2066,8 +2062,7 @@ impl EnvironmentRegistry {
             }
             self.note_vm(
                 &vm.domain,
-                "seeding the checkout from the folder: branches, tags, snapshots, and the \
-                 issues over ssh",
+                "seeding the checkout from the folder: branches, tags, and snapshots over ssh",
             );
             // The whole repository crosses here, so git's own progress is
             // the step's detail as it goes, and each phase's end is a line
@@ -3198,21 +3193,6 @@ impl EnvironmentRegistry {
                 .map(|status| status.len())
                 .unwrap_or(0);
         }
-
-        // Claims come off before the world holding them goes away. An
-        // issue assigned to an environment that no longer exists is
-        // unclaimable by anyone else and looks, in the queue, exactly like
-        // work in progress — so the release leaves a comment saying what
-        // happened rather than a silently unassigned issue.
-        let workspace_root = self.workspace_root.clone();
-        let claimant = id.to_string();
-        report.released_claims = taste_git::GitWorkspace::discover(&workspace_root)
-            .and_then(|git| {
-                git.issue_release(&claimant, &format!("environment {claimant} was destroyed"))
-                    .map_err(|e| tracing::warn!("releasing {claimant}'s claims: {e:#}"))
-                    .ok()
-            })
-            .unwrap_or_default();
 
         // Its volumes, named while its config is still there to name them
         // (`Supervisor::remove_owned_volume`).

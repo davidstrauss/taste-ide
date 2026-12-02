@@ -691,9 +691,8 @@ to.
   a banner that says so, names the user's identity, and copies it into the
   repository's own config only when the user says to.
 - **Nothing pushed carries Taste's fingerprints.** No ref, signature, or
-  commit message that can reach a remote names the IDE: the issue queue is
-  `refs/issues/queue`, and what the IDE signs when a project names no
-  author is the generic `nobody <nobody@localhost>`
+  commit message that can reach a remote names the IDE: what the IDE signs
+  when a project names no author is the generic `nobody <nobody@localhost>`
   (`taste_git::NOBODY_NAME`), never `taste-ide` (David, 2026-10-24: "I
   don't want fingerprints on what gets pushed with git"). What stays local
   — `refs/taste/*` bookkeeping, reflog messages — and the names of VMs and

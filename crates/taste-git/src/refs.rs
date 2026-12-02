@@ -2,11 +2,11 @@
 //!
 //! Two things live here, both plumbing for docs/ENVIRONMENTS.md:
 //!
-//! - **The `refs/taste/*` substrate.** Issue tracking is "a ref, not a
-//!   service": one file per issue on `refs/issues/queue` in the main
-//!   checkout. So the IDE must be able to commit a tree to a ref it chooses
-//!   **without touching HEAD, the index, or the working tree** — the user is
-//!   working in that checkout, and bookkeeping must be invisible to them.
+//! - **The `refs/taste/*` substrate.** The IDE's bookkeeping lives on refs
+//!   in the user's checkout, so the IDE must be able to commit a tree to a
+//!   ref it chooses **without touching HEAD, the index, or the working
+//!   tree** — the user is working in that checkout, and bookkeeping must be
+//!   invisible to them.
 //!   Ref updates are compare-and-swap against the tip the new commit's parent
 //!   was read from, so two writers racing produce a chain, never a silent
 //!   overwrite.
@@ -56,7 +56,7 @@ pub struct RefTreeEntry {
     pub size: usize,
 }
 
-/// The file listing at a ref: what `issue_list` walks.
+/// The file listing at a ref.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefTree {
     /// The commit the ref points at.
@@ -148,15 +148,14 @@ impl GitWorkspace {
     /// against rather than whatever the ref points at by the time it runs.
     ///
     /// This is the one to use whenever the *content* of a write depends on
-    /// what was read — an id allocated as "one past the highest", a comment
+    /// what was read — an id allocated as "one past the highest", a record
     /// numbered after the last, a state changed only because the old one
     /// was seen. `commit_to_ref` reads the tip for itself, which quietly
     /// replays those changes onto a newer tree: the ref grows a perfectly
-    /// well-formed chain in which the second writer's
-    /// `issues/i-0001/issue.md` lands on top of the first writer's, no
-    /// compare-and-swap fires, and an issue is gone. The swap has to be
-    /// against the tip the decision was made on, or it is not guarding the
-    /// decision.
+    /// well-formed chain in which the second writer's file lands on top of
+    /// the first writer's, no compare-and-swap fires, and a record is gone.
+    /// The swap has to be against the tip the decision was made on, or it
+    /// is not guarding the decision.
     ///
     /// `expected` is `None` when the caller read no ref at all.
     pub fn commit_to_ref_at(
@@ -267,8 +266,7 @@ impl GitWorkspace {
         // The compare-and-swap, under the ref's own lock.
         //
         // Two things here are load-bearing, and both were learned the hard
-        // way from two writers filing the first issue in a workspace at the
-        // same moment:
+        // way from two writers creating the same ref at the same moment:
         //
         // 1. `Repository::reference*` is not enough on its own. It tests
         //    whether the ref may be written *before* it takes the lock, so
@@ -547,9 +545,9 @@ impl GitWorkspace {
     }
 
     /// Signature for IDE bookkeeping commits. The project's author when it
-    /// names one; otherwise [`crate::NOBODY_NAME`] rather than failing an
-    /// issue write — never the host's identity or the IDE's name, since
-    /// these commits are pushed with the issues. Unlike
+    /// names one; otherwise [`crate::NOBODY_NAME`] rather than failing a
+    /// bookkeeping write — never the host's identity or the IDE's name,
+    /// since a push can carry these commits. Unlike
     /// [`GitWorkspace::commit`], nothing here is the user's authored work.
     pub(crate) fn ref_signature(&self) -> Result<git2::Signature<'static>> {
         self.project_signature()
@@ -632,7 +630,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    const ISSUES: &str = "refs/issues/queue";
+    const REF: &str = "refs/taste/example";
 
     fn temp_repo() -> (tempfile::TempDir, GitWorkspace) {
         let dir = tempfile::tempdir().unwrap();
@@ -653,10 +651,10 @@ mod tests {
     #[test]
     fn missing_refs_read_as_absent() {
         let (_dir, ws) = temp_repo();
-        assert_eq!(ws.read_ref(ISSUES).unwrap(), None);
-        assert_eq!(ws.read_tree_at_ref(ISSUES).unwrap(), None);
-        assert_eq!(ws.read_file_at_ref(ISSUES, "issues/1.md").unwrap(), None);
-        ws.delete_ref(ISSUES).unwrap(); // idempotent
+        assert_eq!(ws.read_ref(REF).unwrap(), None);
+        assert_eq!(ws.read_tree_at_ref(REF).unwrap(), None);
+        assert_eq!(ws.read_file_at_ref(REF, "notes/1.md").unwrap(), None);
+        ws.delete_ref(REF).unwrap(); // idempotent
     }
 
     #[test]
@@ -668,21 +666,21 @@ mod tests {
 
         let first = ws
             .commit_to_ref(
-                ISSUES,
+                REF,
                 &[RefFile::write(
-                    "issues/1.md",
+                    "notes/1.md",
                     "---\nstate: open\n---\nfix it\n",
                 )],
-                "issue 1 created",
+                "note 1 written",
             )
             .unwrap();
-        assert_eq!(ws.read_ref(ISSUES).unwrap(), Some(first));
+        assert_eq!(ws.read_ref(REF).unwrap(), Some(first));
 
         let second = ws
             .commit_to_ref(
-                ISSUES,
-                &[RefFile::write("issues/2.md", "second\n")],
-                "issue 2 created",
+                REF,
+                &[RefFile::write("notes/2.md", "second\n")],
+                "note 2 written",
             )
             .unwrap();
         assert_ne!(first, second);
@@ -718,13 +716,13 @@ mod tests {
         let second_handle = GitWorkspace::discover(dir.path()).unwrap();
 
         let a = first_handle
-            .commit_to_ref(ISSUES, &[RefFile::write("a", "a")], "a")
+            .commit_to_ref(REF, &[RefFile::write("a", "a")], "a")
             .unwrap();
         let b = second_handle
-            .commit_to_ref(ISSUES, &[RefFile::write("b", "b")], "b")
+            .commit_to_ref(REF, &[RefFile::write("b", "b")], "b")
             .unwrap();
         let c = first_handle
-            .commit_to_ref(ISSUES, &[RefFile::write("c", "c")], "c")
+            .commit_to_ref(REF, &[RefFile::write("c", "c")], "c")
             .unwrap();
 
         let repo = git2::Repository::open(dir.path()).unwrap();
@@ -733,7 +731,7 @@ mod tests {
         assert_eq!(tip.parent(0).unwrap().parent(0).unwrap().id(), a);
 
         // Every write is still in the tree: nobody clobbered anybody.
-        let tree = first_handle.read_tree_at_ref(ISSUES).unwrap().unwrap();
+        let tree = first_handle.read_tree_at_ref(REF).unwrap().unwrap();
         let paths: Vec<&str> = tree.paths().collect();
         assert_eq!(paths, vec!["a", "b", "c"]);
     }
@@ -742,7 +740,7 @@ mod tests {
     fn a_stale_parent_is_refused_rather_than_clobbering() {
         let (dir, ws) = temp_repo();
         let first = ws
-            .commit_to_ref(ISSUES, &[RefFile::write("a", "a")], "a")
+            .commit_to_ref(REF, &[RefFile::write("a", "a")], "a")
             .unwrap();
 
         // Someone else moves the ref between our read and our write. The
@@ -750,14 +748,14 @@ mod tests {
         // directly, since the public API always reads the tip itself.
         let repo = git2::Repository::open(dir.path()).unwrap();
         let other = ws
-            .commit_to_ref(ISSUES, &[RefFile::write("b", "b")], "b")
+            .commit_to_ref(REF, &[RefFile::write("b", "b")], "b")
             .unwrap();
         assert!(
-            repo.reference_matching(ISSUES, first, true, first, "stale")
+            repo.reference_matching(REF, first, true, first, "stale")
                 .is_err(),
             "a write expecting the old tip must fail"
         );
-        assert_eq!(ws.read_ref(ISSUES).unwrap(), Some(other));
+        assert_eq!(ws.read_ref(REF).unwrap(), Some(other));
     }
 
     #[test]
@@ -765,28 +763,28 @@ mod tests {
         let (_dir, ws) = temp_repo();
         let body = "---\nstate: open\nenv: env-1\n---\n\nUnicode: café 🍰\n";
         ws.commit_to_ref(
-            ISSUES,
+            REF,
             &[
-                RefFile::write("issues/1.md", body),
-                RefFile::write("issues/nested/deep/2.md", "deep\n"),
+                RefFile::write("notes/1.md", body),
+                RefFile::write("notes/nested/deep/2.md", "deep\n"),
                 RefFile::write("index.json", vec![0u8, 159, 146, 150]), // non-UTF-8
             ],
             "seed",
         )
         .unwrap();
 
-        let tree = ws.read_tree_at_ref(ISSUES).unwrap().unwrap();
+        let tree = ws.read_tree_at_ref(REF).unwrap().unwrap();
         let paths: Vec<&str> = tree.paths().collect();
         assert_eq!(
             paths,
-            vec!["index.json", "issues/1.md", "issues/nested/deep/2.md"]
+            vec!["index.json", "notes/1.md", "notes/nested/deep/2.md"]
         );
         assert_eq!(
-            ws.read_file_at_ref(ISSUES, "issues/1.md").unwrap().unwrap(),
+            ws.read_file_at_ref(REF, "notes/1.md").unwrap().unwrap(),
             body.as_bytes()
         );
         assert_eq!(
-            ws.read_file_at_ref(ISSUES, "issues/nested/deep/2.md")
+            ws.read_file_at_ref(REF, "notes/nested/deep/2.md")
                 .unwrap()
                 .unwrap(),
             b"deep\n"
@@ -801,25 +799,25 @@ mod tests {
 
         // Update one file, delete another, and delete an absent one.
         ws.commit_to_ref(
-            ISSUES,
+            REF,
             &[
-                RefFile::write("issues/1.md", "closed\n"),
-                RefFile::delete("issues/nested/deep/2.md"),
-                RefFile::delete("issues/never-existed.md"),
+                RefFile::write("notes/1.md", "closed\n"),
+                RefFile::delete("notes/nested/deep/2.md"),
+                RefFile::delete("notes/never-existed.md"),
             ],
             "update",
         )
         .unwrap();
         let paths: Vec<String> = ws
-            .read_tree_at_ref(ISSUES)
+            .read_tree_at_ref(REF)
             .unwrap()
             .unwrap()
             .paths()
             .map(str::to_string)
             .collect();
-        assert_eq!(paths, vec!["index.json", "issues/1.md"]);
+        assert_eq!(paths, vec!["index.json", "notes/1.md"]);
         assert_eq!(
-            ws.read_file_at_ref(ISSUES, "issues/1.md").unwrap().unwrap(),
+            ws.read_file_at_ref(REF, "notes/1.md").unwrap().unwrap(),
             b"closed\n"
         );
     }
@@ -832,7 +830,7 @@ mod tests {
             .commit_to_ref(&head, &[RefFile::write("x", "x")], "nope")
             .is_err());
         assert!(ws.delete_ref(&head).is_err());
-        for name in ["taste/issues", "refs/taste/bad name", "HEAD"] {
+        for name in ["taste/notes", "refs/taste/bad name", "HEAD"] {
             assert!(
                 ws.commit_to_ref(name, &[RefFile::write("x", "x")], "nope")
                     .is_err(),

@@ -2178,9 +2178,8 @@ impl FileTree {
         widget.append(&logs_section);
         // Last, and permanent: the backlog sits below everything else this
         // pane opens, so the context it names is never the thing that gets
-        // displaced. Its own interventions — a new issue, an edit, an
-        // environment's rename or destruction — open inside it, under its
-        // list.
+        // displaced. Its own interventions — an environment's rename or
+        // destruction — open inside it, under its list.
         widget.append(&backlog.widget);
 
         let tree = Rc::new(Self {
@@ -2787,7 +2786,7 @@ impl FileTree {
     }
 
     /// The repository on this host whose REFS the git views read — log,
-    /// branches, ahead/behind, review, issues, and the fetch and push that
+    /// branches, ahead/behind, review, and the fetch and push that
     /// carry the user's keys: the watched clone, or the folder the user
     /// opened, which is the primary's peer once its checkout has moved.
     fn refs_root(&self) -> PathBuf {
@@ -8629,9 +8628,8 @@ impl FileTree {
     /// Fetch, then — when `rebase` — rebase onto the remote tip: the full
     /// sync, conflicts and all (a paused rebase gets the Conflicts view and
     /// the Continue/Abort pair). Without `rebase` it is the refresh
-    /// button's fetch: every remote, the push target's tip, and the issues
-    /// ref, and the counts redrawn. Push stays a separate, deliberate
-    /// action.
+    /// button's fetch: every remote and the push target's tip fetched, and
+    /// the counts redrawn. Push stays a separate, deliberate action.
     /// The submodule banner's Set Up: each submodule the folder has not set
     /// up, cloned, fetched, or moved forward in the folder with the user's
     /// keys, as Fetch runs (`taste_git::submodule_setup`); then all of them
@@ -8717,33 +8715,27 @@ impl FileTree {
         // base it rebases onto and the fork it pushes to. What moves the
         // branch is the button's: ↓ its own copy on the remote, ⇊ the
         // canonical branch ([`PullFrom`]).
-        let Some((fetch, (fetch_issues, fetch_legacy_issues), move_command, urls, upstream)) =
-            self.git.borrow().as_ref().map(|git| {
-                let target = match (&branch, from) {
-                    (Some(branch), PullFrom::Own) => git.own_target_of(branch),
-                    (Some(branch), PullFrom::Canonical) => git.canonical_ref_of(branch),
-                    (None, _) => git.upstream_ref(),
-                };
-                let onto = target.as_deref().unwrap_or("@{upstream}");
-                (
-                    git.fetch_all_command(),
-                    (
-                        git.fetch_issues_command(),
-                        git.fetch_legacy_issues_command(),
-                    ),
-                    match mode {
-                        Pull::Rebase => Some(git.rebase_onto_command(onto)),
-                        Pull::FastForward => Some(git.fast_forward_onto_command(onto)),
-                        Pull::Fetch => None,
-                    },
-                    // Every URL the fetch reaches, not the upstream's
-                    // alone: a branch with none fetched all the same,
-                    // through keys nobody had prepared (`ssh_agent`).
-                    git.fetch_urls(),
-                    target,
-                )
-            })
-        else {
+        let Some((fetch, move_command, urls, upstream)) = self.git.borrow().as_ref().map(|git| {
+            let target = match (&branch, from) {
+                (Some(branch), PullFrom::Own) => git.own_target_of(branch),
+                (Some(branch), PullFrom::Canonical) => git.canonical_ref_of(branch),
+                (None, _) => git.upstream_ref(),
+            };
+            let onto = target.as_deref().unwrap_or("@{upstream}");
+            (
+                git.fetch_all_command(),
+                match mode {
+                    Pull::Rebase => Some(git.rebase_onto_command(onto)),
+                    Pull::FastForward => Some(git.fast_forward_onto_command(onto)),
+                    Pull::Fetch => None,
+                },
+                // Every URL the fetch reaches, not the upstream's
+                // alone: a branch with none fetched all the same,
+                // through keys nobody had prepared (`ssh_agent`).
+                git.fetch_urls(),
+                target,
+            )
+        }) else {
             return;
         };
         let root = self.refs_root();
@@ -8999,46 +8991,6 @@ impl FileTree {
                             plural(count)
                         ),
                     });
-                }
-            }
-            // The issues ref, second and quietly. A remote that has never
-            // seen an issue makes this fail, which is the normal case
-            // before the first push, so its failure is silence rather than
-            // a toast about something the user did not ask for.
-            let mut fetched = crate::runtime::runtime()
-                .spawn(run_git_step(fetch_issues.0, fetch_issues.1, envs.clone()))
-                .await;
-            // Nothing under the queue's name: perhaps a remote an earlier
-            // version pushed it to under the old one, read the same way.
-            if !matches!(fetched, Ok(Ok(_))) {
-                fetched = crate::runtime::runtime()
-                    .spawn(run_git_step(
-                        fetch_legacy_issues.0,
-                        fetch_legacy_issues.1,
-                        envs.clone(),
-                    ))
-                    .await;
-            }
-            if matches!(fetched, Ok(Ok(_))) {
-                // Adopted, fast-forwarded, or — when both machines moved
-                // it — the local issues rebased onto the remote's, quietly,
-                // so the next push is a fast-forward. Said only when a
-                // local change had nowhere to go, or the rebase failed.
-                let handle = crate::runtime::runtime().spawn_blocking(move || {
-                    taste_git::GitWorkspace::discover(&root)
-                        .map(|git| git.reconcile_issues())
-                        .transpose()
-                });
-                match handle.await {
-                    Ok(Ok(Some(sync))) => {
-                        if let Some(warning) = sync.warning() {
-                            events.publish(Event::Toast(warning));
-                        }
-                    }
-                    Ok(Err(e)) => events.publish(Event::Toast(format!(
-                        "Issues could not be rebased onto the remote's: {e:#}"
-                    ))),
-                    _ => {}
                 }
             }
             if let Some(tree) = weak.upgrade() {
@@ -10889,10 +10841,6 @@ impl FileTree {
         // the checkout on screen, from the refs that checkout's peer holds
         // here — Personal's folder, or another environment's peer — to the
         // push target its branch names.
-        // The issues ref rides along, and only here. It is byte-identical
-        // to the plain push until the ref exists, so a workspace that has
-        // never filed an issue pushes exactly what it always did — and the
-        // queue reaches a remote on the USER's action, never an agent's.
         // The branch the working tree is on — for a checkout in a VM, not
         // this repository's HEAD, which a plain `git push` here would have
         // pushed instead — pushed by name, to its upstream or, when it has
@@ -10995,10 +10943,8 @@ impl FileTree {
         let branch = self.status_branch.borrow().clone();
         let Some((program, args, remote)) = self.git.borrow().as_ref().map(|git| {
             let (program, args) = match &branch {
-                Some(branch) => {
-                    git.push_branch_command_including_issues(branch, expected.as_deref())
-                }
-                None => git.push_command_including_issues(),
+                Some(branch) => git.push_branch_command_leased(branch, expected.as_deref(), &[]),
+                None => git.push_command(),
             };
             let remote = match &branch {
                 Some(branch) => git.push_url_of(branch),

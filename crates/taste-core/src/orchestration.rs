@@ -217,7 +217,7 @@ pub enum OrchestrationRequest {
     ChatTranscript { chat: ChatId, max: usize },
     /// Hits inside what only the GTK side holds — terminal scrollback and
     /// chat transcripts — for `ide_find` (docs/SEARCH.md → The MCP half).
-    /// The files, issues, branches and commits half is answered off-thread
+    /// The files, definitions, branches, and commits half is answered off-thread
     /// by the server itself; this is the other half.
     Find { query: String, scope: FindScope },
 }

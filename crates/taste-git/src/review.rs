@@ -16,9 +16,9 @@
 //! docs/ENVIRONMENTS.md).
 //!
 //! The second thing here is [`Mergedness`]: "is this branch's work already
-//! in the merge target". It is one query with two callers that must never
-//! disagree — the issue close gate and the review surfaces — so it is one
-//! function, not two implementations of `ahead == 0`.
+//! in the merge target". It is one query the review surfaces ask in
+//! several places that must never disagree, so it is one function, not
+//! several implementations of `ahead == 0`.
 //!
 //! The third is how a branch is *read*: [`GitWorkspace::changed_since_base`]
 //! lists what one branch changed against its merge base. It works in the
@@ -94,16 +94,15 @@ fn check_env(env: &str) -> Result<()> {
 /// One branch checked against a merge target — the whole of "is this work
 /// already in".
 ///
-/// The single mergedness fact in the codebase. The issue close gate asks it
-/// about a claiming environment's branch; the review surfaces ask it about
-/// the same branch to say whether an environment's work has landed.
-/// Two answers to that question is one answer too many.
+/// The single mergedness fact in the codebase: the review surfaces ask it
+/// about an environment's branch to say whether its work has landed. Two
+/// answers to that question is one answer too many.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mergedness {
     /// The branch this is about, as a short name.
     pub branch: String,
-    /// What was actually compared: the branch's tip, or the recorded tip
-    /// when the branch itself is gone.
+    /// What was actually compared: the branch's tip, `None` when the
+    /// branch is gone.
     pub checked: Option<Oid>,
     /// Commits the branch has that the target does not.
     pub ahead: usize,
@@ -123,19 +122,9 @@ pub struct Mergedness {
 }
 
 impl GitWorkspace {
-    /// Is `branch`'s work already reachable from `target`?
-    ///
-    /// `recorded_tip` is the fallback for a branch that has been deleted —
-    /// the honest workflow merges and then deletes, and a check that could
-    /// not survive that would make every merged-and-tidied issue unclosable
-    /// forever. When the branch exists it wins; the recorded tip is only
-    /// consulted when there is nothing else to look at.
-    pub fn mergedness(
-        &self,
-        branch: &str,
-        recorded_tip: Option<Oid>,
-        target: &str,
-    ) -> Result<Mergedness> {
+    /// Is `branch`'s work already reachable from `target`? A branch that is
+    /// gone is not a yes: there is nothing left to look at.
+    pub fn mergedness(&self, branch: &str, target: &str) -> Result<Mergedness> {
         let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         let exists = self
             .repo
@@ -147,24 +136,11 @@ impl GitWorkspace {
                 self.read_ref(&as_head_ref(short))?,
                 None,
             )
-        } else if let Some(tip) = recorded_tip.filter(|oid| self.repo.find_commit(*oid).is_ok()) {
-            (
-                Some(tip.to_string()),
-                Some(tip),
-                Some(format!(
-                    "the branch is gone; checked the tip it had when it was recorded ({})",
-                    short_oid(tip)
-                )),
-            )
         } else {
             (
                 None,
                 None,
-                Some(
-                    "the branch is gone and the tip it had when it was recorded is no longer \
-                     in the repository, so its mergedness cannot be verified"
-                        .to_string(),
-                ),
+                Some("the branch is gone, so its mergedness cannot be verified".to_string()),
             )
         };
 
@@ -200,7 +176,7 @@ impl GitWorkspace {
         if self.read_ref(&env_branch_ref(env))?.is_none() {
             return Ok(None);
         }
-        self.mergedness(&branch, None, target).map(Some)
+        self.mergedness(&branch, target).map(Some)
     }
 }
 
@@ -688,10 +664,6 @@ fn as_head_ref(short: &str) -> String {
     }
 }
 
-fn short_oid(oid: Oid) -> String {
-    oid.to_string().chars().take(8).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -943,9 +915,7 @@ mod tests {
             PublishMode::FastForward,
         )
         .unwrap();
-        let facts = hub
-            .mergedness("agents/calm-1", None, &target_short)
-            .unwrap();
+        let facts = hub.mergedness("agents/calm-1", &target_short).unwrap();
         assert_eq!((facts.ahead, facts.behind), (1, 0));
     }
 
@@ -1038,9 +1008,7 @@ mod tests {
         // A target that does not have it.
         let target = hub.head_ref_name().unwrap();
         let target_short = target.strip_prefix("refs/heads/").unwrap().to_string();
-        let before = hub
-            .mergedness("agents/calm-1", None, &target_short)
-            .unwrap();
+        let before = hub.mergedness("agents/calm-1", &target_short).unwrap();
         assert!(!before.merged);
         assert_eq!(before.ahead, 1);
         assert_eq!(before.checked, Some(tip));
@@ -1048,9 +1016,7 @@ mod tests {
         // Merge it: now it is in.
         let merged = hub.merge_branch("agents/calm-1").unwrap();
         assert!(merged.advanced(), "{merged:?}");
-        let after = hub
-            .mergedness("agents/calm-1", None, &target_short)
-            .unwrap();
+        let after = hub.mergedness("agents/calm-1", &target_short).unwrap();
         assert!(after.merged, "{after:?}");
         assert_eq!(after.note, None);
 
@@ -1061,19 +1027,16 @@ mod tests {
             .reference(&target, base, true, "reset the target")
             .unwrap();
         let hub = GitWorkspace::discover(hub_dir.path()).unwrap();
-        let regressed = hub
-            .mergedness("agents/calm-1", None, &target_short)
-            .unwrap();
+        let regressed = hub.mergedness("agents/calm-1", &target_short).unwrap();
         assert!(!regressed.merged, "a force-moved target un-merges the work");
     }
 
-    /// The branch is gone and the recorded tip is what is left: still
-    /// answerable, and it says so.
+    /// The branch is gone: not a yes, and it says why.
     #[test]
-    fn a_deleted_branch_falls_back_to_its_recorded_tip() {
+    fn a_deleted_branch_is_not_merged() {
         let (_hub_dir, hub, _clone_dir, clone_path) = hub_and_clone();
         let clone = git2::Repository::open(&clone_path).unwrap();
-        let tip = commit(&clone, "work", "one\n");
+        commit(&clone, "work", "one\n");
         hub.publish_env(&clone_path, None, "calm-1", PublishMode::FastForward)
             .unwrap();
         let target = hub.head_ref_name().unwrap();
@@ -1081,17 +1044,9 @@ mod tests {
         hub.merge_branch("agents/calm-1").unwrap();
         hub.delete_ref("refs/heads/agents/calm-1").unwrap();
 
-        let gone = hub
-            .mergedness("agents/calm-1", None, &target_short)
-            .unwrap();
+        let gone = hub.mergedness("agents/calm-1", &target_short).unwrap();
         assert!(!gone.merged, "nothing to look at is not a yes");
         assert!(gone.note.unwrap().contains("cannot be verified"));
-
-        let recorded = hub
-            .mergedness("agents/calm-1", Some(tip), &target_short)
-            .unwrap();
-        assert!(recorded.merged, "the recorded tip is still reachable");
-        assert_eq!(recorded.checked, Some(tip));
 
         // env_mergedness answers None for an environment that never
         // published — absent is not "not merged".

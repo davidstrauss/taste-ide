@@ -14,7 +14,6 @@ pub mod beneath;
 pub mod clone;
 mod converted;
 pub mod ids;
-pub mod issues;
 pub mod mediate;
 pub mod merge;
 pub mod sync_ignored;
@@ -39,11 +38,6 @@ pub mod transport;
 pub use clone::strip_worktree;
 pub use clone::{clone_local, unpublished_work, unshare_inodes, UnpublishedBranch};
 pub use ids::{format_utc, parse_utc, random_slug};
-pub use issues::{
-    is_issue_id, random_issue_id, Attachment, Claim, Comment, Issue, IssueChange, IssueLink,
-    IssueMove, IssueState, IssueSync, LinkCheck, NewAttachment, Resolution, StartOutcome,
-    ISSUES_ORDER_PATH, ISSUES_PUSH_REFSPEC, ISSUES_REF, ISSUES_TRACKING_REF, LEGACY_ISSUES_REF,
-};
 pub use mediate::{PublishMode, PublishOutcome, PublishStatus, RefUpdate, HUB_UPDATE_REFSPECS};
 pub use merge::{MergeOutcome, MergePolicy, MergeStatus};
 pub use refs::{BranchInfo, BranchRelation, RefFile, RefTree, RefTreeEntry};
@@ -71,11 +65,11 @@ pub struct GitIdentity {
 }
 
 /// The name git is given when the project names no author and something
-/// must still be signed: the issue queue's commits, a rebase's committer,
-/// the IDE's own bookkeeping. Generic on purpose — the Unix name for no
-/// one in particular — so neither the host's identity nor the IDE's name
-/// is left on anything a push can carry (David, 2026-10-24: "I don't want
-/// Taste's fingerprints on the data it works with").
+/// must still be signed: a rebase's committer, the IDE's own bookkeeping.
+/// Generic on purpose — the Unix name for no one in particular — so
+/// neither the host's identity nor the IDE's name is left on anything a
+/// push can carry (David, 2026-10-24: "I don't want Taste's fingerprints
+/// on the data it works with").
 pub const NOBODY_NAME: &str = "nobody";
 /// [`NOBODY_NAME`]'s email.
 pub const NOBODY_EMAIL: &str = "nobody@localhost";
@@ -888,13 +882,7 @@ impl GitWorkspace {
             .ok()
             .or_else(|| Repository::open(private::find_private(root)?).ok())?;
         let workdir = repo.workdir()?.to_path_buf();
-        let git = Self { repo, workdir };
-        // The issue queue under its old name moved to its neutral one, here
-        // where every reader and writer of it comes through.
-        if let Err(e) = git.adopt_legacy_issue_queue() {
-            tracing::warn!("the issue queue could not be moved to its new name: {e:#}");
-        }
-        Some(git)
+        Some(Self { repo, workdir })
     }
 
     pub fn workdir(&self) -> &Path {
@@ -1193,25 +1181,6 @@ impl GitWorkspace {
         Ok(git2::Signature::now(&identity.name, &identity.email)?)
     }
 
-    /// Who started an issue, as the issue store records it: the project
-    /// author's email, at this machine's hostname — the two facts that
-    /// tell one person's two machines apart, which is what the record is
-    /// for (a second machine starting the same issue is refused by name).
-    /// "unknown" when the project names nobody: the record is pushed with
-    /// the issues, and the host's own email is not the project's to send.
-    pub fn starter_identity(&self) -> String {
-        let who = local_identity(&self.repo)
-            .map(|id| id.email)
-            .unwrap_or_else(|| "unknown".to_string());
-        let host = std::fs::read_to_string("/etc/hostname")
-            .ok()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty())
-            .or_else(|| std::env::var("HOSTNAME").ok())
-            .unwrap_or_else(|| "localhost".to_string());
-        format!("{who}@{host}")
-    }
-
     /// Commit the index with the given message, as the project's author.
     pub fn commit(&self, message: &str) -> Result<git2::Oid> {
         let sig = self.project_signature()?;
@@ -1456,14 +1425,14 @@ impl GitWorkspace {
     }
 
     /// The user's branch: what an environment's work is published against
-    /// and merged into, and what an issue's close is verified against. The
-    /// branch the user's main checkout has out — unless that is an
-    /// environment's (`agents/…`) or none (a detached HEAD), which is the
-    /// checkout borrowed for a moment, not where the user's work goes: then
-    /// the default branch, when there is one here by that name. Taken as
-    /// the checked-out branch whatever it was, a coordinator that checked
-    /// out `agents/<env>` to try it made that the target of every publish
-    /// and merge until it switched back (2026-10-24).
+    /// and merged into. The branch the user's main checkout has out —
+    /// unless that is an environment's (`agents/…`) or none (a detached
+    /// HEAD), which is the checkout borrowed for a moment, not where the
+    /// user's work goes: then the default branch, when there is one here by
+    /// that name. Taken as the checked-out branch whatever it was, a
+    /// coordinator that checked out `agents/<env>` to try it made that the
+    /// target of every publish and merge until it switched back
+    /// (2026-10-24).
     pub fn target_branch(&self) -> String {
         let current = self.branch_name().filter(|branch| branch != "HEAD");
         if let Some(current) = current.as_ref().filter(|b| !b.starts_with("agents/")) {
@@ -1504,10 +1473,8 @@ impl GitWorkspace {
         self.git_command_owned(args)
     }
 
-    /// The user's push, carrying extra refspecs alongside the branch — e.g.
-    /// `refs/issues/queue:refs/issues/queue`, so the issues ref rides along
-    /// on a push the human triggered (docs/ENVIRONMENTS.md, "Issues: a ref,
-    /// not a service").
+    /// The user's push, carrying extra refspecs alongside the branch — a
+    /// tag, say, on a push the human triggered.
     ///
     /// Still argv only, still user-only: the IDE executes it host-side with
     /// the user's credential helpers. With no extra refspecs this is exactly
@@ -2487,6 +2454,32 @@ mod tests {
         assert_eq!(ws.push_target("topic").branch, main);
     }
 
+    /// The user's branch is the one they have out, unless the checkout is
+    /// borrowed — an environment's branch, or no branch — and then it is
+    /// the default branch, not whatever was checked out for a moment.
+    #[test]
+    fn the_users_branch_survives_a_borrowed_checkout() {
+        let (dir, ws) = temp_repo();
+        fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        ws.stage(Path::new("a.txt")).unwrap();
+        ws.commit("base").unwrap();
+        let base = ws.branch_name().unwrap();
+        assert!(base == "main" || base == "master", "{base}");
+        assert_eq!(ws.target_branch(), base);
+
+        let head = ws.repo.head().unwrap().peel_to_commit().unwrap();
+        for name in ["agents/i-0001", "feature"] {
+            ws.repo.branch(name, &head, false).unwrap();
+        }
+        ws.repo.set_head("refs/heads/agents/i-0001").unwrap();
+        assert_eq!(ws.target_branch(), base);
+        ws.repo.set_head_detached(head.id()).unwrap();
+        assert_eq!(ws.target_branch(), base);
+        // A branch of the user's own is theirs to work on.
+        ws.repo.set_head("refs/heads/feature").unwrap();
+        assert_eq!(ws.target_branch(), "feature");
+    }
+
     #[test]
     fn push_argv_carries_extra_refspecs_after_the_branch() {
         let (dir, ws) = temp_repo();
@@ -2514,7 +2507,7 @@ mod tests {
         );
 
         // With extras and no upstream: origin, this branch, extras last.
-        let (program, args) = ws.push_command_with(&["refs/issues/queue:refs/issues/queue"]);
+        let (program, args) = ws.push_command_with(&["refs/tags/v1:refs/tags/v1"]);
         assert_eq!(program, "git");
         assert_eq!(
             args,
@@ -2525,7 +2518,7 @@ mod tests {
                     PUSH_SUBMODULES,
                     "origin",
                     &format!("HEAD:refs/heads/{branch}"),
-                    "refs/issues/queue:refs/issues/queue",
+                    "refs/tags/v1:refs/tags/v1",
                 ]
             )
         );
@@ -2545,7 +2538,7 @@ mod tests {
                 .unwrap();
         }
         let ws = GitWorkspace::discover(dir.path()).unwrap();
-        let (_, args) = ws.push_command_with(&["refs/issues/queue:refs/issues/queue"]);
+        let (_, args) = ws.push_command_with(&["refs/tags/v1:refs/tags/v1"]);
         // On the upstream's host, a submodule is pushed to in its scheme.
         let align = transport::align_args(Some("https://example.invalid/repo.git"));
         let at = lead(&ws, &[]).len();
@@ -2559,7 +2552,7 @@ mod tests {
                     PUSH_SUBMODULES,
                     "hub",
                     "HEAD:refs/heads/trunk",
-                    "refs/issues/queue:refs/issues/queue",
+                    "refs/tags/v1:refs/tags/v1",
                 ]
             )
         );

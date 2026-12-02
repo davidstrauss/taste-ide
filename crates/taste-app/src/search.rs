@@ -56,12 +56,12 @@ pub struct Indexing {
 /// the window (David, 2026-09-07: "We should have a system of teal pills
 /// … It's [icon-if-any] [count]. An item can have multiple pills on it"):
 ///   · a bare number — literal hits in the thing itself (a file's lines,
-///     an issue's text, a port's title);
+///     an environment's name, a port's title);
 ///   · the sparkle and a number — places found by meaning, not by the
 ///     word (David: "use an AI 'star' icon for the meaning results");
-///   · a box glyph and a number — hits INSIDE an issue's environment, its
-///     chat and terminals, which the box in the title bar always searches
-///     and which are the environment's, not the issue's.
+///   · a box glyph and a number — hits INSIDE an environment, its chat and
+///     terminals, which the box in the title bar always searches and which
+///     are the environment's, not its row's.
 /// Each pill is the same teal (main.rs::search_css), and a row wears as
 /// many as apply, in that order.
 pub struct Counts {

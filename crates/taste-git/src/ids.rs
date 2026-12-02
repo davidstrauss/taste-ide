@@ -1,16 +1,15 @@
 //! The names the IDE mints and the timestamps it writes: a random slug
 //! wherever a name must not be a counter, and UTC stamps in the one shape
-//! every record here uses. Issues were their first user; environments and
-//! VMs draw from the same well.
+//! every record here uses. Environments and VMs draw from it.
 
 use anyhow::{Context, Result};
 
 /// `len` characters of `[a-z0-9]`, drawn from the OS's randomness by
 /// rejection sampling so every character is equally likely.
 ///
-/// The draw behind issue ids, and behind every other name the IDE mints
-/// that must not be a counter — a VM's, for one (David, 2026-09-20: "I
-/// don't want to deal with a counter"). A counter is a promise about
+/// The draw behind every name the IDE mints that must not be a counter —
+/// a VM's, for one (David, 2026-09-20: "I don't want to deal with a
+/// counter"). A counter is a promise about
 /// ordering and reuse that nothing here keeps; a random slug promises only
 /// distinctness, which is all a name needs.
 pub fn random_slug(len: usize) -> Result<String> {

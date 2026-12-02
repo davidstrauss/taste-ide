@@ -20,7 +20,7 @@
 //! every domain is `taste-<workspace-key>-<slug>`, so [`domain_prefix`]
 //! enumerates a workspace's VMs from libvirt itself and nothing has to be
 //! remembered about them. The slug is six random characters from the same
-//! draw as issue ids — never a counter, which would promise an ordering and
+//! draw as environment ids — never a counter, which would promise an ordering and
 //! a reuse that nothing here keeps.
 //!
 //! One VM serves one workspace. That is clause 5 of the standard — other

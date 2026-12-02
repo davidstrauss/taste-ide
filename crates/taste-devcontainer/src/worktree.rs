@@ -12,7 +12,7 @@
 //! # What stays on the peer
 //!
 //! Everything about **refs and history** — branches, ahead/behind, the
-//! upstream, issues, review, publish, push, fetch — reads the peer on this
+//! upstream, review, publish, push, fetch — reads the peer on this
 //! host, where libgit2 has always read it and where the user's remote and
 //! keys are. A remote working tree changes refs (a commit, a switch), so a
 //! [`Worktree::Remote`] carries `after_ref_change`: what the registry does

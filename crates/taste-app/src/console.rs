@@ -1539,14 +1539,15 @@ impl Console {
         }
     }
 
-    /// An environment made for an issue, and never named, takes the
-    /// issue's title as its name — once, into the state file, so it keeps
-    /// the name when the issue store goes (David, 2026-12-02: "I want to
-    /// drop the whole local issue system"). Read off `refs/issues/queue`
-    /// in the user's checkout, off the main thread, the first time a launch
-    /// has its environments' git facts. A name the user gave is never
-    /// written over: the check is made again against the file, inside the
-    /// update.
+    /// An environment made for an issue (an `i-` id), and never named,
+    /// takes the issue's title as its name — once, into the state file, so
+    /// it keeps the name the issue store gave it now that the store is gone
+    /// (David, 2026-12-02: "I want to drop the whole local issue system").
+    /// Read off the old queue's ref in the user's checkout, which nothing
+    /// writes any more and nothing here deletes, off the main thread, the
+    /// first time a launch has its environments' git facts. A name the user
+    /// gave is never written over: the check is made again against the
+    /// file, inside the update.
     fn name_from_issues(self: &Rc<Self>) {
         // After this launch has its environments back, so none is missed.
         if self.named_from_issues.get()
@@ -1572,17 +1573,15 @@ impl Console {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let handle = crate::runtime::runtime().spawn_blocking(move || {
-                let issues = taste_git::GitWorkspace::discover(&root)
-                    .and_then(|git| git.issues().ok())
-                    .unwrap_or_default();
+                let git = taste_git::GitWorkspace::discover(&root)?;
                 let titles: Vec<(EnvironmentId, String)> = unnamed
                     .into_iter()
+                    .filter(|env| env.as_str().starts_with("i-"))
                     .filter_map(|env| {
-                        let issue = issues.iter().find(|issue| {
-                            issue.id == env.as_str()
-                                || issue.started_by.as_deref() == Some(env.as_str())
-                        })?;
-                        Some((env, issue.title.clone()))
+                        let path = format!("issues/{env}/issue.md");
+                        let file = git.read_file_at_ref(OLD_ISSUE_QUEUE, &path).ok()??;
+                        let title = old_issue_title(&String::from_utf8_lossy(&file))?;
+                        Some((env, title))
                     })
                     .collect();
                 if titles.is_empty() {
@@ -4123,8 +4122,32 @@ fn sentence_case(text: &str) -> String {
     }
 }
 
+/// The ref the issue store kept its queue on, read once per launch for the
+/// titles of the environments made from it ([`Console::name_from_issues`]),
+/// and never written or deleted: it is the user's data.
+const OLD_ISSUE_QUEUE: &str = "refs/issues/queue";
+
+/// The `title:` line of an old issue file's front matter.
+fn old_issue_title(text: &str) -> Option<String> {
+    let front = text.strip_prefix("---\n")?.split("\n---").next()?;
+    let title = front.lines().find_map(|line| line.strip_prefix("title:"))?;
+    Some(title.trim().to_string()).filter(|t| !t.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
+    /// An old issue file's title, from its front matter and nowhere else.
+    #[test]
+    fn an_old_issue_files_title_is_read_from_its_front_matter() {
+        let file = "---\ntitle: Fix the build\nstate: open\n---\n\ntitle: not this\n";
+        assert_eq!(
+            super::old_issue_title(file).as_deref(),
+            Some("Fix the build")
+        );
+        assert_eq!(super::old_issue_title("---\nstate: open\n---\n"), None);
+        assert_eq!(super::old_issue_title("title: no front matter\n"), None);
+    }
+
     /// A wrapped command's stderr goes to the file and its stdout to the
     /// terminal, and taking the words removes the file.
     #[test]
