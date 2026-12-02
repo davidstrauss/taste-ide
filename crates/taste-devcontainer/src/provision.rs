@@ -2035,6 +2035,11 @@ impl VmSession {
             }
         }
         let golden = base == image.golden_path();
+        // The base held until the disk is made on it: until then no disk
+        // overlays it, and a prune meanwhile — this window's own, clearing
+        // room below, after a release came out — would take it
+        // (`guest::prune_unused_bases` skips a base whose lock is held).
+        let _base_held = crate::guest::lock_file(base.with_extension("qcow2.lock")).await?;
         // Made only when the host has room for what a new VM writes in its
         // first days past the floor the desktop keeps — decided, and the
         // disk made, under the host's disk budget lock, so no other

@@ -808,6 +808,15 @@ pub fn images_dir() -> PathBuf {
 /// made from for life, so a base outlives its pin for as long as one disk
 /// overlays it — and nothing removed it after that (2026-10-11: a base and
 /// its download, three gigabytes, under VMs idle since September).
+///
+/// A disk is a workspace's or the golden base's builder's
+/// (`crate::golden::builder_dir`), whose overlay is on the base image it
+/// prepares from; and a base whose lock someone holds is in use whatever
+/// overlays it — fetched, prepared, or about to have a disk made on it
+/// (`VmSession::create`). A release published while a golden base was
+/// being prepared once made the release this kept the new one, and the
+/// base under the builder and the golden base just made went with the old
+/// (the review of 2026-12-02).
 pub fn prune_unused_bases() -> u64 {
     let Ok(current) = image() else {
         return 0;
@@ -820,9 +829,24 @@ pub fn prune_unused_bases() -> u64 {
     prune_bases_in(
         &images_dir(),
         &crate::provision::disks_dir(),
+        &crate::golden::builder_dir(),
         &keep,
         &current.release,
     )
+}
+
+/// Whether someone holds `lock` ([`lock_file`]): a non-blocking `flock`
+/// that cannot be had. A lock file that is not there is held by nobody.
+/// Held by this process too, through another open of the file, since a
+/// `flock` belongs to the open file rather than to the process.
+fn lock_held(lock: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(lock) else {
+        return false;
+    };
+    // SAFETY: flock on a descriptor this function owns; a lock it gets is
+    // let go with the file at the end of the function.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
 }
 
 /// The downloads whose base image is here and verified, removed: a
@@ -858,15 +882,22 @@ fn drop_unpacked_in(images: &Path) -> u64 {
 }
 
 /// What [`prune_unused_bases`] does, in given directories: every base no
-/// disk overlays and that is not `current` goes, with its download, its
-/// digest, and its lock; then the locks left by releases gone since, kept
+/// disk in `disks` or `builder` overlays, that is not `current`, and whose lock nobody
+/// holds goes, with its download, its digest, and its lock; then the locks left by releases gone since, kept
 /// for `release` (the current one, whose golden base may be in the making
 /// with its lock and no file yet); then the markers beside disks that are
 /// gone (`.disposable`, `.recheck`, `.release`), which a VM removed by
 /// hand, or by an IDE that did not remove them, left behind.
-fn prune_bases_in(images: &Path, disks: &Path, current: &Path, release: &str) -> u64 {
-    let used: std::collections::HashSet<std::ffi::OsString> = std::fs::read_dir(disks)
+fn prune_bases_in(
+    images: &Path,
+    disks: &Path,
+    builder: &Path,
+    current: &Path,
+    release: &str,
+) -> u64 {
+    let used: std::collections::HashSet<std::ffi::OsString> = [disks, builder]
         .into_iter()
+        .flat_map(std::fs::read_dir)
         .flatten()
         .flatten()
         .filter_map(|entry| qcow2_backing_file(&entry.path()))
@@ -879,7 +910,11 @@ fn prune_bases_in(images: &Path, disks: &Path, current: &Path, release: &str) ->
         let Some(name) = path.file_name() else {
             continue;
         };
-        if !is_base || path == current || used.contains(name) {
+        if !is_base
+            || path == current
+            || used.contains(name)
+            || lock_held(&path.with_extension("qcow2.lock"))
+        {
             continue;
         }
         for file in [
@@ -1128,7 +1163,7 @@ mod tests {
             std::fs::write(disks.join(marker), "").unwrap();
         }
 
-        let freed = prune_bases_in(images, &disks, &current, "44.3");
+        let freed = prune_bases_in(images, &disks, &images.join("builder"), &current, "44.3");
         assert!(freed > 0);
         assert!(!old.with_extension("qcow2.lock").exists());
         assert!(!gone_lock.exists(), "an old release's stray lock goes");
@@ -1144,6 +1179,50 @@ mod tests {
         assert!(!old.with_extension("qcow2.sha256").exists());
         assert!(used.exists() && current.exists());
         assert!(current.with_extension("qcow2.xz").exists());
+    }
+
+    /// A base the golden base's builder overlays stays, as does one whose
+    /// lock is held — a golden base just made, or a base being fetched —
+    /// though neither is the current release's: a release published mid
+    /// preparation once took both. Once the lock is let go, it goes.
+    #[test]
+    fn a_base_under_the_builder_or_held_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path();
+        let disks = images.join("machines");
+        let builder = images.join("builder");
+        std::fs::create_dir_all(&disks).unwrap();
+        std::fs::create_dir_all(&builder).unwrap();
+        let source = images.join("fedora-coreos-44.1-qemu.x86_64.qcow2");
+        let golden = images.join("taste-base-44.1-x86_64-r3.qcow2");
+        let current = images.join("taste-base-44.2-x86_64-r3.qcow2");
+        for base in [&source, &golden, &current] {
+            fake_qcow2(base, None);
+        }
+        fake_qcow2(
+            &builder.join("44.1-x86_64.qcow2"),
+            Some(&source.display().to_string()),
+        );
+        let held = {
+            use std::os::fd::AsRawFd;
+            let file = std::fs::File::create(golden.with_extension("qcow2.lock")).unwrap();
+            // SAFETY: flock on a file this test holds open.
+            assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+            file
+        };
+        assert_eq!(
+            prune_bases_in(images, &disks, &builder, &current, "44.2"),
+            0
+        );
+        assert!(source.exists(), "the builder's base stays");
+        assert!(golden.exists(), "a held base stays");
+        assert!(golden.with_extension("qcow2.lock").exists());
+
+        drop(held);
+        std::fs::remove_file(builder.join("44.1-x86_64.qcow2")).unwrap();
+        assert!(prune_bases_in(images, &disks, &builder, &current, "44.2") > 0);
+        assert!(!source.exists() && !golden.exists());
+        assert!(current.exists());
     }
 
     /// A download goes once its base is here and verified; one still being
