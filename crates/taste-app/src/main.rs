@@ -1060,6 +1060,13 @@ fn main() -> glib::ExitCode {
     margin-right: -5px;
     margin-bottom: -3px;
 }
+/* A paused VM's mark in the Resources list (console.rs): on the screen
+   of its glyph's monitor, inside the frame, where no stroke of the glyph
+   runs — at a corner the two crossed, and a ring cannot part them, the
+   list being a card whose colour is translucent over the window. */
+.vm-paused-badge {
+    margin-top: 3px;
+}
 .sync-badge { min-width: 6px; min-height: 6px; \
                    border-radius: 999px; \
                    box-shadow: 0 0 0 1.5px var(--headerbar-bg-color); }\n\

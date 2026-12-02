@@ -2212,13 +2212,24 @@ impl Console {
             status: status.into(),
             up_since: None,
         };
+        let paused = std::env::var("TASTE_PROBE_VM").is_ok_and(|v| v == "paused");
         // What the VM has been doing, posed: a build's CPU and disk in the
-        // last two minutes, memory climbing to a plateau, a little network.
+        // last two minutes, memory climbing to a plateau, a little network
+        // — and, paused, the build writing hard until the guard froze it,
+        // nothing since.
         {
             use taste_core::activity::BUCKETS;
             let mut usage = taste_devcontainer::VmUsage::default();
             for index in 0..BUCKETS {
-                let building = (30..=52).contains(&index);
+                if paused && index + 8 >= BUCKETS {
+                    usage.push(0, 5500, 0, 0);
+                    continue;
+                }
+                let building = if paused {
+                    index >= 30
+                } else {
+                    (30..=52).contains(&index)
+                };
                 usage.push(
                     if building {
                         60 + ((index * 13) % 35) as u16
@@ -2238,12 +2249,20 @@ impl Console {
                 .borrow_mut()
                 .insert("taste-799fd7acd369bf5c-pdd5hl".into(), usage);
         }
+        // `TASTE_PROBE_VM=paused` poses the VM as the disk guard leaves
+        // one it froze: its row's words as the registry makes them
+        // (`EnvironmentRegistry::pool_resources`), the guard's own reason
+        // in them, since a shot has no host short of room to freeze one.
+        let vm_status = if paused {
+            format!(
+                "paused — {}",
+                taste_devcontainer::provision::paused_reason("taste-799fd7acd369bf5c-pdd5hl")
+            )
+        } else {
+            "running, 12 vCPU, 10.4 GiB committed, 14.5 GiB on disk of 64 GiB".to_string()
+        };
         self.render_resources(&[
-            row(
-                K::Substrate,
-                "taste-799fd7acd369bf5c-pdd5hl",
-                "running, 12 vCPU, 10.4 GiB committed, 14.5 GiB on disk of 64 GiB",
-            ),
+            row(K::Substrate, "taste-799fd7acd369bf5c-pdd5hl", &vm_status),
             row(
                 K::Container,
                 "taste-799fd7acd369bf5c-primary",
@@ -2459,15 +2478,41 @@ impl Console {
                 ResourceKind::Volume => "Volume",
                 ResourceKind::Substrate => "Virtual machine",
             }));
-            // A VM the disk guard froze wears the pause glyph, amber — it
-            // is waiting on room, not broken — and says why on hover, the
-            // row's own sentence being a tooltip too
-            // (`EnvironmentRegistry::pool_resources`, "paused — …").
-            if resource.kind == ResourceKind::Substrate && resource.status.starts_with("paused") {
-                icon.set_icon_name(Some("media-playback-pause-symbolic"));
-                icon.add_css_class("warning");
-                icon.set_tooltip_text(Some(&sentence_case(&resource.status)));
-            }
+            // A VM the disk guard froze keeps its kind's glyph and shows a
+            // pause mark on its screen, amber — it is waiting on room, not
+            // broken — and says why on hover, the row's own sentence
+            // being a tooltip too (`EnvironmentRegistry::pool_resources`,
+            // "paused — …"). Not the pause glyph in the kind's place, as it
+            // first was: whole and solid at the row's start, it was the
+            // heaviest glyph on the row, it said nothing of the row being a
+            // VM, and it read as one more of the transport buttons at the
+            // row's end, which are its family (`TASTE_PROBE_VM=paused`).
+            let glyph: gtk::Widget = if resource.kind == ResourceKind::Substrate
+                && resource.status.starts_with("paused")
+            {
+                let why = sentence_case(&resource.status);
+                icon.set_tooltip_text(Some(&why));
+                // The glyph's own size, so the mark's corner is the glyph's
+                // and not the row's.
+                let face = gtk::Overlay::builder()
+                    .child(&icon)
+                    .valign(gtk::Align::Center)
+                    .halign(gtk::Align::Center)
+                    .build();
+                face.add_overlay(
+                    &gtk::Image::builder()
+                        .icon_name("media-playback-pause-symbolic")
+                        .pixel_size(8)
+                        .halign(gtk::Align::Center)
+                        .valign(gtk::Align::Start)
+                        .can_target(false)
+                        .css_classes(["warning", "vm-paused-badge"])
+                        .build(),
+                );
+                face.upcast()
+            } else {
+                icon.clone().upcast()
+            };
             // The name takes what is left, and asks for little: a VM's
             // row carries four graphs and three buttons, and at the
             // strip's narrowest rung a fourteen-character floor pushed the
@@ -2509,7 +2554,7 @@ impl Console {
                     .borrow_mut()
                     .push((status.clone(), resource.clone()));
             }
-            row.append(&icon);
+            row.append(&glyph);
             row.append(&name);
             // A VM's row has no room for its sentence beside four graphs
             // and two buttons — it read "Runni…" — and the graphs and the

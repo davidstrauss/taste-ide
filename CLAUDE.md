@@ -386,7 +386,11 @@ and `TASTE_PROBE_VIEW=task` opens a task's output in front, its row lit
 `TASTE_PROBE_RESOURCES=vm` (with `TASTE_PROBE_VIEW=consolidated-console`)
 poses the console's Resources list as a workspace on a VM has it — the VM
 at the root, the container under it, its image and volumes under that —
-which a shot otherwise never has, since a probe provisions nothing;
+which a shot otherwise never has, since a probe provisions nothing — and
+`TASTE_PROBE_VM=paused` with it poses that VM as the disk guard leaves one
+it froze (`VmSession::guard_disk`): the amber pause on its glyph's screen,
+the guard's reason as the row's tooltip, and its graphs gone flat since,
+which otherwise needs a host writing itself under its floor;
 `TASTE_PROBE_PORT=listening` poses the port tab on its browser face over
 whatever the probe's machine serves on 3000, and `TASTE_PROBE_PORT_SAVE=<path>`
 with it saves that page five seconds in as the address bar's Save button
