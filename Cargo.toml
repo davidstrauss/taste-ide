@@ -44,7 +44,6 @@ taste-semantic = { path = "crates/taste-semantic" }
 taste-confine = { path = "crates/taste-confine" }
 
 anyhow = "1"
-thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "io-std", "sync", "macros", "net", "time", "fs", "signal"] }
@@ -85,7 +84,6 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 # (taste_core::passkeys): already here through rustls.
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-webpki-roots = "1"
 http-body-util = "0.1"
 # Voice input (taste-voice): local speech-to-text and the microphone.
 whisper-rs = "0.16"
