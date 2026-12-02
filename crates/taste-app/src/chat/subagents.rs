@@ -8,7 +8,7 @@
 //! touches a widget.
 //!
 //! **Only what the agent reports.** The pinned Claude Code adapter
-//! (`claude-agent-acp` 0.107.0, to a client that asks for none of its
+//! (`claude-agent-acp` 0.113.0, to a client that asks for none of its
 //! subagent extensions, which this one does not) says this much about a
 //! subagent, and the tab shows this much and nothing it would have to
 //! guess:

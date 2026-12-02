@@ -65,11 +65,11 @@ use anyhow::{bail, Context, Result};
 /// Whatever shared libraries the build asks for beyond the base a system
 /// can be counted on for ride along with it ([`SELF_CONTAIN`]), so a bump
 /// that brings a new one needs nothing from the VM or the image.
-pub const NODE_VERSION: &str = "26.13.1";
-/// `node-v26.13.1-linux-x64.tar.gz`.
-const NODE_SHA256_X64: &str = "518674de2b621728a5e4486f5fb3b7d2900bb3cc4aa97969edaa463db99f9778";
-/// `node-v26.13.1-linux-arm64.tar.gz`.
-const NODE_SHA256_ARM64: &str = "80a330b35415382878df18d41afbd106ea89bfb3be0087d6608e289a14c5cc7d";
+pub const NODE_VERSION: &str = "26.14.0";
+/// `node-v26.14.0-linux-x64.tar.gz`.
+const NODE_SHA256_X64: &str = "a7fa9204c3f21869de0e3e6658ad8fbd119ade99de373d5791c3b72a7f34341c";
+/// `node-v26.14.0-linux-arm64.tar.gz`.
+const NODE_SHA256_ARM64: &str = "206121672327663b8b41d73a3a72bd412f4e5d336aad55cbdb3abe4af06787c7";
 
 /// What makes a node build carry its own libraries, run as root in a
 /// throwaway container of the files service's image with the build's
@@ -339,7 +339,7 @@ pub fn ensure_in_vm(ssh_port: u16, workspace_root: &Path) -> Result<(String, Opt
 /// load is present and useless — and what it said is the reason, which a
 /// guess at one (an Alpine image's C library) once stood in for while the
 /// real one was a library the image did not carry (2026-11-17).
-pub const PROBE: &str = r#"for d in /opt/taste-agent/node-v26.13.1-linux-*; do
+pub const PROBE: &str = r#"for d in /opt/taste-agent/node-v26.14.0-linux-*; do
   if [ -x "$d/bin/node" ]; then
     if said=$("$d/bin/node" --version 2>&1); then echo "$d/bin"; exit 0; fi
     printf '%s\n' "$said" >&2
