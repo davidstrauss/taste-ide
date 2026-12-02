@@ -3232,22 +3232,49 @@ impl VmSession {
         let Ok(text) = self
             .systemctl(&[
                 "show",
-                "--property=Id,ActiveState,FreezerState,IOWriteBytes",
+                "--property=Id,ActiveState,FreezerState,IOWriteBytes,ControlGroup",
                 "taste-vm-*.service",
             ])
             .await
         else {
             return Vec::new();
         };
+        let mut units = parse_unit_writes(&text);
+        // What each running VM wrote, counted as the meter counts it: on
+        // the devices nothing is stacked on (`parse_cgroup_reading`).
+        // systemd's `IOWriteBytes` sums every device the I/O passed, so on
+        // an encrypted disk it is twice what was written, and a guard that
+        // read it froze a VM at half the rate it meant to. That figure is
+        // kept only for a VM whose cgroup could not be read.
+        for (_, state, written, group) in units.iter_mut() {
+            let Some(group) = group.as_deref().filter(|_| *state == VmState::Running) else {
+                continue;
+            };
+            if let Ok(text) = self
+                .run(
+                    "sh",
+                    vec![
+                        "-c".into(),
+                        CGROUP_READING_SCRIPT.into(),
+                        "sh".into(),
+                        format!("/sys/fs/cgroup{group}"),
+                    ],
+                )
+                .await
+            {
+                if let (_, Some((_, wrote))) = parse_cgroup_reading(&text) {
+                    *written = wrote;
+                }
+            }
+        }
         let now = Instant::now();
-        let units = parse_unit_writes(&text);
         let vms: Vec<GuestWriting> = {
             let mut readings = WRITE_READINGS.lock().unwrap();
-            readings.retain(|name, _| units.iter().any(|(unit, _, _)| unit == name));
+            readings.retain(|name, _| units.iter().any(|(unit, ..)| unit == name));
             units
                 .iter()
-                .filter(|(_, state, _)| state.is_up())
-                .map(|(name, state, written)| {
+                .filter(|(_, state, ..)| state.is_up())
+                .map(|(name, state, written, _)| {
                     let rate = readings.insert(name.clone(), (now, *written)).and_then(
                         |(then, before)| {
                             let seconds = now.duration_since(then).as_secs_f64();
@@ -3846,11 +3873,12 @@ pub fn paused_reason(domain: &str) -> String {
 
 /// `systemctl show`'s blocks for the VM units, as `(name, state, bytes
 /// written)`, for the disk guard.
-fn parse_unit_writes(text: &str) -> Vec<(String, VmState, u64)> {
+fn parse_unit_writes(text: &str) -> Vec<(String, VmState, u64, Option<String>)> {
     let mut units = Vec::new();
     for block in text.split("\n\n") {
         let mut name = None;
         let (mut active, mut freezer, mut written) = ("", "", 0);
+        let mut group = None;
         for line in block.lines() {
             if let Some(id) = line.strip_prefix("Id=") {
                 name = id
@@ -3861,6 +3889,8 @@ fn parse_unit_writes(text: &str) -> Vec<(String, VmState, u64)> {
                 active = state;
             } else if let Some(state) = line.strip_prefix("FreezerState=") {
                 freezer = state;
+            } else if let Some(path) = line.strip_prefix("ControlGroup=") {
+                group = Some(path.to_string()).filter(|path| path.starts_with('/'));
             } else if let Some(bytes) = line.strip_prefix("IOWriteBytes=") {
                 written = bytes
                     .trim()
@@ -3871,7 +3901,12 @@ fn parse_unit_writes(text: &str) -> Vec<(String, VmState, u64)> {
             }
         }
         if let Some(name) = name {
-            units.push((name, VmState::of_unit_freezer(active, freezer), written));
+            units.push((
+                name,
+                VmState::of_unit_freezer(active, freezer),
+                written,
+                group,
+            ));
         }
     }
     units
@@ -5212,15 +5247,20 @@ mod tests {
     #[test]
     fn the_guard_reads_what_each_vm_wrote_and_whether_it_is_frozen() {
         let shown = "Id=taste-vm-taste-a-x.service\nActiveState=active\nFreezerState=running\n\
-                     IOWriteBytes=1048576\n\n\
+                     IOWriteBytes=1048576\nControlGroup=/user.slice/a\n\n\
                      Id=taste-vm-taste-b-y.service\nActiveState=active\nFreezerState=frozen\n\
                      IOWriteBytes=18446744073709551615\n\n\
                      Id=other.service\nActiveState=active\n";
         assert_eq!(
             parse_unit_writes(shown),
             vec![
-                ("taste-a-x".to_string(), VmState::Running, 1_048_576),
-                ("taste-b-y".to_string(), VmState::Paused, 0),
+                (
+                    "taste-a-x".to_string(),
+                    VmState::Running,
+                    1_048_576,
+                    Some("/user.slice/a".to_string())
+                ),
+                ("taste-b-y".to_string(), VmState::Paused, 0, None),
             ]
         );
         assert!(paused_reason("taste-nobody-froze").contains("GiB"));

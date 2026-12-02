@@ -766,8 +766,24 @@ impl EnvironmentRegistry {
             domain,
             "stop requested: its environments snapshotted and stopped in order, then the guest",
         );
-        self.settle_environments_in(domain).await;
         let pool = self.pool();
+        // A VM the disk guard froze answers no ssh, so snapshotting its
+        // environments first stalled on every one's timeout before the stop
+        // could thaw it. It is thawed first: a stop asked for is the user
+        // choosing to let it write what it must to go down cleanly.
+        if let Some(vm) = pool
+            .all_vms()
+            .await
+            .ok()
+            .and_then(|vms| vms.into_iter().find(|vm| vm.domain == domain))
+        {
+            if pool.state(&vm).await.ok() == Some(crate::provision::VmState::Paused) {
+                if let Err(e) = pool.session().thaw(domain).await {
+                    tracing::warn!("{domain}: could not be thawed before its stop: {e:#}");
+                }
+            }
+        }
+        self.settle_environments_in(domain).await;
         let vms = pool.all_vms().await?;
         let vm = vms
             .into_iter()
