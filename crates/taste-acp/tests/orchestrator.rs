@@ -244,6 +244,9 @@ fn attach_strip(
                 OrchestrationRequest::FinishIssue { .. } => {
                     OrchestrationReply::Error("this strip strands nothing".into())
                 }
+                OrchestrationRequest::CreateEnvironment { .. } => {
+                    OrchestrationReply::Error("this strip makes environments for issues".into())
+                }
                 OrchestrationRequest::ChatTranscript { .. } => {
                     OrchestrationReply::Transcript(TranscriptTail::default())
                 }

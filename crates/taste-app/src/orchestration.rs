@@ -41,6 +41,10 @@ pub type FindInside = Rc<
     ) -> taste_core::orchestration::FoundInside,
 >;
 
+/// Record the name an environment was made with (`Console::name_environment`),
+/// installed by the window, which holds the console.
+pub type NameEnvironment = Rc<dyn Fn(taste_core::environment::EnvironmentId, String)>;
+
 /// Start answering orchestration requests on the main thread.
 pub fn attach(
     workspace: &Workspace,
@@ -48,6 +52,7 @@ pub fn attach(
     environments: std::sync::Arc<taste_devcontainer::EnvironmentRegistry>,
     fleet: FleetLookup,
     find: FindInside,
+    name: NameEnvironment,
 ) {
     let requests = workspace.orchestration.requests();
     let root = workspace.root().to_path_buf();
@@ -109,6 +114,52 @@ pub fn attach(
                                     })
                                 }),
                             ),
+                        }),
+                    );
+                }
+                // An environment with no issue: made as a Start makes one,
+                // under the id the server minted, then named, then given its
+                // chat. The task, if any, is the caller's to send — or this
+                // end's, once the caller has stopped waiting.
+                OrchestrationRequest::CreateEnvironment {
+                    env: id,
+                    name: given,
+                    agent,
+                    model,
+                    host,
+                    brief,
+                } => {
+                    if let Some(reopens) = chats.allowance_exhausted() {
+                        let _ = reply
+                            .send(OrchestrationReply::Error(exhausted(&reopens)))
+                            .await;
+                        continue;
+                    }
+                    let answer = answer_or_send(reply.clone(), chats.clone(), id.clone(), brief);
+                    let chats = chats.clone();
+                    let name = name.clone();
+                    crate::environments::create(
+                        environments.clone(),
+                        id,
+                        host,
+                        Box::new(move |outcome| match outcome {
+                            Err(reason) => answer(OrchestrationReply::Error(format!(
+                                "the environment could not be created: {reason}"
+                            ))),
+                            Ok(env) => {
+                                name(env.clone(), given);
+                                chats.create_orchestrated(
+                                    env,
+                                    agent,
+                                    model,
+                                    Box::new(move |outcome| {
+                                        answer(match outcome {
+                                            Ok(created) => OrchestrationReply::Created(created),
+                                            Err(message) => OrchestrationReply::Error(message),
+                                        })
+                                    }),
+                                )
+                            }
                         }),
                     );
                 }
@@ -273,6 +324,40 @@ fn answer_or_finish(
                 Some(Ok(_)) => tracing::info!("{issue}: the brief went to its agent"),
                 Some(Err(e)) => tracing::warn!("{issue}: the brief was not taken: {e}"),
                 None => tracing::warn!("{issue}: no chat to send the brief to"),
+            }
+        });
+    }
+}
+
+/// `environment_create`'s counterpart of [`answer_or_finish`]: the answer
+/// to the caller while it waits, and — once it has stopped waiting — the
+/// task sent here, as the caller would have on that answer. No record to
+/// write first: there is no issue.
+fn answer_or_send(
+    reply: async_channel::Sender<OrchestrationReply>,
+    chats: Rc<Chats>,
+    env: taste_core::environment::EnvironmentId,
+    brief: Option<String>,
+) -> impl FnOnce(OrchestrationReply) + 'static {
+    move |answer: OrchestrationReply| {
+        glib::spawn_future_local(async move {
+            let Err(async_channel::SendError(OrchestrationReply::Created(created))) =
+                reply.send(answer).await
+            else {
+                return;
+            };
+            let Some(brief) = brief else { return };
+            tracing::info!(
+                "{env}: environment_create stopped waiting before its chat was made; sending \
+                 its task here"
+            );
+            match chats
+                .pane_for(&created.chat)
+                .map(|pane| pane.submit_prompt(brief))
+            {
+                Some(Ok(_)) => tracing::info!("{env}: the task went to its agent"),
+                Some(Err(e)) => tracing::warn!("{env}: the task was not taken: {e}"),
+                None => tracing::warn!("{env}: no chat to send the task to"),
             }
         });
     }

@@ -2945,6 +2945,22 @@ impl EnvironmentRegistry {
         });
     }
 
+    /// A fresh id for an environment made without an issue: `e-` and six
+    /// characters of `[a-z0-9]`, the VMs' scheme rather than a counter
+    /// (David, 2026-09-20: "I don't want to deal with a counter"). Drawn
+    /// again when this registry already knows the id, is making it, or has
+    /// its directory on disk; [`mint_environment_id`] is the loop.
+    pub fn fresh_id(&self) -> Result<EnvironmentId> {
+        mint_environment_id(
+            || taste_git::random_slug(crate::provision::NAME_ENTROPY),
+            |id| {
+                self.get(id).is_some()
+                    || self.creating.lock().unwrap().contains_key(id)
+                    || self.env_dir(id).exists()
+            },
+        )
+    }
+
     pub fn create_on(&self, id: EnvironmentId, host: environment::Host) -> Result<Arc<Supervisor>> {
         if id.is_primary() {
             bail!("the primary environment is the main checkout; it is never created");
@@ -6464,8 +6480,66 @@ fn fetch_is_news(
     news
 }
 
+/// What an environment made without an issue is called before anyone names
+/// it: `e-` and a random slug.
+pub const FRESH_ID_PREFIX: &str = "e-";
+
+/// How many draws [`mint_environment_id`] makes before it gives up. At 36⁶
+/// slugs, a run of collisions this long means the check is broken, not the
+/// dice.
+const FRESH_ID_ATTEMPTS: usize = 16;
+
+/// `e-` and whatever `draw` gives, drawn again while `taken` says the id
+/// is in use. Separate from [`EnvironmentRegistry::fresh_id`] so a test can
+/// load the dice.
+pub fn mint_environment_id(
+    mut draw: impl FnMut() -> Result<String>,
+    taken: impl Fn(&EnvironmentId) -> bool,
+) -> Result<EnvironmentId> {
+    for _ in 0..FRESH_ID_ATTEMPTS {
+        let id = EnvironmentId::parse(format!("{FRESH_ID_PREFIX}{}", draw()?))?;
+        if !taken(&id) {
+            return Ok(id);
+        }
+    }
+    bail!("{FRESH_ID_ATTEMPTS} environment ids in a row were already taken; nothing was created")
+}
+
 #[cfg(test)]
 mod tests {
+    /// A fresh id is `e-` and a slug, drawn again past every one already
+    /// taken, and a run of collisions ends in a refusal rather than a loop.
+    #[test]
+    fn a_fresh_id_draws_again_past_one_taken() {
+        use super::{mint_environment_id, EnvironmentId};
+        let mut dice = ["aaaaaa", "aaaaaa", "bbbbbb"].into_iter();
+        let taken = EnvironmentId::parse("e-aaaaaa").unwrap();
+        let id = mint_environment_id(|| Ok(dice.next().unwrap().to_string()), |id| *id == taken)
+            .unwrap();
+        assert_eq!(id.as_str(), "e-bbbbbb");
+        let stuck = mint_environment_id(|| Ok("aaaaaa".to_string()), |id| *id == taken);
+        assert!(stuck.unwrap_err().to_string().contains("already taken"));
+    }
+
+    /// The registry's own draw gives the documented shape.
+    #[test]
+    fn the_registry_mints_ids_in_the_vms_scheme() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let registry = super::EnvironmentRegistry::new_for_tests(
+            workspace.path(),
+            super::EventBus::new(),
+            super::ExecContext::host_unsandboxed_for_tests(),
+            state.path(),
+        );
+        let id = registry.fresh_id().unwrap();
+        let slug = id.as_str().strip_prefix("e-").unwrap();
+        assert_eq!(slug.len(), crate::provision::NAME_ENTROPY);
+        assert!(slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+    }
+
     /// The startup page says why the stream was not read.
     #[test]
     fn a_skipped_freshness_check_says_why() {

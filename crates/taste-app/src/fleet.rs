@@ -613,15 +613,16 @@ pub fn assemble(
         .into_iter()
         .map(|facts| {
             let named = state.environment_name(&facts.env);
-            // An environment is an issue in progress, and the issue's title
-            // is its name: `i-0007` is what the user types, "Fix the gauge"
-            // is what they read. A user-given name still wins over an id
-            // for an environment with no issue (the primary; the old world).
+            // The name the user reads it by: the one recorded for it — given
+            // at its making, by a rename, or copied from the issue it was
+            // started for (`Console::name_from_claims`) — then that issue's
+            // title until the copy lands, then its id.
             let title = facts.working_on.first().map(|issue| issue.title.clone());
             FleetRow {
                 primary: facts.env.is_primary(),
-                name: title
-                    .or_else(|| named.map(str::to_string))
+                name: named
+                    .map(str::to_string)
+                    .or(title)
                     .unwrap_or_else(|| facts.env.to_string()),
                 named: named.is_some(),
                 published: counts.get(facts.env.as_str()).copied().unwrap_or(0),

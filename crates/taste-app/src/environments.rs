@@ -1,11 +1,11 @@
 //! Making an environment: the one path, and the names it uses.
 //!
-//! An environment is created in exactly two situations — a person pressing
-//! Start on an issue in the backlog, and an orchestrator calling
-//! `issue_start` — and both come through here. An environment is an issue
-//! in progress (docs/spikes/issue-is-the-environment.md), so it takes the
-//! issue's id and nothing is generated; what the two paths must agree on
-//! is that the clone never runs on the GTK thread.
+//! An environment is created by a person — Start on an issue, or the
+//! backlog's New environment — or by the coordinator — `issue_start`, or
+//! `environment_create` — and all four come through here. One started for
+//! an issue takes the issue's id; one made without an issue takes a fresh
+//! `e-` id ([`fresh_id`]). What every path must agree on is that the clone
+//! never runs on the GTK thread.
 
 use std::sync::Arc;
 
@@ -31,6 +31,13 @@ pub fn create(
             Err(e) => then(Err(format!("the clone task did not finish: {e}"))),
         }
     });
+}
+
+/// An id for an environment made without an issue: `e-` and a random
+/// slug the registry does not already hold
+/// (`EnvironmentRegistry::fresh_id`).
+pub fn fresh_id(registry: &EnvironmentRegistry) -> anyhow::Result<EnvironmentId> {
+    registry.fresh_id()
 }
 
 /// The environment an issue gets when it is started: the issue's own id,

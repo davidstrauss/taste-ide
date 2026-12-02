@@ -173,6 +173,7 @@ pub fn effect(tool: &str) -> Effect {
         | "issue_status"
         | "chat_status"
         | "chat_transcript_tail"
+        | "environment_list"
         | "review_list" => Effect::Read,
 
         // GET requests to the environment's own server, in a page nobody
@@ -211,7 +212,7 @@ pub fn effect(tool: &str) -> Effect {
         "git_fetch" => Effect::Write,
         // Makes an environment: a clone and, later, a container. Heavy,
         // but additive, and `environment_destroy` is how it is undone.
-        "issue_start" => Effect::Write,
+        "issue_start" | "environment_create" => Effect::Write,
         // Moves the user's branch forward to a published one it already
         // leads to: fast-forward only, so nothing of theirs is rewritten,
         // and an environment's work is what the user asked to be landed.

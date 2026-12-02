@@ -260,6 +260,10 @@ indicator that far into a fetch (MiB), rate and time left in its tooltip
 poses the backlog's status filter on that button, through the toggle
 itself — the filtered list, and the panel's height, which a filter must
 not move;
+`TASTE_PROBE_NEW_ENVIRONMENT=1` adds an environment made with New
+environment (`e-k7m2qx`, named, no issue) to the seeded fleet and opens the
+backlog header's New environment question in the slot under the list
+(`=row` leaves it shut, and any other value is typed into its field);
 `TASTE_PROBE_SYNCED=crates/taste-app/src/fleet.rs,docs/` poses those
 file-tree rows as ignored and synced anyway (a trailing slash for a folder),
 the ⇅ in the status letter's place (`taste_git::sync_ignored`) — a probe

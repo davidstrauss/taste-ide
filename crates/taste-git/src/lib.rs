@@ -13,6 +13,7 @@ use git2::{Repository, Status, StatusOptions};
 pub mod beneath;
 pub mod clone;
 mod converted;
+pub mod ids;
 pub mod issues;
 pub mod mediate;
 pub mod merge;
@@ -37,11 +38,11 @@ pub mod transport;
 
 pub use clone::strip_worktree;
 pub use clone::{clone_local, unpublished_work, unshare_inodes, UnpublishedBranch};
+pub use ids::{format_utc, parse_utc, random_slug};
 pub use issues::{
-    is_issue_id, random_issue_id, random_slug, Attachment, Claim, Comment, Issue, IssueChange,
-    IssueLink, IssueMove, IssueState, IssueSync, LinkCheck, NewAttachment, Resolution,
-    StartOutcome, ISSUES_ORDER_PATH, ISSUES_PUSH_REFSPEC, ISSUES_REF, ISSUES_TRACKING_REF,
-    LEGACY_ISSUES_REF,
+    is_issue_id, random_issue_id, Attachment, Claim, Comment, Issue, IssueChange, IssueLink,
+    IssueMove, IssueState, IssueSync, LinkCheck, NewAttachment, Resolution, StartOutcome,
+    ISSUES_ORDER_PATH, ISSUES_PUSH_REFSPEC, ISSUES_REF, ISSUES_TRACKING_REF, LEGACY_ISSUES_REF,
 };
 pub use mediate::{PublishMode, PublishOutcome, PublishStatus, RefUpdate, HUB_UPDATE_REFSPECS};
 pub use merge::{MergeOutcome, MergePolicy, MergeStatus};
@@ -1452,6 +1453,34 @@ impl GitWorkspace {
     pub fn branch_name(&self) -> Option<String> {
         let head = self.repo.head().ok()?;
         head.shorthand().ok().map(str::to_owned)
+    }
+
+    /// The user's branch: what an environment's work is published against
+    /// and merged into, and what an issue's close is verified against. The
+    /// branch the user's main checkout has out — unless that is an
+    /// environment's (`agents/…`) or none (a detached HEAD), which is the
+    /// checkout borrowed for a moment, not where the user's work goes: then
+    /// the default branch, when there is one here by that name. Taken as
+    /// the checked-out branch whatever it was, a coordinator that checked
+    /// out `agents/<env>` to try it made that the target of every publish
+    /// and merge until it switched back (2026-10-24).
+    pub fn target_branch(&self) -> String {
+        let current = self.branch_name().filter(|branch| branch != "HEAD");
+        if let Some(current) = current.as_ref().filter(|b| !b.starts_with("agents/")) {
+            return current.clone();
+        }
+        let local = |name: &str| self.repo.find_branch(name, git2::BranchType::Local).is_ok();
+        self.default_branch()
+            .map(|(name, _)| name)
+            .filter(|name| local(name))
+            .or_else(|| {
+                ["main", "master"]
+                    .into_iter()
+                    .find(|n| local(n))
+                    .map(str::to_string)
+            })
+            .or(current)
+            .unwrap_or_else(|| "HEAD".to_string())
     }
 
     /// Push the current branch to its upstream (or origin by default).

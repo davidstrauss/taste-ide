@@ -66,6 +66,19 @@ pub fn issue_brief(id: &str, title: &str, body: &str) -> String {
     )
 }
 
+/// The first prompt of an environment made without an issue
+/// (`environment_create`): where it is, where its work goes, and the task.
+/// No review step: an environment is a place to work, and the user decides
+/// when what is published there is merged.
+pub fn environment_brief(id: &str, name: &str, task: &str) -> String {
+    let task = task.trim();
+    format!(
+        "This environment is {id} — \"{name}\" — a checkout and container of its own. \
+         Your branch of record is agents/{id}: commit there and `publish` to hand work \
+         to the user's checkout.\n\n---\n\n{task}"
+    )
+}
+
 /// Who pressed Start on an issue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Starter {
@@ -209,7 +222,9 @@ pub fn coordinator_brief() -> String {
          when the user asks for one. When the work would go better in a fully separate \
          container stack — its own checkout, its own services, running beside theirs — \
          say so and offer one, and start it only if they agree; otherwise the work is \
-         done here. issue_start clones the checkout, builds the \
+         done here. environment_create makes one with a name and, if given, a first \
+         task, no issue needed; environment_list shows every environment and its \
+         branch. issue_start clones the checkout, builds the \
          environment's container and opens an agent in it. There is a cap on how many \
          run at once, so start the top items first, and never start what depends on \
          unfinished work. A refusal from issue_start is a fact, not a retry: it names \
@@ -318,6 +333,24 @@ pub enum OrchestrationRequest {
         host: crate::environment::Host,
         /// The first prompt, for a start whose caller stopped waiting.
         brief: String,
+    },
+    /// Make an environment with no issue behind it (`environment_create`):
+    /// a fresh id, the name the user reads it by, and a chat bound to it
+    /// whose agent comes up in its container. Answered as
+    /// [`OrchestrationRequest::StartIssue`] is, with
+    /// [`OrchestrationReply::Created`]; the caller sends `brief`, when
+    /// there is one, as the first prompt, and the strip sends it itself
+    /// for a caller that stopped waiting.
+    CreateEnvironment {
+        /// Minted by the caller, never an issue's.
+        env: EnvironmentId,
+        /// What the user calls it; recorded as its display name.
+        name: String,
+        agent: Option<String>,
+        model: Option<String>,
+        host: crate::environment::Host,
+        /// The first prompt, if a task was given.
+        brief: Option<String>,
     },
     /// Finish a start that stranded: the environment exists — its clone
     /// was made by an earlier `StartIssue` — but its chat never opened,

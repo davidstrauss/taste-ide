@@ -16696,6 +16696,8 @@ enum ActKind {
     Filed,
     /// `issue_start`
     Started,
+    /// `environment_create` — an environment with no issue behind it.
+    Created,
     /// `issue_update` — completed (which is merged), declined, reopened,
     /// or commented on.
     Updated,
@@ -16761,6 +16763,7 @@ fn act_kind(title: &str) -> Option<ActKind> {
     match mcp_tool_name(title)?.as_str() {
         "issue_create" => Some(ActKind::Filed),
         "issue_start" => Some(ActKind::Started),
+        "environment_create" => Some(ActKind::Created),
         "issue_update" => Some(ActKind::Updated),
         "issue_reorder" => Some(ActKind::Moved),
         "chat_send" => Some(ActKind::Prompted),
@@ -16945,6 +16948,7 @@ fn tool_headline(title: &str, input: Option<&serde_json::Value>) -> Option<Strin
             "chat",
         ),
         "review_list" => "Read what is waiting for review".into(),
+        "environment_list" => "Read the environments".into(),
         "review_merge" => about(
             "Fast-forward the user's branch to the work of",
             "Fast-forward the user's branch to an environment's work",
@@ -17340,6 +17344,20 @@ fn act_headline(
             }
             line
         }
+        ActKind::Created => {
+            let name = field(input, "name").unwrap_or_else(|| "an environment".into());
+            let Some(env) = field(output, "env") else {
+                return format!("Creating {name}…");
+            };
+            let mut line = format!("Created {env} · {name}");
+            if let Some(agent) = field(output, "agent").or_else(|| field(input, "agent")) {
+                line.push_str(&format!(" · {agent}"));
+            }
+            if let Some(model) = field(output, "model").or_else(|| field(input, "model")) {
+                line.push_str(&format!(" · {model}"));
+            }
+            line
+        }
         ActKind::Updated => {
             // `id` in the tool's schema; `issue`, as the other issue tools
             // name it, is what agents also send.
@@ -17405,6 +17423,7 @@ fn act_icon(
     match kind {
         ActKind::Filed => ("list-add-symbolic", None),
         ActKind::Started => ("media-playback-start-symbolic", None),
+        ActKind::Created => ("list-add-symbolic", None),
         ActKind::Updated => match state {
             Some("completed") | Some("closed") => ("checkbox-checked-symbolic", Some("success")),
             Some("declined") => ("window-close-symbolic", Some("error")),
@@ -19806,6 +19825,27 @@ mod tests {
         assert_eq!(tool_headline("mcp__taste-ide__chat_send", None), None);
     }
 
+    /// The coordinator's environment_create is a card of its own: under
+    /// way by the name it was asked for, then the id it was given.
+    #[test]
+    fn a_created_environment_is_titled_by_its_name_and_id() {
+        let input = serde_json::json!({"name": "payments spike", "model": "sonnet"});
+        assert_eq!(
+            step_title("mcp__taste-ide__environment_create", Some(&input), None).as_deref(),
+            Some("Creating payments spike…")
+        );
+        let output = serde_json::json!({"env": "e-k7m2qx", "agent": "claude-code"});
+        assert_eq!(
+            step_title(
+                "mcp__taste-ide__environment_create",
+                Some(&input),
+                Some(&output)
+            )
+            .as_deref(),
+            Some("Created e-k7m2qx · payments spike · claude-code · sonnet")
+        );
+    }
+
     #[test]
     fn an_act_is_the_tool_itself_not_a_title_that_mentions_it() {
         for title in [
@@ -19821,6 +19861,11 @@ mod tests {
             act_kind("mcp__taste-ide__issue_start"),
             Some(ActKind::Started)
         );
+        assert_eq!(
+            act_kind("mcp__taste-ide__environment_create"),
+            Some(ActKind::Created)
+        );
+        assert_eq!(act_kind("mcp__taste-ide__environment_list"), None);
         assert_eq!(act_kind("mcp__taste-ide__issue_status"), None);
         for title in [
             "Searching for 'issue_create|mcp-bridge|tas...'",

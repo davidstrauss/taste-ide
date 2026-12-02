@@ -315,7 +315,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 28;
+pub const GUIDANCE_REVISION: u32 = 29;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -3842,7 +3842,7 @@ impl McpServer {
                     let (clone, source, target) = (
                         clone_root.clone(),
                         branch.clone(),
-                        self.with_main_checkout(|git| Ok(git.issue_target_branch()))
+                        self.with_main_checkout(|git| Ok(git.target_branch()))
                             .await?,
                     );
                     let target_name = target.clone();
@@ -3913,7 +3913,7 @@ impl McpServer {
                     match old {
                         Some(old) => Some(
                             self.with_main_checkout(move |git| {
-                                let target = git.issue_target_branch();
+                                let target = git.target_branch();
                                 git.rebased_publish(old, new, &target)
                             })
                             .await?,
@@ -4119,7 +4119,7 @@ impl McpServer {
                     .filter(|a| !a.is_empty())
                     .map(str::to_string);
                 let (issues, target) = self
-                    .with_main_checkout(move |git| Ok((git.issues()?, git.issue_target_branch())))
+                    .with_main_checkout(move |git| Ok((git.issues()?, git.target_branch())))
                     .await?;
                 let total = issues.len();
                 let matched: Vec<&taste_git::Issue> = issues
@@ -4223,7 +4223,7 @@ impl McpServer {
                                          that exists"
                                     )
                                 })?;
-                            Ok((issue, git.issue_target_branch()))
+                            Ok((issue, git.target_branch()))
                         }
                     })
                     .await?;
@@ -4316,7 +4316,7 @@ impl McpServer {
                 let author = env.as_str().to_string();
                 let (issue, target, checks) = self
                     .with_main_checkout(move |git| {
-                        let target = git.issue_target_branch();
+                        let target = git.target_branch();
                         let issue = git.issue_update(&id, &change, &target, &author)?;
                         let checks = git.issue_merge_check(&issue, &target)?;
                         Ok((issue, target, checks))
@@ -4368,6 +4368,11 @@ impl McpServer {
                 self.require_orchestrator(env, "issue_start")?;
                 self.issue_start(args).await
             }
+            "environment_create" => {
+                self.require_orchestrator(env, "environment_create")?;
+                self.environment_create(args).await
+            }
+            "environment_list" => self.environment_list().await,
             // ...and its opposite, plus `issue_create`'s. Coordinator-only
             // for the reason starting is: a worker removing a sibling's
             // world, or deleting the issue it was told to argue with, is
@@ -4643,7 +4648,7 @@ impl McpServer {
                 let merging = branch.clone();
                 let (target, outcome) = self
                     .with_main_checkout(move |git| {
-                        let target = git.issue_target_branch();
+                        let target = git.target_branch();
                         let current = git.branch_name().unwrap_or_else(|| "HEAD".into());
                         if current != target {
                             anyhow::bail!(
@@ -4717,7 +4722,7 @@ impl McpServer {
                 // clone. Read it where it lives.
                 let (entries, dead, target) = self
                     .with_main_checkout(move |git| {
-                        let target = git.issue_target_branch();
+                        let target = git.target_branch();
                         Ok((
                             git.env_branches(&target)?,
                             git.dead_generation_branches()?,
@@ -4947,19 +4952,121 @@ impl McpServer {
         Ok(json!({ "messages": messages }))
     }
 
-    async fn issue_start(&self, args: Value) -> Result<Value> {
-        use taste_core::orchestration::{OrchestrationReply, OrchestrationRequest};
+    /// The three ceilings a new environment is held to — the running cap,
+    /// the disk budget, and the free-disk floor — checked in that order
+    /// before anything is made. `tool` names the caller in the refusal;
+    /// `finishing` is a stranded start being completed, which makes no
+    /// clone and so is weighed by the cap alone.
+    fn check_ceilings(&self, tool: &str, finishing: bool) -> Result<()> {
+        // Where the unpublished work is read from, in the caller's own terms.
+        let lister = if tool == "issue_start" {
+            "issue_list"
+        } else {
+            "environment_list"
+        };
+        // The first is the resource cap, counted over the environments
+        // that are actually RUNNING — which is what its refusal is
+        // about: a container, an agent process, and a share of the
+        // user's subscription. All three are released when an
+        // environment stops, and flagging one for review stops it, so
+        // counting clones on disk meant three finished-and-merged
+        // environments were enough to refuse a start (i-0013).
+        let running = self.running_environments();
+        if running >= environment::MAX_ORCHESTRATED_ENVIRONMENTS {
+            anyhow::bail!(
+                "this workspace already has {running} agent environments running, and \
+                 {tool} stops at {} — each running one is a container, an agent \
+                 process and a share of the user's subscription. Wait for one to end its \
+                 turn and be flagged for review (which stops it, freeing a slot), or \
+                 destroy one (review_list shows which are merged or rejected, and so \
+                 safe to destroy; {lister} shows which hold unpublished work). A \
+                 stopped environment costs a clone on disk, which the disk budget \
+                 counts and this cap does not.",
+                environment::MAX_ORCHESTRATED_ENVIRONMENTS
+            );
+        }
 
-        let issue_id = arg(&args, &["issue", "id"])
-            .as_str()
-            .map(str::trim)
-            .filter(|i| !i.is_empty())
-            .context(
-                "issue_start needs an `issue`: the id of the issue to start. An \
-                 environment is an issue in progress, so write the issue first \
-                 (issue_create) if there is none.",
-            )?
-            .to_string();
+        // The second is what a stopped environment does still cost: its
+        // clone. Nothing bounded that until David answered the question
+        // the first ceiling raised (2026-09-11: "Bound total clones by
+        // space. You can take 10 GiB.") — by space rather than by a
+        // looser count, which is the better unit, because what runs the
+        // machine out is bytes and a count is only ever a proxy for
+        // them. `MAX_ORCHESTRATED_DISK_BYTES` is the number and
+        // `DISK_BUDGET_SCOPE` is what it is a number of.
+        //
+        // Read, never measured, here: the walk behind this sum runs on
+        // the registry's own cadence, and a `du` on a tool call's
+        // request path is what that cadence exists to avoid.
+        let disk = self.environments.disk_budget();
+        if !finishing && disk.spent() {
+            anyhow::bail!(
+                "this workspace's agent environments already hold {} on disk, and the \
+                 budget is {} ({}) — so nothing was cloned. Destroy one to get its space \
+                 back (review_list shows which are merged or rejected, and so safe to \
+                 destroy; {lister} shows which hold unpublished work). Stopping an \
+                 environment does not help here: a stopped environment gives back its \
+                 container and its agent, and keeps every byte.",
+                environment::format_bytes(disk.used_bytes),
+                environment::format_bytes(disk.budget_bytes),
+                environment::DISK_BUDGET_SCOPE.as_str(),
+            );
+        }
+
+        // And the third, which is the one that actually binds: the disk
+        // itself (David, 2026-09-11: "You should also never take free
+        // disk below 10 GiB."). The budget cannot stand in for this,
+        // because its scope prunes at `.gitignore` and so cannot see the
+        // hundred gigabytes of `target/` that fills a disk — a budget
+        // reading two of ten gibibytes spent on a volume with three
+        // left is the ordinary case, not a corner.
+        //
+        // Measured here rather than read off the cadence, deliberately:
+        // one `statvfs` is a constant-time question, and free space is
+        // the one quantity that moves underneath you while a build runs,
+        // so a cached answer would be a promise about a disk that has
+        // since filled. And when the kernel will not answer, this does
+        // not refuse — `below_floor` is false on `None` — for the same
+        // reason the budget does not refuse on nothing measured.
+        let free = self.environments.free_disk();
+        if !finishing && free.below_floor() {
+            anyhow::bail!(
+                "the disk these environments are written to has {} free, and {} is the \
+                 floor this IDE will not take it below — so nothing was cloned. This is \
+                 not the budget talking: the agent clones here hold {}, inside their {}. \
+                 The floor counts everything on the volume {}, the user's own build \
+                 artifacts, their downloads, another program's logs alike, because a \
+                 disk does not care who filled it. So destroying an environment is \
+                 usually not the way through — every agent clone in this workspace \
+                 together is {}, and {} is what has to come back. Freeing space on this \
+                 machine is the user's to do, and worth telling them plainly: a stale \
+                 `target/`, an unused container image, a downloads folder. Their own \
+                 Start is not bounded by this floor, as it is not bounded by the other \
+                 two; if they judge there is room, that judgement is theirs.",
+                free.free_bytes.map_or_else(
+                    || "an unreadable amount".to_string(),
+                    environment::format_bytes
+                ),
+                environment::format_bytes(free.floor_bytes),
+                environment::format_bytes(disk.used_bytes),
+                environment::format_bytes(disk.budget_bytes),
+                free.volume.display(),
+                environment::format_bytes(disk.used_bytes),
+                environment::format_bytes(free.shortfall_bytes()),
+            );
+        }
+        Ok(())
+    }
+
+    /// The choices a new environment is made with — `agent`, `model`, and
+    /// `where` — read and checked before anything is made: a clone that
+    /// was made and a chat that failed on an unknown agent id is how a
+    /// start stranded (David, 2026-09-22). Shared by `issue_start` and
+    /// `environment_create`.
+    fn start_choices(
+        &self,
+        args: &Value,
+    ) -> Result<(Option<String>, Option<String>, environment::Host)> {
         let agent = args["agent"]
             .as_str()
             .map(str::trim)
@@ -4980,9 +5087,6 @@ impl McpServer {
         if host == environment::Host::Cloud {
             self.environments.cloud_available()?;
         }
-        // The agent, checked before anything is made: a clone that was
-        // made and a chat that failed on an unknown agent id is how a
-        // start stranded (David, 2026-09-22).
         if let Some(agent) = &agent {
             if !taste_core::orchestration::AGENT_IDS.contains(&agent.as_str()) {
                 anyhow::bail!(
@@ -4992,6 +5096,23 @@ impl McpServer {
                 );
             }
         }
+        Ok((agent, model, host))
+    }
+
+    async fn issue_start(&self, args: Value) -> Result<Value> {
+        use taste_core::orchestration::{OrchestrationReply, OrchestrationRequest};
+
+        let issue_id = arg(&args, &["issue", "id"])
+            .as_str()
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+            .context(
+                "issue_start needs an `issue`: the id of the issue to start. An \
+                 environment is an issue in progress, so write the issue first \
+                 (issue_create) if there is none.",
+            )?
+            .to_string();
+        let (agent, model, host) = self.start_choices(&args)?;
 
         // 1. The issue, and whether it can be started.
         let wanted = issue_id.clone();
@@ -5022,99 +5143,8 @@ impl McpServer {
         // it — the chat, the record, the brief — and clones nothing.
         let finishing = self.environments.get(&env).is_some();
 
-        // 2. The two ceilings, in the two units an environment is spent in.
-        //
-        //    The first is the resource cap, counted over the environments
-        //    that are actually RUNNING — which is what its refusal is
-        //    about: a container, an agent process, and a share of the
-        //    user's subscription. All three are released when an
-        //    environment stops, and flagging one for review stops it, so
-        //    counting clones on disk meant three finished-and-merged
-        //    environments were enough to refuse a start (i-0013).
-        let running = self.running_environments();
-        if running >= environment::MAX_ORCHESTRATED_ENVIRONMENTS {
-            anyhow::bail!(
-                "this workspace already has {running} agent environments running, and \
-                 issue_start stops at {} — each running one is a container, an agent \
-                 process and a share of the user's subscription. Wait for one to end its \
-                 turn and be flagged for review (which stops it, freeing a slot), or \
-                 destroy one (review_list shows which are merged or rejected, and so \
-                 safe to destroy; issue_list shows which hold unpublished work). A \
-                 stopped environment costs a clone on disk, which the disk budget \
-                 counts and this cap does not.",
-                environment::MAX_ORCHESTRATED_ENVIRONMENTS
-            );
-        }
-
-        //    The second is what a stopped environment does still cost: its
-        //    clone. Nothing bounded that until David answered the question
-        //    the first ceiling raised (2026-09-11: "Bound total clones by
-        //    space. You can take 10 GiB.") — by space rather than by a
-        //    looser count, which is the better unit, because what runs the
-        //    machine out is bytes and a count is only ever a proxy for
-        //    them. `MAX_ORCHESTRATED_DISK_BYTES` is the number and
-        //    `DISK_BUDGET_SCOPE` is what it is a number of.
-        //
-        //    Read, never measured, here: the walk behind this sum runs on
-        //    the registry's own cadence, and a `du` on a tool call's
-        //    request path is what that cadence exists to avoid.
-        let disk = self.environments.disk_budget();
-        if !finishing && disk.spent() {
-            anyhow::bail!(
-                "this workspace's agent environments already hold {} on disk, and the \
-                 budget is {} ({}) — so nothing was cloned. Destroy one to get its space \
-                 back (review_list shows which are merged or rejected, and so safe to \
-                 destroy; issue_list shows which hold unpublished work). Stopping an \
-                 environment does not help here: a stopped environment gives back its \
-                 container and its agent, and keeps every byte.",
-                environment::format_bytes(disk.used_bytes),
-                environment::format_bytes(disk.budget_bytes),
-                environment::DISK_BUDGET_SCOPE.as_str(),
-            );
-        }
-
-        //    And the third, which is the one that actually binds: the disk
-        //    itself (David, 2026-09-11: "You should also never take free
-        //    disk below 10 GiB."). The budget cannot stand in for this,
-        //    because its scope prunes at `.gitignore` and so cannot see the
-        //    hundred gigabytes of `target/` that fills a disk — a budget
-        //    reading two of ten gibibytes spent on a volume with three
-        //    left is the ordinary case, not a corner.
-        //
-        //    Measured here rather than read off the cadence, deliberately:
-        //    one `statvfs` is a constant-time question, and free space is
-        //    the one quantity that moves underneath you while a build runs,
-        //    so a cached answer would be a promise about a disk that has
-        //    since filled. And when the kernel will not answer, this does
-        //    not refuse — `below_floor` is false on `None` — for the same
-        //    reason the budget does not refuse on nothing measured.
-        let free = self.environments.free_disk();
-        if !finishing && free.below_floor() {
-            anyhow::bail!(
-                "the disk these environments are written to has {} free, and {} is the \
-                 floor this IDE will not take it below — so nothing was cloned. This is \
-                 not the budget talking: the agent clones here hold {}, inside their {}. \
-                 The floor counts everything on the volume {}, the user's own build \
-                 artifacts, their downloads, another program's logs alike, because a \
-                 disk does not care who filled it. So destroying an environment is \
-                 usually not the way through — every agent clone in this workspace \
-                 together is {}, and {} is what has to come back. Freeing space on this \
-                 machine is the user's to do, and worth telling them plainly: a stale \
-                 `target/`, an unused container image, a downloads folder. Their own \
-                 Start is not bounded by this floor, as it is not bounded by the other \
-                 two; if they judge there is room, that judgement is theirs.",
-                free.free_bytes.map_or_else(
-                    || "an unreadable amount".to_string(),
-                    environment::format_bytes
-                ),
-                environment::format_bytes(free.floor_bytes),
-                environment::format_bytes(disk.used_bytes),
-                environment::format_bytes(disk.budget_bytes),
-                free.volume.display(),
-                environment::format_bytes(disk.used_bytes),
-                environment::format_bytes(free.shortfall_bytes()),
-            );
-        }
+        // 2. The ceilings, shared with environment_create.
+        self.check_ceilings("issue_start", finishing)?;
 
         // 3. The environment and its chat, from the strip. The brief rides
         //    along for one case: this call giving up first, which a large
@@ -5267,6 +5297,208 @@ impl McpServer {
                     " The brief has been delivered."
                 },
             ),
+        }))
+    }
+
+    /// Make an environment with no issue behind it: a fresh `e-` id, the
+    /// name the user reads it by, a chat in it whose agent comes up in its
+    /// container, and — when a task is given — that task as the first
+    /// prompt, held until the agent is up. Held to the same three ceilings
+    /// as `issue_start` ([`Self::check_ceilings`]). The coordinator makes
+    /// one only when the user asks for it (David, 2026-12-02).
+    async fn environment_create(&self, args: Value) -> Result<Value> {
+        use taste_core::orchestration::{OrchestrationReply, OrchestrationRequest};
+
+        let name = args["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .context(
+                "environment_create needs a `name`: what the user will call it, \
+                 e.g. \"payments spike\". Nothing was created.",
+            )?
+            .to_string();
+        let task = args["task"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        let (agent, model, host) = self.start_choices(&args)?;
+        self.check_ceilings("environment_create", false)?;
+        let env = self.environments.fresh_id()?;
+        let brief = task
+            .as_deref()
+            .map(|task| taste_core::orchestration::environment_brief(env.as_str(), &name, task));
+
+        let request = OrchestrationRequest::CreateEnvironment {
+            env: env.clone(),
+            name: name.clone(),
+            agent,
+            model,
+            host,
+            brief: brief.clone(),
+        };
+        let reply = match tokio::time::timeout(
+            ORCHESTRATION_CREATE_TIMEOUT,
+            self.workspace.orchestration.request(request),
+        )
+        .await
+        {
+            Err(_) => {
+                return Ok(json!({
+                    "env": env.as_str(),
+                    "chat": env.as_str(),
+                    "name": name,
+                    "state": "being made",
+                    "task_sent": false,
+                    "next": format!(
+                        "{env} is still being made: its clone outlasted this call. Nothing \
+                         more is needed — the IDE opens its chat and sends the task, if one \
+                         was given, when it exists. Watch it with chat_status. Do not call \
+                         environment_create again for it."
+                    ),
+                }));
+            }
+            Ok(reply) => match reply? {
+                OrchestrationReply::Error(message) => anyhow::bail!(
+                    "{message} — if {env} was made without its chat, environment_destroy \
+                     removes it"
+                ),
+                other => other,
+            },
+        };
+        let OrchestrationReply::Created(created) = reply else {
+            anyhow::bail!("the chat strip answered environment_create with something else");
+        };
+        // As `issue_start` does: the new clone weighed now, off the request
+        // path, rather than at the budget's next round.
+        if let Some(supervisor) = self.environments.get(&env) {
+            tokio::spawn(async move {
+                supervisor
+                    .measure_disk(environment::DISK_BUDGET_SCOPE)
+                    .await;
+            });
+        }
+
+        let (queued, held) = match brief {
+            None => (false, false),
+            Some(brief) => {
+                let reply = self
+                    .orchestrate(
+                        OrchestrationRequest::ChatSend {
+                            chat: created.chat.clone(),
+                            text: brief,
+                        },
+                        ORCHESTRATION_TIMEOUT,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "{} exists but did not take the task; chat_send can retry it",
+                            created.chat
+                        )
+                    })?;
+                match reply {
+                    OrchestrationReply::Sent(outcome) => (outcome.queued, outcome.held),
+                    _ => (false, false),
+                }
+            }
+        };
+        let next = match (&task, held) {
+            (None, _) => {
+                "No task was given, so its agent is idle. chat_send gives it one; \
+                          the user can also work there themselves."
+            }
+            (Some(_), true) => {
+                "The task is held in its chat until the agent is up and goes \
+                                on its own; do not re-send it. chat_status says when it has \
+                                gone."
+            }
+            (Some(_), false) => "The task has been delivered. Follow it with chat_status.",
+        };
+        Ok(json!({
+            "env": created.chat.as_str(),
+            "chat": created.chat.as_str(),
+            "name": name,
+            "branch": taste_git::env_branch(created.chat.as_str()),
+            "agent": created.agent,
+            "model": created.model,
+            "model_pending": created.model_pending,
+            "task_sent": task.is_some(),
+            "queued": queued,
+            "held": held,
+            "note": created.note,
+            "next": next,
+        }))
+    }
+
+    /// Every environment: its fleet row, its branch of record against the
+    /// user's branch, and the step its state calls for — beside the
+    /// running count, the cap, and the disk the ceilings are read from.
+    async fn environment_list(&self) -> Result<Value> {
+        let (entries, target) = self
+            .with_main_checkout(move |git| {
+                let target = git.target_branch();
+                Ok((git.env_branches(&target)?, target))
+            })
+            .await?;
+        // Best effort, as `issue_list`'s: with no window to answer for the
+        // fleet, the registry still says which environments exist.
+        let fleet = self.fleet_rows().await;
+        let rows: &[Value] = fleet.as_deref().unwrap_or(&[]);
+        let yours = rows
+            .iter()
+            .find(|row| row["environment"].as_str() == Some(environment::PRIMARY))
+            .cloned();
+        let environments: Vec<Value> = self
+            .environments
+            .list()
+            .into_iter()
+            .filter(|supervisor| !supervisor.id().is_primary())
+            .map(|supervisor| {
+                let id = supervisor.id().as_str().to_string();
+                let mut row = rows
+                    .iter()
+                    .find(|row| row["environment"].as_str() == Some(id.as_str()))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        json!({
+                            "environment": id,
+                            "name": id,
+                            "state": supervisor_state_word(&supervisor.state()),
+                        })
+                    });
+                let entry = entries.iter().find(|entry| entry.env == id);
+                row["branch_of_record"] = match entry {
+                    Some(entry) => json!({
+                        "name": entry.branch.name,
+                        "ahead": entry.relation.ahead,
+                        "behind": entry.relation.behind,
+                        "merged": entry.merged(),
+                        "summary": entry.branch.summary,
+                    }),
+                    None => Value::Null,
+                };
+                row["next"] = Value::String(environment_next(&id, entry, &target));
+                row
+            })
+            .collect();
+        Ok(json!({
+            "target_branch": target,
+            "environments": environments,
+            "yours": yours,
+            "running": self.running_environments(),
+            "total": self.agent_environments(),
+            "cap": environment::MAX_ORCHESTRATED_ENVIRONMENTS,
+            "disk": disk_json(
+                &self.environments.disk_budget(),
+                &self.environments.free_disk(),
+            ),
+            "fleet_known": fleet.is_ok(),
+            "note": "environment_create refuses once `running` reaches `cap`, once \
+                     `disk.used_bytes` reaches `disk.budget_bytes`, or below the free-disk \
+                     floor. A stopped environment holds a clone and no slot; \
+                     environment_destroy is the only thing that gives its disk back.",
         }))
     }
 
@@ -6359,8 +6591,8 @@ fn issue_json(issue: &taste_git::Issue) -> Value {
         "started_by": issue.started_by,
         "agent": issue.agent,
         "model": issue.model,
-        "created": taste_git::issues::format_utc(issue.created),
-        "updated": taste_git::issues::format_utc(issue.updated),
+        "created": taste_git::format_utc(issue.created),
+        "updated": taste_git::format_utc(issue.updated),
         "labels": issue.labels,
         "links": issue.links.iter().map(|l| l.branch.clone()).collect::<Vec<String>>(),
         "body": issue.body,
@@ -6379,7 +6611,7 @@ fn issue_json(issue: &taste_git::Issue) -> Value {
             .iter()
             .map(|c| json!({
                 "author": c.author,
-                "created": taste_git::issues::format_utc(c.created),
+                "created": taste_git::format_utc(c.created),
                 "body": c.body,
             }))
             .collect::<Vec<Value>>(),
@@ -6778,6 +7010,39 @@ fn chat_arg(args: &Value) -> Result<EnvironmentId> {
     // conversation, where it once named every unbound chat at once.
     EnvironmentId::parse(raw)
         .with_context(|| format!("{raw:?} is not a chat id; they look like i-0003"))
+}
+
+/// A supervisor's state as one word, for an environment the fleet did not
+/// answer for.
+fn supervisor_state_word(state: &SupervisorState) -> &'static str {
+    match state {
+        SupervisorState::Preparing { .. } => "preparing",
+        SupervisorState::NoConfig => "no-config",
+        SupervisorState::ConfigDetected => "config-detected",
+        SupervisorState::Building => "building",
+        SupervisorState::Starting => "starting",
+        SupervisorState::Running { .. } => "running",
+        SupervisorState::Failed { .. } => "failed",
+        SupervisorState::Stopped => "stopped",
+    }
+}
+
+/// The step an environment's branch of record calls for.
+fn environment_next(env: &str, entry: Option<&taste_git::EnvBranch>, target: &str) -> String {
+    match entry {
+        None => format!(
+            "Nothing published from {env} yet. chat_status {env} says what its agent is doing."
+        ),
+        Some(entry) if entry.merged() => format!(
+            "Everything {env} published is in {target}. environment_destroy removes it once \
+             the user is done with it."
+        ),
+        Some(entry) => format!(
+            "{} commit(s) on {} are not in {target}: read git diff {target}...{}, then \
+             review_merge {env}.",
+            entry.relation.ahead, entry.branch.name, entry.branch.name
+        ),
+    }
 }
 
 /// Seconds since a commit time, floored at zero (a clock that disagrees
@@ -7306,8 +7571,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "df4b891fd9f403ffc36b8e80f3c70a727c8d55133ff5d391d5e32f2f2ae03551";
-        const AT_REVISION: u32 = 28;
+            "1ac6fb2b3e3ff63d20211d7d6cacd31cb66b2f7287d13da77ad7c50ff7447a8f";
+        const AT_REVISION: u32 = 29;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"
@@ -8220,7 +8485,7 @@ mod tests {
                 .set_str("user.email", "test@example.invalid")
                 .unwrap();
         }
-        let target = hub.issue_target_branch();
+        let target = hub.target_branch();
         commit_on_ref(
             root,
             "refs/heads/agents/worker",
@@ -8341,7 +8606,7 @@ mod tests {
         hub.commit("user work").unwrap();
         let moved = hub.read_ref("HEAD").unwrap().unwrap();
         // The same target the server itself verifies against.
-        let target = hub.issue_target_branch();
+        let target = hub.target_branch();
 
         let socket = serve_on(&server, env.clone(), root.join("worker.sock")).await;
         let mut stream = UnixStream::connect(&socket).await.unwrap();
@@ -10573,6 +10838,27 @@ mod tests {
                             None => OrchestrationReply::Error("no strip in this test".into()),
                         }
                     }
+                    OrchestrationRequest::CreateEnvironment {
+                        env,
+                        name,
+                        agent,
+                        model,
+                        brief,
+                        ..
+                    } => {
+                        recorder.lock().unwrap().push(format!(
+                            "create {env} name={name} agent={agent:?} model={model:?} \
+                             brief={}",
+                            brief.is_some()
+                        ));
+                        OrchestrationReply::Created(CreatedChat {
+                            chat: env.clone(),
+                            agent: agent.clone().unwrap_or_else(|| "claude-code".into()),
+                            model: None,
+                            model_pending: model.clone(),
+                            note: "Its container is NOT running".into(),
+                        })
+                    }
                     OrchestrationRequest::FinishIssue { env, model, .. } => {
                         recorder
                             .lock()
@@ -10591,9 +10877,12 @@ mod tests {
                             .lock()
                             .unwrap()
                             .push(format!("send {chat}: {text}"));
+                        // A fresh environment's container is never up in
+                        // this fake, so — as the real strip does — what is
+                        // sent to it is held.
                         OrchestrationReply::Sent(SendOutcome {
                             queued: false,
-                            held: false,
+                            held: chat.as_str().starts_with("e-"),
                         })
                     }
                     OrchestrationRequest::ChatStatus { chat } => {
@@ -10682,17 +10971,23 @@ mod tests {
             .collect()
     }
 
-    /// The five that act — three that make or move, two that remove. The
+    /// The six that act — four that make or move, two that remove. The
     /// other orchestration tools are reads and every socket serves them
     /// (`orchestration::read_tools`).
-    const ORCHESTRATION_TOOLS: [&str; 5] = [
+    const ORCHESTRATION_TOOLS: [&str; 6] = [
         "issue_start",
+        "environment_create",
         "issue_reorder",
         "chat_send",
         "environment_destroy",
         "issue_delete",
     ];
-    const ORCHESTRATION_READS: [&str; 3] = ["chat_status", "chat_transcript_tail", "review_list"];
+    const ORCHESTRATION_READS: [&str; 4] = [
+        "chat_status",
+        "chat_transcript_tail",
+        "review_list",
+        "environment_list",
+    ];
 
     /// Presence, not refusal: the writes are listed on the coordinator's
     /// socket — the primary's, always, with nothing to designate — and on
@@ -10938,6 +11233,288 @@ mod tests {
             queue["environments"],
             environment::MAX_ORCHESTRATED_ENVIRONMENTS,
             "{queue}"
+        );
+    }
+
+    /// `environment_create` makes an environment with no issue: a fresh
+    /// `e-` id, the name it was given, the chat first and the task second,
+    /// and the task held while the container comes up. No issue is filed
+    /// or claimed on the way.
+    #[tokio::test]
+    async fn environment_create_names_an_environment_and_holds_its_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let (server, workspace, _environments) = build_test_server(root);
+        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
+
+        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
+        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
+        let made = call_tool(
+            &mut on_hub,
+            "environment_create",
+            json!({"name": "payments spike", "task": "Try the new client", "model": "sonnet"}),
+        )
+        .await;
+        assert!(made["error"].is_null(), "{made}");
+        let env = made["env"].as_str().unwrap().to_string();
+        let slug = env.strip_prefix("e-").expect("an e- id");
+        assert_eq!(slug.len(), 6, "{made}");
+        assert_eq!(made["chat"], env);
+        assert_eq!(made["name"], "payments spike");
+        assert_eq!(made["branch"], format!("agents/{env}"));
+        assert_eq!(made["model_pending"], "sonnet");
+        assert_eq!(made["task_sent"], true);
+        assert_eq!(made["held"], true, "{made}");
+        assert!(made["next"].as_str().unwrap().contains("held"), "{made}");
+
+        // The environment and its name first, then the task, which names
+        // the environment's branch of record.
+        let asked = log.lock().unwrap().clone();
+        let acts: Vec<&String> = asked.iter().filter(|line| *line != "fleet").collect();
+        assert!(
+            acts[0].starts_with(&format!("create {env} name=payments spike ")),
+            "{acts:?}"
+        );
+        assert!(acts[0].ends_with("brief=true"), "{acts:?}");
+        assert!(acts[1].starts_with(&format!("send {env}: ")), "{acts:?}");
+        assert!(acts[1].contains("Try the new client"), "{acts:?}");
+        assert!(acts[1].contains(&format!("agents/{env}")), "{acts:?}");
+
+        // No task: the agent is left idle and nothing is sent.
+        let idle = call_tool(
+            &mut on_hub,
+            "environment_create",
+            json!({"name": "scratch"}),
+        )
+        .await;
+        assert!(idle["error"].is_null(), "{idle}");
+        assert_ne!(
+            idle["env"], made["env"],
+            "every environment gets its own id"
+        );
+        assert_eq!(idle["task_sent"], false);
+        assert!(
+            idle["next"].as_str().unwrap().contains("chat_send"),
+            "{idle}"
+        );
+        let idle_env = idle["env"].as_str().unwrap();
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with(&format!("send {idle_env}"))),
+            "{:?}",
+            log.lock().unwrap()
+        );
+
+        // And nothing touched the issue queue.
+        let queue = call_tool(&mut on_hub, "issue_list", json!({"state": "all"})).await;
+        assert_eq!(queue["total"], 0, "{queue}");
+    }
+
+    /// A create with no name makes nothing, and says what a name is; a
+    /// worker's socket does not serve the tool at all.
+    #[tokio::test]
+    async fn environment_create_wants_a_name_and_the_coordinator() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let (server, workspace, environments) = build_test_server(root);
+        environments
+            .create(EnvironmentId::parse("calm-2").unwrap())
+            .unwrap();
+        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
+
+        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
+        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
+        let refused = call_tool(&mut on_hub, "environment_create", json!({"name": "  "})).await;
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains("needs a `name`"), "{error}");
+        assert!(error.contains("Nothing was created"), "{error}");
+
+        let worker_socket = serve_on(
+            &server,
+            EnvironmentId::parse("calm-2").unwrap(),
+            root.join("w.sock"),
+        )
+        .await;
+        let mut on_worker = UnixStream::connect(&worker_socket).await.unwrap();
+        let refused = call_tool(
+            &mut on_worker,
+            "environment_create",
+            json!({"name": "mine"}),
+        )
+        .await;
+        assert!(
+            refused["error"].as_str().unwrap().contains("coordinator"),
+            "{refused}"
+        );
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+    }
+
+    /// The running cap holds `environment_create` as it holds `issue_start`,
+    /// naming the cap and the list it reads from, and nothing reaches the
+    /// chat strip.
+    #[tokio::test]
+    async fn environment_create_stops_at_the_cap_of_running_environments() {
+        use taste_devcontainer::SupervisorState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let (server, workspace, environments) = build_test_server(root);
+        for n in 0..environment::MAX_ORCHESTRATED_ENVIRONMENTS {
+            environments
+                .create(EnvironmentId::parse(format!("env-{n}")).unwrap())
+                .unwrap()
+                .set_state_for_tests(SupervisorState::Running {
+                    container_id: format!("container-{n}"),
+                });
+        }
+        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
+
+        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
+        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
+        let refused = call_tool(&mut on_hub, "environment_create", json!({"name": "more"})).await;
+        let error = refused["error"].as_str().unwrap();
+        assert!(
+            error.contains(&format!(
+                "environment_create stops at {}",
+                environment::MAX_ORCHESTRATED_ENVIRONMENTS
+            )),
+            "{error}"
+        );
+        assert!(error.contains("environment_list shows"), "{error}");
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+    }
+
+    /// The disk budget, with nothing running for the cap to see.
+    #[tokio::test]
+    async fn environment_create_stops_at_the_disk_budget() {
+        use taste_devcontainer::SupervisorState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let (server, workspace, environments) = build_test_server(root);
+        let half = environment::MAX_ORCHESTRATED_DISK_BYTES / 2;
+        for n in 0..2 {
+            let supervisor = environments
+                .create(EnvironmentId::parse(format!("env-{n}")).unwrap())
+                .unwrap();
+            supervisor.set_state_for_tests(SupervisorState::Stopped);
+            supervisor.set_disk_for_tests(half);
+        }
+        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
+
+        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
+        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
+        let refused = call_tool(&mut on_hub, "environment_create", json!({"name": "more"})).await;
+        let error = refused["error"].as_str().unwrap();
+        assert!(
+            error.contains(&environment::format_bytes(
+                environment::MAX_ORCHESTRATED_DISK_BYTES
+            )),
+            "{error}"
+        );
+        assert!(
+            error.contains("Stopping an environment does not help"),
+            "{error}"
+        );
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+    }
+
+    /// The free-disk floor, with the budget nowhere near spent — and with
+    /// room on the disk the same create goes through.
+    #[tokio::test]
+    async fn environment_create_stops_at_the_free_disk_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let (server, workspace, environments) = build_test_server(root);
+        let free = 3 * 1024 * 1024 * 1024;
+        environments.set_free_disk_for_tests(Some(free));
+        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
+
+        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
+        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
+        let refused = call_tool(&mut on_hub, "environment_create", json!({"name": "more"})).await;
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains(&environment::format_bytes(free)), "{error}");
+        assert!(
+            error.contains("Freeing space on this machine is the user's to do"),
+            "{error}"
+        );
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+
+        environments.set_free_disk_for_tests(Some(environment::MIN_FREE_DISK_BYTES));
+        let made = call_tool(&mut on_hub, "environment_create", json!({"name": "more"})).await;
+        assert!(made["error"].is_null(), "{made}");
+    }
+
+    /// `environment_list`: one row per environment, its fleet facts joined
+    /// with its branch of record and a `next`, beside the numbers the
+    /// ceilings are read from.
+    #[tokio::test]
+    async fn environment_list_joins_the_fleet_with_each_branch_of_record() {
+        use taste_devcontainer::SupervisorState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        commit_on_ref(root, "refs/heads/agents/calm-2", "parser.rs", "fixed\n");
+        let (server, workspace, environments) = build_test_server(root);
+        environments
+            .create(EnvironmentId::parse("calm-2").unwrap())
+            .unwrap()
+            .set_state_for_tests(SupervisorState::Running {
+                container_id: "c".into(),
+            });
+        environments
+            .create(EnvironmentId::parse("e-quiet1").unwrap())
+            .unwrap()
+            .set_state_for_tests(SupervisorState::Stopped);
+        let _log = attach_fake_strip(&workspace, None);
+
+        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
+        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
+        let listed = call_tool(&mut on_hub, "environment_list", json!({})).await;
+        assert!(listed["error"].is_null(), "{listed}");
+        assert_eq!(listed["running"], 1, "{listed}");
+        assert_eq!(listed["total"], 2, "{listed}");
+        assert_eq!(listed["cap"], environment::MAX_ORCHESTRATED_ENVIRONMENTS);
+        assert!(listed["disk"]["budget_bytes"].is_u64(), "{listed}");
+        assert_eq!(listed["yours"]["environment"], "primary");
+        assert_eq!(listed["fleet_known"], true);
+        let target = listed["target_branch"].as_str().unwrap().to_string();
+
+        let rows = listed["environments"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "the primary is `yours`, not a row: {listed}");
+        let calm = rows.iter().find(|r| r["environment"] == "calm-2").unwrap();
+        // The fake strip's fleet row, with the branch facts joined on.
+        assert_eq!(calm["mode"], "safe", "{calm}");
+        assert_eq!(calm["branch_of_record"]["name"], "agents/calm-2");
+        assert_eq!(calm["branch_of_record"]["merged"], false);
+        assert!(calm["branch_of_record"]["ahead"].as_u64().unwrap() >= 1);
+        let next = calm["next"].as_str().unwrap();
+        assert!(next.contains("review_merge calm-2"), "{next}");
+        assert!(next.contains(&target), "{next}");
+
+        // One the fleet did not answer for still has a row, from the
+        // registry, and says it has published nothing.
+        let quiet = rows
+            .iter()
+            .find(|r| r["environment"] == "e-quiet1")
+            .unwrap();
+        assert_eq!(quiet["state"], "stopped", "{quiet}");
+        assert!(quiet["branch_of_record"].is_null(), "{quiet}");
+        assert!(
+            quiet["next"]
+                .as_str()
+                .unwrap()
+                .contains("Nothing published"),
+            "{quiet}"
         );
     }
 

@@ -175,6 +175,11 @@ pub struct Row {
     /// the git ref, already synced between machines, and already the place
     /// a decision about an issue is written down.
     pub approved: bool,
+    /// Whether the row is an issue. The primary is not, and neither is an
+    /// environment made without one (`e-…`, the backlog's New
+    /// environment): both are environments the panel lists beside the
+    /// queue, with an environment's actions and none of an issue's.
+    pub issue: bool,
 }
 
 impl Row {
@@ -188,7 +193,7 @@ impl Row {
     }
 
     pub fn is_issue(&self) -> bool {
-        self.group() != Group::Primary
+        self.issue
     }
 
     /// Only the queue is reordered: an environment's place is its state's,
@@ -423,6 +428,7 @@ fn primary_row(fleet: &[FleetRow], current: Option<&EnvironmentId>) -> Row {
         haystack: String::new(),
         // The user's own checkout is not an issue and was never triaged.
         approved: false,
+        issue: false,
     }
 }
 
@@ -467,9 +473,33 @@ pub fn rows(issues: &[Issue], fleet: &[FleetRow], current: Option<&EnvironmentId
                     .labels
                     .iter()
                     .any(|label| label.eq_ignore_ascii_case(APPROVED_LABEL)),
+                issue: true,
             }
         })
         .collect();
+    // Environments with no issue of theirs — made with New environment or
+    // `environment_create`, or left from before issues were environments —
+    // are rows too, under the name they were given, or the panel would be
+    // the one place they could not be found.
+    let issueless: Vec<&FleetRow> = fleet
+        .iter()
+        .filter(|row| !row.primary && !issues.iter().any(|issue| issue.id == row.env.as_str()))
+        .collect();
+    for row in issueless {
+        issues.push(Row {
+            id: row.env.to_string(),
+            title: row.name.clone(),
+            work: work_state(Outcome::Open, true, runtime_of(row), row.review),
+            started_by: None,
+            updated: 0,
+            note: None,
+            live: Some(live_of(row, current)),
+            restoring: false,
+            haystack: String::new(),
+            approved: false,
+            issue: false,
+        });
+    }
     // Stable: within a group the store's order is the order.
     issues.sort_by_key(Row::group);
     out.extend(issues);
@@ -872,6 +902,8 @@ pub struct StartedIssue {
     pub host: taste_core::environment::Host,
 }
 type StartHook = Box<dyn Fn(StartedIssue)>;
+type StartEnvironmentHook = Box<dyn Fn(EnvironmentId, taste_core::environment::Host)>;
+type NewEnvironmentHook = Box<dyn Fn(String)>;
 /// A write waiting its turn: it starts itself when called.
 type QueuedWrite = Box<dyn FnOnce(&Rc<BacklogPanel>)>;
 
@@ -995,6 +1027,11 @@ pub struct BacklogPanel {
     on_refresh: RefCell<Option<RefreshHook>>,
     on_toast: RefCell<Option<ToastHook>>,
     on_start: RefCell<Option<StartHook>>,
+    /// Start, on an environment with no issue: started where it is, or
+    /// moved to the host asked for.
+    on_start_environment: RefCell<Option<StartEnvironmentHook>>,
+    /// The header's New environment, with the name the user gave it.
+    on_new_environment: RefCell<Option<NewEnvironmentHook>>,
     on_select: RefCell<Option<SelectHook>>,
     on_stop: RefCell<Option<SelectHook>>,
     on_rebuild: RefCell<Option<SelectHook>>,
@@ -1187,6 +1224,19 @@ impl BacklogPanel {
         // panel's foot, which appears only when there is something for them
         // to act on and names it (David, 2026-09-09).
         let actions_cluster = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        // New environment: a checkout and container stack of its own, with
+        // no issue behind it. It asks for a name in the slot under the
+        // list, as Rename does. Not about the selected row, so it sits with
+        // Refresh rather than on the intervention bar.
+        let new_environment_button = gtk::Button::builder()
+            .icon_name("list-add-symbolic")
+            .tooltip_text(
+                "New environment: its own checkout, container, and agent chat, beside \
+                 your own",
+            )
+            .css_classes(["flat", "circular", "backlog-new"])
+            .build();
+        actions_cluster.append(&new_environment_button);
         // Refresh: re-read what no render can compute — every
         // environment's branch and unpublished work, the published
         // branches, podman's resources, and the disk footprint. It is one
@@ -1324,8 +1374,10 @@ impl BacklogPanel {
             // body, so folding takes them with it, and the bar has its own
             // reason to be hidden (no subject).
             let refresh = refresh_button.clone();
+            let new_environment = new_environment_button.clone();
             body.connect_visible_notify(move |body| {
                 refresh.set_visible(body.is_visible());
+                new_environment.set_visible(body.is_visible());
             });
         }
 
@@ -1415,6 +1467,8 @@ impl BacklogPanel {
             on_refresh: RefCell::new(None),
             on_toast: RefCell::new(None),
             on_start: RefCell::new(None),
+            on_start_environment: RefCell::new(None),
+            on_new_environment: RefCell::new(None),
             on_select: RefCell::new(None),
             on_stop: RefCell::new(None),
             on_rebuild: RefCell::new(None),
@@ -1617,6 +1671,14 @@ impl BacklogPanel {
         }
         {
             let weak = Rc::downgrade(&panel);
+            new_environment_button.connect_clicked(move |_| {
+                if let Some(panel) = weak.upgrade() {
+                    let _ = panel.ask_environment_name();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&panel);
             refresh_button.connect_clicked(move |_| {
                 let Some(panel) = weak.upgrade() else { return };
                 {
@@ -1663,6 +1725,78 @@ impl BacklogPanel {
 
     pub fn set_on_start(&self, hook: impl Fn(StartedIssue) + 'static) {
         *self.on_start.borrow_mut() = Some(Box::new(hook));
+    }
+
+    /// Start, on an environment with no issue.
+    pub fn set_on_start_environment(
+        &self,
+        hook: impl Fn(EnvironmentId, taste_core::environment::Host) + 'static,
+    ) {
+        *self.on_start_environment.borrow_mut() = Some(Box::new(hook));
+    }
+
+    /// The header's New environment, once the user has named it.
+    pub fn set_on_new_environment(&self, hook: impl Fn(String) + 'static) {
+        *self.on_new_environment.borrow_mut() = Some(Box::new(hook));
+    }
+
+    /// New environment's question, in the slot under the list: what to call
+    /// it. Create makes it on this machine; a blank name makes nothing. The
+    /// field comes back, for a probe to type into.
+    pub fn ask_environment_name(self: &Rc<Self>) -> gtk::Entry {
+        let content = self.open_panel("New environment");
+        content.append(
+            &gtk::Label::builder()
+                .label(
+                    "A checkout and container stack of its own, with an agent chat. \
+                     The name is yours; it gets an id of its own.",
+                )
+                .css_classes(["caption", "dim-label"])
+                .xalign(0.0)
+                .wrap(true)
+                .max_width_chars(40)
+                .build(),
+        );
+        let entry = gtk::Entry::builder()
+            .placeholder_text("Name, e.g. payments spike")
+            .hexpand(true)
+            .build();
+        let create = gtk::Button::builder()
+            .label("Create")
+            .css_classes(["suggested-action"])
+            .sensitive(false)
+            .build();
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.append(&entry);
+        row.append(&create);
+        content.append(&row);
+        {
+            let create = create.clone();
+            entry.connect_changed(move |entry| {
+                create.set_sensitive(!entry.text().trim().is_empty());
+            });
+        }
+        let weak = Rc::downgrade(self);
+        let apply = move |entry: &gtk::Entry| {
+            let name = entry.text().trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            let Some(panel) = weak.upgrade() else { return };
+            panel.close_panel();
+            let hook = panel.on_new_environment.borrow();
+            if let Some(hook) = hook.as_ref() {
+                hook(name);
+            }
+        };
+        {
+            let apply = apply.clone();
+            let entry = entry.clone();
+            create.connect_clicked(move |_| apply(&entry));
+        }
+        entry.connect_activate(move |entry| apply(entry));
+        entry.grab_focus();
+        entry
     }
 
     pub fn set_on_toast(&self, hook: impl Fn(String) + 'static) {
@@ -3476,7 +3610,7 @@ impl BacklogPanel {
         // necessary cleanup of dependencies"). The MCP's issue_delete still
         // wants the environment gone first: that one is an agent's call.
         self.destroy_button.widget.set_sensitive(any(&|row| {
-            row.is_issue() && row.live.as_ref().is_some_and(|live| !live.primary)
+            row.live.as_ref().is_some_and(|live| !live.primary)
         }));
         self.delete_button
             .widget
@@ -3514,6 +3648,16 @@ impl BacklogPanel {
     fn start_selected(self: &Rc<Self>, host: taste_core::environment::Host) {
         for row in self.target_rows() {
             if !can_start(&row, host) {
+                continue;
+            }
+            // An environment with no issue is started where it is, or moved.
+            if !row.is_issue() {
+                if let (Some(live), Some(hook)) = (
+                    row.live.as_ref(),
+                    self.on_start_environment.borrow().as_ref(),
+                ) {
+                    hook(live.env.clone(), host);
+                }
                 continue;
             }
             let issues = self.issues.borrow();
@@ -3817,7 +3961,7 @@ impl BacklogPanel {
         self.write_then(
             None,
             move |git| {
-                let target = git.issue_target_branch();
+                let target = git.target_branch();
                 let change = taste_git::IssueChange {
                     title: Some(for_write.0),
                     body: Some(for_write.1),
@@ -4074,6 +4218,7 @@ mod tests {
             restoring: false,
             haystack: String::new(),
             approved: false,
+            issue: true,
         }
     }
 
@@ -4112,6 +4257,7 @@ mod tests {
         let working = staged(WorkState::Working, Some(Light::Green));
         let review = staged(WorkState::Review, Some(Light::Off));
         let mut home = target_row("primary");
+        home.issue = false;
         home.live = Some(Live {
             cloud: false,
             env: EnvironmentId::primary(),

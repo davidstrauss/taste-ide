@@ -1231,6 +1231,53 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         });
     }
     {
+        // New environment, on the backlog's header: a fresh `e-` id and the
+        // name the user gave it, made and started as a Start makes one —
+        // and Start on such a row, which has no issue to start, starts or
+        // moves the environment itself.
+        let environments = environments.clone();
+        let chats = chats.clone();
+        let workspace = workspace.clone();
+        let aim_panes = aim_panes.clone();
+        let console = console.clone();
+        let aim_pending = aim_pending.clone();
+        let backlog = filetree.backlog();
+        {
+            let environments = environments.clone();
+            let chats = chats.clone();
+            let workspace = workspace.clone();
+            let aim_panes = aim_panes.clone();
+            let console = console.clone();
+            let aim_pending = aim_pending.clone();
+            backlog.set_on_new_environment(move |name| {
+                new_environment(
+                    &environments,
+                    &chats,
+                    &workspace,
+                    &aim_panes,
+                    &console,
+                    &aim_pending,
+                    name,
+                    taste_core::environment::Host::Local,
+                )
+            });
+        }
+        backlog.set_on_start_environment(move |env, host| {
+            start_environment(
+                &environments,
+                &chats,
+                &workspace,
+                &aim_panes,
+                &console,
+                &aim_pending,
+                env,
+                None,
+                host,
+                Box::new(|_, _| {}),
+            )
+        });
+    }
+    {
         // The backlog under that panel. Two wires, and each one is the
         // queue meeting something that already exists rather than a
         // mechanism of its own:
@@ -2773,6 +2820,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         let console = console.clone();
         let rows = fleet_rows.clone();
         let console_for_find = console.clone();
+        let console_for_name = console.clone();
         let chats_for_find = chats.clone();
         crate::orchestration::attach(
             &workspace,
@@ -2788,6 +2836,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 terminals: console_for_find.find_in_scrollback(query, scope),
                 chats: chats_for_find.find_in_transcripts(query, scope),
             }),
+            // `environment_create`'s name, recorded as a rename records one.
+            std::rc::Rc::new(move |env, name| console_for_name.name_environment(env, Some(name))),
         );
     }
 
@@ -3210,6 +3260,20 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         // workspace no longer has it" — an honest rendering of a dishonest
         // fixture.
         console.seed_fleet_for_probe(4);
+        // `TASTE_PROBE_NEW_ENVIRONMENT=1`: after the fleet seed, which it
+        // adds to — an environment made with New environment in the list,
+        // and New environment's name question open in the slot under it;
+        // `=row` leaves the question shut, and any other value is typed
+        // into its field.
+        if let Ok(text) = std::env::var("TASTE_PROBE_NEW_ENVIRONMENT") {
+            console.seed_issueless_for_probe();
+            if text != "row" {
+                let entry = filetree.backlog().ask_environment_name();
+                if text != "1" {
+                    entry.set_text(&text);
+                }
+            }
+        }
         // The subscription pool behind that fleet. A probe has no account
         // and never makes a request, so without this every shot would
         // show the honest empty state — which is worth having a shot of,
@@ -6384,7 +6448,10 @@ fn start_url_bridge(window: &adw::ApplicationWindow, root: &std::path::Path) {
     });
 }
 
-/// The user's Start on an issue (see the wiring in `build_window`).
+/// The user's Start on an issue (see the wiring in `build_window`): the
+/// environment that IS the issue's, made and started by
+/// [`start_environment`], then the start recorded and the issue's brief
+/// drafted in Dispatch.
 #[allow(clippy::too_many_arguments)]
 fn start_issue(
     environments: &std::sync::Arc<taste_devcontainer::EnvironmentRegistry>,
@@ -6405,102 +6472,24 @@ fn start_issue(
             return;
         }
     };
-    if environments.get(&env).is_some() {
-        // Already made: go there rather than make a second — started where
-        // it is, or moved to where this Start asked for, conversation and
-        // uncommitted work with it (`EnvironmentRegistry::move_to`).
-        aim_panes(Some(env.clone()));
-        let moving = environments.host_of(&env) != issue.host;
-        if moving {
-            workspace.events.publish(taste_core::Event::Toast(format!(
-                "Moving {env} to {} — its checkout, uncommitted work, and conversation go \
-                 with it",
-                match issue.host {
-                    taste_core::environment::Host::Cloud => "the cloud",
-                    taste_core::environment::Host::Local => "this machine",
-                }
-            )));
-        }
-        let registry = environments.clone();
-        let events = workspace.events.clone();
-        let host = issue.host;
-        crate::runtime::runtime().spawn(async move {
-            if let Err(e) = registry.move_to(&env, host).await {
-                events.publish(taste_core::Event::Toast(format!("{env}: {e:#}")));
-            }
-        });
-        return;
-    }
     let events = workspace.events.clone();
     let root = workspace.root().to_path_buf();
-    let chats = chats.clone();
     let compose = compose.clone();
-    let aim_panes = aim_panes.clone();
-    let console = console.clone();
-    let registry = environments.clone();
-    // The panes go there now, its start in front from its first stage,
-    // and take it over once it exists, unless the user has gone somewhere
-    // else by then (`aim_pending`).
-    *aim_pending.borrow_mut() = Some(env.clone());
-    // There now: Start is the act of going to it (David, 2026-10-24: "I
-    // should be able to immediately focus an env as soon as I click
-    // start").
-    aim_panes(Some(env.clone()));
-    let pending = aim_pending.clone();
-    let started = env.clone();
-    if issue.host == taste_core::environment::Host::Cloud {
-        workspace.events.publish(taste_core::Event::Toast(format!(
-            "Starting {env} in the cloud — a host is started or made there first, which can \
-             take a few minutes"
-        )));
-    }
-    crate::environments::create(
-        environments.clone(),
+    let host = issue.host;
+    start_environment(
+        environments,
+        chats,
+        workspace,
+        aim_panes,
+        console,
+        aim_pending,
         env,
-        issue.host,
-        Box::new(move |outcome| {
-            let env = match outcome {
-                Ok(env) => env,
-                Err(e) => {
-                    events.publish(taste_core::Event::Toast(e));
-                    // Its making failed: panes that went to it before it
-                    // existed come home, rather than stay on a page saying
-                    // it is being made.
-                    let still_there = pending
-                        .borrow_mut()
-                        .take_if(|wanted| *wanted == started)
-                        .is_some();
-                    if still_there {
-                        aim_panes(None);
-                    }
-                    return;
-                }
-            };
-            // Start means the environment RUNS. Build and bring up its
-            // container now — `Supervisor::reload`, the one lifecycle run
-            // the row's Rebuild and the chat's revival also call, so a
-            // second start is never asked for. It used to be left to the
-            // chat: the first prompt below, once the agent was ready,
-            // queued for revival and that revival started the container.
-            // An agent that never got ready — Copilot in a fresh
-            // environment's home, waiting for a sign-in — meant a clone
-            // with a chat asking to log in and no container, ever (David,
-            // 2026-09-06: "I can't seem to start any issue/environment
-            // other than my personal one").
-            if let Some(supervisor) = registry.get(&env) {
-                let events = events.clone();
-                let started = env.clone();
-                crate::runtime::runtime().spawn(async move {
-                    if let Err(e) = supervisor.start().await {
-                        events.publish(taste_core::Event::Toast(format!("{started}: {e:#}")));
-                    }
-                });
-            }
-            // The chat next, so the record can say what it was started
-            // with; the store records who started it, and under which
-            // agent and model — off this thread, and after the clone
-            // exists, so a failed clone records nothing.
-            let pane = chats.start_agent_in(&env);
+        None,
+        host,
+        Box::new(move |env, pane| {
+            // The store records who started it, and under which agent and
+            // model — off this thread, and after the clone exists, so a
+            // failed clone records nothing.
             let settings = pane.as_ref().map(|pane| {
                 let facts = pane.chat_facts(env.clone());
                 (pane.agent_id(), facts.model)
@@ -6536,8 +6525,199 @@ fn start_issue(
             // the environment the user's.
             if let Some(pane) = pane {
                 pane.activate();
-                hand_to_user(&pane, &compose, &env, &issue);
+                hand_to_user(&pane, &compose, env, &issue);
             }
+            events.publish(taste_core::Event::Toast(format!(
+                "Started {} — {}",
+                env, issue.title
+            )));
+        }),
+    );
+}
+
+/// The user's New environment (the backlog's header): a fresh `e-` id,
+/// drawn off this thread since it looks at the disk, then the environment
+/// made and started as a Start makes one, under the name the user gave
+/// it, its chat's agent brought up idle.
+#[allow(clippy::too_many_arguments)]
+fn new_environment(
+    environments: &std::sync::Arc<taste_devcontainer::EnvironmentRegistry>,
+    chats: &std::rc::Rc<crate::chats::Chats>,
+    workspace: &taste_core::Workspace,
+    aim_panes: &std::rc::Rc<dyn Fn(Option<taste_core::environment::EnvironmentId>)>,
+    console: &std::rc::Rc<crate::console::Console>,
+    aim_pending: &std::rc::Rc<std::cell::RefCell<Option<taste_core::environment::EnvironmentId>>>,
+    name: String,
+    host: taste_core::environment::Host,
+) {
+    let environments = environments.clone();
+    let chats = chats.clone();
+    let workspace = workspace.clone();
+    let aim_panes = aim_panes.clone();
+    let console = console.clone();
+    let aim_pending = aim_pending.clone();
+    glib::spawn_future_local(async move {
+        let registry = environments.clone();
+        let minted = crate::runtime::runtime()
+            .spawn_blocking(move || crate::environments::fresh_id(&registry))
+            .await;
+        let env = match minted {
+            Ok(Ok(env)) => env,
+            Ok(Err(e)) => {
+                workspace
+                    .events
+                    .publish(taste_core::Event::Toast(format!("{e:#}")));
+                return;
+            }
+            Err(e) => {
+                workspace.events.publish(taste_core::Event::Toast(format!(
+                    "drawing an environment id did not finish: {e}"
+                )));
+                return;
+            }
+        };
+        let events = workspace.events.clone();
+        let started = name.clone();
+        start_environment(
+            &environments,
+            &chats,
+            &workspace,
+            &aim_panes,
+            &console,
+            &aim_pending,
+            env,
+            Some(name),
+            host,
+            Box::new(move |env, pane| {
+                if let Some(pane) = pane {
+                    pane.activate();
+                }
+                events.publish(taste_core::Event::Toast(format!(
+                    "Started {started} ({env})"
+                )));
+            }),
+        );
+    });
+}
+
+/// What a start does once its environment exists and its chat is made:
+/// the issue's record and brief, or a new environment's word to the user.
+type Started =
+    Box<dyn FnOnce(&taste_core::environment::EnvironmentId, Option<Rc<crate::chat::ChatPane>>)>;
+
+/// Make and start an environment — or, when it is already made, go to it
+/// and start it where it is or move it where `host` says. The panes are
+/// aimed at it from the first stage. Once it exists it is named (when
+/// `name` is given), its container brought up, its chat made, and
+/// `started` told; a failed making toasts and brings the panes home.
+/// Shared by the user's Start on an issue and the backlog's New
+/// environment.
+#[allow(clippy::too_many_arguments)]
+fn start_environment(
+    environments: &std::sync::Arc<taste_devcontainer::EnvironmentRegistry>,
+    chats: &std::rc::Rc<crate::chats::Chats>,
+    workspace: &taste_core::Workspace,
+    aim_panes: &std::rc::Rc<dyn Fn(Option<taste_core::environment::EnvironmentId>)>,
+    console: &std::rc::Rc<crate::console::Console>,
+    aim_pending: &std::rc::Rc<std::cell::RefCell<Option<taste_core::environment::EnvironmentId>>>,
+    env: taste_core::environment::EnvironmentId,
+    name: Option<String>,
+    host: taste_core::environment::Host,
+    started: Started,
+) {
+    if environments.get(&env).is_some() {
+        // Already made: go there rather than make a second — started where
+        // it is, or moved to where this Start asked for, conversation and
+        // uncommitted work with it (`EnvironmentRegistry::move_to`).
+        aim_panes(Some(env.clone()));
+        let moving = environments.host_of(&env) != host;
+        if moving {
+            workspace.events.publish(taste_core::Event::Toast(format!(
+                "Moving {env} to {} — its checkout, uncommitted work, and conversation go \
+                 with it",
+                match host {
+                    taste_core::environment::Host::Cloud => "the cloud",
+                    taste_core::environment::Host::Local => "this machine",
+                }
+            )));
+        }
+        let registry = environments.clone();
+        let events = workspace.events.clone();
+        crate::runtime::runtime().spawn(async move {
+            if let Err(e) = registry.move_to(&env, host).await {
+                events.publish(taste_core::Event::Toast(format!("{env}: {e:#}")));
+            }
+        });
+        return;
+    }
+    let events = workspace.events.clone();
+    let chats = chats.clone();
+    let aim_panes = aim_panes.clone();
+    let console = console.clone();
+    let registry = environments.clone();
+    // The panes go there now, its start in front from its first stage,
+    // and take it over once it exists, unless the user has gone somewhere
+    // else by then (`aim_pending`).
+    *aim_pending.borrow_mut() = Some(env.clone());
+    // There now: Start is the act of going to it (David, 2026-10-24: "I
+    // should be able to immediately focus an env as soon as I click
+    // start").
+    aim_panes(Some(env.clone()));
+    let pending = aim_pending.clone();
+    let making = env.clone();
+    if host == taste_core::environment::Host::Cloud {
+        workspace.events.publish(taste_core::Event::Toast(format!(
+            "Starting {env} in the cloud — a host is started or made there first, which can \
+             take a few minutes"
+        )));
+    }
+    crate::environments::create(
+        environments.clone(),
+        env,
+        host,
+        Box::new(move |outcome| {
+            let env = match outcome {
+                Ok(env) => env,
+                Err(e) => {
+                    events.publish(taste_core::Event::Toast(e));
+                    // Its making failed: panes that went to it before it
+                    // existed come home, rather than stay on a page saying
+                    // it is being made.
+                    let still_there = pending
+                        .borrow_mut()
+                        .take_if(|wanted| *wanted == making)
+                        .is_some();
+                    if still_there {
+                        aim_panes(None);
+                    }
+                    return;
+                }
+            };
+            if let Some(name) = name {
+                console.name_environment(env.clone(), Some(name));
+            }
+            // Start means the environment RUNS. Build and bring up its
+            // container now — `Supervisor::reload`, the one lifecycle run
+            // the row's Rebuild and the chat's revival also call, so a
+            // second start is never asked for. It used to be left to the
+            // chat: the first prompt below, once the agent was ready,
+            // queued for revival and that revival started the container.
+            // An agent that never got ready — Copilot in a fresh
+            // environment's home, waiting for a sign-in — meant a clone
+            // with a chat asking to log in and no container, ever (David,
+            // 2026-09-06: "I can't seem to start any issue/environment
+            // other than my personal one").
+            if let Some(supervisor) = registry.get(&env) {
+                let events = events.clone();
+                let started = env.clone();
+                crate::runtime::runtime().spawn(async move {
+                    if let Err(e) = supervisor.start().await {
+                        events.publish(taste_core::Event::Toast(format!("{started}: {e:#}")));
+                    }
+                });
+            }
+            let pane = chats.start_agent_in(&env);
+            started(&env, pane);
             // Unless the user went somewhere else while it was being made,
             // or the created event got there first.
             if pending
@@ -6548,10 +6728,6 @@ fn start_issue(
                 aim_panes(Some(env.clone()));
             }
             console.refresh_environment_data(false);
-            events.publish(taste_core::Event::Toast(format!(
-                "Started {} — {}",
-                env, issue.title
-            )));
         }),
     );
 }

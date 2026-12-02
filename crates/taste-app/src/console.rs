@@ -1603,6 +1603,7 @@ impl Console {
                 return; // nothing moved
             }
             console.adopt_claims(&issues);
+            console.name_from_claims();
             *console.issues.borrow_mut() = issues;
             console.announce_issues();
             console.announce_fleet();
@@ -1643,6 +1644,53 @@ impl Console {
         // Replaced wholesale, so a released claim disappears rather than
         // lingering as the last thing an environment was seen holding.
         *self.claim_facts.borrow_mut() = claims;
+    }
+
+    /// An environment working an issue, and never named, takes the issue's
+    /// title as its name — once, into the state file, so it keeps the name
+    /// when issues go (David, 2026-12-02: "I want to drop the whole local
+    /// issue system"). A name the user gave is never written over: the
+    /// check is made again against the file, inside the update.
+    fn name_from_claims(self: &Rc<Self>) {
+        let unnamed: Vec<(EnvironmentId, String)> = {
+            let state = self.state.borrow();
+            self.claim_facts
+                .borrow()
+                .iter()
+                .filter(|(env, _)| {
+                    !env.is_primary()
+                        && state.environment_name(env).is_none()
+                        && self.environments.get(env).is_some()
+                })
+                .filter_map(|(env, claims)| {
+                    claims
+                        .first()
+                        .map(|claim| (env.clone(), claim.title.clone()))
+                })
+                .collect()
+        };
+        if unnamed.is_empty() {
+            return;
+        }
+        let root = self.workspace.root().to_path_buf();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let handle = crate::runtime::runtime().spawn_blocking(move || {
+                taste_core::state::update(&root, |state| {
+                    for (env, title) in &unnamed {
+                        if state.environment_name(env).is_none() {
+                            state.set_environment_name(env, Some(title));
+                        }
+                    }
+                })
+            });
+            let Ok(Ok(state)) = handle.await else { return };
+            let Some(console) = weak.upgrade() else {
+                return;
+            };
+            *console.state.borrow_mut() = state;
+            console.refresh_fleet();
+        });
     }
 
     fn facts_for(&self, supervisor: &Arc<Supervisor>) -> EnvFacts {
@@ -1974,7 +2022,7 @@ impl Console {
                     if let (Some(issue), false) = (issue, text.is_empty()) {
                         let git = taste_git::GitWorkspace::discover(&root)
                             .ok_or_else(|| anyhow::anyhow!("no git repository"))?;
-                        let target = git.issue_target_branch();
+                        let target = git.target_branch();
                         let change = taste_git::IssueChange {
                             comment: Some(text),
                             ..Default::default()
@@ -2148,12 +2196,12 @@ impl Console {
             let handle = crate::runtime::runtime().spawn_blocking(move || {
                 let hub = taste_git::GitWorkspace::discover(&main_checkout);
                 // The branch of record against the branch the user is on.
-                // `issue_target_branch` is the same target the issue close
+                // `target_branch` is the same target the issue close
                 // gate verifies against — two answers to "merged into
                 // what" is one too many.
                 let target = hub
                     .as_ref()
-                    .map(|git| git.issue_target_branch())
+                    .map(|git| git.target_branch())
                     .unwrap_or_else(|| "HEAD".to_string());
                 let mut review_facts: Vec<(EnvironmentId, ReviewFacts)> = Vec::new();
                 for env in under_review {
@@ -2861,6 +2909,30 @@ impl Console {
 
     // --- environment lifecycle -------------------------------------------
 
+    /// Record what the user calls an environment — a rename, or the name a
+    /// new environment was made with — and re-render the fleet with it.
+    /// `None` takes the name away, back to the slug.
+    pub fn name_environment(self: &Rc<Self>, env: EnvironmentId, name: Option<String>) {
+        let root = self.workspace.root().to_path_buf();
+        let weak = Rc::downgrade(self);
+        // A state file is read and written: not on this thread.
+        glib::spawn_future_local(async move {
+            let handle = crate::runtime::runtime().spawn_blocking(move || {
+                taste_core::state::update(&root, |state| {
+                    state.set_environment_name(&env, name.as_deref())
+                })
+            });
+            let Ok(Ok(state)) = handle.await else { return };
+            let Some(console) = weak.upgrade() else {
+                return;
+            };
+            // The console's copy of workspace state is what the fleet
+            // renders from; updating it is what makes the row move.
+            *console.state.borrow_mut() = state;
+            console.refresh_fleet();
+        });
+    }
+
     /// Rename an environment: the one thing the clone directory cannot say.
     fn rename_intervention(self: &Rc<Self>, env: &EnvironmentId) {
         let current = self
@@ -2904,28 +2976,8 @@ impl Console {
             let Some(console) = weak.upgrade() else {
                 return;
             };
-            let name = entry.text().to_string();
-            let root = console.workspace.root().to_path_buf();
-            let env = env.clone();
-            let weak = Rc::downgrade(&console);
-            // A state file is read and written: not on this thread.
-            glib::spawn_future_local(async move {
-                let named = env.clone();
-                let handle = crate::runtime::runtime().spawn_blocking(move || {
-                    taste_core::state::update(&root, |state| {
-                        state.set_environment_name(&named, Some(&name))
-                    })
-                });
-                let Ok(Ok(state)) = handle.await else { return };
-                let Some(console) = weak.upgrade() else {
-                    return;
-                };
-                // The console's copy of workspace state is what the fleet
-                // renders from; updating it is what makes the row move.
-                *console.state.borrow_mut() = state;
-                console.close_intervention();
-                console.refresh_fleet();
-            });
+            console.name_environment(env.clone(), Some(entry.text().to_string()));
+            console.close_intervention();
         };
         {
             let apply = apply.clone();
@@ -4030,6 +4082,46 @@ impl Console {
             );
             self.announce_review_facts();
         }
+        self.refresh_fleet();
+    }
+
+    /// `TASTE_PROBE_NEW_ENVIRONMENT` only: an environment made with New
+    /// environment — an `e-` id, no issue, and the name it was given, held
+    /// in memory rather than written to a state file a probe must not
+    /// touch — beside the seeded fleet.
+    pub fn seed_issueless_for_probe(self: &Rc<Self>) {
+        let env = EnvironmentId::parse("e-k7m2qx").expect("valid probe slug");
+        self.state
+            .borrow_mut()
+            .set_environment_name(&env, Some("Payments spike"));
+        self.probe_rows.borrow_mut().push(EnvFacts {
+            cloud: false,
+            env,
+            state: SupervisorState::Running {
+                container_id: "51d0ae".into(),
+            },
+            authority: taste_core::ConfigAuthority::Project,
+            pending_rebuild: false,
+            reinstating: None,
+            config_reason: None,
+            hook_failure: None,
+            chat: Some(ChatBinding {
+                label: "Payments spike".into(),
+                busy: false,
+                awaits_user: false,
+                orchestrator: false,
+            }),
+            git: Some(EnvGit {
+                branch: Some("main".into()),
+                unpublished: 0,
+                dirty: 0,
+            }),
+            review: taste_core::ReviewState::Working,
+            working_on: Vec::new(),
+            disk: None,
+            spend: fleet::Spend::default(),
+            shells: 0,
+        });
         self.refresh_fleet();
     }
 

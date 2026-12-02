@@ -248,8 +248,8 @@ fn base(id: &str, entry: &Entry, status: &str) -> Value {
     json!({
         "taskId": id,
         "status": status,
-        "createdAt": taste_git::issues::format_utc(entry.created),
-        "lastUpdatedAt": taste_git::issues::format_utc(entry.updated),
+        "createdAt": taste_git::format_utc(entry.created),
+        "lastUpdatedAt": taste_git::format_utc(entry.updated),
         "ttlMs": Value::Null,
         "pollIntervalMs": POLL_INTERVAL_MS,
     })

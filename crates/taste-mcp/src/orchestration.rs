@@ -1,8 +1,8 @@
 //! The orchestration tools: definitions and result shaping.
 //!
-//! Five of these are **authority**: `issue_start` spawns an agent that
-//! will run code in a container; `chat_send` puts words in its mouth;
-//! `issue_reorder` rewrites the user's order of what matters; and
+//! Six of these are **authority**: `issue_start` and `environment_create`
+//! spawn an agent that will run code in a container; `chat_send` puts
+//! words in its mouth; `issue_reorder` rewrites the user's order of what matters; and
 //! `environment_destroy` and `issue_delete` are the opposites of the first
 //! and of `issue_create` — the coordinator's hand on the levers the user's
 //! own panel has. Those are
@@ -58,13 +58,14 @@ pub(crate) const TRANSCRIPT_DEFAULT_LINES: usize = 40;
 /// ...and the most it will return however loudly they ask.
 pub(crate) const TRANSCRIPT_MAX_LINES: usize = 200;
 
-/// The tools that act — spawn an agent, prompt one, reorder the queue, and
-/// the two that remove. Served on the coordinator's socket alone; every
+/// The tools that act — spawn an agent (two ways), prompt one, reorder
+/// the queue, and the two that remove. Served on the coordinator's socket alone; every
 /// other orchestration tool is a read.
 pub(crate) fn is_write(tool: &str) -> bool {
     matches!(
         tool,
         "issue_start"
+            | "environment_create"
             | "issue_reorder"
             | "chat_send"
             | "environment_destroy"
@@ -81,8 +82,9 @@ const MODEL_ARG: &str = "omit for the user's choice; otherwise one of the values
      advertises, exactly as written — Claude Code's are aliases like `opus[1m]` or \
      `sonnet`, never a model's full name. chat_status reports what actually runs";
 
-/// `tools` with issue_start's `model` naming the values each agent has
-/// advertised in this workspace (`taste_core::models`), so the coordinator
+/// `tools` with issue_start's and environment_create's `model` naming the
+/// values each agent has advertised in this workspace
+/// (`taste_core::models`), so the coordinator
 /// chooses from the list rather than guessing at it: it asked for
 /// `claude-opus-5-5[1m]` where Claude Code takes `opus[1m]` (David,
 /// 2026-10-13).
@@ -98,7 +100,7 @@ pub(crate) fn naming_models(
         .map(|(agent, ids)| format!("{agent}: {ids:?}"))
         .collect();
     for tool in &mut tools {
-        if tool["name"] == "issue_start" {
+        if tool["name"] == "issue_start" || tool["name"] == "environment_create" {
             tool["inputSchema"]["properties"]["model"]["description"] = Value::String(format!(
                 "{MODEL_ARG}. Advertised here — {}",
                 known.join("; ")
@@ -164,6 +166,42 @@ pub(crate) fn tools() -> Vec<Value> {
                     }
                 },
                 "required": ["issue"]
+            }),
+        ),
+        crate::protocol::tool(
+            "environment_create",
+            "Make a new environment: its own checkout, container stack, and agent chat, \
+             on branch agents/<env>. Use only when the user asks for another \
+             environment; offer one when fully separate container stacks would help, and \
+             make it only if they agree. `task`, if given, is the agent's first prompt, \
+             held until its container is up. No issue needed.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "what the user will call it, e.g. \"payments spike\""
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "the agent's first prompt; omit to leave it idle"
+                    },
+                    "agent": {
+                        "type": "string",
+                        "enum": taste_core::orchestration::AGENT_IDS,
+                        "description": "one of the IDE's agents; omit to use the user's choice"
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": MODEL_ARG
+                    },
+                    "where": {
+                        "type": "string",
+                        "enum": ["local", "cloud"],
+                        "description": "local (default): a VM on this machine; cloud: a host in the project's cloud, made or started first (minutes), billed while it runs"
+                    }
+                },
+                "required": ["name"]
             }),
         ),
         crate::protocol::tool(
@@ -317,6 +355,14 @@ pub(crate) fn tools() -> Vec<Value> {
                 },
                 "required": ["environment"]
             }),
+        ),
+        crate::protocol::tool(
+            "environment_list",
+            "Every environment: its name, state, chat, branch of record agents/<env> \
+             against the user's branch (ahead, behind, merged), and `next`. Also how many \
+             run against the cap, and the disk budget and floor that environment_create \
+             is held to.",
+            json!({ "type": "object", "properties": {} }),
         ),
         crate::protocol::tool(
             "review_list",

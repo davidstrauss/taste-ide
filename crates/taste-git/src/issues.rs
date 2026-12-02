@@ -51,6 +51,7 @@ use std::collections::BTreeMap;
 use anyhow::{anyhow, bail, Context, Result};
 use git2::Oid;
 
+pub use crate::ids::{format_utc, parse_utc, random_slug};
 use crate::refs::RefFile;
 use crate::review::ENV_BRANCH_PREFIX;
 use crate::GitWorkspace;
@@ -88,31 +89,6 @@ const ISSUE_ID_LEN: usize = 8;
 /// check (`GitWorkspace::fresh_issue_id`).
 pub fn random_issue_id() -> Result<String> {
     Ok(format!("i-{}", random_slug(ISSUE_ID_LEN - 2)?))
-}
-
-/// `len` characters of `[a-z0-9]`, drawn from the OS's randomness by
-/// rejection sampling so every character is equally likely.
-///
-/// The draw behind issue ids, and behind every other name the IDE mints
-/// that must not be a counter — a VM's, for one (David, 2026-09-20: "I
-/// don't want to deal with a counter"). A counter is a promise about
-/// ordering and reuse that nothing here keeps; a random slug promises only
-/// distinctness, which is all a name needs.
-pub fn random_slug(len: usize) -> Result<String> {
-    const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    let mut slug = String::with_capacity(len);
-    let mut bytes = [0u8; 16];
-    while slug.len() < len {
-        getrandom::fill(&mut bytes).context("drawing a random slug")?;
-        for byte in bytes {
-            // 252 = 7 × 36: the largest multiple of the alphabet that fits
-            // in a byte, so `% 36` below is unbiased.
-            if byte < 252 && slug.len() < len {
-                slug.push(ALPHABET[usize::from(byte % 36)] as char);
-            }
-        }
-    }
-    Ok(slug)
 }
 
 /// Whether `id` is shaped like an issue id: `i-` and six of `[a-z0-9]`,
@@ -1410,7 +1386,7 @@ impl GitWorkspace {
         // function with one signature, so it gets the real branch rather
         // than a placeholder that would become a lie the day the gate grows
         // a second reason to look.
-        let target = self.issue_target_branch();
+        let target = self.target_branch();
         self.issue_update(id, &change, &target, author)
     }
 
@@ -1599,34 +1575,6 @@ impl GitWorkspace {
                 })
             }
         }
-    }
-
-    /// The user's branch: what an environment's work is published against
-    /// and merged into, and what a close is verified against. The branch
-    /// the user's main checkout has out — unless that is an environment's
-    /// (`agents/…`) or none (a detached HEAD), which is the checkout
-    /// borrowed for a moment, not where the user's work goes: then the
-    /// default branch, when there is one here by that name. Taken as the
-    /// checked-out branch whatever it was, a coordinator that checked out
-    /// `agents/<env>` to try it made that the target of every publish and
-    /// merge until it switched back (2026-10-24).
-    pub fn issue_target_branch(&self) -> String {
-        let current = self.branch_name().filter(|branch| branch != "HEAD");
-        if let Some(current) = current.as_ref().filter(|b| !b.starts_with("agents/")) {
-            return current.clone();
-        }
-        let local = |name: &str| self.repo.find_branch(name, git2::BranchType::Local).is_ok();
-        self.default_branch()
-            .map(|(name, _)| name)
-            .filter(|name| local(name))
-            .or_else(|| {
-                ["main", "master"]
-                    .into_iter()
-                    .find(|n| local(n))
-                    .map(str::to_string)
-            })
-            .or(current)
-            .unwrap_or_else(|| "HEAD".to_string())
     }
 
     fn require_issue(&self, id: &str) -> Result<Issue> {
@@ -1824,64 +1772,6 @@ fn now_seconds() -> i64 {
         .unwrap_or(0)
 }
 
-/// `2026-08-31T09:12:04Z`. Written rather than pulled in: a date crate for
-/// six lines of civil-calendar arithmetic is a dependency the Flatpak
-/// manifest would have to carry forever.
-pub fn format_utc(seconds: i64) -> String {
-    let days = seconds.div_euclid(86_400);
-    let rem = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
-/// The inverse, tolerant of a missing time part.
-pub fn parse_utc(text: &str) -> Option<i64> {
-    let text = text.trim();
-    let (date, time) = match text.split_once('T') {
-        Some((date, time)) => (date, time.trim_end_matches('Z')),
-        None => (text, "00:00:00"),
-    };
-    let mut date = date.split('-');
-    let year: i64 = date.next()?.parse().ok()?;
-    let month: u32 = date.next()?.parse().ok()?;
-    let day: u32 = date.next()?.parse().ok()?;
-    let mut time = time.split(':');
-    let hour: i64 = time.next()?.parse().ok()?;
-    let minute: i64 = time.next().unwrap_or("0").parse().ok()?;
-    let second: i64 = time.next().unwrap_or("0").parse().ok()?;
-    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
-}
-
-/// Howard Hinnant's `days_from_civil`: days since 1970-01-01.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
-    let month = month as i64;
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// Its inverse.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
-}
-
 #[cfg(test)]
 impl GitWorkspace {
     /// Point a ref wherever, no compare-and-swap — for staging the
@@ -1921,19 +1811,19 @@ mod tests {
         let (_dir, ws) = temp_repo();
         let base = ws.branch_name().unwrap();
         assert!(base == "main" || base == "master", "{base}");
-        assert_eq!(ws.issue_target_branch(), base);
+        assert_eq!(ws.target_branch(), base);
 
         let head = ws.repo.head().unwrap().peel_to_commit().unwrap();
         for name in ["agents/i-0001", "feature"] {
             ws.repo.branch(name, &head, false).unwrap();
         }
         ws.repo.set_head("refs/heads/agents/i-0001").unwrap();
-        assert_eq!(ws.issue_target_branch(), base);
+        assert_eq!(ws.target_branch(), base);
         ws.repo.set_head_detached(head.id()).unwrap();
-        assert_eq!(ws.issue_target_branch(), base);
+        assert_eq!(ws.target_branch(), base);
         // A branch of the user's own is theirs to work on.
         ws.repo.set_head("refs/heads/feature").unwrap();
-        assert_eq!(ws.issue_target_branch(), "feature");
+        assert_eq!(ws.target_branch(), "feature");
     }
 
     #[test]
@@ -1990,15 +1880,6 @@ mod tests {
         assert!(!text.contains("labels:"), "{text}");
         assert!(!text.contains("links:"), "{text}");
         assert_eq!(Issue::parse("i-0001", &text).unwrap().started_by, None);
-    }
-
-    #[test]
-    fn utc_stamps_round_trip() {
-        for seconds in [0_i64, 1_756_638_724, 951_782_400, 4_102_444_800] {
-            let text = format_utc(seconds);
-            assert_eq!(parse_utc(&text), Some(seconds), "{text}");
-        }
-        assert_eq!(format_utc(1_756_638_724), "2025-08-31T11:12:04Z");
     }
 
     /// Ids are random draws in the documented shape, distinct, and the
@@ -2244,7 +2125,7 @@ mod tests {
                     resolution: Some(Resolution::Completed),
                     ..Default::default()
                 },
-                &ws.issue_target_branch(),
+                &ws.target_branch(),
                 "primary",
             )
             .unwrap();
@@ -2254,7 +2135,7 @@ mod tests {
     #[test]
     fn a_linked_issue_refuses_to_close_until_the_branch_is_merged() {
         let (dir, ws) = temp_repo();
-        let target = ws.issue_target_branch();
+        let target = ws.target_branch();
         // Work on a published branch, one commit ahead of the target.
         ws.create_branch("agents/env-1").unwrap();
         ws.switch_branch("agents/env-1").unwrap();
@@ -2296,7 +2177,7 @@ mod tests {
     #[test]
     fn a_merged_branch_stays_verifiable_after_it_is_deleted() {
         let (dir, ws) = temp_repo();
-        let target = ws.issue_target_branch();
+        let target = ws.target_branch();
         ws.create_branch("agents/env-1").unwrap();
         ws.switch_branch("agents/env-1").unwrap();
         fs::write(dir.path().join("b.txt"), "work\n").unwrap();
@@ -2792,7 +2673,7 @@ mod tests {
                 resolution: Some(Resolution::Completed),
                 ..Default::default()
             },
-            &ws.issue_target_branch(),
+            &ws.target_branch(),
             "david@laptop",
         )
         .unwrap();
@@ -2810,7 +2691,7 @@ mod tests {
     #[test]
     fn the_close_gate_checks_the_issues_own_environment_branch() {
         let (dir, ws) = temp_repo();
-        let target = ws.issue_target_branch();
+        let target = ws.target_branch();
         let id = ws
             .issue_create("needs code", "", &[], "primary")
             .unwrap()
@@ -2944,7 +2825,7 @@ mod tests {
                 resolution: Some(Resolution::Completed),
                 ..Default::default()
             },
-            &ws.issue_target_branch(),
+            &ws.target_branch(),
             "primary",
         )
         .unwrap();
@@ -2961,7 +2842,7 @@ mod tests {
     #[test]
     fn declining_keeps_the_record_and_is_checked_against_nothing() {
         let (dir, ws) = temp_repo();
-        let target = ws.issue_target_branch();
+        let target = ws.target_branch();
         let id = ws
             .issue_create("not worth it", "", &[], "primary")
             .unwrap()
