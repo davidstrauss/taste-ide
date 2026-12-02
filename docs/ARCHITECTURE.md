@@ -22,16 +22,23 @@ and move on.
    console (tabbed terminals) on the bottom, AI chat on the right. Panes can
    be resized and collapsed, never rearranged, never floated, never split
    further.
-1b. **The backlog is the app's single top-level control; every other
-   pane shows the selected environment's resources.** One list: your own
-   checkout first, then every issue — and a started issue *is* its
-   environment, so its row carries the environment's light, sparkline and
-   marks. There is no environment that is not an issue in progress, and no
-   second list of them. The file tree, the git views, the editor's tab
-   set, the console and the chat all render one world — the one the
-   backlog says you are in. Selecting there IS the context switch, and it
-   is the only one. See "The backlog is the single top-level control"
-   under The panes.
+1b. **The Environments list is the app's single top-level control; every
+   other pane shows the selected environment's resources.** One list: your
+   own checkout first, then every other environment by name, each row
+   carrying the environment's light, sparkline, and marks. There is no
+   second list of them, and no queue of work behind it: an environment is
+   a container stack with its own checkout, branch, and chat, made when
+   the user asks for one (an agent may offer another when fully separate
+   container stacks would help, and never makes one on its own). The file
+   tree, the git views, the editor's tab set, the console, and the chat
+   all render one world — the one the list says you are in. Selecting
+   there IS the context switch, and it is the only one. See "The
+   Environments list is the single top-level control" under The panes.
+   Until 2026-12-02 the list was a backlog of issues, an environment was
+   an issue in progress, and the issues lived on `refs/issues/queue`
+   (David: "I want to drop the whole local issue system and its
+   persistence in git. Environments are still fine, but they don't need
+   approved/etc. status any more.").
 2. **ACP is the primary agent abstraction.** The IDE is an
    [Agent Client Protocol](https://agentclientprotocol.com) client first.
    Claude Code, Gemini CLI, GitHub Copilot, and anything else that speaks ACP
@@ -74,7 +81,6 @@ configuration:
 | The project's named commands | `Taskfile.yml` at the root ([taskfile.dev](https://taskfile.dev); any name `task` looks for) — listed under Tasks in the flank as `task --list-all --json` in the environment says them, read off the file when it cannot, and run in the environment's container; a task's output is a log tab. A task whose `requires` names `FILE` is offered on a file's menu in the tree, one that names `DIR` on a folder's, and one that names `FILE_OR_DIR` on both; `FILE_RS` is a file offered only on `.rs` files, in any case (`FILE_TAR_GZ` on `.tar.gz`), and nothing enforces it; given the path absolute in the container; a play asks for whatever else `requires` names, with an `enum`'s values as a choice. `requires` is read from the Taskfile by the confined `taste-taskfile` helper, which a test holds to the pinned Task's own `--dry` |
 | User file templates | `~/.config/taste-ide/templates/<file-name>/<variant>` — one plain file per variant; the directory listing *is* the configuration |
 | An environment's branch | `agents/<env>` in the main checkout — one per environment, derived from its id (`taste_git::env_branch`), never chosen |
-| The issue queue and its backlog order | `refs/issues/queue`: `issues/<id>/issue.md`, comments beside it, and one `order` file of ids |
 | Repo-level IDE config | `.taste.yaml` at the root — currently nothing needs it (state is not config and lives in `$XDG_STATE_HOME`); any future project-level setting that survives the convention-over-configuration bar goes here and nowhere else |
 | The Anthropic credential | `$XDG_STATE_HOME/taste-ide/workspaces/<name>-<hash of the root>/anthropic.json` — **this project's** IDE state, keyed by the checkout's root and never inside it, and never another program's storage (`taste_authproxy::credentials`) |
 | The account's model listing | `…/<name>-<hash>/models.json` beside it — a cache of the documented Models API, discarded on a version mismatch. Per project because it caches what *that credential's* account can run (`taste_authproxy::models`) |
@@ -234,12 +240,10 @@ What that leaves genuinely enforced, in every mode:
   would mount some in. The push-URL rewrite
   (`taste_core::policy::agent_git_config`) is defense-in-depth and a clear
   error, never the enforcement. Push is a deliberate, user-only action in
-  the file tree header — and that one action is now what carries the issue
-  queue to a remote as well: the push includes
-  `refs/issues/queue:refs/issues/queue` when the ref exists. Agents write
-  issues through IDE tools all day and still cannot publish one anywhere;
-  a queue leaves this machine because a human pressed the button that
-  already meant "send my work out".
+  the file tree header, and it pushes the branch and nothing else. (Until
+  2026-12-02 it also carried the local issue queue,
+  `refs/issues/queue`; the IDE now neither reads nor writes that ref, and
+  never deletes one a repository already holds.)
 - **The repo cannot break out via its devcontainer config**
   (`taste-devcontainer::security`): `runArgs` allowlisted (no
   `--privileged` as asked, no extra volumes, and `--security-opt`,
@@ -574,7 +578,7 @@ The escape hatch (direct SDK embedding) follows the same topology.
 | `taste-core` | Shared state, event bus, workspace model, config. No GTK. |
 | `taste-acp` | ACP client: agent registry, subprocess lifecycle, session model, the SDK escape hatch trait. No GTK. |
 | `taste-authproxy` | HTTP proxy holding the Anthropic credential so agent processes hold only a revocable placeholder. Serves loopback, plus any byte stream handed to `serve_stream` — which is how a relocated agent reaches it, over its environment's channel, from inside a container that can neither route to the IDE's loopback nor dial a socket the IDE bound. On by default; `TASTE_AUTH_PROXY=0` opts out. No GTK. |
-| `taste-git` | Status/stage/unstage/commit/push over libgit2, the `refs/taste/*` substrate (compare-and-swap writes that touch neither HEAD, index nor working tree), and the issue queue that lives on one of those refs. No GTK. |
+| `taste-git` | Status/stage/unstage/commit/push over libgit2, the `refs/taste/*` substrate (compare-and-swap writes that touch neither HEAD, index nor working tree). No GTK. |
 | `taste-devcontainer` | devcontainer.json discovery, config-change detection, Podman lifecycle state machine, the **environment channel** (`channel`) that carries the IDE's services into a container that may not dial out to them, and the **substrate** (`substrate`, `machine`) that decides *which* podman all of that reaches. No GTK. |
 | `taste-flatpak` | Flatpak manifest discovery and the build→install→launch pipeline (user-triggered only). No GTK. |
 | `taste-mcp` | MCP server exposing IDE state and control tools. No GTK. |
@@ -597,71 +601,73 @@ No GTK object ever crosses a thread.
 
 ## The panes
 
-### The backlog is the single top-level control
+### The Environments list is the single top-level control
 
-Pinned to the bottom of the file-tree pane (`backlog.rs`), below anything
-else that pane opens, because an indicator a transient panel can displace
-is not an indicator; its own interventions open inside it, under its list.
-It is one
-list. The first row is the user's own checkout, "Personal". Every other row is
-an issue, and **an environment is an issue in progress**
-(`docs/spikes/issue-is-the-environment.md`, shipped 2026-09-05): a started
-issue's row carries its environment — the traffic light, the activity
-sparkline, the amber mark when its chat waits on the user, the accent rail
-when it is flagged for review, the lock while it is the one being watched
-— and the environment's id *is* the issue's (`i-0007`, branch of record
-`agents/i-0007`). A row is two lines: the title, and under it what the
-work is doing. Rows sort by what they are: the ones with an environment
-first, then the queue in the user's order, then the resolved. Selecting a
-row, when it has an environment, aims every pane at it. Ctrl+Shift+E focuses it. The panel
-tints itself when the aim is not home.
+Pinned to the bottom of the file-tree pane (`backlog.rs`, the file keeping
+the name of what the panel was), below anything else that pane opens,
+because an indicator a transient panel can displace is not an indicator;
+its own interventions open inside it, under its list. It is one list. The
+first row is the user's own checkout, "Personal". Every other row is an
+environment, by name, in the order `fleet::assemble` sorts them: the
+environment's glyph for where it stands (starting, running, or stopped),
+badged for an agent waiting on the user and for the container's health,
+the activity sparkline, the amber mark when its chat waits on the user, a
+warning when it holds commits nobody else has, and the lock while it is the
+one being watched. A row is two lines: the name, and under it what the
+environment is doing. Selecting a row aims every pane at it. Ctrl+Shift+E
+focuses it. The panel tints itself when the aim is not home.
 
-**The header carries the count and the actions.** (The subscription gauge
-was here until 2026-09-12; it is in the chat's header now, beside the
-context gauge — one place where what a conversation spends is measured.)
-Start, Stop, Rebuild and Delete act on the **selected row** — Start on a
-queued issue; Stop on a running environment; Rebuild on any environment,
-in any state; Delete asks on the row itself, or opens the destroy
-intervention when the row has an environment. Refresh and New issue are
-the two that are *not* about a row, so they sit at the end and are always
-sensitive, which is the same cue the others give by greying out. Refresh
-re-reads everything no render can compute: every environment's branch and
-unpublished work, the published branches, podman's resources, and the disk
-footprint.
+An environment is a container stack with its own checkout, branch of record
+(`agents/<env>`), and chat, made by the Environments panel's New
+environment button or the coordinator's `environment_create`, and **made
+when the user asks**: an agent may offer another when fully separate
+container stacks would help, and otherwise does the work in the
+environment it is in (David, 2026-12-02: "update agent instructions to
+tell it to only create additional envs by request, though it's welcome to
+offer them if it thinks fully separate container stacks would be
+helpful."). Environments have no state of their own beyond what they are
+doing: no queue, no approved or rejected, and no review stage. Until
+2026-12-02 the list was a backlog of issues on `refs/issues/queue`, an
+environment was an issue in progress (`docs/spikes/issue-is-the-environment.md`,
+shipped 2026-09-05), and a flagged environment's container stopped; David
+dropped the whole local issue system ("Environments are still fine, but
+they don't need approved/etc. status any more.").
 
-The actions are one tight cluster rather than seven items on the header's
-own spacing — a toolbar group reads as a group when its own gaps are
-smaller than the gaps around it, and in a 335px flank six 6px gaps was a
-button's width taken from the count, the only label here that can give any
-up. Rebuild wears the platform's *build* glyph rather than a second
+**The header carries the two actions that are not about a row.** (The
+subscription gauge was here until 2026-09-12; it is in the chat's header
+now, beside the context gauge — one place where what a conversation
+spends is measured.) New environment and Refresh sit at the end and are
+always sensitive. The status filter under it is All, Live, and Stopped,
+and blank rows at the list's foot stand in for the filtered-out ones, so a
+filter does not move the panel's height. Start, Stop, Rebuild, and Remove
+live on the intervention bar at the panel's foot, which appears when there
+is something for them to act on and acts on the **checked rows**, or the
+selected one when none is checked. Refresh re-reads everything no render can compute: every
+environment's branch and unpublished work, the published branches,
+podman's resources, and the disk footprint.
+
+The actions are one tight cluster rather than items on the header's own
+spacing — a toolbar group reads as a group when its own gaps are smaller
+than the gaps around it, and in a 335px flank six 6px gaps was a button's
+width taken from the count, the only label here that can give any up.
+Rebuild wears the platform's *build* glyph rather than a second
 `view-refresh`, which is Refresh's. Folded, the header keeps its facts and
 loses its actions: a row nobody can see is not a row to act on.
 
 **The row's `⋮` menu** (right-click, Menu key, Shift+F10) is what is
-pointed at *one* row, in three sections by what they act on: where the
-issue sits (the four moves), what the issue is (Edit, Decline, Delete),
-and what its environment is (**Open Review**, **Rename**, **Nuke**). The
-last section appears only on a row that HAS an environment — the primary's
-included, which is the row with an environment and no issue, and which
-therefore gets that section and none of the others. Within a section
-items disable rather than disappear, because an action that does not apply
-to this issue still exists; a whole section that would say "this row has
-no container at all" is a paragraph where a silence will do.
+pointed at *one* row: **Open Review**, **Rename**, and **Nuke**, on any
+row that has an environment, the primary's included. Items disable rather
+than disappear, because an action that does not apply to this environment
+still exists.
 
-**A new issue is written in the universal composer under the chat**
-(`compose.rs`, 2026-09-07 — "One composer" taken all the way: the
-backlog's own panel of 2026-09-06 is gone). The backlog aims the one box
-at itself — the header's `+`, the ghost row at the list's foot, F5, B on
-a controller — and Enter files what is in it: the first line the title,
-the rest the body, as a commit message is. It is for a *new* issue only,
-never repurposed for editing, because a half-written issue may be sitting
-in it; editing an issue that exists happens on the row, from the menu's
-Edit, which opens the field in a popover with Save as its pill.
-Attachments become files in the issue's directory on the ref
-(`taste_git::Attachment`), referenced from the body.
-Voice is hold-to-talk into the field, local (`taste-voice`), and never
-acts on words nobody read: the transcript lands in the field for the user
-to send.
+**A new environment is named in the panel's own intervention slot**, under
+its list, where New environment asks for a name; the console asks there
+about a rename or a destroy. The universal composer under the chat
+(`compose.rs`) is the chat's, and has no destination for work to come:
+there is no backlog for it to file into. Voice is hold-to-talk into the
+field, local (`taste-voice`), and never acts on words nobody read: the
+transcript lands in the field for the user to send.
+
 **Every other pane is that environment's, and holds nothing of any
 other's.** This is the layout rule's companion: the arrangement never
 changes, and neither does what the panes are *about*. Concretely —
@@ -680,27 +686,19 @@ files does it through `taste_core::files::Files` — this host's filesystem
 or the VM's files service, one API — and every working-tree operation
 the tree offers goes through `taste_devcontainer::Worktree`, libgit2 here
 and `git` beside the files there. The git views that read refs (log,
-branches, ahead/behind, review, issues, and the fetch and push that carry
+branches, ahead/behind, review, and the fetch and push that carry
 the user's keys) read the peer. `Workspace::checkout_path()` is what the
 tree lists and the editor opens; `Workspace::root()` is the folder, and
 the two are the same path only until the registry places the primary
 (`Event::CheckoutMoved`). ENVIRONMENTS.md → "The plan" has the whole of
 it.
 
-The backlog itself is the one thing in the flank that is **not** the
-selected environment's: the issue queue lives on one ref for the whole
-workspace, and a queued issue belongs to no environment at all. It is
+The Environments list itself is the one thing in the flank that is **not**
+the selected environment's: it lists every environment, and is
 workspace-scoped on purpose. Until 2026-09-05 it was two panels — an
-Environments list above a Backlog — that described the same work from
-two sides and were tied at every seam (a claim, a "working on" caption,
-`chat_create { issue? }`, a publish gate that followed the claim). Making
-the tie the model removed a panel, a naming scheme, three tools' worth of
-overlap, and the case that had no answer: an environment with no issue,
-which is work nobody wrote down. One state per row now
-(`taste_core::work`): queued, starting, working, waiting, failed, stopped,
-review, completed, declined — with the one meaning kept apart on purpose,
-that a *rejected* attempt returns the issue to the queue and only a
-*decline* ends it without a merge.
+Environments list above a Backlog — and then one list of issues carrying
+their environments (`taste_core::work`); the issues are gone and the
+environments are what is listed.
 
 **One selection, stored once.** `window.rs`'s `aim_panes` is the only
 thing that moves it; every surface that can ask (a panel row, a console
@@ -727,13 +725,13 @@ existing async machinery.
 **Three surfaces are exempt, and each for the same reason: they are
 monitors, not panes.** Gadget mode (which *replaces* the panes below a
 breakpoint), the `taste-fleetlink` varlink service (which is external),
-and the backlog itself all enumerate every environment on purpose.
+and the Environments list itself all enumerate every environment on purpose.
 They read the same `fleet::FleetRow`s through one projection, so no
 surface grows an inventory of its own.
 
 **A chat the user cannot see still reaches them.** `ChatBinding::attention`
 (a permission request nobody has answered) lights an amber dot on that
-issue's row in the backlog, so a question in an environment nobody is
+environment's row in the Environments list, so a question in an environment nobody is
 looking at still has a way to ask — the selected environment's own prompt
 is already on screen. Desktop
 notifications are the out-of-window half of the same fact.
@@ -795,7 +793,7 @@ documents and terminals"), and the end of the editor's bar carries the
 selected tab's own controls instead (below).
 
 The flank does not move: it keeps its column, so the geometry above the
-console is what it was — and it keeps the backlog, which is the
+console is what it was — and it keeps the Environments list, which is the
 app's single namer of the selected environment and therefore the reason
 nothing in the console needs to name it. This rung once collapsed the
 flank as well, which made the window read as a stack of full-width bands
@@ -803,7 +801,7 @@ and took that panel away at exactly the width where there is least room
 to name the environment.
 
 Gadget mode replaces the panes with the one panel that was already
-answering the supervision question — the backlog — moved into
+answering the supervision question — the Environments list — moved into
 `gadget::Gadget`'s slot by `FileTree::stow_panels`. It was a
 bespoke card rendering `taste_fleetlink::Snapshot`, which was a second
 widget tree drawing the same facts as the panel. What gadget mode does
@@ -887,11 +885,9 @@ no-op at every other width.
   non-interactive (`taste_git::non_interactive_env`: git's own prompts
   off, ssh in BatchMode), so a step that would have asked fails into a
   toast instead of putting a password prompt on the launching terminal);
-  it also fetches the
-  remote's issue queue into a tracking ref and fast-forwards the local one
-  when that is clean, warning in one line and changing nothing when both
-  sides moved), push button (user-only; agents cannot push, and this is
-  the one place the issue ref goes out), and the git-state filters.
+  it fetches every
+  remote and the push target's tip), push button (user-only; agents cannot
+  push), and the git-state filters.
 - The filters (All / Stashed / Dirty / Staged, with live counts)
   are one-at-a-time radio toggles; the git states swap the tree for a
   changed-files list whose rows open as diffs (the editor's Changes face)
@@ -934,19 +930,22 @@ no-op at every other width.
   inversion) and Mark Resolved for hand-fixed files. Continue Rebase and
   Abort Rebase sit in the header while a rebase is paused. That is the
   entire git UI, by design.
-- **Review is an environment's state, not a list of branches.** Work an
-  agent environment published (docs/ENVIRONMENTS.md, "Git topology:
-  mediated publish" and "The review lifecycle") lands in this checkout on
+- **Review is looking at an environment's branch, not a list of branches.**
+  Work an agent environment published (docs/ENVIRONMENTS.md, "Git topology:
+  mediated publish" and "Reviewing an environment's branch") lands in this checkout on
   that environment's one branch of record, `agents/<env>`, and review
   happens where the environment already is — the console's fleet — because
-  the environment is the unit of review. What the file tree still owns is
+  the environment is the unit of review. It has no review *state* any more
+  (until 2026-12-02 an environment could be flagged for review, merged, or
+  rejected, and a flagged one's container stopped): the merge is the one
+  act that settles anything. What the file tree still owns is
   the *diff*: a branch's changed files against the merge base, and the
   merge itself.
 
   The Inbox filter is **deleted**, not deprecated. It listed published
   branches, and publishing stopped being the thing a user judges: an
-  environment has one branch, publishes to it as a checkpoint as often as
-  it likes, and asks for a judgment once. A list of checkpoints is not a
+  environment has one branch, and publishes to it as a checkpoint as often
+  as it likes. A list of checkpoints is not a
   review queue.
 
   What survived is the half that was about *files*: `FileTree::open_review`
@@ -966,16 +965,16 @@ no-op at every other width.
   the way a watched file carries its environment, and a bar over the diff
   says what is being compared. Leaving the review closes them, through the
   one `FileTree::leave_review` every exit goes through — the Close Review
-  row, entering a filter, aiming the panes elsewhere, and merge or reject
+  row, entering a filter, aiming the panes elsewhere, and a merge
   settling the environment.
   It replaces the list rather than joining the filter group — a review is a
   view of its own, not a sixth state to get out of — and it outranks the
   filters on refresh, so a status pass cannot paint the Dirty list over a
-  review nobody left. **Open Review**, on the backlog row's `⋮` menu, is
+  review nobody left. **Open Review**, on the Environments row's `⋮` menu, is
   what aims it here; the judgment is on the review *tab* the list opens
   (`editor.rs`), under the line that says which two things are being
   compared — so merge (host-side libgit2, computed in the object database
-  and refused whole if it would conflict) and reject are unreachable until
+  and refused whole if it would conflict) is unreachable until
   a file of the branch is on screen. The console does the git and keeps the
   mergedness, and hands it to whatever tab is showing that branch.
 - The ignored-files eye moved out of the filter row and up beside the
@@ -984,14 +983,14 @@ no-op at every other width.
 - **Two sections under the files: Ports, then Logs** (2026-09-06;
   `logview.rs`, `portview.rs`, `rest.rs`). Each is a header row in the
   project-folder row's shape — `[glyph] Logs`, `[glyph] Ports` — over a
-  short list in the backlog's row geometry, collapsible from the header.
+  short list in the Environments list's row geometry, collapsible from the header.
   Both are the *selected environment's*: Logs lists its build and
   lifecycle stream (the supervisor's ring), **what the container itself
   writes** — its main process's stdout and stderr, followed with `podman
   logs` while it runs, since the devcontainer spec has no notion of a log
   to discover and that stream is the one a container formally has — and
   the IDE's own log, each row with a sparkline of how much it has said in
-  the last five minutes (`LogActivity`, the backlog rows' own drawing);
+  the last five minutes (`LogActivity`, the Environments rows' own drawing);
   Ports
   lists the devcontainer's `forwardPorts`, each with its `portsAttributes`
   label and a dot that says whether anything is behind it — **asked of
@@ -1077,8 +1076,7 @@ no-op at every other width.
   the one running thing it describes, which is why the section is Ports.
   **The three sections wear one header** (`filetree::section_header`):
   glyph and bold title in the project-folder row's insets — Logs, Ports,
-  and the backlog too, whose gauge and actions follow on its row, its
-  counts having moved to the status filter's toggles under it
+  and the Environments list too, whose actions follow on its row
   (David, 2026-09-06: "Logs, Ports, and Backlog should all use the same
   design"). Each folds when its header is clicked, with no disclosure
   arrow announcing it (David, same day). **The flank follows the
@@ -1089,12 +1087,12 @@ no-op at every other width.
   review, another environment's file) clears the selection rather than
   leaving a stale one (`Editor::set_on_focus_changed`,
   `FileTree::select_for_editor`).
-- **The backlog is pinned to the bottom of the pane** — below the files'
+- **The Environments list is pinned to the bottom of the pane** — below the files'
   intervention panel, below everything else this pane can open, so the one
   thing that says which world you are in is the one thing that never gets
   displaced (`backlog.rs`; VS Code's remote-indicator corner is the
   acknowledged precedent). **It is a persistent list, not an indicator with
-  a menu behind it:** "Personal" first as the return path, then every issue.
+  a menu behind it:** "Personal" first as the return path, then every environment.
   Clicking a row that has an environment calls the window's one watching
   transition — one click, no menu. The panel tints itself whenever the
   context is not home, and the row the panes are aimed at is selected and
@@ -1133,22 +1131,18 @@ no-op at every other width.
   Past seven rows the panel grows a type-to-filter entry and scrolls
   inside itself rather than growing into the tree, and a floating
   back-to-top button appears once it is scrolled more than a page — the
-  rows that are moving are at the top. The header holds the count and the
-  actions — Start, Stop, Rebuild, and Delete on the selected row, then
-  Refresh and New issue, which are not about a row
-  at all ("The backlog is the single top-level control" above has the
-  detail, and the row's `⋮` menu with it). Start on a queued row is how a
-  world gets made: write down what it is for, then start it. The user's
-  Start leaves its agent idle and drafts the issue's brief in Dispatch,
-  where Enter hands the issue over and clearing it keeps the environment
-  the user's; the coordinator's `issue_start` sends the brief at once
-  (ENVIRONMENTS.md → "The user's Start drafts the brief").
+  rows that are moving are at the top. The header holds New environment and
+  Refresh, which are not about a row; Start, Stop, Rebuild, and Remove are
+  on the bar at the panel's foot ("The Environments list is the single
+  top-level control" above has the detail, and the row's `⋮` menu with
+  it). New environment
+  is how a world gets made: name it, and it comes up with its own
+  checkout, container, and chat.
   Ctrl+Shift+E focuses the panel and walks the rows; Enter switches. A
   single 1 Hz tick refreshes the fleet (pure, equality-guarded) and
   repaints the sparklines (guarded on their own samples), because a
   permanent list has no open-moment to refresh on. The panel renders
-  assembled `FleetRow`s joined to the issues by id and derives nothing of
-  its own.
+  assembled `FleetRow`s and derives nothing of its own.
 - **The tree can be aimed at another environment — read, never edit.**
   Selecting it in the panel — or a console action, a notification, or the
   editor being told to open a file another environment owns, all of which
@@ -1318,7 +1312,7 @@ no-op at every other width.
 
 The **machine room** for the environment the panes are aimed at: what
 podman is holding for it, and the shells running in it. Nothing here says
-what the environment IS — the backlog row in the flank names it, lights
+what the environment IS — the Environments row in the flank names it, lights
 it, and carries its actions.
 
 - `AdwTabView` of VTE terminals, plus one fixture tab — Resources — which
@@ -1359,32 +1353,32 @@ it, and carries its actions.
   were circling: **every fact on it was already drawn somewhere the user
   looks more often.**
 
-  The backlog is the app's single namer of the selected environment
-  ("The backlog is the single top-level control" above), it is permanent,
+  The Environments list is the app's single namer of the selected environment
+  ("The Environments list is the single top-level control" above), it is permanent,
   it is on screen at every rung, and it is where the panes are aimed
   from. So it is also where an environment's state and its actions belong.
   What went where:
 
   | What it was | Where it is |
   |---|---|
-  | the state in words, the traffic light, "needs rebuild" | the backlog row: its light, its second line |
-  | what the mode means for running and writing; the token spend; the publish ledger; the primary's claim | the backlog row's tooltip |
-  | Start / Stop / Rebuild / Delete | the backlog header, acting on the selected row |
-  | Rename, Nuke, Open Review | the backlog row's `⋮` menu, per row |
-  | Refresh everything (branches, published work, podman, footprint) | the backlog header, beside those actions |
-  | the rename / destroy / reject panels | the backlog's intervention panel, under its list |
-  | the review banner's Merge and Reject, and the mergedness note | the review tab in the editor, under the comparison line |
+  | the state in words, the traffic light, "needs rebuild" | the Environments row: its light, its second line |
+  | what the mode means for running and writing; the token spend; the publish ledger; the primary's claim | the Environments row's tooltip |
+  | Start / Stop / Rebuild / Remove | the Environments panel's intervention bar, acting on the checked rows or the selected one |
+  | Rename, Nuke, Open Review | the Environments row's `⋮` menu, per row |
+  | Refresh everything (branches, published work, podman, footprint) | the Environments panel's header, beside those actions |
+  | the rename / destroy panels | the Environments panel's intervention slot, under its list |
+  | the review banner's Merge, and the mergedness note | the review tab in the editor, under the comparison line |
   | the build and lifecycle log, and its Tail | a document, opened from the tree's Logs section (`logview.rs`) |
   | the disk footprint | the Resources tab's tooltip |
 
   Two of those are more than a move. **The judgment is on the review
-  tab**, which makes Merge and Reject unreachable until a file of the
+  tab**, which makes Merge unreachable until a file of the
   branch is open — judging before looking is what the whole review
   lifecycle exists to prevent, and a banner one click from a row and none
   from a diff was the opposite arrangement. And **the interventions open
-  under the backlog's list**, the subpanel whose rows they are about
+  under the Environments list**, the subpanel whose rows they are about
   (`intervention.rs`: the files' flows open under the file list, the
-  backlog's under the backlog — David, 2026-09-06: "at the bottom of the
+  Environments list's under it — David, 2026-09-06: "at the bottom of the
   relevant subpanel"): the console kept a panel inside its own tab, one
   click from nothing it asked about, and there was never a case for a
   modal.
@@ -1421,14 +1415,14 @@ it, and carries its actions.
     and `log` included. Its tooltip carries the footprint,
     because this is the tab that enumerates the things that size is the
     sum of.
-  - **Destroy and delete are held, not asked.** The backlog's bar has a
-    slashed container that removes the selected issue's environment and
-    a trash that deletes the selected issue, and each confirms by being
-    held for two seconds: while held the icon gives way to a completion
+  - **Destroy is held, not asked.** The Environments panel's bar has a
+    slashed container that removes the checked environments, and it
+    confirms by being held for two seconds: while held the icon gives way to a completion
     ring that fills clockwise from twelve, and the action fires when it
     closes; a release before that fires nothing and a toast names the
     hold (`holdbutton.rs`; David, 2026-09-16: "The user will confirm by
-    pressing and holding the button"). The inline "Delete?" on the row
+    pressing and holding the button"). (Until 2026-12-02 a second held button, a trash, deleted the selected
+    issue.) The inline "Delete?" on the row
     and the console panel that enumerated the clone's unpublished work
     before offering a button are both gone; what a destroy removed is
     said afterwards in its toast, and the registry still refuses the
@@ -1441,11 +1435,10 @@ it, and carries its actions.
 
 - **The console still owns the model.** The off-thread passes live here —
   each environment's branch and unpublished work, the user's published
-  branches, the merge-base question behind the review, the issue-queue
-  read, podman's resources, the footprint — and the fleet is assembled
+  branches, the merge-base question behind the review, podman's resources, the footprint — and the fleet is assembled
   here as **pure data** (`taste-app/src/fleet.rs`) from the six places
   those facts live: registry, workspace state, chats, git, podman, proxy.
-  The backlog, gadget mode and the varlink read model render those rows
+  The Environments list, gadget mode and the varlink read model render those rows
   rather than each re-deriving them, and the rows are unit-tested as data.
   Two things are never computed on a render: the per-environment git pass
   and the footprint (a directory walk plus each volume's mountpoint). Both
@@ -1577,14 +1570,14 @@ it, and carries its actions.
   (`compose.rs`, 2026-09-07; David: "a universal composition and dispatch
   box … only has one position in the interface"). A section of its own
   under the chat — header, collapse, the left column's shape — holding
-  the field, the chip row, `+`, the microphone and three buttons, one per
+  the field, the chip row, `+`, the microphone and two buttons, one per
   destination, each sending straight there (2026-09-08; David: "each
   dispatch option to have its own button under the compose box that
   directly sends"): **Send to Chat** is the pill, rightmost, where Enter
-  and the controller's A go; **To backlog** and **Commit** stand beside
-  it and are HOLDS — F5 or B held files, F6 or Y held commits, and a tap
-  only lights the button (`pulse`) — because a slip must not file or
-  commit a prompt. Autodetection was rejected outright (a commit message
+  and the controller's A go; **Commit** stands beside
+  it and is a HOLD — F6 or Y held commits, and a tap only lights the
+  button (`pulse`) — because a slip must not commit a prompt. (Until
+  2026-12-02 a **To backlog** hold, F5 or B, filed an issue.) Autodetection was rejected outright (a commit message
   and a prompt look alike); so was a sticky mode, which a half-typed
   prompt would be sent by (the segmented switch of 2026-09-07 went the
   same day); so were modifier-Enter chords, which a controller has none
@@ -1592,10 +1585,10 @@ it, and carries its actions.
   hold to talk on both.
   `availability(destination, draft, surroundings)`
   is the one rule for what a destination can take — Commit needs a staged
-  index, no partial selection and no image; Backlog needs a title; Chat
+  index, no partial selection and no image; Chat
   needs a chat — and a destination that cannot is disabled with the reason
   as its tooltip, never hidden. Everything that used to own a field points
-  here instead: the backlog's ghost row and `+`, the Staged view's hint
+  here instead: the Staged view's hint
   row (with the chat's suggested message a click away), the chat pane
   itself, whose composer this replaced. The transcript's Stop moved to its
   working row. At the consolidated rung, where the chat is a tab in the
@@ -1608,12 +1601,12 @@ it, and carries its actions.
   `Event::Controller { button, pressed }` through the bus, mapped to the
   Xbox layout by the kernel's own names (`BTN_SOUTH` is A). The window
   answers: tap X focuses the composer and a hold talks into it; A sends
-  to the chat, B and Y held file and commit (a tap lights the button);
+  to the chat, Y held commits (a tap lights the button);
   Start is Ctrl+F (and held, speech to
   search); LB/RB step search's sections like Tab; the D-pad steps results
-  while a query stands and A opens one, and steps the backlog otherwise;
+  while a query stands and A opens one, and steps the Environments list otherwise;
   the triggers (read as axes on xpad, a pull past halfway is the press)
-  step the backlog whatever stands, as Ctrl+↑/↓ do from the keyboard,
+  step the Environments list whatever stands, as Ctrl+↑/↓ do from the keyboard,
   through the rows the filter and the query leave on screen, in their
   order; the logo button held is F1. Holds are one gesture
   everywhere (`compose::Hold`, 350 ms): a tap and a hold on the same key
@@ -1703,7 +1696,7 @@ it, and carries its actions.
   which decide the layout from the pane's width the same way.
 - **Every floating jump is one pill** (`inset.rs`, 2026-09-07). A
   scrolling area with somewhere to take you — the chat's newest message
-  or the item open in the editor, the backlog's top, a log's end — says
+  or the item open in the editor, the Environments list's top, a log's end — says
   so with the same OSD pill, an icon and a word, floating inside the area
   on the edge it points at and set in by whatever is pinned there (the
   chat's pinned prompt). Nothing scrolls on its own: an item lit as open
@@ -1713,8 +1706,8 @@ it, and carries its actions.
   conversation, so a strip of them was a second environment switcher
   sitting beside the real one and able to disagree with it about where
   you are. The pane is a `GtkStack` of chat panes keyed by environment,
-  and the backlog's selection chooses the visible one — see
-  "The backlog is the single top-level control" below.
+  and the Environments list's selection chooses the visible one — see
+  "The Environments list is the single top-level control" above.
 
   **Permissions are the agent's mode, not the IDE's switch.** The chat's
   mode defaults to `auto`, which is Claude Code's own shipped default on
@@ -1743,10 +1736,10 @@ it, and carries its actions.
   after the fact. `publish` is deliberately not in that class: it writes
   only the environment's own branch of record, which is the environment's
   to rewrite (below).
-  Neither are `environment_destroy` and `issue_delete`, destructive as
-  they are: the field is static and per-tool, so it would ask on every
+  Neither is `environment_destroy`, destructive as
+  it is: the field is static and per-tool, so it would ask on every
   call — the reclaim of an environment the user has already merged
-  included — and those two ask for themselves instead, in the IDE, on the
+  included — and it asks for itself instead, in the IDE, on the
   force path, naming what dies (ENVIRONMENTS.md → "What replaces the
   confirmation dialog").
 
@@ -1780,7 +1773,7 @@ it, and carries its actions.
   read-only stub (`taste_acp::sandbox::ensure_workspace_stub`) and it has
   no project to persist into. With eleven environments restored at startup
   an answer given once would be given eleven times, and again for every
-  environment `issue_start` makes tomorrow (David, 2026-09-13: "Ensure
+  environment `environment_create` makes tomorrow (David, 2026-09-13: "Ensure
   that any 'don't ask again' policies get encoded for the project —
   including all environments").
 
@@ -1879,9 +1872,8 @@ it, and carries its actions.
 
   **An environment with no chat offers to start one**, and that is the
   only way a chat is made by hand. Making another chat means making
-  another environment, which means starting another issue — the
-  composer's Start (`environments.rs` — one creation path, shared with
-  `issue_start`).
+  another environment — the panel's New environment (`environments.rs` —
+  one creation path, shared with `environment_create`).
   Destroying an environment destroys its chat with it: there is nowhere
   else for a conversation to live.
 
@@ -1890,16 +1882,14 @@ it, and carries its actions.
   call, through the existing reload gate).
 - **The coordinator is the primary environment's chat.** The user's own
   chat — the one in the primary, whose checkout is the user's — serves
-  the five orchestration tools that act on its *environment socket*:
-  `issue_start`, `issue_reorder` and `chat_send`, plus the two removals,
-  `environment_destroy` and `issue_delete`, which are the first one's and
-  `issue_create`'s opposites (ENVIRONMENTS.md → "`issue_start` has an
-  opposite now"); no other socket
+  the orchestration tools that act on its *environment socket*:
+  `environment_create`, `environment_move`, `chat_send`, `review_merge`, and
+  `environment_reinstantiate`, plus the removal, `environment_destroy`,
+  which is `environment_create`'s opposite; no other socket
   lists them, and every arm re-checks the socket rather than trusting the
   list.
-  The reads (`chat_status`, `chat_transcript_tail`, `review_list`, and
-  the fleet itself through `issue_list` / `issue_status`, where a started
-  issue carries its environment as `runtime`) are every socket's: any
+  The reads (`chat_status`, `chat_transcript_tail`, and the fleet itself
+  through `environment_list`) are every socket's: any
   agent may look at the fleet, another chat's status and transcript tail
   included, which is read-only and simplifies coordination; the tail's
   description says whose words they are. Nothing designates the
@@ -1911,17 +1901,21 @@ it, and carries its actions.
   the conversation's name.
 
   The coordinator is told what it is for at `initialize`, on top of the
-  backlog rule every agent gets (work the user asks for goes on the
-  backlog first, in words the user has confirmed — unless they asked for a
-  set of items, in which case file the set and show the list): keep the
-  queue in the user's order and move what is more pressing, start
-  environments for the most pressing items, add what the user asks for,
-  and review what comes back. That last one the IDE prompts: an
-  environment flagged for review (`EnvironmentReviewChanged`) sends the
-  primary's chat a prompt naming the environment and its branch of record,
-  and the brief is to read it in the user's checkout, merge it and complete
-  the issue if it passes, or steer the agent if not. The coordinator's
-  authority is the fleet's and the backlog's in full; the one line is the
+  paragraph every agent gets (work where you are; other environments are
+  separate container stacks, made only when the user asks): listen first,
+  make a change the user asks for here, in their checkout, start another
+  environment only when the user asks for one, offer one when fully
+  separate container stacks would help, and otherwise do the work in the
+  user's own environment. When an environment's branch of record has work
+  to take, the brief is to read it in the user's checkout and merge it
+  with `review_merge`, or steer the agent if it fails. Nothing wakes the
+  coordinator for a review any more: until 2026-12-02 an environment
+  flagged for review (`EnvironmentReviewChanged`) sent the primary's chat
+  a prompt, and the coordinator kept an issue queue in the user's order
+  (David, 2026-12-02: "update agent instructions to tell it to only create
+  additional envs by request, though it's welcome to offer them if it
+  thinks fully separate container stacks would be helpful."). The
+  coordinator's authority is the fleet's in full; the one line is the
   push to the remote, which is the user's — and structural (no push route
   in the sandbox, no git credential in the proxy), not a rule the brief
   asks it to keep.
@@ -2128,9 +2122,9 @@ NoConfig → ConfigDetected → Building → Starting → Running
   references (Containerfile, compose files, build context inputs). A
   `notify` watcher re-hashes on change; a mismatch with the *running*
   container's recorded hash raises `PendingChanges`.
-- **Pending changes UX**: the environment's backlog row — its light goes
-  amber and its subtitle says "needs rebuild", with Rebuild on the backlog
-  toolbar. No banner: a drifted container is a running one, and the row is
+- **Pending changes UX**: the environment's row in the Environments list — its light goes
+  amber and its subtitle says "needs rebuild", with Rebuild on the panel's
+  bar. No banner: a drifted container is a running one, and the row is
   the one place that says so (David, 2026-09-06). The same state is exposed
   via MCP so the agent can see it and ask for the reload.
 - **Lifecycle**: direct rootless-Podman drive (`podman build` / `podman run`
@@ -2168,7 +2162,7 @@ NoConfig → ConfigDetected → Building → Starting → Running
   well, to the `.gitconfig` of any folder above it up to the home folder,
   so the projects under that folder are offered the same author next
   time. What the IDE must sign regardless
-  — the issue queue's commits, a rebase's committer, its own bookkeeping —
+  — a rebase's committer, its own bookkeeping —
   is signed `nobody <nobody@localhost>` (`taste_git::NOBODY_NAME`), never
   with the IDE's name, since nothing pushed should carry its fingerprints. (Earlier versions copied the
   host's pair into every container and into the primary's checkout; a
@@ -2306,14 +2300,14 @@ that matters — and the reasoning is here, not in the text every turn
 pays for. Three more rules follow from the same house rule. Every paged
 tool speaks one envelope, `limit`, `offset`, and a `next_offset` that is
 null on the last page (`ide_search`, `ide_list_files`, `ide_find`,
-`issue_list`). Every refusal names the next action and the tool that
+`environment_list`). Every refusal names the next action and the tool that
 takes it, so a refused call is a turn spent learning something rather
-than a turn spent — and so does every *state*: issue rows carry `next`
-for their `work` state (`WorkState::next_step`), `chat_status` for the
-chat's, and `review_list` for the branch's standing, because a state
+than a turn spent — and so does every *state*: `environment_list` rows carry `next`
+for their state (`WorkState::next_step`) and `chat_status` for the
+chat's, because a state
 with no next step is one the smallest model misreads (David, 2026-09-16:
 an environment "being started" taken for work in progress, an agent's
-"finished" taken for a completed issue — "Let's guide this better"). And one argument vocabulary is listed — `issue`,
+"finished" taken for completed work — "Let's guide this better"). And one argument vocabulary is listed —
 `chat`, `environment`, `path`, `query`, `limit`, `lines`, `handle` —
 while the spellings a model reaches for (`id`, `file`, `max_hits`,
 `max_files`, …) are accepted silently (`server.rs`, `arg`): a refusal
@@ -2363,10 +2357,10 @@ Tool surface:
   replaced: the branch is the environment's own, and its rewrites are not
   the user's to approve (David, 2026-10-17: "I don't need to review these
   pushes for approval. Just let them work"). It once refused, then asked
-  the user through a ten-second wait an approval could miss. `ready: true`
-  still needs a fast-forward of the user's branch, and additionally flags
-  the environment for review and
-  stops its container. Update brings the hub's branches and every
+  the user through a ten-second wait an approval could miss. (Until
+  2026-12-02 `ready: true` also flagged the environment for review and
+  stopped its container; publish now moves the branch of record and
+  nothing else.) Update brings the hub's branches and every
   environment's branch of record down as remote-tracking refs, moving
   nothing local.
 - `ide_open_files` / `ide_selection` — what the user is looking at: open
@@ -2504,7 +2498,7 @@ podman- and socket-visible name.
 - `List()` returns the fleet once; `Watch()` streams it, using varlink's
   `more` flag, driven off the same tagged events that redraw the console.
   Both return the same shape. Updates coalesce (`tokio::sync::watch`): a
-  slow client sees the latest fleet, never a backlog.
+  slow client sees the latest fleet, never a queue of them.
 - **Read-only by design, not by omission.** No method mutates anything. A
   process that can open a socket in the user's runtime directory is not
   thereby entitled to start containers or answer permission prompts; a
@@ -2534,9 +2528,9 @@ them about a background conversation is exactly the notification people
 learn to dismiss.
 
 Coalescing is the notification id, scoped per chat and per environment
-(`taste-permission-chat-3`, `taste-build-calm-1`, `taste-review-wry-4`):
+(`taste-permission-chat-3`, `taste-build-calm-1`):
 two chats each needing the user are two facts, one chat asking twice is
-one, and two environments asking for review are two. `Digest` supplies the
+one. `Digest` supplies the
 other half of quiet — the first sighting of anything is a baseline, so an
 IDE opened onto an already-failed environment, or onto a fleet that was
 already waiting when it last quit, comes up silent. Clicking a

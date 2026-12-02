@@ -18,24 +18,27 @@ with less isolation. The
 design and its non-negotiables: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 and [docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md).
 
-![The window: a file tree with git status and the backlog at its foot, a
+![The window: a file tree with git status and the Environments list at its foot, a
 Rust file in the editor, the environment's console below, and an agent
 chat mid-turn on the right.](docs/screenshots/hero.png)
 
 ## What it looks like
 
-The backlog is a git ref, and every issue an agent works on is an
-environment with its own checkout, container, and chat.
+Work an agent does in its own environment has its own checkout, container,
+branch, and chat. Environments are made when you ask for one; an agent
+may offer another when fully separate container stacks would help, and
+never makes one on its own.
 
-![The backlog: issues with status dots and activity sparklines, one waiting
-for review, one building, one queued.](docs/screenshots/backlog.png)
+![The Environments list: each environment with its state, its marks, and
+an activity sparkline, filtered to All, Live, or Stopped.](docs/screenshots/backlog.png)
 
-The coordinator — the chat in your own environment — files, orders,
-starts, and closes that work, and says what it did as it goes, so the
-fleet is supervised from one conversation rather than visited tab by tab.
+The coordinator — the chat in your own environment — creates, prompts,
+merges, and removes environments when you ask, and says what it did as it
+goes, so the fleet is supervised from one conversation rather than
+visited tab by tab.
 
-![The coordinator's transcript: issues filed, moved, started, completed,
-and declined, each as a card, with the queue as it now stands.](docs/screenshots/orchestrator.png)
+![The coordinator's transcript: environments created, prompted, merged,
+and destroyed, each as a card.](docs/screenshots/orchestrator.png)
 
 Watching an environment aims every pane at its checkout, read-only, with
 its agent's conversation on screen.
@@ -44,13 +47,13 @@ its agent's conversation on screen.
 to say the panes are not at home.](docs/screenshots/watching.png)
 
 A branch an agent published is reviewed in the file tree, file by file,
-and merged or rejected from the diff.
+and merged from the diff.
 
 ![The review face: the branch's changed files listed in the tree, each
 opening as a diff.](docs/screenshots/review.png)
 
 ![A review diff: the merge base against the branch, six commits ahead,
-with Merge and Reject.](docs/screenshots/review-diff.png)
+with Merge.](docs/screenshots/review-diff.png)
 
 The chat's Utilization tab says what the conversation is spending and
 where the subscription stands.
@@ -76,7 +79,7 @@ them, and a gadget face keeps the fleet in view at a glance.
 
 ![The consolidated rung: every pane as a tab in one strip.](docs/screenshots/consolidated.png)
 
-![Gadget mode: the backlog's rows and nothing else.](docs/screenshots/gadget.png)
+![Gadget mode: the Environments list's rows and nothing else.](docs/screenshots/gadget.png)
 
 Hold F1 and every key says what it does.
 
@@ -158,13 +161,13 @@ AI-first editors most people are using today, as they work by default:
 | Where the agent process runs | Inside the environment's container, in the VM | On your machine, as you | On your machine, as you | On your machine, as you | On your machine, as you |
 | How it reads and writes files | Through the IDE: unsaved buffers on read, edits applied into your undo stack | Directly on disk, with diffs shown | Directly on disk, with diffs shown | Directly on disk, with diffs shown | Directly on disk, with diffs shown |
 | How it runs commands | In the container only, through one exec surface of record; a host fallback is refused | A host terminal, behind an allowlist or a prompt | A host terminal, behind an allowlist or a prompt | A host terminal, behind a prompt | A host terminal, behind a prompt |
-| Unit of work | An issue: its own clone, container, branch, and chat; a fleet of them, supervised from one orchestrator chat | One chat in one checkout, background agents as a paid tier | One chat in one checkout | One chat in one checkout | One chat in one checkout |
-| Review | Its branch, file by file in the tree, merged or rejected from the diff, fast-forward only | Accept or reject hunks in the editor | Accept or reject hunks in the editor | Accept or reject hunks in the editor | Accept or reject hunks in the editor |
+| Unit of work | An environment: its own clone, container, branch, and chat; a fleet of them, supervised from one orchestrator chat | One chat in one checkout, background agents as a paid tier | One chat in one checkout | One chat in one checkout | One chat in one checkout |
+| Review | Its branch, file by file in the tree, merged from the diff, fast-forward only | Accept or reject hunks in the editor | Accept or reject hunks in the editor | Accept or reject hunks in the editor | Accept or reject hunks in the editor |
 | Who applies a config the agent wrote | The agent, in the VM; you are told how it ended | The agent, or you, on your machine | The agent, or you | The agent, or you | The agent, or you |
 | The credential | The project's, held by a host proxy; the agent sees a placeholder | Your account, in the app | Your account, in the app | Your GitHub account | Your account or your keys, in the app |
 
-The shape Taste takes — an environment per issue, agents that live
-beside the files they change, an orchestrator that files and reviews
+The shape Taste takes — an environment per line of work you ask for, agents that live
+beside the files they change, an orchestrator that starts and merges
 work rather than a chat that types into your buffer — is the design
 commitment in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The other
 editors are a chat beside an editor, and are very good at that.

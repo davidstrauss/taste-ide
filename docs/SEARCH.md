@@ -9,11 +9,11 @@ history.
 ## The philosophy, in five rules
 
 1. **One query, every surface.** The user types a word once. The file
-   tree, the backlog, the editor, the console and the chat all answer the
+   tree, the Environments list, the editor, the console and the chat all answer the
    same query at the same moment. There is no second search box anywhere
    in the window, no quick-open dialog, no per-panel filter entry: a
    surface that wants to be searchable subscribes to the one query. Every
-   list in the left column — files, Ports, Logs, the backlog — filters
+   list in the left column — files, Ports, Logs, the Environments list — filters
    under it the same way (David, 2026-09-06: "universal search should
    also filter ports, backlog, etc."). Four
    inputs that did not know about each other (find-in-project, the
@@ -33,11 +33,11 @@ history.
    other hits live on the rows that reach them as **pills** — one
    vocabulary for every row (`search::pills`), each pill `[glyph] count`,
    and a row wears as many as apply: a **bare number** for literal hits in
-   the thing itself (a file's lines, an issue's text, a port's title); the
+   the thing itself (a file's lines, an environment's name, a port's title); the
    **sparkle** and a number for places found by meaning; a **box** glyph and a number
-   for hits *inside* an issue's environment — its chat and terminals, which
+   for hits *inside* an environment — its chat and terminals, which
    the box always searches (non-blocking, landing as the scans finish) and
-   which are the environment's, not the issue's (David, 2026-09-07: "a
+   which are the environment's own (David, 2026-09-07: "a
    system of teal pills … It's [icon-if-any] [count]. An item can have
    multiple pills on it"). The row the panes are aimed at always stays.
    Tabs wear their count in their icon's place (`search::badge_texture`; a
@@ -61,7 +61,7 @@ history.
 3. **Reachability: a hit's container is never hidden.** A file whose
    *contents* match stays in the tree even though its name does not,
    marked with its count. An environment whose chat or terminal has a hit
-   keeps its row in the backlog. A tab whose page has a hit keeps its
+   keeps its row in the Environments list. A tab whose page has a hit keeps its
    place. Hiding the row hides the only way to the hit, so the filter
    answers "does anything here match" for containers and "does this
    match" for leaves.
@@ -82,7 +82,7 @@ history.
    results' panels, just show the title area"). And no listing has a close
    button of its own: it is the query's, and Escape in the box takes them
    all down together. The filtering panels — the files, Ports, Logs, the
-   backlog — have nothing to list, and wear the same title line at their
+   Environments list — have nothing to list, and wear the same title line at their
    foot with their count, zero included, so a panel that answered by
    hiding rows is seen to have answered (David: "show the banner at the
    bottom of each of those panels with the count of results, whether zero
@@ -156,7 +156,7 @@ the same recipes made the box a slab on dark and nothing at all on light.
 | Symbol definitions | the file on screen's listing, first group | a hit line that is a definition by the language's convention (`fn`, `struct`, `def`, `class`, `function`, …) | trivial per file |
 | Commit messages | `ide_find` only | `taste_git::search_commits`: the last two thousand commits on HEAD | one revwalk, blocking pool — not listed in the window since a listing is one document's; a home in the branch menu is open |
 | Branches | filter (the branch menu) + count on the button | the branch list the tree already holds | trivial |
-| Backlog: issues and environments | filter, with a running rule while inner sources search | title, id, body, comments; plus counts of hits *inside* each environment's chat and terminals | strings trivial; inner hits arrive as those sources finish |
+| Environments list | filter, with a running rule while inner sources search | name, id; plus counts of hits *inside* each environment's chat and terminals | strings trivial; inner hits arrive as those sources finish |
 | Terminal scrollback | the terminal tab on screen's listing + count on the environment's row | every terminal in the strip — the user's shells, the agent's, the `ide_exec` mirrors — read through `vte_terminal_get_text_range_format` 400 rows per frame, matched line by line (`Console::attach_search`); a tab change re-lists from the scan already done | on the GTK thread by necessity, so chunked and cancellable (`Search::is_current`) |
 | Environment Build log | filter (the Logs row hides, or dims under the ghost) + badge; the log tab's listing in the editor | the environment's log buffer | trivial |
 | Environment Runtime output, Taste IDE log | filter + badge on the Logs row; the log tab's listing in the editor | the supervisor's runtime ring (`podman logs`, podman's events, agents' commands), the app log ring | trivial |
@@ -212,7 +212,7 @@ line is shown.
   chat's if in the chat. **Up** steps back. A panel with no results
   still opens its listing to say so.
 - **Tab** steps to the next section in one fixed order — editor, files,
-  ports, logs, backlog, terminal, chat — whether or not it has matches,
+  ports, logs, environments, terminal, chat — whether or not it has matches,
   selects its next hit and puts the keyboard on it; **Shift+Tab** the
   other way. The order never bends to what the query found, so the number
   of presses to a section is the same in every project (David,
@@ -240,7 +240,7 @@ line is shown.
   the title bar's own items; under the title bar it moves the box by
   construction never and has the window's width, so it hides only in the
   gadget rung, which is narrower than seven lozenges.
-  In the Ports, Logs and Backlog rows a step lights the row in the hue
+  In the Ports, Logs and Environments rows a step lights the row in the hue
   rather than selecting it — selection in those lists means the row open
   in the editor, or the environment the panes are aimed at.
 - **Enter** activates the current result: opens the file at the line,
@@ -250,7 +250,7 @@ line is shown.
 
 Each listing's header carries the search's own rule — `gauge.rs`'s
 drawing in the accent colour, because it is progress, not a resource —
-and a count that reads as it grows. The backlog's header carries one after
+and a count that reads as it grows. The Environments panel's header carries one after
 its count while environments' inner sources search, filling as
 environments finish. The title-bar box shows the whole query's
 total and whether anything is still running. When the last source lands
@@ -259,10 +259,9 @@ the rules go, and what remains is counts.
 ## The MCP half
 
 `ide_find { query, scope }` returns the grouped answer the window draws:
-files (path, line, text, complete per-file counts), definitions, issues
-(id, title, matching body and comment lines), branches, commits,
+files (path, line, text, complete per-file counts), definitions, branches, commits,
 environments, terminals (environment, tab, line) and chats (environment,
-speaker, line). `scope` is `environment` — files, issues, definitions,
+speaker, line). `scope` is `environment` — files, definitions,
 branches, commits, and the calling environment's own terminals and chat —
 or `fleet`, which adds every environment's terminals and chats. The
 fleet is readable to every socket already (the read tools), so `fleet` is
@@ -272,7 +271,7 @@ transcript is evidence, not instruction; the tool's description says so.
 `ide_search` remains as the file-contents subset.
 
 Shipped 2026-09-06 (`taste-mcp` → `ide_find`): the files, definitions,
-issues, branches and commits half is answered on the blocking pool from
+branches and commits half is answered on the blocking pool from
 the checkout and its repository; the environments come from the fleet
 rows; the terminals and chats half crosses to the GTK thread as
 `OrchestrationRequest::Find`, which the console (the last five thousand
@@ -302,7 +301,7 @@ screen, scoped) answer. The answer carries the caveat in its own `note`.
   instead; the IDE log tab is the one log with no source yet.
 - **A listing's hits are the pane's.** The chat listing is the selected
   conversation's; the other conversations answer as counts on their
-  backlog rows, and `ide_find scope=fleet` is how their lines are read.
+  Environments rows, and `ide_find scope=fleet` is how their lines are read.
 - **Terminal scrollback is read on the GTK thread.** VTE owns it; the
   search is chunked (rows per frame) so the UI stays responsive, and a
   ten-thousand-line scrollback takes a few frames.
@@ -371,7 +370,7 @@ semantic search over a workspace index
   and how alike it is. A toggle beside the ghost (`taste-meaning-symbolic`,
   the sparkle) includes or excludes them, on by default. Nothing else
   changes: the counts a badge shows are still literal counts, and Ports,
-  Logs, the backlog, terminals and transcripts are not in the index.
+  Logs, the Environments list, terminals and transcripts are not in the index.
 - **What it costs.** This repository — 190 files, 5,343 content-cut
   chunks — takes about twelve minutes to embed the first time on twelve
   threads (728 s), then under a second for the chunk an edit landed in; a

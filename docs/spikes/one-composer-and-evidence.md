@@ -1,5 +1,11 @@
 # Spike: one composer, marked-up attachments, and evidence of done
 
+> **Partly superseded, 2026-12-02.** The issue composer, the issue
+> attachments on `refs/taste/issues`, and the backlog's issue filing this
+> spike designs for are gone with the local issue system (David: "I want
+> to drop the whole local issue system and its persistence in git.").
+> Read what follows as history.
+
 Design answer to David's questions of 2026-09-04: where the UI is doing
 one job with several looks; whether the chat's prompt drafting and the
 backlog's issue filing can share a design; how an attachment gets marked

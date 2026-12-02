@@ -61,7 +61,7 @@ start** with the reason on their rows — there is no host rung and no
 `podman machine` (ENVIRONMENTS.md → "There is no rung below VM
 isolation"); the host's own podman is reached only by the test suites
 (`Substrate::host_for_tests`). The first launch on a host does a one-time
-download of the guest image (about a gigabyte), drawn in the backlog's
+download of the guest image (about a gigabyte), drawn in the Environments panel's
 header. `TASTE_PROVISION_TESTS=1` runs the live provisioning test, which
 boots a VM and is run by a person.
 
@@ -251,7 +251,7 @@ glyphs came out of, and the bar naming how many;
 confirming — the completion ring in place of its icon — and, with a chat
 pose that shows Stop (`busy`), Stop held that far towards dropping the
 messages waiting behind the turn;
-`TASTE_PROBE_GUEST_FETCH=612/976` poses the backlog header's guest image
+`TASTE_PROBE_GUEST_FETCH=612/976` poses the Environments panel header's guest image
 indicator that far into a fetch (MiB), rate and time left in its tooltip
 — a download is a minute of a machine's life and a shot has none of it;
 `TASTE_PROBE_BACKLOG_FILTER=stopped` (or `all`, `live`)
@@ -260,7 +260,7 @@ itself — the filtered list, and the panel's height, which a filter must
 not move;
 `TASTE_PROBE_NEW_ENVIRONMENT=1` adds an environment made with New
 environment (`e-k7m2qx`, named, no issue) to the seeded fleet and opens the
-backlog header's New environment question in the slot under the list
+Environments panel header's New environment question in the slot under the list
 (`=row` leaves it shut, and any other value is typed into its field);
 `TASTE_PROBE_SYNCED=crates/taste-app/src/fleet.rs,docs/` poses those
 file-tree rows as ignored and synced anyway (a trailing slash for a folder),
@@ -682,7 +682,7 @@ to.
   credentials into a project. Always require project-level creds"). The
   offer that once did is gone; do not bring it back as a toast, a card, a
   setting, or a fallback. **The same holds for the git author**: commits,
-  containers, issue records, and anything else a project uses carry the
+  containers, and anything else a project uses carry the
   author the project's repository sets, and never the host's
   `~/.gitconfig` — no `repo.signature()`, no `git config --get` over the
   whole chain, no inheriting into a container (David, 2026-10-24: "YOU
@@ -721,7 +721,7 @@ to.
   scales with the number of environments is the wrong surface. Note what
   this is not yet: the orchestrator transcript renders only the
   coordinator's own acts (`act_kind`, `crates/taste-app/src/chat.rs`), so
-  an environment flagging itself, failing to build, or blocking on a
+  an environment failing to build, or blocking on a
   permission prompt has no representation in it.
 
 ## Layout

@@ -103,7 +103,7 @@ title. Two crates split the work:
   (SEARCH.md rule: no per-surface search boxes, ever again; the pane had
   one).
 - **Lifecycle actions belong with the environment's other actions**, in
-  the backlog row's menu or the toolbar, not on a bar above a log.
+  the Environments row's menu or the toolbar, not on a bar above a log.
 - **The system journal as a pinned first row** was a good default view
   and should survive as "the environment's journal" beside its build log.
 - **The MCP side never existed.** Agents could not list or read services;

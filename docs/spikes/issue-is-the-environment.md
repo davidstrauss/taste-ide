@@ -1,3 +1,14 @@
+> **Superseded, 2026-12-02.** David: "I want to drop the whole local issue
+> system and its persistence in git. Environments are still fine, but they
+> don't need approved/etc. status any more. Also, update agent instructions
+> to tell it to only create additional envs by request, though it's welcome
+> to offer them if it thinks fully separate container stacks would be
+> helpful." The issue queue, its tools, and the review states are gone;
+> an environment is a container stack with its own checkout, branch, and
+> chat, made on request, and the backlog became the Environments list.
+> What follows is history, kept for the reasoning, and describes a design
+> that no longer exists.
+
 # Spike: an environment is an issue in progress
 
 David, 2026-09-05: "Except the primary one for me, the env is just an

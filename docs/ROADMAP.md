@@ -69,8 +69,10 @@ named environments per workspace (one per agent chat, plus human ones),
 each with its own clone of the main checkout and its own devcontainer;
 mediated publish of agent branches into the main checkout for review;
 per-environment safe mode (the devcontainer repair loop applies to every
-environment); an orchestrator chat with fleet view; issues on
-`refs/issues/queue`. Hard invariant throughout: **agents never push to
+environment); an orchestrator chat with fleet view. (A local issue queue on
+`refs/issues/queue` shipped and was dropped on 2026-12-02: David, "I want
+to drop the whole local issue system and its persistence in git.")
+Hard invariant throughout: **agents never push to
 the real remote (GitHub) — that is the user's act alone.**
 
 Phases (each lands green and independently useful):
@@ -84,7 +86,7 @@ Phases (each lands green and independently useful):
    WorkspaceState v2.~~ — **shipped.** See ENVIRONMENTS.md → Phases 2a/2b.
 3. ~~Mediated publish + review inbox (taste-git plumbing, publish/update
    MCP tools, agents/* filter).~~ — **shipped, and the inbox half since
-   replaced by the review lifecycle.** See ENVIRONMENTS.md → Phases
+   replaced by the review lifecycle, which lost its states on 2026-12-02.** See ENVIRONMENTS.md → Phases
    3a/3b and 9.
 4. ~~Agent relocation into the env container, outside-confined safe-mode
    fallback, session/load bridge; the ACP terminal extension served in
@@ -95,7 +97,8 @@ Phases (each lands green and independently useful):
 6. ~~Orchestrator chat + orchestration MCP tools, per-level models.~~ —
    **shipped**, and with it the program's original vision. See
    ENVIRONMENTS.md → "Supervision: fleet view + orchestrator chat".
-7. ~~Issues ref + tools + user-push ride-along.~~ — **shipped.**
+7. ~~Issues ref + tools + user-push ride-along.~~ — **shipped, then
+   dropped on 2026-12-02**: no issue store, tools, or ref remain.
 
 ## Where the agent runs — RESOLVED
 
@@ -273,7 +276,7 @@ design change, not a fix.
 > proxy reads the account's rate-limit headers off responses it was
 > already carrying, and a 429 as the authoritative "closed until". One
 > workspace-global snapshot, stamped with when it was read, surfaced as a
-> gauge in the backlog's header and a Subscription section in the
+> gauge in the Environments panel's header and a Subscription section in the
 > chat's Utilization tab; per-environment spend is the breakdown under it.
 > Nothing is ever requested to refresh it — see ENVIRONMENTS.md → "The
 > auth proxy" → Subscription usage. What that costs is honest and

@@ -35,9 +35,10 @@ Decisions locked up front, each elaborated below:
    sub-chats are ordinary chats the user can also drive by hand, at their
    own model settings — each in its own environment, reached by selecting
    it.
-4. **Issues: a dedicated ref in the main repo**, written only through IDE
-   MCP tools, riding along to GitHub on the *user's* push and never on an
-   agent's.
+4. ~~Issues: a dedicated ref in the main repo~~ — **dropped 2026-12-02**
+   (David: "I want to drop the whole local issue system and its
+   persistence in git."). Environments are made on request and have no
+   queue behind them; see "Issues: removed 2026-12-02".
 
 And one correction adopted during review: **safe mode generalizes per
 environment rather than disappearing.** The repair loop — an agent
@@ -53,11 +54,12 @@ for the primary), a devcontainer supervised from that clone, a mode
 That last one is an invariant, not a tendency (locked 2026-09-01): a chat
 *is* an environment's conversation. Two chats in one environment has no
 answer to "which one does the pane show", and the design never wanted one
-— `issue_start` makes the pair. So the chat tab strip is gone,
+— `environment_create` makes the pair. So the chat tab strip is gone,
 `ChatEntry::environment` is required, and the state is keyed by it
 (`WorkspaceState::set_chat`; state v5, v4 discarded rather than merged).
 Wanting a second conversation means wanting a second world, and a world
-is an issue in progress: write the issue down and Start it.
+is a container stack of its own: ask for one (the coordinator's
+`environment_create`, or the Environments panel's New environment).
 
 - **Primary environment.** The main checkout itself. Exists always;
   behaves exactly as the single-environment IDE does today. The editor,
@@ -89,7 +91,7 @@ than in any environment (`taste_core::standing`, ARCHITECTURE →
 Permissions). Every chat pane shares the one handle the workspace hands
 out, so an answer given in the environment that was asked is in force in
 the ten that were not, at the moment of the click and with no restart; an
-environment `issue_start` makes tomorrow reads the same book and is
+environment `environment_create` makes tomorrow reads the same book and is
 therefore born with the same answers. Nothing about this rides in the
 clone, which is the point — the alternative was the same question once per
 environment, forever.
@@ -127,42 +129,29 @@ is nothing left to break, so it needs no marker on disk saying it has
 run.
 
 
-**A row shows a stage and two conditions.** The pipeline is New →
-Approved → Starting → Working → Review → Finished, with Declined the one
-offramp (David, 2026-09-09). Each stage has its own glyph, and none of
-them is a checkbox — the slot they sit in becomes a real one under the
-pointer.
+**A row shows a stage and two conditions.** The stage is where the
+environment's container stands: Starting, Running, or Stopped (a power
+glyph, since the stop square read as an unticked box). Until 2026-12-02 it
+was a longer pipeline — New → Approved → Starting → Working → Review →
+Finished, with Declined the one offramp (David, 2026-09-09) — because a
+row was an issue; the issues and their review states are gone (David,
+2026-12-02: "Environments are still fine, but they don't need
+approved/etc. status any more."), and the rail a flagged environment wore
+went with them. A row's one remaining warning, the stalled one, is not a
+review state anybody asked for but "idle, holding commits nobody else has
+a copy of", the one thing on the row no stage carries.
 
 **None of the stage glyphs is a checkbox**, and that is a constraint
-rather than a taste: this glyph shares its slot with a real checkbox, so
-Finished drawn as `checkbox-checked-symbolic` was indistinguishable from
-a row somebody had ticked. Finished takes the bare tick, Approved the
-arrow — cleared to proceed, not yet gone. The guard test asks for
-`checkbox` anywhere in the name now; asking for `checkbox-symbolic`
-alone is what let the ticked box through.
-
-**The stage is the only place a review is announced.** The row used to
-carry an eye of its own beside the sparkline, so a flagged environment
-showed two; and because the mark came from `ReviewState` while the stage
-came from the work, an issue could be *complete* and still wear the
-"waiting for your review" rail. The rail follows the stage now, and the
-row's own review icon is gone — except the stalled warning, which is not
-a review state anybody asked for but "idle, holding commits nobody else
-has a copy of", the one thing on the row no stage carries. (Settled's
-icon was `emblem-ok-symbolic`, which this icon theme does not ship, so it
-had been drawing nothing at all.)
-
-Rejecting a branch at review is deliberately **not** a transition:
-"retracted at review just leaves an item in review … if I want to revise
-it or request changes, I'll just ask for that". Asking is a conversation,
-not a state. Finished **is** merged — this project has no "done but not
-in" — and an issue is never created approved; approval is the user's, or
-the coordinator's when the user asks for it.
+rather than a taste: this glyph shares its slot with a real checkbox, so a
+stage drawn as `checkbox-checked-symbolic` would be indistinguishable from
+a row somebody had ticked. The guard test asks for `checkbox` anywhere in
+the name; asking for `checkbox-symbolic` alone is what once let the ticked
+box through.
 
 **A stage is a position, never a condition**, which is the whole of the
-split. `WorkState` mixed the two: `Waiting`, `Failed` and `Stopped` sat
-in one enum beside `Review` as though they were places work had got to,
-when they are things that can be true almost anywhere along it. They are
+split. `WorkState` once mixed the two: `Waiting` and `Failed` sat
+in one enum beside the stages as though they were places work had got to,
+when they are things that can be true at any of them. They are
 now the two badges on the glyph — attention at the upper right (the agent
 is stopped on the user), health at the lower right — and `Standing` is
 the derivation, with `Light::Off` and `Light::Unknown` producing **no**
@@ -174,7 +163,7 @@ The badges need the overlay to be bigger than the glyph (20px against a
 ringed dots cover most of the icon they annotate.
 
 **Interventions are a bar at the panel's foot, and they have a subject.**
-Start, Stop, Rebuild and Delete came off the header (David, 2026-09-09).
+Start, Stop, Rebuild and Remove came off the header (David, 2026-09-09).
 A toolbar in a header cannot say what it is about, and these four all act
 on something: the bar appears only when there IS a subject and names it,
 and it is gone otherwise, which is the honest resting state for a panel
@@ -215,8 +204,8 @@ every target it applies to; all-or-nothing would grey out Stop because
 one of four checked environments happened to be down already. Checks
 clear once an intervention has run.
 
-Delete is the exception that stays one at a time: an issue with an
-environment goes through the console's intervention, which names what
+Remove is the exception that stays one at a time: an environment
+goes through the console's intervention, which names what
 that clone holds before anything happens, so a batch asks once per
 environment rather than once for the batch — a single "delete 4?" would
 be a confirmation that hid the very thing it exists to show.
@@ -551,11 +540,12 @@ outside-confined, because that is what the environment now is.
 **Design commitment, locked 2026-09-01: the panel at the foot of the
 file tree is the app's single top-level control, and every other pane
 shows the selected environment's resources.** Since 2026-09-05 that panel
-is the backlog — one list: your own checkout, then every issue, a started
-one carrying its environment — and the Environments panel it stood beside
-is gone (docs/spikes/issue-is-the-environment.md). The file tree, the git
+was the backlog — one list: your own checkout, then every issue, a started
+one carrying its environment (docs/spikes/issue-is-the-environment.md) —
+and since 2026-12-02 it is the Environments list: your own checkout, then
+every other environment by name. The file tree, the git
 views, the editor's tab set, the console and the chat all render one world
-— the one the backlog says you are in — and selecting there IS the context
+— the one the Environments list says you are in — and selecting there IS the context
 switch. It is the only one: no pane has a switcher of its own, because a
 second one is something the first can disagree with.
 
@@ -564,7 +554,7 @@ from a watched environment are no longer *mixed* alongside the user's;
 each environment owns its tab set, stowed and restored whole. And the
 console is no longer a list of every environment with a selection of its
 own; it is the selected environment's detail, shown as a flat strip of
-tabs and named nowhere — the backlog in the flank is the one place the
+tabs and named nowhere — the Environments list in the flank is the one place the
 selected environment is named. What did
 not change is the predicate: whose checkout a file is in still decides
 whether it is read-only and which set it belongs to
@@ -618,16 +608,15 @@ aimed at does, by explicit action only:
   them, because amber is a steady state a fleet can sit in — baseline mode
   alone would keep half the lights amber — and a question nobody has
   answered must not drown in it.
-  The row's title is the issue's, because the environment IS that issue
-  in progress: there is no name to put under it, and "what is it working
-  on" is answered by the row itself. (An earlier round drew the issue's
-  title as a dim second line under a generated name like `calm-1`; the
-  generated name is gone, and with it the line.)
+  The row's title is the environment's name, and under it the state line
+  says what it is doing. (Until 2026-12-02 the title was an issue's, because
+  the environment was that issue in progress, and the name `calm-1` was
+  gone from the row.)
   Past seven rows the panel filters and scrolls inside itself instead of
   growing into the tree. Ctrl+Shift+E focuses it and walks the rows;
-  Enter switches. Its header holds **+**, the composer, whose primary
-  action is **Start**: the way to make a world is to write down what it is
-  for, and it lives where the moving between worlds does. It replaced the
+  Enter switches. Its header holds **+**, New environment, which asks for a
+  name in the slot under the list: the way to make a world lives where the
+  moving between worlds does. It replaced the
   "Viewing `<env>` / Back to Personal" bar the tree header used to grow, then
   the popover switcher that replaced that, then the Environments panel
   that replaced *that*.
@@ -803,8 +792,8 @@ Consequences worth stating:
 - Publishing twice moves one ref. There is no accumulation to garbage
   collect, and no per-environment list for a view to render.
 - `update_from_main` still carries `agents/*` down into every clone, so
-  an environment integrating N others' work — an integration issue the
-  coordinator files and starts — merges N branches and publishes the
+  an environment integrating N others' work — an integration environment the
+  coordinator creates — merges N branches and publishes the
   result as *its own* branch of record.
 - The mediation itself is untouched: host-side libgit2, no hooks, no
   working tree moved on either side, fast-forward by default with force
@@ -812,16 +801,12 @@ Consequences worth stating:
 - **Review is fast-forward only, in both directions.** The user merges
   an environment's branch by moving their ref onto it
   (`GitWorkspace::fast_forward_branch`), never by a merge commit: history
-  stays linear, and what was reviewed is exactly what lands. So
-  `publish { ready: true }` is refused, before anything is published or
-  flagged, unless the branch already contains every commit on the user's
-  checked-out branch (`GitWorkspace::publish_readiness`, asked in the
-  clone against the tip the hub holds). The refusal names how far behind
-  the branch is — or that the clone has not fetched the target's tip at
-  all — and says what to do: `update_from_main`, rebase onto
-  `origin/<target>`, rerun the gate, publish again. A checkpoint
-  (`ready: false`) is not gated, because an environment mid-work is
-  behind main most of the time. On the merge side the review row says
+  stays linear, and what was reviewed is exactly what lands. Until
+  2026-12-02 `publish { ready: true }` was refused, before anything was
+  published or flagged, unless the branch already contained every commit on
+  the user's checked-out branch; `ready` is gone, and with it that gate, so
+  a checkpoint is never gated (an environment mid-work is behind main most
+  of the time) and the rule is enforced where it lands. On the merge side the review row says
   "N behind — not a fast-forward", its Merge button is disabled with the
   same sentence, and a merge attempted anyway writes nothing (David,
   2026-09-16: "pulling in good work from a subagent can only FF").
@@ -838,7 +823,7 @@ Consequences worth stating:
   the user's branch had moved (2026-10-24). So its brief says to merge
   only with `review_merge` and never to check another branch out there,
   agent-run git carries `merge.ff=only` (`taste_core::policy::
-  agent_git_config`), and the user's branch (`issue_target_branch`) is
+  agent_git_config`), and the user's branch (`target_branch`) is
   the default branch while the checkout is borrowed: an `agents/…`
   branch or a detached HEAD is never the target of a publish or a merge.
 
@@ -864,11 +849,11 @@ Consequences worth stating:
 **`agents/<env>/<topic>` is a dead generation.** Alpha rules: nothing
 migrates it. A publish blocked by a leftover topic branch — git cannot
 hold both a ref and a directory of the same name — says exactly that and
-names the branches to delete, and `review_list` reports whatever is left
+names the branches to delete, and the review's facts report whatever is left
 under `dead_generation_branches`, attributed to nobody.
 
 **Push to GitHub stays user-only and host-side**, exactly as today. The
-issues ref (below) rides along on that push; agent branches do not,
+push carries the user's branch; agent branches do not,
 unless the user merges them first — publishing to the world remains a
 deliberate human act.
 
@@ -878,11 +863,11 @@ refspecs, arbitrary-ref read/write (`refs/taste/*`), commit-to-ref
 without touching HEAD, branch enumeration by prefix, and a push that can
 carry an extra refspec.
 
-## The review lifecycle: environments, not an inbox
+## Reviewing an environment's branch, and a chat that waits for its container
 
-**This replaces the review inbox.** The inbox was a list of published
-branches; review is now a state each environment is in, and the list is
-the fleet you already have. The arc:
+**Review is looking at a branch and merging it; it is not a state.**
+This replaced the review inbox, a list of published branches, and until
+2026-12-02 it was a state each environment was in:
 
 ```text
 Working ──ready──▶ FlaggedForReview ──▶ Merged ──┐
@@ -890,39 +875,44 @@ Working ──ready──▶ FlaggedForReview ──▶ Merged ──┐
    └───── back to work ──┘             Rejected ──┘
 ```
 
-**Flagging is a sentence the agent says, not a side effect of
-publishing.** `publish` is a checkpoint: it moves the branch and changes
-nothing else. `publish { ready: true }` is the submission — it flags the
-environment and **stops its container**. The two are separate because an
-agent checkpoints far more often than it finishes, and a publish that
-always flagged would stop environments mid-thought.
+`publish { ready: true }` flagged the environment and stopped its
+container, a prompt sent to it put it back to work, the coordinator was
+woken for each flag, and Merged and Rejected made a destroy warn about
+nothing. David, 2026-12-02: "Environments are still fine, but they don't
+need approved/etc. status any more." All of that is gone: `ready`, the
+review board and its `EnvironmentEntry.review`, `EnvironmentReviewChanged`,
+the stop a flag asked for, the desktop notice that a review was ready, the
+Review filter, and Reject on the review tab. A state file that still carries
+the old keys loads without them, and a test holds that.
 
-**Flagging stops the container, to save the machine.** A flagged
-environment is waiting on a person and running nothing; so is a merged or
-rejected one. The stop is the ordinary `Supervisor::stop`, not a second
-kind of stopped-ness, and revival is the ordinary start — the row's Start
-action, `devcontainer_reload`, or **sending a message to its chat**.
-Nothing restarts an environment on the IDE's own initiative: a review
-state is never a reason to spend the user's machine.
+**What remains is the diff and the merge.** `publish` is a checkpoint: it
+moves the environment's branch of record, `agents/<env>`, and changes
+nothing else — it never flags the environment and never stops its
+container. **Open Review**, on an Environments row's `⋮` menu, lists that
+branch's changed files against the merge base in the file tree, each
+opening as a diff on a review tab; the tab's **Merge**, and the
+coordinator's `review_merge`, fast-forward the branch into the user's
+branch, refused whole if it would not fast-forward, and record nothing.
+Open Review is offered on every environment that has a branch of record,
+not only on ones an agent flagged. `environment_destroy` refuses on what
+the clone holds, whatever the branch's standing, and a merged branch has
+nothing left to warn about for the plain reason that the work is in the
+target.
 
-**The stop waits for the agent's turn, and a message is back to work.**
-The container goes once the turn that flagged it is over, plus a
-three-second beat (`REVIEW_STOP_GRACE`, bounded by `REVIEW_TURN_WAIT`):
-it went three seconds after the `publish` itself, which cut an agent off
-in the middle of the summary it wrote after it. A prompt to a flagged
-environment's agent — the coordinator's `chat_send` or the user's own —
-puts it back to `Working` (`ReviewBoard::reopen`), the arrow above, and
-the stop is asked of the state as it stands then, so a prompt in the beat
-keeps the container. Until 2026-10-25 nothing took that arrow: an
-environment the coordinator sent back to rebase stayed flagged through
-the rebase, its second ready publish was "already flagged", and the
-coordinator, woken only by a change of state, never heard of it. A ready
-publish that moves a branch already flagged is announced again for the
-same reason, whoever started it. And `chat_status` says a chat its review
-stopped is stopped on purpose, with review_merge as the next step, where
-it said "needs a person".
+**Merged is a fact asked fresh, never a latch.** Whether the work is
+actually *in* the target is `taste_git::Mergedness`: the environment's
+branch tip reachable from the merge target, `ahead == 0`. A force-moved
+target un-merges the work and the fact says so. A branch that is gone is
+not merged, and says so; nothing records a tip for a deleted branch to be
+judged against.
 
-That third way in is a gesture, not a mechanism. A flagged environment's
+**A stopped container leaves its chat parked, not crashed.** A stop is
+the ordinary `Supervisor::stop`, and revival is the ordinary start — the
+row's Start action, `devcontainer_reload`, or **sending a message to the
+environment's chat**. Nothing restarts an environment on the IDE's own
+initiative: a stop is never a reason to spend the user's machine.
+
+That third way in is a gesture, not a mechanism. A stopped environment's
 conversation is still there to read, and typing into it used to go
 nowhere useful — the agent spawned into the outside-confined fallback
 against an environment with no exec target, and the container stayed
@@ -937,17 +927,16 @@ the files rather than the topology the container is about to replace.
 **Until that send, nothing spawns the agent.** The agent dies with the
 container, and its chat used to treat that like a crash: it reconnected,
 and with no container to go into it spawned outside one, which a host
-with no `npx` refuses — so a review flag's stop was answered with two
-refused launches and a note about a container "started when it is
-started", under the line saying a send would start it (2026-11-15). An
-issue environment's chat whose container stopped — not rebuilt, not moved
-— now parks instead (`chat::parked_by_stop`), its conversation armed for
-whatever starts the environment, and every later spawn a settled state or
-a reconnect would make is parked the same way while the environment is
-stopped (`chat::parks_spawn`). Its note is one line saying why and what a
-send does: "flagged for review, so its container stopped; sending a
-message starts it again" (or merged, rejected, or plainly stopped,
-`chat::stopped_note`). The primary is exempt, as the container gate
+with no `npx` refuses — so a stop was answered with two refused launches
+and a note about a container "started when it is started", under the line
+saying a send would start it (2026-11-15). An environment's chat whose
+container stopped — not rebuilt, not moved — now parks instead
+(`chat::parked_by_stop`), its conversation armed for whatever starts the
+environment, and every later spawn a settled state or a reconnect would
+make is parked the same way while the environment is stopped
+(`chat::parks_spawn`). Its note is one line, "its container stopped, and
+its agent with it" (`chat::CONTAINER_STOPPED_NOTE`); what a send does is
+the composer's line to say. The primary is exempt, as the container gate
 exempts it: its chat is the coordinator.
 
 It goes in **again** if it has to. This is the one send that builds its
@@ -985,12 +974,12 @@ never runs, which is the same failure wearing a nicer answer.
 What it cost to learn: `submit_prompt` — every prompt that does not come
 from the composer — refused outright when the agent was not live, and
 outside the user's own environment "not live yet" is the *normal* state
-of a chat `issue_start` has just made, because the agent is deliberately
+of a chat `environment_create` has just made, because the agent is deliberately
 held back for its container. So the first prompt of a start was dropped
 and the caller handed a refusal, nine starts out of nine, while
-`issue_start`'s own description promised the opposite ("the first prompt
+`environment_create`'s own description promised the opposite ("the first prompt
 is queued while the container comes up"). The result looked worse than a
-failed start: an issue claimed, an environment running, a slot spent
+failed start: an environment running, a slot spent
 against a cap of six, and nothing happening inside it (i-0011).
 
 Three seams had to hold for the prompt to survive, and each was open.
@@ -1017,26 +1006,6 @@ anything: a chat holding its brief has no process, so it reads
 `disconnected`, and "a chat that stays here needs a person" is precisely
 the wrong instruction for one that is merely waiting for podman. The
 count is what tells an orchestrator not to re-send.
-
-**Merged and Rejected mean destroyable with nothing to warn about.** The
-destroy warning exists for work nobody else has a copy of; once the user
-has looked at an environment's branch and ruled on it, its leftovers are
-what they already decided against. Suppressing the warning there is what
-keeps the warning meaningful everywhere else. This is how a fleet drains
-instead of accumulating.
-
-**Merged is a record, never a latch.** Whether the work is actually *in*
-the target is `taste_git::Mergedness`, asked fresh: the environment's
-branch tip reachable from the merge target, `ahead == 0`. A force-moved
-target un-merges the work and the fact says so. That is one function with
-two callers — the review state and the issue close gate — because two
-implementations of `ahead == 0` means one of them is eventually wrong.
-
-**The flag is persisted with the environment** (`EnvironmentEntry.review`,
-state v6 — old files are discarded with a notice, per alpha rules) and
-read through `taste_core::ReviewBoard`, a handle on the workspace. An IDE
-that forgot which environments were waiting would restart every container
-it had stopped to save the user resources.
 
 ## The auth proxy (prerequisite for relocation)
 
@@ -1761,7 +1730,7 @@ need the network, and of forwarded ports.
 **Phase 6 — the agent option and its surfaces.** The registry entry
 (with `AGENT_IDS` and `PROXIED_AGENTS`), the shade's GCP group, the
 header's spend slot, the Utilization tab's starts, hours, and costs, and
-staging in the backlog's header — each posed under the probe
+staging in the Environments panel's header — each posed under the probe
 (`TASTE_PROBE_CLOUD`: setup, staging, starting, ready, capped) and looked
 at before it ships. The drop-down offers it only in an environment Phase
 5 has cut, so it first appears when both have landed. ARCHITECTURE's
@@ -1888,8 +1857,8 @@ fallback environment anywhere in this design.
 **The fleet is enumerated once, and detailed once** (shipped, phase 5a;
 scoped to one environment 2026-09-01; sections promoted to flat tabs, then
 the console's own pane header deleted, 2026-09-02; the environment tab
-itself dissolved 2026-09-06). The file tree's backlog is the list — your
-own checkout and every issue, always, a started one with its environment's
+itself dissolved 2026-09-06). The file tree's Environments list is the list — your
+own checkout and every environment, always, each with its
 traffic light and activity sparkline — and it is the app's **single namer**
 of the selected environment. It is also, now, where an environment is
 *acted on*: nothing below it repeats the name, the state, or the actions.
@@ -1899,7 +1868,7 @@ environment the panes are aimed at, in **one flat strip of tabs and
 nothing above them** — `[resources] [terminal…]`.
 
 **Why the environment tab is gone.** It was the last surface drawing
-things that had a better home. The state in words sat under a backlog row
+things that had a better home. The state in words sat under an Environments row
 that lights the same fact; the build log sat beside a Logs section that
 opens the same stream as a document; a review banner offered Merge one
 click from a row and none from a diff; a `⋮` menu of lifecycle actions sat
@@ -1910,13 +1879,13 @@ where it is already read:
 
 | What it was | Where it is |
 |---|---|
-| state in words, traffic light | the backlog row (its light, its second line) |
-| what the mode means, the token spend, the publish ledger | the backlog row's tooltip |
-| Start / Stop / Rebuild / Delete | the backlog header, on the selected row |
-| Rename, Nuke, Open Review | the backlog row's `⋮` menu |
-| Refresh everything | the backlog header, beside those actions |
-| rename / destroy / reject panels | the backlog's intervention panel, under its list |
-| the review banner's Merge and Reject, and the mergedness note | the review tab in the editor, under the comparison |
+| state in words, traffic light | the Environments row (its light, its second line) |
+| what the mode means, the token spend, the publish ledger | the Environments row's tooltip |
+| Start / Stop / Rebuild / Remove | the Environments panel's intervention bar, on the checked or selected rows |
+| Rename, Nuke, Open Review | the Environments row's `⋮` menu |
+| Refresh everything | the Environments panel's header |
+| rename / destroy panels | the Environments panel's intervention slot, under its list |
+| the review banner's Merge, and the mergedness note | the review tab in the editor, under the comparison |
 | the build and lifecycle log | a document, opened from the tree's Logs section |
 
 Nothing is lost by the log's move: the supervisor's ring seeds the page
@@ -1973,46 +1942,45 @@ itself. See the responsive ladder.)
 **What the console still owns is the model, not a drawing.** The
 off-thread git and podman passes live here — every environment's branch
 and unpublished work, the published branches, the merge-base question, the
-issue queue, the footprint — and the fleet is assembled here from the six
-places those facts live, as **pure data**, so the backlog, gadget mode and
+footprint — and the fleet is assembled here from the six
+places those facts live, as **pure data**, so the Environments list, gadget mode and
 the varlink read model render the same rows rather than re-deriving them.
 The passes and the pane happen to share a file; only one of them is on
 screen.
 
-### The backlog's header, and what it costs
+### The Environments panel's header, and what it costs
 
 The header is a section header like Logs' and Ports': arrow, glyph,
-title. After it come the count and the actions — Start, Stop, Rebuild,
-Delete on the selected row, then Refresh and New issue, which are not
-about a row and are always sensitive. The subscription gauge was here too
-until 2026-09-12, when it went to the chat's header to sit beside the
-context gauge (David: "This should not be the indicator above backlog. It
-should be in the chat area near the context window indicator") — the two
-things that measure what a conversation spends now read as one pair.
+title ("Environments"; it read "Backlog" until 2026-12-02). After it come
+the two actions that are not about a row — New environment and Refresh —
+which are always sensitive. Start, Stop, Rebuild, and Remove are not
+here: they act on a subject, and live on the intervention bar at the
+panel's foot, which appears when there is something for them to act on
+and names it. The subscription gauge was here until 2026-09-12, when it
+went to the chat's header to sit beside the context gauge (David: "This
+should not be the indicator above backlog. It should be in the chat area
+near the context window indicator") — the two things that measure what a
+conversation spends now read as one pair.
 
-Seven controls and two labels in a 335px flank is a budget, and it is
-spent down to the pixel:
+A 335px flank is a budget, and it is spent down to the pixel:
 
-- the actions are **one tight cluster**, not seven items on the header's
-  own spacing. A toolbar group reads as a group when its own gaps are
-  smaller than the gaps around it, which is how every GNOME header bar
-  packs icon buttons — and six 6px gaps was a button's width taken from
-  the only label here that can give any up.
-- the gauge that used to sit here is **40px** (`gauge.rs`), and the width
-  is what this header's budget bought: eight pixels of bar is nothing to a
-  reader asking "how full"; eight pixels of caption is "4 · 3 active"
-  against "4 · 3 …". The number has since left the header altogether: the
-  status filter's toggles under it carry the counts, the way the file
-  tree's do (David, 2026-09-16: "We should no longer need the existing
-  count text").
+- the actions are **one tight cluster**, not items on the header's own
+  spacing. A toolbar group reads as a group when its own gaps are smaller
+  than the gaps around it, which is how every GNOME header bar packs icon
+  buttons — and six 6px gaps was a button's width taken from the only
+  label here that can give any up.
+- the gauge that used to sit here was **40px** (`gauge.rs`), and the width
+  is what this header's budget bought. The number has since left the
+  header altogether: the status filter's toggles under it (All, Live,
+  Stopped) carry the counts, the way the file tree's do (David,
+  2026-09-16: "We should no longer need the existing count text").
 - Rebuild wears the platform's **build** glyph, not `view-refresh`, which
-  is Refresh's four buttons along. Two identical glyphs on one line
-  meaning "re-read the facts" and "rebuild the container" is worse than no
-  glyph at all.
+  is Refresh's. Two identical glyphs meaning "re-read the facts" and
+  "rebuild the container" is worse than no glyph at all.
 
-Measured rather than guessed: the panel's minimum is 286 against a 335
-flank, so it does not decide how wide the column has to be, and the count
-gets 58 for a natural 54.
+Measured rather than guessed: the panel's minimum is well under the
+flank's opening width, so it does not decide how wide the column has to
+be.
 
 ### The responsive ladder
 
@@ -2103,12 +2071,12 @@ reparented, exactly as the editor stows a tab set when the selection moves.
   and terminals scroll beside it, and a tab you cannot see is found by
   scrolling the strip.
 
-  The flank stays put: it keeps its column, with the backlog in it. An
+  The flank stays put: it keeps its column, with the Environments list in it. An
   earlier version of this rung also collapsed it;
   that made the window a stack of full-width bands, and took away the one
   pane that says which environment you are in.
 - **Gadget mode** is not editing at all. The panes give way to the one
-  panel that was already answering the supervision question: the backlog,
+  panel that was already answering the supervision question: the Environments list,
   moved into the window. What it does not bring is the subscription gauge,
   which lives in the chat's header since 2026-09-12 and has no chat here;
   a second one drawn for this mode would be the mistake below all over
@@ -2177,8 +2145,8 @@ not announce a fleet that was already waiting.
 **Shell integration rides a varlink interface — varlink, not D-Bus, by
 decision.** Phase 5 exports the fleet as a varlink service on a unix
 socket (named by `taste_core::environment`, IDL checked in-tree):
-environment states, busy chats, the quota gauge, how many environments are
-flagged for review, and what each has claimed off the backlog — the same
+environment states, busy chats, the quota gauge, and what each holds that
+nobody else has — the same
 rows every surface in the IDE renders. It costs little, is testable like every
 other socket in this codebase, and is the substrate for a **thin
 optional in-tree GNOME Shell extension** (top-bar indicator + fleet
@@ -2206,137 +2174,121 @@ served on the same socket, so a client can discover the whole interface
 from the connection rather than shipping a copy of it.
 
 **Coordinator chat (shipped, phase 6; the designation dropped
-2026-09-06).** The primary environment's chat — the user's own; same
-ChatPane, same ACP agent, its own model settings — whose MCP connection
-additionally serves the orchestration tools that *act* (`issue_start`,
-`issue_reorder`, `chat_send`). The tools that *read* — `chat_status`,
-`chat_transcript_tail`, `review_list`, and the issue tools — are served
-on every socket since 2026-09-05: read-only, and coordination is simpler
-when any agent can look. The full set:
+2026-09-06; its issue tools dropped 2026-12-02).** The primary
+environment's chat — the user's own; same ChatPane, same ACP agent, its own
+model settings — whose MCP connection additionally serves the
+orchestration tools that *act* (`environment_create`, `environment_move`,
+`environment_reinstantiate`, `environment_destroy`, `review_merge`,
+`chat_send`). The tools that *read* — `chat_status`,
+`chat_transcript_tail`, and `environment_list` — are served on every socket
+since 2026-09-05: read-only, and coordination is simpler when any agent can
+look. The full set:
 
-- `issue_list` / `issue_status { issue }` — the issues, and through them
-  the environments. The listing is one compact row per issue — id,
-  title, state, `work`, who has it, age, counts of comments and
-  attachments, and three facts of its runtime — open work by default,
-  paged by `limit` and `offset` with `next_offset` for the rest;
-  `detail: "full"` brings back the bodies, comments, attachments, links,
-  and the whole runtime row, and `issue_status` does that for one issue.
-  `issue_status` is also the way to read an issue by id without listing
-  anything — a pasted id, a pill in the chat (the backlog row's menu has
-  "Copy ID" at the top for exactly that) — and its description says so
-  first, because a model that read it as a runtime monitor told the user
-  the backlog could only be listed whole (2026-09-16).
-  Compact by default because the full shape of a real backlog came to
-  130,000 characters on one line, which no model should have to hold to
-  answer "what next", and a local one could not (David, 2026-09-16: "How
-  can we better support smaller LLM deployments … that struggle with the
-  backlog?"); for the same reason every tool result is pretty-printed,
-  so a result that spills to a file can be read line by line, and the
-  tool descriptions say what a tool does in a few sentences with typed
-  `enum`s for their arguments — the reasoning behind them lives here.
-  None of this is a concession to a lesser model: it is token efficiency,
-  and what is ergonomic for the smallest model asked is effortlessly so
-  for the largest (CLAUDE.md → House rules).
-- `issue_start { issue, agent?, model? }` — creates the issue's
-  environment and its chat, hands it the issue as its first prompt,
-  returns `{ chat }`, an id that IS the issue's. One chat per
-  environment, one environment per issue: starting work *is* creating a
-  world. It is created in the background; the user reaches it by
-  selecting that row, and can take it over at any time.
-- `issue_reorder { issue, position }` — move an issue in the backlog's
-  queue; 0 is the top. The queue is the user's order, and the
-  coordinator's brief is to keep it honest and say why when it moves
-  something. Coordinator-only, like `issue_start`: a worker promoting its
-  own issue is exactly what this must not serve.
-- `environment_destroy { environment, force? }` — `issue_start`'s
+- `environment_list` — every environment: its id and name, its state, its
+  branch of record against the user's branch (ahead, behind, merged,
+  summary), `next` (the step its state calls for), and, beside the rows,
+  `yours` (the user's own), the `running` count against the `cap`, the
+  `total`, and `disk`. Compact by
+  default because the full shape of a real fleet once came to 130,000
+  characters on one line, which no model should have to hold to answer
+  "what next", and a local one could not (David, 2026-09-16: "How can we
+  better support smaller LLM deployments … that struggle with the
+  backlog?"); for the same reason every tool result is pretty-printed, so
+  a result that spills to a file can be read line by line, and the tool
+  descriptions say what a tool does in a few sentences with typed `enum`s
+  for their arguments — the reasoning behind them lives here. None of this
+  is a concession to a lesser model: it is token efficiency, and what is
+  ergonomic for the smallest model asked is effortlessly so for the
+  largest (CLAUDE.md → House rules). (Until 2026-12-02 this was
+  `issue_list` and `issue_status`, one row per issue with its environment
+  as a runtime part of it.)
+- `environment_create { name, task?, agent?, model?, where? }` — makes the
+  environment and its chat on branch `agents/<env>`, with the optional
+  `task` as the agent's first prompt, held until its container is up, and
+  returns `{ chat }`, an id that IS the environment's (`e-` and six random
+  characters). One chat per environment: making a world is creating the
+  pair. It is created in the background; the user reaches it by selecting
+  that row, and can take it over at any time. **It is used only when the
+  user asks for another environment**: its description says so, and that
+  an agent may offer one when fully separate container stacks would help,
+  and makes it only if they agree.
+- `environment_destroy { environment, force? }` — `environment_create`'s
   opposite: the clone, the container, that environment's volumes, and the
   chat that lived in it. The only thing that gives the disk budget back —
   stopping an environment releases its container, its agent and its slot,
-  and keeps every byte. Coordinator-only, like starting.
-- `issue_delete { id, force? }` — `issue_create`'s opposite, for unmaking
-  a mistake. Refused while that issue's environment still exists, naming
-  it: two objects, two acts, in an order that cannot orphan a clone whose
-  issue is gone.
+  and keeps every byte. Coordinator-only, like creating.
 - `chat_send { chat, text }` / `chat_status { chat }` /
   `chat_transcript_tail { chat, max? }` — drive and observe sub-chats.
   A chat may not `chat_send` itself; the prompt would only come back.
-- `review_list { flagged_only? }` — where every environment stands for
-  review: its branch of record, its mergedness against the user's
-  branch, and its review state. Read from the hub.
+- `review_merge { environment }` — fast-forwards the environment's branch
+  of record into the user's branch, from the user's checkout, and records
+  nothing ("Reviewing an environment's branch" above). It replaced
+  `review_list`, which reported where every environment stood for review.
 
 **The coordinator is the primary's chat, and nothing designates it.** It
 used to be a switch in a chat's settings, one per workspace, insensitive
 on the primary — because sockets tell environments apart, not chats, and
 every chat without an environment of its own shared the primary's, so
-serving `issue_start` there would have handed it to all of them. That
-premise is gone: since one chat per environment (state v5) there are no
-unbound chats, and the primary's socket is exactly one conversation's —
-the one that sits where the user does, in the user's checkout. So that is
-the coordinator (David, 2026-09-06: "the chat/agent associated with my
-personal/primary environment to be the coordinator with no configuration
-otherwise"). `ChatEntry::role` went with the switch; an old state file's
-`role` key is ignored. What the coordinator is *for* is in the
-`instructions` its socket hands back at `initialize`, on top of the
-backlog rule every socket carries: keep the backlog in the user's order
-(`issue_reorder`), start environments for the most pressing items
-(`issue_start`), add what the user asks for, and review what comes back
-(below). Its authority is the fleet's and the backlog's, in full (David,
-2026-09-06: "the orchestrator has authority over the fleet and the
-backlog. It just should never be able to push to GitHub without my
-involvement") — and that line is structural, not instructional: the
-agent's sandbox has no push route and the credential proxy holds no git
-credential, so what the coordinator merges waits in the user's checkout
-for the user's push.
+serving the orchestration tools there would have handed them to all of
+them. That premise is gone: since one chat per environment (state v5)
+there are no unbound chats, and the primary's socket is exactly one
+conversation's — the one that sits where the user does, in the user's
+checkout. So that is the coordinator (David, 2026-09-06: "the chat/agent
+associated with my personal/primary environment to be the coordinator with
+no configuration otherwise"). `ChatEntry::role` went with the switch; an
+old state file's `role` key is ignored. What the coordinator is *for* is in
+the `instructions` its socket hands back at `initialize`: listen first,
+make a change the user asks for here in their checkout, start another
+environment **only when the user asks**, offer one when fully separate
+container stacks would help, and otherwise do the work in the user's own
+environment (David, 2026-12-02: "update agent instructions to tell it to
+only create additional envs by request, though it's welcome to offer them
+if it thinks fully separate container stacks would be helpful."). Its
+authority is the fleet's, in full (David, 2026-09-06: "the orchestrator has
+authority over the fleet and the backlog. It just should never be able to
+push to GitHub without my involvement") — and that line is structural, not
+instructional: the agent's sandbox has no push route and the credential
+proxy holds no git credential, so what the coordinator merges waits in the
+user's checkout for the user's push.
 
-**Every agent is told to use the backlog.** Work the user asks for is
-written down before it is done — an environment is an issue in progress,
-and the backlog is the one list of what is wanted — so an agent asked to
-do or change something files it with `issue_create` first, and before
-filing shows the user the exact title and body and confirms them, because
-the issue is the user's to read later. The one exception is written into
-the same instruction: when the user has asked for a *set* of backlog
-items, the agent files the set and shows the list rather than confirming
-each (David, 2026-09-06). Follow-up work found while working an issue is
-a new issue, not a detour.
+**Every agent is told about environments, and not told to file anything.**
+Until 2026-12-02 every agent's instructions carried THE BACKLOG: work the
+user asked for was written down as an issue before it was done, with the
+exact title and body shown to the user first. That paragraph is replaced by
+a short ENVIRONMENTS one (`taste_mcp::guidance`, revision 30): work where
+you are; other environments are separate container stacks, made only when
+the user asks.
 
-**Chats are addressed by their environment, and environments by their
-issue.** `issue_start` returns an id that *is* the environment id, which
-*is* the issue id: it already exists, the backlog shows it under the
-issue's title, a person can say it out loud, and it survives a restart,
-where a tab ordinal does none of those. `"primary"` is a chat id like
-any other — the coordinator's own — now that one chat per environment
-leaves no unbound chat sharing the primary's socket; the one prompt it
-refuses is the coordinator's to itself.
+**Chats are addressed by their environment.** `environment_create` returns
+an id that *is* the environment id: it already exists, the list shows it
+under its name, a person can say it out loud, and it survives a restart,
+where a tab ordinal does none of those. `"primary"` is a chat id like any
+other — the coordinator's own — now that one chat per environment leaves no
+unbound chat sharing the primary's socket; the one prompt it refuses is the
+coordinator's to itself.
 
-**`issue_start`'s order is the tool:** cap, the issue's pre-flight, create,
-start, prompt. The refusals that cost nothing — the concurrency cap
-(`taste_core::environment::MAX_ORCHESTRATED_ENVIRONMENTS`, six: soft in
-the precise sense that it bounds the tool and not the user's own hand), an
-issue that does not exist or is resolved, and an issue somebody already
-started (named, with `started_by`) — happen before a clone exists. The
-start is the store's compare-and-swap on `started_by`, so two machines
-racing for one issue settle it in the ref, and the loser is told who won:
-refused is the default, and the override can wait for someone to need it.
-It happens *before* the task is sent, so a dispatch that loses leaves an
-idle chat rather than one working somebody else's issue. Starting is the
-link: the environment is named by the issue, and the close gate follows it
-to `agents/<issue>`. `issue_link` survives for the case that cannot
-express — work that landed from an environment other than
-the one holding the issue, which is what integration produces.
+**`environment_create`'s order is the tool:** cap, the disk ceilings,
+create, start, prompt. The refusals that cost nothing — the concurrency
+cap (`taste_core::environment::MAX_ORCHESTRATED_ENVIRONMENTS`, six: soft in
+the precise sense that it bounds the tool and not the user's own hand) and
+the disk budget and floor — happen before a clone exists. The prompt is
+sent *after* the start, so a dispatch that loses leaves an idle chat.
+(Until 2026-12-02 the start was `issue_start`, whose pre-flight also
+refused an issue that did not exist, was resolved, or was somebody's
+already, settled by a compare-and-swap on `started_by` in the ref.)
 
 **The cap counts environments that are RUNNING, not clones on disk**
 (i-0013). The three things it is about — a container, an agent process,
 and a share of the user's subscription — are all released the moment an
-environment stops, which is exactly what flagging one for review does;
-what survives a stop is the clone, the cheapest of the four and the one
-least in need of a hard stop at six. Counting clones meant a workspace
-whose every piece of work was finished and merged could start nothing at
-all until the user went and destroyed some by hand.
+environment stops; what survives a stop is the clone, the cheapest of the
+four and the one least in need of a hard stop at six. Counting clones
+meant a workspace whose every piece of work was finished and merged could
+start nothing at all until the user went and destroyed some by hand.
 `SupervisorState::holds_a_container` is the predicate — a container up,
 building, or starting, the same one that decides whether a settled
-environment has anything to stop — and `issue_list` reports `running`
-against `cap`, with the total beside it as `environments` rather than
-standing in for it.
+environment has anything to stop — and `environment_list` reports
+`running` against `cap`, with the total beside it as `total` rather
+than standing in for it.
 
 **What bounds the clones is a second ceiling in a second unit: bytes**
 (David, 2026-09-11: "Bound total clones by space. You can take 10 GiB").
@@ -2361,7 +2313,7 @@ unacceptable for the same reason reading the fleet snapshot was — walking
 a background cadence (the scope's own interval: two minutes when it prunes
 at the build output, fifteen when it walks it), each supervisor caches a
 `DiskSample`, and `disk_budget()` is a sum over those caches that touches
-no filesystem. `issue_start` also measures the environment it has just
+no filesystem. `environment_create` also measures the environment it has just
 created, so a fan-out of starts inside one interval is not weighed as
 nothing. What the walk counts is **allocated blocks** (`st_blocks` × 512),
 not apparent size: the honest number for a claim about a disk filling up
@@ -2373,7 +2325,7 @@ the cadence affordable at all. The primary is in none of it: the user's
 own checkout is not the tool's spend, and folding their `target/` into the
 agents' budget would refuse every start forever.
 
-`issue_list` reports `disk` beside `running` and `cap` — used against the
+`environment_list` reports `disk` beside `running` and `cap` — used against the
 budget, in bytes and in words, with the scope, how many environments are
 in the sum, and how old it is — so the ceiling an agent is held to is one
 it can read. A sum with something unwalked in it is a **floor**, and says
@@ -2439,8 +2391,6 @@ writes, and each of these is a way those bytes reach this disk:
   every file it brings in: counted before anything is written, and a pass
   that would cross the floor pauses with the numbers in the title bar
   (`GitWorkspace::mirror_from_within`).
-- **Backlog writes**, which land in the user's repository: none on a disk
-  under the floor.
 - **The chat stash**, the agent's stream kept on this machine for a week:
   capped at 32 MiB per environment, its oldest half dropped past that
   (`chatarchive::MAX_STASH_BYTES`).
@@ -2453,7 +2403,7 @@ what is missing — the space is the machine's, and usually the user's own.
 So it names what is free, what the floor is, and that freeing space on
 this machine is theirs to do, and it keeps pointing at the same way
 through the other two point at: the user's own Start, which no ceiling of
-ours bounds. `issue_list`'s `disk` object carries `free`, `floor`, and
+ours bounds. `environment_list`'s `disk` object carries `free`, `floor`, and
 `below_floor` beside used and budget for the same reason — a ceiling
 nobody can read until it refuses is a surprise, and this is the one most
 likely to refuse.
@@ -2479,20 +2429,21 @@ matters is further in: the sub-agent's own permission prompts surface in
 its own tab. A dialog whose only answer is yes is how consent gates stop
 being read.
 
-**`issue_start` has an opposite now, and so does `issue_create`**
-(i-0022). `environment_destroy` and `issue_delete` are on the
-coordinator's socket beside them, for the reason starting is there: a
-worker removing a sibling's world, or deleting the issue it was told to
-argue with, is what the socket split exists to refuse. The coordinator is
+**`environment_create` has an opposite now** (i-0022).
+`environment_destroy` is on the
+coordinator's socket beside it, for the reason creating is there: a
+worker removing a sibling's world is what the socket split exists to
+refuse. (Until 2026-12-02 it was joined by `issue_delete`, `issue_create`'s
+opposite.) The coordinator is
 also the participant the ceilings were written for — it reads
-`disk.used_bytes` against the budget on every `issue_list`, and until
+`disk.used_bytes` against the budget on every `environment_list`, and until
 these shipped, every reclaim was a hand-off where it certified a list and
 the user clicked Destroy once per row.
 
 **Who forgets: the event, and only the event.** Destroying an environment
 is not just `EnvironmentRegistry::destroy`. The rest of the app has to let
 go — the chat that lived there, the editor tabs stowed for it, the
-console's git, claim, review and disk caches, the review board's verdict,
+console's git and disk caches,
 its lifecycle stream, the selection if the panel was pointed at it — and
 that fan-out used to be spelled out inline in the GTK function behind the
 Destroy button, where a second caller could only have reproduced it and
@@ -2512,20 +2463,15 @@ unpublished branches with their commit counts and summaries, how many
 files are dirty, that volumes go too — because the clone can be the only
 copy of an agent's unreviewed work. An agent calling a tool sees none of
 that, so `environment_destroy` enumerates the same things and **refuses**
-with them, the way `issue_update`'s completion gate refuses on facts
+with them, the way the removed `issue_update` completion gate refused on facts
 rather than taking the caller's word. `force: true` is the caller saying
 it read them, exactly as `publish` uses the word. Two environments are
 refused outright, force or no: the primary, which is the user's own
 checkout, and the caller's own, which is a live foot-gun the server can
 rule out without asking anyone, because the id is attached at accept time.
-`issue_delete` has the same shape — an issue carrying a resolution,
-comments, links or somebody's claim is refused with the list — plus the
-ordering refusal above, and it says in its own description that deleting
-is not how work gets closed: `declined` exists precisely so a decision
-survives the thing decided against.
 
 **And `force` is not the last word.** What is destroyed is the user's —
-their disk, their backlog — so the force path asks them, in the same
+their disk — so the force path asks them, in the same
 words the refusal used, and no answer is a no. That is
 `devcontainer_reload`'s gate with its narrowing intact: the reload asks
 only when the config has *drifted*, and these ask only when something
@@ -2551,11 +2497,11 @@ whether to run one unasked.
 
 **The container starts first, and the agent starts inside it** (David,
 2026-09-08: "outside the personal env, the container should be started
-before the agent starts"). `issue_start` used to leave it stopped, so a
+before the agent starts"). `environment_create` used to leave it stopped, so a
 sub-agent began outside its container, in safe mode, and moved in later
 if the user pressed Start — a topology nobody wanted, paid for with a
 respawn and a `session/load`, and one the coordinator's own brief already
-contradicted by telling it that `issue_start` "builds the environment's
+contradicted by telling it that `environment_create` "builds the environment's
 container". Now the clone's container comes up, the agent is held back
 until it does (`ChatPane::hold_for_container`), and the first prompt
 queues in the meantime. If it cannot come up — no podman at this rung, a
@@ -2565,7 +2511,7 @@ which is what the rung below the containers has always done.
 The prompt half of that sentence was not true for the first nine starts:
 the ordering held the agent back and `submit_prompt` refused anything
 that arrived while it waited, so the brief was dropped and the start
-answered "exists but did not take the issue". What holds it now — and
+answered "exists but did not take the task". What holds it now — and
 what brings it back when the container is up but podman will still not
 exec into it — is above, under "sending a message to its chat" (i-0011).
 
@@ -2590,7 +2536,7 @@ validated against what that session actually advertises.
 **A model cannot be validated when the start is answered, and pretending
 otherwise was a bug (i-0029).** Only a live session knows what the agent
 advertises, and the container starts before the agent, so the ordinary
-`issue_start` is answered while there is no session and will not be for as
+`environment_create` is answered while there is no session and will not be for as
 long as a build takes. Holding the tool call open for that is not an
 option. So there are two branches and two honest answers. Where a session
 is already up — the user's own environment, a rung with nothing to wait
@@ -2639,7 +2585,7 @@ its transcript. Without that, a project provisioned after the IDE opened
 stopped at Opus until a restart (David, 2026-09-16: "Make it properly
 freshen the list once authorized to connect to Claude Code").
 
-**The custom model is not in that list; it is an agent.** `issue_start`
+**The custom model is not in that list; it is an agent.** `environment_create`
 takes `agent: "claude-code-custom"` for a chat on the endpoint configured for the project
 (above), and such a chat takes no `model`: `llama-server` serves the one
 model it loaded whatever name the request carries, so the model name in
@@ -2666,49 +2612,32 @@ is how it learns to tell the user instead.
 **The coordinator sits at the hub.** It is the primary's chat, and the
 primary's checkout is the user's — the one every `publish` lands in — so
 what a worker publishes is in front of the coordinator the moment it
-lands, with no pull: `review_list` for where each environment stands, and
+lands, with no pull: `environment_list` for where each environment's branch stands, and
 `git log` / `git diff` over `agents/<env>` in its own checkout for the
 work itself. It has no clone of its own to integrate in (`publish` and
 `update_from_main` are refused on the primary's socket, as they always
 were), and that is the point: integration is a merge in the user's
 checkout — the coordinator's own `git merge` of `agents/<env>` into the
 user's branch, since that checkout is where it works — or, for work that
-needs its own build and tests first, an *integration issue* the
-coordinator files and starts like any other,
-whose environment pulls the `agents/*` refs down through
+needs its own build and tests first, an *integration environment* the
+coordinator creates when the user asks for one,
+which pulls the `agents/*` refs down through
 `update_from_main` (which carries them — a Phase 3 requirement) and
 publishes the combined result as its own branch of record. Phase 6 added
 no git machinery for this and the simplification removed none.
 
-**The IDE wakes the coordinator to review.** When an environment's agent
-flags its work (`EnvironmentReviewChanged`, the review state `flagged`),
-the window sends the primary's chat a prompt naming the environment and
-its branch of record: call `review_list`, read the branch against the
-user's in your checkout, merge it and complete the issue if it passes
-(`issue_update state: completed`, which is verified against the merge),
-or send the agent what to fix if not, and say which. Mid-turn it queues
-like any other prompt; with no agent in the primary nobody is woken and
-the user reviews alone, as they always could. The push is the user's.
-
-**…and to triage what lands on the backlog.** The other wake-up is a new
-item on the queue (`Event::IssueFiled`, David, 2026-09-08: "Wake up the
-coodinator agent whenever a new item is added to the backlog. It can
-decide what to do"): the coordinator is sent the id and title and told to
-do whichever of its moves the item actually calls for — reorder it if it
-outranks what sits above it, start it if it is ready and there is room
-under the cap, link or decline it if the queue already covers it, or
-leave it and say why — and to file nothing in reply.
-
-Not its own filings. The event carries **who filed it**, published where
-the issue is written rather than derived from a re-read of the ref,
-because the ref cannot tell the coordinator's filing from the user's
-(both carry `primary` as the reporter) and that is the whole of the
-question. `by: None` is the user, in their own composer — the one filer
-that is not an environment, and the one most worth waking for. A filing
-the coordinator did itself is dropped: being told about the issue it just
-wrote is a turn spent to learn nothing, and a loop if the reply files
-another. An item the user files *and starts* in one gesture is dropped
-too — they have already decided what happens to it.
+**The IDE wakes the coordinator for one thing.** An environment's move
+waiting on its approval (`environment_reinstantiate`, below) sends the
+primary's chat a prompt; mid-turn it queues like any other. Until
+2026-12-02 two more things woke it: an environment flagged for review
+(`EnvironmentReviewChanged`, the review state `flagged`), whose prompt said
+to read the branch, merge it, and complete the issue or send the agent what
+to fix, and a new item on the queue (`Event::IssueFiled`, David,
+2026-09-08: "Wake up the coodinator agent whenever a new item is added to
+the backlog. It can decide what to do"). Environments lost their review
+states and the backlog went, so nothing is filed and nothing is flagged,
+and the coordinator reads the fleet when the user asks it to. With no
+agent in the primary nobody is woken. The push is the user's.
 
 **…and restarts it when it goes SILENT — if the user asked for that.**
 The watchdog is a per-chat switch (chat Settings › **Restart when
@@ -2728,7 +2657,7 @@ since — no chunk, no prompt, no turn ending, all of which
 `ChatPane::touch` records — the IDE respawns the coordinator with its
 conversation (`session/load`, the relocation mechanism), notes the
 restart and the reason in the transcript, and asks again with a pointer
-at the backlog and the review list, which are the high-level state a
+at the environment list, which is the high-level state a
 fresh session picks things up from.
 
 The deadline measures **silence, not elapsed time**, and it did not
@@ -2758,22 +2687,21 @@ from the chat's settings, marking where the agent's memory now begins.
 credential proxy sees every refusal the account issues
 (`QuotaSnapshot::exhausted`), and while one stands the IDE starts nothing
 new on its own: either wake-up becomes a toast with the wake as a
-button, and `issue_start` and `chat_send` are refused on the strip side
+button, and `environment_create` and `chat_send` are refused on the strip side
 with a message telling the agent to stop and tell the user
 (`Chats::allowance_exhausted`; David, 2026-09-06: "Require user
 intervention to continue running if session allowances are exhausted").
 The user's own prompts are not gated — typing one is the intervention.
 
 **The coordinator's acts are cards the user can read at a glance.** Its
-tool calls that *do* something — `issue_create`, `issue_start`,
-`issue_update` (completed, which is merged; declined; reopened),
-`issue_reorder`, `chat_send` — render in its chat as headline cards
-(`chat.rs::act_kind`): an accent border, a glyph for the kind, and one
-sentence written from the call's arguments and answer ("Filed i-0012 · The
-composer loses…", "Started i-0012 · Claude Code · opus[1m]", "Completed
-i-0007 · merged", "Declined i-0009", "Moved i-0012 to the top", "Prompted
-i-0004 · …"), rewritten as the answer lands. Reads and shells keep the
-plain card. `TASTE_PROBE_CHAT=acts` is that transcript, posed.
+tool calls that *do* something — `environment_create`, `chat_send`,
+`review_merge`, `environment_destroy`, and `environment_reinstantiate` —
+render in its chat as headline cards (`chat.rs::act_kind`): an accent
+border, a glyph for the kind, and one sentence written from the call's
+arguments and answer (Created, Prompted, Merged, Destroyed, and Migrated
+cards), rewritten as the answer lands. Reads and shells keep the plain
+card, and so does a call to a tool that is gone, in a conversation recorded
+before 2026-12-02. `TASTE_PROBE_CHAT=acts` is that transcript, posed.
 
 **The star is deliberate: no direct env→env channel, even mediated.**
 Everything anyone integrates is first a ref in the user's checkout, so
@@ -2782,318 +2710,52 @@ stays simple. The coordinator holds no special git authority — the extra
 capability rides on its MCP socket, and its checkout is the user's, not a
 privileged clone.
 
-## Issues: a ref, not a service
+## Issues: removed 2026-12-02
 
-**Shipped.** Issue tracking lives at `refs/issues/queue` in the main
-checkout — no database, no server, nothing in the working tree. One
-directory per issue: `issues/<id>/issue.md` (front-matter + markdown
-body) with comments as sibling files under `comments/`. Three storage
-choices are load-bearing:
+Until 2026-12-02 the IDE kept a local issue system: issues on
+`refs/issues/queue` in the main checkout (one directory per issue,
+comments beside it, an `order` file for the backlog's order), tools to
+file, reorder, start, link, complete, decline, and delete them, an
+environment that was "an issue in progress" (`i-…` ids, a start that wrote
+who claimed the issue and under which agent and model), and a backlog panel
+that drew all of it. The reasoning, and the bugs the design met, are in
+`docs/spikes/issue-is-the-environment.md` and `docs/spikes/one-composer-and-evidence.md`,
+kept as history.
 
-- **The path is the id.** No `id:` in the front-matter, because two
-  places that must agree eventually do not.
-- **The start records its settings.** `started_by:` says who claimed the
-  issue, and beside it `agent:` and `model:` say what the work began
-  under — written by the start that wins (`issue_start_with`), from the
-  chat the strip actually brought up, never from the request's wish. So
-  the settings an issue was worked under travel with the issue and its
-  branch in the ref, not with one machine's IDE state (David, 2026-09-06:
-  "Do we at least persist those agent settings in git on a per-branch
-  (read: per-issue) basis?" — now yes). What a chat is switched to later
-  is the chat's; the issue keeps what it began with.
-- **Comments are files, not appended sections.** Concurrent commenters
-  touch disjoint paths, so a compare-and-swap loser re-reads, re-numbers
-  and re-applies rather than rewriting someone else's prose — and a
-  comment shows up in review as an added file, not a hunk in the middle
-  of a paragraph.
-- **Ids are short, random, and never reused** (`i-k7m2qx`: `i-` and six
-  of `[a-z0-9]`), drawn inside the retry loop and re-drawn if the ref
-  already holds the draw. Random rather than sequential because the ref
-  is carried between checkouts on several machines, and two machines
-  filing from the same tip must merge rather than collide (David,
-  2026-09-16: "Issues shouldn't use a sequence of IDs but some [a-z0-9]
-  identifier that can merge new issues without likely collision"). The
-  sequence era's ids (`i-0001`) stay valid where they are. A deleted
-  issue leaves nothing behind: with 36⁶ ids and no reuse, a reference to
-  an id the ref no longer holds is read as a reference to a deleted issue
-  wherever it appears (David, 2026-09-16: "We don't need a mergeable
-  tombstone list"). A UUID would dodge the race by being unreadable; six
-  lowercase characters still fit in a chat message and a branch name.
+David decided on 2026-12-02: "I want to drop the whole local issue system
+and its persistence in git. Environments are still fine, but they don't
+need approved/etc. status any more. Also, update agent instructions to
+tell it to only create additional envs by request, though it's welcome to
+offer them if it thinks fully separate container stacks would be
+helpful." What that left:
 
-One more file sits beside them on the same ref: **`order`**, one issue id
-per line, top of the queue first. The queue is a **backlog**, and its
-order is the user's to author.
-
-One file rather than a `position:` per issue, and that is what makes it
-work: ordering is a statement about the *list* — moving one issue up moves
-another down — so a per-issue field would need N writes to say one thing,
-and two landing out of order would leave two issues claiming one place.
-One file is one compare-and-swap, and the loser of a race re-reads the
-winner's list and re-applies its move to it. The file is advisory in one
-direction only: ids in it that no longer exist are skipped, and issues it
-does not mention append in id order — so an untouched queue reads exactly
-as it did before there was an order file, and an issue created during a
-reorder cannot be lost.
-
-Five MCP tools — `issue_list`, `issue_status`, `issue_create`,
-`issue_update`, `issue_link` — are served on **every** environment
-socket, the primary's included, because the user's own agent files
-issues too; `issue_start` and `issue_reorder` are the coordinator's
-alone — one makes a world, the other rewrites the user's order. What the socket decides is not whether they exist but who the
-caller is: a comment's author is the accept environment, never a
-parameter, and who started an issue is the store's own identity
-(`taste_git::starter_identity`, user@host), because the environment is
-the issue's and no longer names anyone.
-
-**Ordering, editing and deleting are the user's, and are deliberately not
-MCP tools.** Agents create and start; the person with the queue in front
-of them decides what matters next, retitles what was filed badly, and
-unmakes mistakes. `issue_move`, `issue_reorder`, `issue_delete` and the
-title/label half of `IssueChange` are IDE-side functions for the
-environments tab, compare-and-swap like every other write on the ref.
-(`issue_reorder` is the coordinator's since 2026-09-06 — its brief says
-to keep the queue in the user's order and say why when it moves
-something — and only the coordinator's, because a tool that lets a worker
-promote its own issue above the user's is exactly the one not to serve on
-a worker's socket.)
-
-Durability rides the user's own push: the IDE's push includes
-`refs/issues/queue:refs/issues/queue` when the ref exists, and is
-byte-identical to the old push until it does. Sync fetches the remote's
-ref into a tracking ref and fast-forwards the local one when that is
-clean; when both sides moved it says so in one line and changes nothing.
-That is the compare-and-swap problem across two machines, and a merge UI
-is not the alpha's answer to it. Agents never push it anywhere.
-
-**Four durable states, and only one of them is written down.** An issue
-is **Queued** (filed, nobody has started it), **Started** (somebody did,
-and its environment is its row), **Completed** (done, and its work is
-merged) or **Declined** (it will not be done — and the record stays, which
-is what separates declining from deleting). The row the user reads has
-one state derived from those and the environment's runtime
-(`taste_core::work`): queued, starting, working, waiting, failed, stopped,
-review, completed, declined.
-
-Only the *resolution* is on the `state:` line: `open`, `completed` or
-`declined`. Started is derived from `started_by`, because that is already
-where "who started it" lives, and a stored second copy is a mechanism that
-can disagree with the first — the one that drifts is always the one nobody
-is looking at. That also makes the format read forward:
-`state: closed`, everything written before there was a second way to end,
-parses as Completed because that is what it meant. Nothing migrates and
-nothing resets a ref full of the user's own prose.
-
-Declining exists because a queue that could only be closed as "done" had
-one honest way to say "we are not doing this", and it was `issue_delete` —
-which takes the id away and with it any way to find out the idea was ever
-had, let alone why it was refused. A decision is worth keeping. So the
-fourth state is the decision, written where the next person to have the
-same idea will find it.
-
-**The lifecycle the tools carry** (the loop is: the user and the
-coordinator write issues; worker agents — any ACP agent, any lab —
-pick them up; the coordinator completes them once the work is merged, and
-the user declines what is not going to happen):
-
-- **Starting an issue is the env↔issue link, and there is nothing to
-  draw twice.** The environment is named by the issue, so from the issue
-  you have the environment and from the environment you have the issue
-  without a lookup; `started_issues_for` is the id itself. The second
-  starter's compare-and-swap fails, it re-reads, and it is told who holds
-  it. Push dispatch (the coordinator's `issue_start`) and pull dispatch
-  (the user's Start in the composer) are the same operation from two
-  ends. One issue, one environment: follow-up work found while working an
-  issue is a new issue, filed with `issue_create` and either started as its
-  own world or left queued for the user — which is what "issues are how
-  work outlives a conversation" already asks for.
-- **The user's Start drafts the brief; the coordinator's sends it**
-  (`taste_core::orchestration::start_brief`). The coordinator's
-  `issue_start` hands the issue to the agent at once — supervision at the
-  orchestrator level is a started issue worked without anyone typing. The
-  user's Start (the backlog row's, the file tree's, the editor's play)
-  brings the environment up with its agent idle and puts the same brief in
-  Dispatch, aimed at that environment: Enter hands the issue over, two
-  keystrokes where there was one, and a draft deleted or ignored leaves
-  the environment the user's (David, 2026-11-15: "I want to be able to
-  work in these other environments without an agent taking over"). The
-  draft is in the box only while the panes are aimed at its environment,
-  parked while they are elsewhere, and never written over words the user
-  already has there — it waits for the next arrival with the box empty
-  (`compose::Handoffs`); the Dispatch header names it ("i-0007's brief,
-  unsent") while it is there. Until the draft is sent the chat keeps the
-  issue as withheld (`ChatEntry::withheld_brief`, in workspace state, so a
-  restart and a `session/load` keep it), and the first prompt of each
-  session there carries a short preamble instead of the brief: the issue,
-  its branch of record, and that the user is working here — do what they
-  ask, publish when asked, and `ready: true` only when they ask
-  (`issue_assist_preamble`). A message of the user's own sent there ends
-  the parked draft. Starting an environment that already exists — stopped,
-  or on the other side — drafts and sends nothing.
-
-  An earlier round had environments with generated names that *claimed*
-  issues, and two panels each drawing one end of the claim. The claim was
-  the model waiting to be noticed.
-- **Destroying an environment hands its issue back**, with a comment
-  saying why. An issue started in a world that no longer exists is not
-  free for anyone else and looks, in the queue, exactly like work in
-  progress — silence there is worse than either alternative. A released
-  issue goes back to **Queued**, which is the same path a
-  rejected review takes: rejecting is a judgment about the work, not about
-  the need, so the issue is not declined for it. The need survives its
-  first attempt; the comment trail says what was already tried.
-- **Completing requires verified mergedness, not belief** — and the check
-  is in the *tool*, not in an agent's good intentions. The branches
-  checked are the issue's explicit links **and the branch of record of the
-  issue's own environment** (`agents/<issue>`), so starting an issue and
-  publishing unmerged work holds the close whether or not anyone called
-  `issue_link`.
-  It is the same `taste_git::Mergedness` the review lifecycle asks
-  (`ahead == 0` against the user's current branch); otherwise the call is
-  refused, naming the branch and its ahead count, and nothing is written.
-  An issue with no branches behind it completes freely: not every issue
-  produces code, and an environment that has never published is not
-  evidence of anything. Links record the branch tip as
-  well as its name, because the honest workflow merges and then deletes
-  the branch — without the tip, that issue would be unclosable forever.
-- **Declining requires nothing, and that is not a hole in the gate.** The
-  gate asks whether the work is in the target branch; a decline says there
-  will be no work, so there is nothing to verify and demanding evidence
-  would only make the honest answer unwritable. It is not a way around the
-  gate either: it changes what the issue *claims* — from "this was done" to
-  "this was decided against" — and an agent that declined its way out of
-  unmerged work would be writing that decision down under its own name.
-  Same transaction as every other end, and the comment is not optional:
-  `issue_decline` writes `Declined: <reason>`, which is what the backlog's
-  state tooltip reads back.
-- **The user authors in the backlog**, in the file-tree flank. It was a
-  section of the console's environment tab, which put a *workspace* fact
-  inside the pane that is about the environment you are in, behind a tab
-  you had to switch to; then a second panel under the Environments panel;
-  and since 2026-09-05 it is the panel — the fleet is its started rows.
-
-  It is **permanent**: it names where you are, and an indicator a panel
-  can displace is not an indicator. Rows with an environment come first,
-  then the queue in the `order` file's order, then the resolved. A row
-  with an environment carries the environment's marks; a row without one
-  carries **a state glyph and a title**, nothing else. Three of the glyphs
-  are one checkbox at three points of its life (empty, dashed for
-  "started, but not here", ticked); Declined leaves the family for a
-  circle-and-slash, because it is not a checkbox outcome, and its title is
-  struck through. Every row is two lines — the title, and what the work is
-  doing — so a started row has room for its state line and marks, and a
-  queued one says how long it has waited. Only a started row is at full
-  strength: weight rather than hue, because this flank already
-  spends colour on traffic lights. The claiming environment is on the
-  glyph's tooltip, in the name the panel above uses for it — one fleet
-  assembly, so the two surfaces cannot disagree about what a world is
-  called.
-
-  A row is **not activatable**. It used to be: clicking a claimed issue
-  aimed every pane in the window at the environment holding it, which is a
-  jump with no affordance, off a row that looked exactly like the unclaimed
-  rows around it. Selecting an issue selects the issue.
-
-  A row is reordered by **dragging it** where you want it, or from the
-  row's **own context menu** — move to top, up, down, to bottom, then edit,
-  decline and delete in a section of their own. Right-click, long-press, or
-  the Menu key on the focused row, because an action reachable only by
-  pointer is not reachable. An action that is meaningless on a row (the top
-  row cannot move up; an issue that already ended cannot be declined) is
-  shown disabled rather than hidden: an item that vanishes teaches a
-  different menu each time, where an insensitive one teaches the reader
-  where in the list they are and what has already been decided.
-
-  The rows carried six hover buttons once, and the reason they are gone is
-  worth keeping. Every defect they had came from one place: a control that
-  appears under the pointer, on a list that **rebuilds itself whenever
-  anything writes**. The click destroyed the very button handling it, so
-  the reveal (`:hover`, `:focus-within`) died with it, the keyboard lost
-  its focus outright, and — because the rows had just re-sorted — the row
-  that swapped into that spot got the second click. Worse, the delete
-  confirmation appeared in the exact slot the delete button had occupied,
-  wearing the same trash glyph, so a double-click destroyed an issue
-  having asked nothing. A drag has none of this: the gesture ends before
-  anything rebuilds, and it says where the row is going by putting it
-  there. The menu is built per summoning and dismissed before the write it
-  starts, so nothing it holds can be disposed under it. In both, **the row
-  identity is the issue id, never a list index** — an index means
-  something different the instant the list moves, which is exactly when
-  these actions are used.
-
-  The `+` opens an **inline composer** — title and body, in the backlog's
-  own intervention panel under its list, no modal, the same convention the
-  file tree's dirty-file flows follow under the file list, and the same
-  slot the console's rename, destroy and reject ask in — and Edit opens a
-  Save composer in that slot.
-  The menu also carries what only makes sense pointed at one row's
-  *environment*: Open Review, Rename and Nuke, in a section of their own
-  that a row without an environment does not get at all. **Decline sits
-  directly above Delete** in the menu
-  because they are the same gesture with opposite consequences, and the
-  choice should be one item apart: declining keeps the record and is
-  undoable, deleting takes the id away for good. So deleting confirms
-  **inline on the row** — arriving from a menu that is already dismissed,
-  which is why the confirmation can no longer appear under a pointer that
-  has not moved — and declining does not: there is no honest undo for a
-  delete on the issues
-  ref, because the id cannot come back, and a toast offering one would be a
-  lie. Every write is off the
-  main thread and optimistic: the row moves now, the compare-and-swap
-  follows, and the refresh is the correction. A write that loses its race
-  is re-read by `taste-git`'s retry, so what lands is the winner's list. A
-  write that *failed* is put back by the panel itself — the refresh cannot
-  do it, because git still says what it said before and every reader of
-  the queue is equality-guarded, so nothing would announce and the row
-  would stay where the gesture optimistically put it.
-- The queue joins `fleet::snapshot`, so the gadget card, the varlink
-  socket and the console cannot disagree about how much is open. It is
-  the one number there that is not a sum over the rows — an unclaimed
-  issue belongs to no environment — which is why the read model went to
-  **version 2** with `openIssues` rather than deriving it.
-- Worker agents from other providers participate fully — issues, publish,
-  per-env exec are all IDE-served MCP, agent-agnostic. Their one
-  asymmetry is auth: no proxy for their providers yet, so they keep
-  their own credentials and the outside-confined topology.
-
-**What the ref substrate had to learn.** A compare-and-swap has to be
-against the tip the *decision* was made on. `commit_to_ref` re-read the
-ref for itself, which is right for a write whose content is fixed and
-wrong for every write here: an id allocated as "one past the highest on
-this tree", committed onto whatever tree arrived meanwhile, produces a
-well-formed chain in which the second writer's `issues/i-0001/issue.md`
-lands on top of the first writer's, with no conflict reported anywhere.
-`commit_to_ref_at` takes the expected tip. Two smaller ones came with
-it: `Repository::reference(force: false)` tests availability *before* it
-locks, so ref writes go through a transaction now; and libgit2 caches
-references per handle, so the check under the lock reads through a
-handle opened for it — a stale read under a lock is a lock that does
-nothing.
+- **Environments are made, not claimed.** `environment_create` (the
+  coordinator's) and the Environments panel's New environment make one
+  from a name and, optionally, a first prompt for its agent. Ids are `e-`
+  and six random characters; an older `i-…` id still names the environment
+  it always named, and its branch of record is still `agents/<id>`.
+- **Agents make another environment only when asked.** Every agent's
+  instructions say that other environments are separate container stacks
+  and are made only when the user asks for one; the coordinator's say to
+  offer one when fully separate stacks would help, and otherwise to do
+  the work in the user's own environment.
+- **Nothing reads or writes the ref.** The IDE never deletes
+  `refs/issues/queue`, or `refs/taste/issues`, from a repository that has
+  one; it simply stops using them, and a push no longer carries the queue.
+  The one remaining reader is a read-only, once-per-launch look at an old
+  queue's `issue.md` titles, so that an unnamed `i-` environment made for
+  an issue keeps the name the issue gave it.
+- **The state files still load.** An environment's `review`, a chat's
+  withheld brief, and the other keys the removed design wrote are ignored
+  rather than refused, with no version bump, and a test holds that.
+- **Worker agents from other providers participate fully** — environments,
+  publish, and per-environment exec are all IDE-served MCP, agent-agnostic.
+  Their one asymmetry is auth: no proxy for their providers yet, so they
+  keep their own credentials and the outside-confined topology.
 
 ## Trust model deltas
 
 Restated against ARCHITECTURE.md's trust model, which otherwise stands:
-
-  **The composer is the chat's, and it lives in a panel** (2026-09-06;
-  `composer.rs`). The header's **+** (New issue) opens it in the backlog's
-  intervention slot — a panel under its list, the shape every one-shot
-  flow in the files area uses under the file list — for a new issue only:
-  the first line is the title, the rest
-  the body, `+` attaches (a selection, the active file, a file, an image;
-  drop or paste works too), the microphone dictates into the field, and
-  the pill is **Create** — Ctrl+Enter creates, and the panel closes. There
-  is no permanent field under the list any more (David: "Drop the
-  chat-style compose panel entirely from the backlog … If I don't actually
-  want the item, I'll just delete it"); Ctrl+Shift+I opens the panel and
-  dictates. The composer is never repurposed for editing, because the
-  issue being written may be half-typed when a row is clicked. Existing issues
-  are acted on from the header's right: **Start** (a queued issue),
-  **Stop** (a running environment), **Delete** (asked on the row; for a
-  row with an environment, the console's destroy intervention). The row's
-  menu keeps Edit, Decline and Delete, and Edit opens the same composer in
-  a popover on the row with Save as its pill. Attachments are written into
-  the issue's directory on the ref and read back by agents with
-  `issue_attachment`. This replaced a card composer with two fields that
-  opened on demand and could not attach anything.
 
 - **The host boundary is unchanged and still the line.** Environment
   clones are IDE-owned state directories; a container sees exactly one
@@ -3109,7 +2771,7 @@ Restated against ARCHITECTURE.md's trust model, which otherwise stands:
 - **One principal per environment, not one principal globally.** Agent
   and repo code remain one principal *within* an environment; separate
   environments are separate worlds that meet only through the review
-  lifecycle and the issues ref, both IDE-mediated. An agent environment gone
+  flow (the merge into the user's checkout), which is IDE-mediated. An agent environment gone
   hostile can burn its own clone and its own container, and nothing
   else.
 - **The ACP terminal extension becomes served wherever the agent
@@ -3121,12 +2783,12 @@ Restated against ARCHITECTURE.md's trust model, which otherwise stands:
   trades nothing and buys the user live visibility of every command the
   agent runs.
 - **The orchestration tools that act are execution authority** —
-  `issue_start` spawns an agent that will run code in a container, and
-  `chat_send` prompts one, and `issue_reorder` rewrites the user's order.
+  `environment_create` spawns an agent that will run code in a container, and
+  `chat_send` prompts one, and `review_merge` moves the user's branch.
   Those are confined to the coordinator's socket — the primary's (absent
   from `tools/list` elsewhere, and refused by the arm besides); the reads are every socket's, and container creation stays
   subject to the same
-  user-consent gates as today's `devcontainer_reload`: `issue_start`
+  user-consent gates as today's `devcontainer_reload`: `environment_create`
   starts the clone's container from the config as cloned — the user's own,
   which their own environment already runs — and a config that has since
   drifted still needs the user, which is the case that gate is for.
@@ -3379,7 +3041,7 @@ is shouted, but nothing runs either. The rows say what is missing, and
   Reconcile starts the VMs again next launch, and a guest that goes down
   while the IDE waits for its sshd is said and brought back at once, not
   at the four-minute deadline. Idle-stop stops containers, never a VM. The
-  Resources view's VM row has the VM's own lifecycle, in the backlog
+  Resources view's VM row has the VM's own lifecycle, in the Environments
   rows' scheme: **Stop** (its containers first, then the guest), **Start**
   (the VM, then everything in it, by reconcile), **Rebuild**, held to
   confirm — the restore path run on purpose: every environment in it is
@@ -3698,7 +3360,7 @@ config would adopt it as the project's. Third, drift collapses to one
 question — does the running container match what the ladder resolves today?
 — which is also how the repair loop *finishes*: a project config that has
 just become healthy while the baseline runs reads as drift, so the
-backlog row's light goes amber with "needs rebuild" beside the toolbar's
+Environments row's light goes amber with "needs rebuild" beside the toolbar's
 Rebuild, and `devcontainer_reload` asks the user to apply it. (The top
 banner used to announce drift too; it no longer does — the row is the one
 place, David, 2026-09-06.)
@@ -4113,7 +3775,7 @@ they do not run.
   capabilities, bounded as the agent's are.
 - **Environments of one workspace share a VM.** Clause 5 separates
   projects, not an agent's environment from another's in the same
-  project: two issues' containers are neighbours on one kernel, each
+  project: two environments' containers are neighbours on one kernel, each
   seeing the other's checkout path. A VM per environment would close
   that (David, 2026-09-21: "I feel like we should consider a VM per
   environment"), and the pool makes it a placement policy rather than a
@@ -4139,8 +3801,8 @@ content-addressed, so an unchanged file costs nothing to snapshot again.
 **Backups are that ref, mirrored, plus the things git does not hold.**
 Pull-only, with no sync semantics and no conflict handling, because a
 backup is an archive and not a second working copy. Mirroring *all* refs
-carries more than it appears to: the backlog, the issue queue and the
-review verdicts already live on `refs/taste/*`. The workspace state
+carries more than it appears to: bookkeeping the IDE keeps
+lives on `refs/taste/*`. The workspace state
 directory is an explicit EXCLUSION, because `anthropic.json` and the
 project's provisioner credentials are in it and credentials do not belong
 in an archive. A restore that has never been performed is a hope, so the
@@ -4279,10 +3941,10 @@ environment, migrate it."
   mirrored both ways (David, 2026-10-03: "Keep the personal env local
   for now, but I'll eventually want a way to run it on the cloud"; what
   that takes is ROADMAP → "Personal in the cloud").
-- **The two Starts.** The backlog's bar has Start and, beside it, the same
-  glyph with a cloud badge. Each makes a queued issue's environment on its
-  side, moves one that is on the other side, and starts one stopped where
-  it is. The coordinator has the same through `issue_start`'s `where`
+- **The two Starts.** The Environments panel's bar has Start and, beside it, the same
+  glyph with a cloud badge. Each starts a stopped environment where it
+  is, or moves one that is on the other side to its side. The coordinator
+  has the same through `environment_create`'s `where`
   (`local` by default, or `cloud`) and `environment_move`; `environment`
   reports `runs_on`. A cloud start in a project with no cloud set up is
   refused before anything is made, naming the title bar's cloud.
@@ -4305,7 +3967,7 @@ are placed across as many as capacity calls for — a few smaller VMs are
 easier to obtain than one large one, and some capacity does not scale
 linearly. Clause 5 still decides the outer boundary: a VM serves one
 workspace only. Every domain is named `taste-<workspace-key>-<slug>`, the
-slug being six random characters from the same draw as issue ids and never
+slug being six random characters from the same draw as environment ids and never
 a counter, so the pool is enumerated from libvirt by prefix and nothing has
 to be remembered about it. The ssh port a VM listens on is in its domain
 XML as the passt `<portForward>`, and the workspace it serves is in its
@@ -4636,7 +4298,7 @@ questions.
       (`Pool::ensure_one`: the VM the primary's placement names,
       `pinned_primary_vm`, else the first, else a new one), else nothing.
       The guest image is fetched here if it is not on the machine, drawn
-      in the backlog's header.
+      in the Environments panel's header.
    2. the legacy sweep and the stale-VM listing (reports, never removes
       a VM).
    3. environments on disk are restored (`restore_from_disk`, not the
@@ -4817,7 +4479,7 @@ HEAD through the checkout's files, and reopens its clean tabs at the new
 place when the checkout moves; content search and the file index are
 `rg` beside the files; the semantic index is built over `Files`; Dispatch
 reads its attachments where the tree read them. The git views that read
-REFS — log, branches, ahead and behind, review, issues, fetch and push
+REFS — log, branches, ahead and behind, review, fetch and push
 with the user's keys — stay on the peer. **The folder's working tree is
 fast-forwarded when it is clean** (`peer::sync_primary_peer`): after
 every snapshot, and at once after every commit, switch, or rebase the
@@ -4955,7 +4617,7 @@ is one; the tree's Initialize offers it.
 
 **The fetch is drawn where the environments' facts are** (David,
 2026-09-21). The guest image is fetched once per machine, at the first
-VM's provisioning, and for that minute the backlog's header carries a
+VM's provisioning, and for that minute the Environments panel's header carries a
 download glyph and a rule in the accent colour filling as it goes, with
 the numbers in the tooltip: how much of how many megabytes, the rate, the
 time left, and where it lands. The registry publishes the progress as it
@@ -5116,7 +4778,8 @@ Detailed sequencing lives in ROADMAP.md. In outline:
    selected environment's conversation, one per environment, keyed in the
    state so nothing can recreate the situation (v5). "New chat" is not a
    gesture any more: a new conversation is a new environment, and a new
-   environment is an issue started (v7: environment ids are issue ids).
+   environment is made on request (until 2026-12-02, an issue started;
+   v7: environment ids were issue ids).
 1. **Auth proxy** — new crate, per-spawn env injection, placeholder
    tokens. Ships value alone (hardening #1) even before relocation.
 2a. ~~**Environment core**~~ — **shipped.** `EnvironmentRegistry` owning N
@@ -5251,7 +4914,7 @@ Detailed sequencing lives in ROADMAP.md. In outline:
    what the clone holds *before* the button becomes sensitive.
    Watching landed whole: "Open Environment" — from a fleet row or a chat's
    own environment row — aims the tree and git views at that clone, says
-   so on the backlog pinned under the tree (which is also the one click
+   so on the Environments list pinned under the tree (which is also the one click
    back, and the switcher), keeps the active filter
    (the Dirty view over an agent's clone *is* the live review), locks every
    row, disables every write at the control and refuses it again at the
@@ -5288,7 +4951,8 @@ Detailed sequencing lives in ROADMAP.md. In outline:
    There is no designation: it was a switch in the chat's settings,
    insensitive on the primary because every unbound chat shared the
    primary's socket, and one chat per environment left no unbound chat.
-   `issue_start` runs cap → issue pre-flight → create → start → prompt,
+   `environment_create` (then `issue_start`) runs cap → pre-flight →
+   create → start → prompt,
    so the cheap refusals cost no clone and a lost start leaves an idle
    chat rather than a misdirected one; per-level model config rides the
    session's own advertised
@@ -5299,9 +4963,11 @@ Detailed sequencing lives in ROADMAP.md. In outline:
    tools present on the coordinator's socket and absent from another
    environment's (the test now spawns the coordinator in the primary; the
    live run has not been repeated since the simplification), the model
-   calling what is now `issue_start` off the descriptions alone,
+   calling what is now `environment_create` off the descriptions alone,
    and the task landing in a second agent's real ACP session.
-7. ~~**Issues**~~ — **shipped.** `refs/issues/queue` with one directory per
+7. ~~**Issues**~~ — **shipped, then dropped 2026-12-02 with the whole
+   local issue system** ("Issues: removed 2026-12-02" above). As built:
+   `refs/issues/queue` with one directory per
    issue, comments as sibling files, and ids allocated inside the
    compare-and-swap; five tools on every socket with the caller's identity
    taken from it; the close gate enforced in `issue_update` against the
@@ -5310,7 +4976,7 @@ Detailed sequencing lives in ROADMAP.md. In outline:
    in phase 9); `openIssues` through `fleet::snapshot`
    to the card and the socket (read model v2); and the ride-along on the
    user's push and sync. The ref substrate gained `commit_to_ref_at` on the
-   way — see "Issues: a ref, not a service" for why a swap against the
+   way — a swap against the
    ref's *current* tip is not a swap at all.
 8. ~~**Baseline environment**~~ — **shipped** (the safe-mode half of the VM
    substrate, taken ahead of the VM itself because it needed none of it).
@@ -5340,7 +5006,10 @@ Detailed sequencing lives in ROADMAP.md. In outline:
    archive rather than building it locally on first need.
 
 9. **One branch per environment + the review lifecycle** — **shipped,
-   model and surfaces.** The three moves are one idea: the environment is
+   model and surfaces; the review states and the issue claims it
+   describes were dropped 2026-12-02** ("Reviewing an environment's
+   branch" above says what remains: one branch per environment, Open
+   Review, and the merge). The three moves are one idea: the environment is
    the unit of review. `agents/<env>` is
    derived from the id and moved by every publish, so `publish_branch`
    collapsed to `publish` with no topic to name; the inbox became a state
@@ -5393,11 +5062,11 @@ Detailed sequencing lives in ROADMAP.md. In outline:
     What described the environment landed, for one round, in a pane header
     above the strip. That header is now deleted outright, and every fact in
     it found a new home rather than being dropped. Name: nowhere, because
-    the backlog already names the selected environment and nothing below
+    the Environments list already names the selected environment and nothing below
     it should say it again. State, working-on and the review
     band moved into the environment tab's own content (what that round
     called "Log"), which now leads with an `AdwBanner` when the environment
-    is flagged — a persistent condition wants a persistent widget. Tail
+    was flagged for review (a state since dropped) — a persistent condition wants a persistent widget. Tail
     moved into a toolbar directly above the log it controls. Refresh and
     the environment `⋮` menu became that tab's first row. New Terminal
     went there too, and has since come back out to the tab bar's end
@@ -5430,25 +5099,26 @@ Detailed sequencing lives in ROADMAP.md. In outline:
 11. **No environment tab at all** — **shipped, 2026-09-06.** The flat
     strip above was the right shape and one page too many. Every fact on
     the Environment tab had, by then, a surface that already showed it:
-    the backlog row lights the container's state and says it in words, the
+    the Environments row lights the container's state and says it in words, the
     Logs section opens the build stream as a document, the review's
     judgment belongs beside the diff it is a judgment on, and the row's own
     `⋮` menu is where an environment is acted on. So the tab is deleted and
     each fact went to the one place it is read — see the table under
     "Supervision" for where.
 
-    Two of the moves are more than tidying. **Merge and Reject are on the
+    Two of the moves are more than tidying. **Merge and Reject (Reject until
+    2026-12-02) are on the
     review tab in the editor**, under the comparison line, which makes them
     unreachable until a file of the branch is open: judging before looking
     is what the review lifecycle exists to prevent, and a banner one click
     from a row was the opposite arrangement. And **the interventions moved
-    under the backlog's list** — the panel of the subpanel whose rows they
+    under the Environments list** — the panel of the subpanel whose rows they
     are about (later that day, `intervention.rs`: the files' flows under
-    the file list, the backlog's under the backlog) — because there was
+    the file list, the Environments list's under it) — because there was
     never a case for a modal.
 
     The console keeps Resources, the terminals, and every off-thread pass:
-    the git walks, the podman queries, the issue read, the fleet assembly.
+    the git walks, the podman queries, the fleet assembly.
     That is a model job. Only its drawing shrank.
 
 Each phase lands green (`cargo test --workspace` in the devcontainer),
