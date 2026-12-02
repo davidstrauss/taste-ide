@@ -753,8 +753,14 @@ impl BacklogPanel {
             "Rebuild the selected environment from its configuration on disk — restarts the \
              container and runs its postCreateCommand",
         );
+        // The trash can, as Resources' delete has it. It was a slashed
+        // container while a second held trash beside it deleted the issue;
+        // with issues gone it is the bar's one removal, and the slashed
+        // glyph drew its box through an SVG mask, which GTK's recolouring
+        // of symbolic icons does not honour, so all that showed was the
+        // slash (David, 2026-12-02: "Missing trash can icon?").
         let destroy_button = crate::holdbutton::HoldButton::new(
-            "taste-container-off-symbolic",
+            "user-trash-symbolic",
             "Remove the selected environment — its clone, container, and volumes",
         );
         destroy_button.widget.set_sensitive(false);
@@ -2711,8 +2717,8 @@ impl BacklogPanel {
         self.clear_checks();
     }
 
-    /// Remove every selected environment; the hold on the slashed
-    /// container was the confirmation. The registry reports what went —
+    /// Remove every selected environment; the hold on the trash can was
+    /// the confirmation. The registry reports what went —
     /// the clone, the container, the volumes — in the toast the console
     /// raises. Never the primary's.
     fn destroy_selected(self: &Rc<Self>) {

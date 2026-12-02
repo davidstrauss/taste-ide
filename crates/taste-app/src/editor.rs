@@ -985,8 +985,10 @@ impl Editor {
         match call {
             Some(call) => {
                 // What is wrong, not the play again: that is the button's.
+                // The stopped glyph the Environments list gives the same
+                // environment's row.
                 self.empty_page
-                    .set_icon_name(Some("taste-container-off-symbolic"));
+                    .set_icon_name(Some("system-shutdown-symbolic"));
                 self.empty_page.set_title(&call.title);
                 self.empty_page.set_description(Some(&call.description));
                 self.empty_action_label.set_label(&call.label);
