@@ -344,6 +344,7 @@ pub fn domain_xml(spec: &DomainSpec) -> Result<String> {
         "    <rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>"
     )?;
     writeln!(xml, "    {GUEST_BALLOON}")?;
+    writeln!(xml, "    {GUEST_VSOCK}")?;
     writeln!(xml, "  </devices>")?;
     writeln!(xml, "</domain>")?;
     Ok(xml)
@@ -910,6 +911,37 @@ fn escape(text: &str) -> String {
 /// A domain's XML with [`GUEST_BALLOON`] in place of the no-balloon a VM
 /// was made with before it, or `None` when there is nothing to swap —
 /// it has the balloon already, or a device the IDE did not write.
+/// The guest's vsock device, a CID chosen by libvirt: the guest's systemd
+/// serves ssh on it (`sshd-vsock.socket`, from `systemd-ssh-generator`),
+/// which is the way in once VMs run under systemd-vmspawn rather than
+/// libvirt (docs/spikes/vmspawn.md). Given to libvirt's domains first, so
+/// that door is proved in the VMs people use before the host side moves.
+pub const GUEST_VSOCK: &str = "<vsock model='virtio'><cid auto='yes'/></vsock>";
+
+/// What Fedora CoreOS 45's SELinux policy (`selinux-policy-44.6`, older
+/// than its systemd 262) refuses, silently, to systemd's vsock ssh: PID 1
+/// listening on and accepting from its vsock socket, and sshd's two
+/// processes using the connection handed to them. Exactly what a real
+/// session needed with dontaudit off and nothing more
+/// (docs/spikes/vmspawn.md, finding 5). Installed by the guest tuning, so
+/// a VM gets it at its next bring-up, and the golden base with it.
+pub const GUEST_VSOCK_SSH_POLICY: (&str, &str) = (
+    "taste_vsock_ssh",
+    "(allow init_t self (vsock_socket (listen accept)))\n\
+     (allow sshd_auth_t init_t (vsock_socket (getattr read write)))\n\
+     (allow sshd_session_t init_t (vsock_socket (getattr read write)))\n",
+);
+
+/// A domain's XML with [`GUEST_VSOCK`] added, for one made before it;
+/// `None` when it has a vsock device already.
+pub fn with_vsock(xml: &str) -> Option<String> {
+    if xml.contains("<vsock") {
+        return None;
+    }
+    let at = xml.rfind("</devices>")?;
+    Some(format!("{}  {GUEST_VSOCK}\n  {}", &xml[..at], &xml[at..]))
+}
+
 pub fn with_balloon(xml: &str) -> Option<String> {
     const NONE: &str = "<memballoon model='none'/>";
     xml.contains(NONE).then(|| xml.replace(NONE, GUEST_BALLOON))
@@ -1605,6 +1637,12 @@ impl LibvirtSession {
         if let Err(e) = self.give_balloon(vm).await {
             self.say(&vm.domain, format!("its balloon could not be added: {e:#}"));
         }
+        if let Err(e) = self.give_vsock(vm).await {
+            self.say(
+                &vm.domain,
+                format!("its vsock device could not be added: {e:#}"),
+            );
+        }
         self.say(&vm.domain, "starting the domain");
         self.virsh(&["start", &vm.domain])
             .await
@@ -1940,8 +1978,9 @@ impl LibvirtSession {
                  limits sized for the IDE, what containers run first in the out-of-memory \
                  killer's way, cold page cache handed back and memory compacted every \
                  minute, stale \
-                 images collected and the disk trimmed every six hours, and zincati and \
-                 Fedora's countme, firmware, and RAID timers masked",
+                 images collected and the disk trimmed every six hours, zincati and \
+                 Fedora's countme, firmware, and RAID timers masked, and systemd's vsock \
+                 ssh let through SELinux",
             );
         }
         Ok(())
@@ -2003,6 +2042,30 @@ impl LibvirtSession {
             &vm.domain,
             "given the balloon that hands the host back what its guest frees, from this boot",
         );
+        Ok(())
+    }
+
+    /// Give a VM made before [`GUEST_VSOCK`] its vsock device, for the next
+    /// boot, as [`Self::give_balloon`] gives its balloon.
+    async fn give_vsock(&self, vm: &Vm) -> Result<()> {
+        if vm.cloud.is_some() {
+            return Ok(());
+        }
+        let xml = self.virsh(&["dumpxml", "--inactive", &vm.domain]).await?;
+        let Some(xml) = with_vsock(&xml) else {
+            return Ok(());
+        };
+        let xml_path = Keys::for_workspace(&vm.workspace_root)
+            .dir()
+            .join(format!("{}.xml", vm.domain));
+        std::fs::write(&xml_path, xml)
+            .with_context(|| format!("writing {}", xml_path.display()))?;
+        let defined = self
+            .virsh(&["define", &xml_path.display().to_string()])
+            .await;
+        let _ = std::fs::remove_file(&xml_path);
+        defined?;
+        self.say(&vm.domain, "given a vsock device, from this boot");
         Ok(())
     }
 
@@ -2441,6 +2504,17 @@ fn guest_tuning_script() -> String {
          >/dev/null 2>&1 || true; fi\n",
         path = GUEST_PODMAN_OOM.0,
         contents = GUEST_PODMAN_OOM.1,
+    ));
+    // systemd's vsock ssh let through SELinux (`GUEST_VSOCK_SSH_POLICY`),
+    // installed once and its socket started again, since it failed to
+    // listen at boot without the module.
+    script.push_str(&format!(
+        "if ! semodule -l | grep -qx {name}; then cat > /tmp/{name}.cil <<'TASTE_EOF'\n{cil}TASTE_EOF\n\
+         semodule -i /tmp/{name}.cil && changed=1; rm -f /tmp/{name}.cil; \
+         systemctl try-restart sshd-vsock.socket >/dev/null 2>&1 || \
+         systemctl start sshd-vsock.socket >/dev/null 2>&1 || true; fi\n",
+        name = GUEST_VSOCK_SSH_POLICY.0,
+        cil = GUEST_VSOCK_SSH_POLICY.1,
     ));
     // The limits apply now, not at the next boot: a VM already running
     // is where an agent is hitting them. Idempotent, so every time.
@@ -3192,6 +3266,37 @@ mod tests {
         assert!(!new.contains("model='none'"), "{new}");
         assert_eq!(with_balloon(&new), None);
         assert_eq!(with_balloon(&domain_xml(&spec()).unwrap()), None);
+    }
+
+    /// A new domain has the vsock device, a VM made before it gets it once
+    /// and inside its devices, and the guest tuning lets systemd's vsock
+    /// ssh through SELinux only where the module is missing.
+    #[test]
+    fn a_guest_gets_its_vsock_ssh() {
+        let new = domain_xml(&spec()).unwrap();
+        assert!(new.contains(GUEST_VSOCK), "{new}");
+        assert_eq!(with_vsock(&new), None);
+        let old = "<domain>\n  <devices>\n    <rng/>\n  </devices>\n</domain>";
+        let given = with_vsock(old).expect("added");
+        let device = given.find(GUEST_VSOCK).unwrap();
+        assert!(device < given.find("</devices>").unwrap(), "{given}");
+        assert_eq!(with_vsock(&given), None);
+
+        let script = guest_tuning_script();
+        let (name, cil) = GUEST_VSOCK_SSH_POLICY;
+        assert!(
+            script.contains(&format!("if ! semodule -l | grep -qx {name}")),
+            "installed only when missing"
+        );
+        assert!(script.contains(cil));
+        for rule in [
+            "(allow init_t self (vsock_socket (listen accept)))",
+            "(allow sshd_auth_t init_t (vsock_socket (getattr read write)))",
+            "(allow sshd_session_t init_t (vsock_socket (getattr read write)))",
+        ] {
+            assert!(cil.lines().any(|line| line == rule), "{rule}");
+        }
+        assert_eq!(cil.lines().count(), 3, "exactly what a session needs");
     }
 
     /// A guest not asked to be isolated carries no ruleset at all, rather
