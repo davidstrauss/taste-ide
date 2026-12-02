@@ -1,0 +1,137 @@
+# Spike: the IDE's VMs under systemd-vmspawn, not libvirt
+
+On 2026-12-01 GNOME Boxes, quitting, saved every running machine in the
+user's session libvirt to disk — the IDE's VMs among them, since Boxes
+treats `qemu:///session` as its own. tutorial-1's checkout went dark
+("Checkout unreachable — its VM is not answering"), and one of hetchy's
+VMs sat in the same saved state. David asked that VM management move to
+systemd's own tools, and that what Ignition did be done with systemd
+credentials, with ssh served over vsock ("Oh, I love that change,
+actually").
+
+This note is the spike, done by hand on this host (Fedora 45, systemd
+262.1, `systemd-vmspawn` and user-mode `systemd-machined`) against a
+throwaway overlay on the existing golden base
+(`taste-base-45.20261030.3.1-x86_64-r2`, Fedora CoreOS 45.20261030.3.1,
+guest systemd 262-3), and the plan it leads to.
+
+## What was proved
+
+1. **A VM runs rootless as a user service.** `systemd-run --user
+   --unit=… -- systemd-vmspawn --user --keep-unit --machine=NAME
+   --image=overlay.qcow2 --image-format=qcow2 --ram=2G --cpus=2 --tpm=no
+   --network-user-mode --console=headless --load-credential=…` boots the
+   golden base's overlay, registers it with the user's machined
+   (`machinectl --user list`, class `vm`, `VSockCID=` in `show`), and
+   keeps running after the command that started it returns. libvirt does
+   not see it — `virsh -c qemu:///session list --all` lists nothing —
+   so Boxes cannot save it.
+2. **Credentials are the configuration channel.** vmspawn passes each
+   `--load-credential` as an SMBIOS type 11 string, and the guest's PID 1
+   receives them (`Received regular credentials: … tmpfiles.extra …`).
+   That is the transport VMs made from the golden base already use for
+   their identity (`provision::guest_credentials`), so it carries over as
+   it is; `fw_cfg`'s 55-byte name limit stops mattering. vmspawn adds
+   three of its own: `ssh.ephemeral-authorized_keys-all`,
+   `systemd.unit-dropin.sshd-vsock@.service`, and `vmm.notify_socket`.
+   A one-shot unit passed as `systemd.extra-unit.NAME`, pulled in by a
+   `systemd.unit-dropin.multi-user.target` drop-in, ran at boot — which is
+   how everything below was seen without a way in.
+3. **The devices are the ones the IDE wants.** vmspawn's QEMU config has
+   `virtio-balloon` with `free-page-reporting = "on"` (what
+   `provision::GUEST_BALLOON` asks libvirt for), `-cpu max` under KVM,
+   virtio-rng, a vmgenid, OVMF (the CoreOS qcow2 boots under UEFI), and a
+   QMP monitor vmspawn keeps for itself. A TPM (swtpm) is attached unless
+   `--tpm=no`, which the IDE's guests do not need.
+4. **The machine has a documented control interface.** vmspawn's
+   `control` socket (`/run/user/UID/systemd/vmspawn/NAME/control`) serves
+   the varlink interface `io.systemd.MachineInstance`: `Terminate`,
+   `PowerOff`, `Reboot`, `Pause`, `Resume`, `Describe` (`running`,
+   `status`), `SubscribeEvents`, and attaching a storage volume to the
+   running machine. `PowerOff` shut the guest down cleanly in a second.
+5. **ssh over vsock works — once SELinux lets it.** The guest's
+   `systemd-ssh-generator` makes `sshd-vsock.socket` (`ListenStream=
+   vsock::22`, `Accept=yes`), and it failed: `Failed to create listening
+   socket (vsock::22): Permission denied`. Fedora CoreOS 45 carries
+   `selinux-policy-44.6-1.fc44`, older than its systemd 262, and the
+   denials are `dontaudit`ed, so nothing says so until `semodule -DB`.
+   With dontaudit off, a real session needs exactly:
+
+   ```
+   (allow init_t self (vsock_socket (listen accept)))
+   (allow sshd_auth_t init_t (vsock_socket (getattr read write)))
+   (allow sshd_session_t init_t (vsock_socket (getattr read write)))
+   ```
+
+   With that module loaded and SELinux enforcing, the socket listens and
+   `ssh -o ProxyCommand="/usr/lib/systemd/systemd-ssh-proxy %h %p" -o
+   ProxyUseFdpass=yes root@vsock/CID` gets in. (Not ordering: the vsock
+   transport module was loaded before the socket started.) This is a
+   policy gap worth reporting to Fedora.
+6. **podman goes through ssh's own socket forwarding.** podman's remote
+   connection takes `ssh://host:port` or `unix://`, not vsock, and
+   `systemd-socket-proxyd` does not take vsock addresses (it tried to
+   resolve `vsock:CID:22` as a host name); `systemd-ssh-proxy` only passes
+   a connected fd back to ssh. So a user service per VM runs `ssh -N -L
+   /run/user/UID/…/podman.sock:<guest podman socket>` over vsock
+   (`StreamLocalBindMask=0177`, so the socket is the user's alone), and
+   podman connects to `unix://` that. `podman --remote --url unix://…
+   run --rm fedora-minimal:45` ran a container in the guest. Every other
+   ssh use — the IDE's commands, rsync, git pushing into the guest — goes
+   to `vsock/CID` through the proxy directly, with the IDE's own key; ssh
+   stays end to end, and no TCP port is open for any of it.
+
+What was not checked, and is a phase of its own below: a stock Fedora
+CoreOS image booting with **no** Ignition config, made into the golden
+base by credentials alone (the golden base used here had been through
+Ignition already), and the vmgenid/clock behaviour after a host suspend.
+
+## What maps to what
+
+| libvirt today | under vmspawn |
+|---|---|
+| domain XML (`provision::domain_xml`) | the vmspawn argv, built from a typed spec, and a `machine.json` beside the disk holding what the XML held (workspace, size, credentials, CID) |
+| `virsh define` / `start` | `systemd-run --user --unit=taste-vm-NAME … systemd-vmspawn --user --keep-unit` |
+| `virsh list --all` | the `machine.json` files (defined) and `machinectl --user list` (running) |
+| `virsh domstate` | the unit's state, and `MachineInstance.Describe` |
+| `virsh shutdown` / `destroy` | `MachineInstance.PowerOff` / `Terminate` |
+| managed save (what Boxes did) | does not exist: a stopped VM is stopped |
+| passt `<portForward>` to ssh | vsock ssh through `systemd-ssh-proxy`; a pinned `--vsock-cid` per VM |
+| podman over `ssh://127.0.0.1:PORT` | podman over a forwarded `unix://` socket, a user service per VM |
+| `virsh domstats` | the unit's cgroup (CPU, memory, I/O); network from the guest (`/proc/net/dev`, as the port counters are read) |
+| deferred shutdown after the window closes | a transient user timer that calls `PowerOff`, stopped to cancel |
+| `virsh blockresize` while running | **no equivalent**: `--grow-image=` at the next start, with the guest's `growpart` after; or a larger sparse virtual size from the start |
+| `<sysinfo type='fwcfg'>` Ignition for the golden base's builder | credentials: `tmpfiles.extra`, `sysusers.extra`, `systemd.extra-unit.*`, `systemd.unit-dropin.*` |
+
+## The plan
+
+1. **Guest first, still under libvirt.** The vsock SELinux module goes
+   into the golden base, with `REVISION` raised, and libvirt's domains get
+   a vsock device, so ssh over vsock is proved in the VMs people use before
+   the host side changes.
+2. **The host side behind the same surface.** A `provision::Vmspawn`
+   session with `LibvirtSession`'s methods (`create`, `start`, `state`,
+   `wait_ready`, `stop`, `power_off`, `destroy`, `list`, `facts`,
+   `domstats`, `shutdown_deferred`, `grow_disk`), the argv and
+   `machine.json` built and tested as values, the podman forward as its
+   own user service, and `keys.ssh_argv` aimed at `vsock/CID`. Run on the
+   host through `taste_core::podman::host_argv`, as `virsh` is now, so the
+   Flatpak path is unchanged.
+3. **The golden base without Ignition.** The builder boots stock CoreOS
+   with what `provision::ignition` says turned into credentials; this is
+   the unproved part, and it is spiked before it is built.
+4. **Moving the VMs people have.** Each libvirt domain the IDE made
+   (`made_here`) has its disk adopted — its XML read into `machine.json`,
+   any managed save discarded, the domain undefined, the disk kept — and
+   boots under vmspawn. A cold boot: containers start again, checkouts are
+   on the disk.
+5. **libvirt out.** The libvirt code, `30-libvirt-ssh-proxy.conf`'s
+   reason for being, and the docs that commit to user-session libvirt
+   (CLAUDE.md, ENVIRONMENTS → Phase 2 and the substrate tables) go.
+   A host whose systemd has no `vmspawn --user` or no
+   `io.systemd.MachineInstance` refuses with the reason, as a host with
+   no VM support does now; 262 is what this was proved on.
+
+Open, for the doing: whether disks grow at the next start or are made
+larger and sparse up front; and where network counters come from if the
+guest's are not enough.
