@@ -817,7 +817,12 @@ pub fn prune_unused_bases() -> u64 {
     } else {
         current.base_path()
     };
-    prune_bases_in(&images_dir(), &crate::provision::disks_dir(), &keep)
+    prune_bases_in(
+        &images_dir(),
+        &crate::provision::disks_dir(),
+        &keep,
+        &current.release,
+    )
 }
 
 /// The downloads whose base image is here and verified, removed: a
@@ -852,7 +857,14 @@ fn drop_unpacked_in(images: &Path) -> u64 {
     freed
 }
 
-fn prune_bases_in(images: &Path, disks: &Path, current: &Path) -> u64 {
+/// What [`prune_unused_bases`] does, in given directories: every base no
+/// disk overlays and that is not `current` goes, with its download, its
+/// digest, and its lock; then the locks left by releases gone since, kept
+/// for `release` (the current one, whose golden base may be in the making
+/// with its lock and no file yet); then the markers beside disks that are
+/// gone (`.disposable`, `.recheck`, `.release`), which a VM removed by
+/// hand, or by an IDE that did not remove them, left behind.
+fn prune_bases_in(images: &Path, disks: &Path, current: &Path, release: &str) -> u64 {
     let used: std::collections::HashSet<std::ffi::OsString> = std::fs::read_dir(disks)
         .into_iter()
         .flatten()
@@ -874,11 +886,38 @@ fn prune_bases_in(images: &Path, disks: &Path, current: &Path) -> u64 {
             path.clone(),
             path.with_extension("qcow2.xz"),
             path.with_extension("qcow2.sha256"),
+            path.with_extension("qcow2.lock"),
         ] {
             let size = std::fs::metadata(&file).map_or(0, |m| m.len());
             if std::fs::remove_file(&file).is_ok() {
                 freed += size;
                 tracing::info!("removed {}: no VM is built on it", file.display());
+            }
+        }
+    }
+    for entry in std::fs::read_dir(images).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(base) = name.strip_suffix(".lock").filter(|b| b.ends_with(".qcow2")) else {
+            continue;
+        };
+        if !name.contains(release) && !images.join(base).exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    for entry in std::fs::read_dir(disks).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let domain = [".disposable", ".recheck", ".release"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix));
+        if let Some(domain) = domain {
+            if !disks.join(format!("{domain}.qcow2")).exists() {
+                let _ = std::fs::remove_file(&path);
             }
         }
     }
@@ -1073,8 +1112,33 @@ mod tests {
             Some(used.clone())
         );
 
-        let freed = prune_bases_in(images, &disks, &current);
+        // An old release's lock, beside its base and alone; the current
+        // release's lock with no file yet, as a golden base in the making
+        // has; and markers beside a disk that is gone and one that is not.
+        std::fs::write(old.with_extension("qcow2.lock"), "").unwrap();
+        let gone_lock = images.join("taste-base-44.0-x86_64-r2.qcow2.lock");
+        let making = images.join("taste-base-44.3-x86_64-r2.qcow2.lock");
+        std::fs::write(&gone_lock, "").unwrap();
+        std::fs::write(&making, "").unwrap();
+        for marker in [
+            "taste-a-b.disposable",
+            "taste-gone-x.recheck",
+            "taste-gone-x.release",
+        ] {
+            std::fs::write(disks.join(marker), "").unwrap();
+        }
+
+        let freed = prune_bases_in(images, &disks, &current, "44.3");
         assert!(freed > 0);
+        assert!(!old.with_extension("qcow2.lock").exists());
+        assert!(!gone_lock.exists(), "an old release's stray lock goes");
+        assert!(making.exists(), "the current release's lock stays");
+        assert!(
+            disks.join("taste-a-b.disposable").exists(),
+            "its disk is here"
+        );
+        assert!(!disks.join("taste-gone-x.recheck").exists());
+        assert!(!disks.join("taste-gone-x.release").exists());
         assert!(!old.exists());
         assert!(!old.with_extension("qcow2.xz").exists());
         assert!(!old.with_extension("qcow2.sha256").exists());

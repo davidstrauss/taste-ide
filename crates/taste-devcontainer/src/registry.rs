@@ -3393,6 +3393,20 @@ impl EnvironmentRegistry {
         // over a guest already booting when the order was the other way
         // (David, 2026-09-22).
         let stopped = self.stop_unowned_vms(&pool).await;
+        // And the images no VM is built on any more, at every launch: an
+        // old release's base outlived its last VM, a gigabyte and a half,
+        // because nothing that removes a VM pruned (2026-12-02).
+        let freed = tokio::task::spawn_blocking(|| {
+            crate::guest::prune_unused_bases() + crate::guest::drop_unpacked_downloads()
+        })
+        .await
+        .unwrap_or(0);
+        if freed > 0 {
+            tracing::info!(
+                "removed {} MiB of base images and downloads no VM is built on",
+                freed >> 20
+            );
+        }
         self.conclude_sweep(&pool, &stopped).await;
         // The guest image is this machine's already: its step is done now,
         // before the VM boots on it.

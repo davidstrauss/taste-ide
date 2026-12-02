@@ -2266,6 +2266,7 @@ impl LibvirtSession {
             vm.disk_path(),
             vm.release_path(),
             crate::disposable::marker_path(&vm.domain),
+            crate::disposable::recheck_path(&vm.domain),
             vm.ignition_path(),
             vm.serial_log_path(),
         ] {
@@ -2288,6 +2289,21 @@ impl LibvirtSession {
             &vm.domain,
             "destroyed — the domain, its disk, its Ignition or credentials, its console log, and its connection are gone",
         );
+        // The base it overlaid may have been the last of a release: gone
+        // with it, rather than at whatever prunes next (David, 2026-12-02:
+        // "I'd like those old images to get pruned").
+        let freed = tokio::task::spawn_blocking(crate::guest::prune_unused_bases)
+            .await
+            .unwrap_or(0);
+        if freed > 0 {
+            self.say(
+                &vm.domain,
+                format!(
+                    "removed {} MiB of base images no VM is built on",
+                    freed >> 20
+                ),
+            );
+        }
         Ok(())
     }
 
