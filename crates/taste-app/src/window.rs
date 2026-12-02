@@ -575,16 +575,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             events.publish(Event::ModelsRefreshed { top_tier });
         });
     }
-    // The issues by id, for the pills a transcript draws on references to
-    // them. One per window, filled below from the same read that fills the
-    // backlog, so a pill and the row it points at never disagree.
-    let issues = std::rc::Rc::new(crate::issue_pill::IssueIndex::default());
-    let chats = Chats::new(
-        workspace.clone(),
-        environments.clone(),
-        bridge_command,
-        issues.clone(),
-    );
+    let chats = Chats::new(workspace.clone(), environments.clone(), bridge_command);
     {
         // The flank follows the strip: the tab in front is the row
         // selected, when one corresponds.
@@ -656,10 +647,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     let dress_call: Rc<dyn Fn(&taste_core::environment::EnvironmentId)> = {
         let editor = editor.clone();
         let environments = environments.clone();
-        let filetree = filetree.clone();
         let events = workspace.events.clone();
         Rc::new(move |env: &taste_core::environment::EnvironmentId| {
-            let call = call_to_action(env, &environments, &filetree, &events);
+            let call = call_to_action(env, &environments, &events);
             editor.set_call_to_action(call);
         })
     };
@@ -709,34 +699,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         // the registry has a word for it.
                         let being_made = aim_pending.borrow().as_ref() == Some(&env)
                             || environments.creating().iter().any(|(made, _)| *made == env);
-                        let absent = !being_made
-                            && !env.is_primary()
-                            && filetree.backlog().has_issue(env.as_str());
-                        if absent {
-                            // An issue with no environment here: the panes
-                            // go to it all the same, and its play is where
-                            // its files would be.
-                            tracing::info!("panes: aimed at {env}, which has no environment");
-                            aim_pending.borrow_mut().take();
-                            watch_slot.borrow_mut().aim(None);
-                            for supervisor in environments.list() {
-                                supervisor.set_panes_watching(false);
-                            }
-                            filetree.aim_absent(
-                                env.clone(),
-                                &format!("{env} has no environment"),
-                                "Start, in the middle of the window, makes one on this machine.",
-                            );
-                            editor.aim_at(&env);
-                            console.note_watching(&env);
-                            chats.show(&env);
-                            dress_call(&env);
-                            let follow = startup_follow.borrow().clone();
-                            if let Some(follow) = follow {
-                                follow(&env);
-                            }
-                            return;
-                        }
                         if being_made {
                             // There at once, as far as anything can be: its
                             // own tabs with its start in front, its chat's
@@ -1200,39 +1162,12 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             console_for_judgment.rule_on_review(&branch, action)
         });
     }
-    // The one box everything is written in (compose.rs): made before the
-    // user's Start is wired, which drafts an issue's brief in it.
+    // The one box everything is written in (compose.rs).
     let compose = crate::compose::Compose::new(&workspace);
     {
-        // Start, on an issue: the environment that IS that issue's — a
-        // clone under the issue's id — a chat in it with its agent idle and
-        // the issue's brief drafted in Dispatch, the store told who started
-        // it, and the panes aimed there.
-        let compose = compose.clone();
-        let environments = environments.clone();
-        let chats = chats.clone();
-        let workspace = workspace.clone();
-        let aim_panes = aim_panes.clone();
-        let console = console.clone();
-        let aim_pending = aim_pending.clone();
-        filetree.set_on_start_issue(move |issue| {
-            start_issue(
-                &environments,
-                &chats,
-                &compose,
-                &workspace,
-                &aim_panes,
-                &console,
-                &aim_pending,
-                issue,
-            )
-        });
-    }
-    {
-        // New environment, on the backlog's header: a fresh `e-` id and the
-        // name the user gave it, made and started as a Start makes one —
-        // and Start on such a row, which has no issue to start, starts or
-        // moves the environment itself.
+        // New environment, on the Environments header: a fresh `e-` id and
+        // the name the user gave it, made and started — and Start on a row
+        // starts or moves that environment.
         let environments = environments.clone();
         let chats = chats.clone();
         let workspace = workspace.clone();
@@ -1276,19 +1211,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         });
     }
     {
-        // The backlog under that panel. Two wires, and each one is the
-        // queue meeting something that already exists rather than a
-        // mechanism of its own:
-        //
-        // - a write asks the console to re-read the ref, because the
-        //   console is where the off-thread git passes live;
-        // - a refused write toasts, like every other action outcome.
-        //
-        // There is no third wire aiming the panes any more. A backlog row
-        // used to select the environment holding it, which made every
-        // claimed row a hidden jump; the panel above is where an
-        // environment is chosen, and it is the one that now says what each
-        // is working on.
         // The review band's Open Review: the console knows which branch,
         // the tree knows how to show one. The same `changed_since_base`
         // machinery the deleted Inbox filter used, which is why that
@@ -1301,8 +1223,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         // back off the panes, tabs included.
         let filetree_for_close = filetree.clone();
         console.set_on_close_review(move || filetree_for_close.close_review());
-        let console = console.clone();
-        filetree.set_on_backlog_changed(move || console.refresh_issues());
         let events = workspace.events.clone();
         filetree.set_on_backlog_error(move |message| {
             events.publish(Event::Toast(message));
@@ -1361,8 +1281,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     center.set_vexpand(true);
     center_column.append(&center);
     {
-        // Chat: the selected conversation's agent. Backlog: a filed issue.
-        // Commit: the index, with the message.
+        // Chat: the selected conversation's agent. Commit: the index, with
+        // the message.
         let chats_for_send = chats.clone();
         compose.set_on_chat(
             move |text, attachments| match chats_for_send.chat_for_send() {
@@ -1370,37 +1290,12 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 None => Err("the environment on screen no longer exists".into()),
             },
         );
-        let backlog = filetree.backlog().clone();
-        compose.set_on_backlog(move |title, body, attachments| {
-            let files = attachments
-                .into_iter()
-                .filter_map(|attachment| attachment.as_file())
-                .map(|(name, bytes)| taste_git::NewAttachment { name, bytes })
-                .collect();
-            backlog.file_issue(title, body, files);
-            Ok(())
-        });
         let filetree_for_commit = filetree.clone();
         compose.set_on_commit(move |message| filetree_for_commit.commit_staged(&message));
         let chats_for_probe = chats.clone();
         compose.set_chat_available(move || chats_for_probe.readiness());
-        // ...and a drafted brief follows the panes: in the box while they
-        // are aimed at its environment, parked while they are not.
         let compose_for_readiness = compose.clone();
-        let chats_for_aim = Rc::downgrade(&chats);
-        chats.set_on_readiness(move || {
-            if let Some(chats) = chats_for_aim.upgrade() {
-                compose_for_readiness.follow_aim(&chats.current());
-            }
-            compose_for_readiness.resync();
-        });
-        // A drafted brief sent to its chat hands the issue over.
-        let chats_for_handoff = chats.clone();
-        compose.set_on_handoff(move |env, handed| {
-            if let Some(pane) = chats_for_handoff.pane_for(env) {
-                pane.brief_handed_over(handed);
-            }
-        });
+        chats.set_on_readiness(move || compose_for_readiness.resync());
         let compose_for_staged = compose.clone();
         filetree.set_on_commit_state(move |staged, blocked| {
             compose_for_staged.set_staged(staged, blocked);
@@ -1411,11 +1306,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         chats.set_on_focus_composer(move |pane| {
             compose_for_focus.set_command_provider(Some(pane.command_provider()));
             compose_for_focus.focus();
-        });
-        // New issue, from the backlog's ghost row: the box, focused.
-        let compose_for_issue = compose.clone();
-        filetree.backlog().set_on_compose(move || {
-            compose_for_issue.focus();
         });
         // The sparkle's drafted commit message: the box, filled.
         let compose_for_suggestion = compose.clone();
@@ -1474,12 +1364,10 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         reveal.add(
             &row,
             &[
-                ("hold [F5]", "Backlog: file it as an issue"),
                 ("hold [F6]", "Commit: what is staged, with this message"),
                 ("[Enter]", "Send to Chat"),
             ],
             &[
-                ("hold (B)", "Backlog: file it as an issue"),
                 ("hold (Y)", "Commit: what is staged, with this message"),
                 ("(A)", "Send to Chat"),
             ],
@@ -1488,7 +1376,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         reveal.add(
             &filetree.backlog().widget,
             &[
-                ("[Ctrl+Shift+E]", "the backlog"),
+                ("[Ctrl+Shift+E]", "Environments"),
                 ("[Ctrl+↑] [Ctrl+↓]", "previous, next item"),
             ],
             &[
@@ -1820,12 +1708,12 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             editor.show_startup(startup.clone());
         }
     }
-    // `TASTE_PROBE_PENDING=i-0901`: the panes gone to an environment still
+    // `TASTE_PROBE_PENDING=e-p3n9wd`: the panes gone to an environment still
     // being made, as Start sends them — its own tab set, its chat's page,
     // its row lit, the files area saying what is coming.
     // `TASTE_PROBE_AIM=i-0002`: the panes aimed at that environment as a
-    // click on its row aims them — for an issue with no environment, or a
-    // stopped one, the play in the middle of the window.
+    // click on its row aims them — for a stopped one, the play in the
+    // middle of the window.
     if let Ok(env) = std::env::var("TASTE_PROBE_AIM") {
         if let Ok(env) = taste_core::environment::EnvironmentId::parse(&env) {
             let aim_panes = aim_panes.clone();
@@ -2708,26 +2596,10 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         let window_for_notice = window.downgrade();
         let fleet_cache = fleet_rows.clone();
         let filetree_for_strip = filetree.clone();
-        let environments_for_strip = environments.clone();
-        {
-            // The queue itself, to the one surface that draws it. The
-            // console reads the ref (that is where the off-thread git
-            // passes are) and the backlog renders it, so there is one read
-            // per change rather than one per surface.
-            let filetree_for_backlog = filetree.clone();
-            let index = issues.clone();
-            console.set_on_issues_changed(move |issues| {
-                index.set(issues);
-                filetree_for_backlog.set_issues(issues);
-            });
-        }
         console.set_on_fleet_changed(move |rows| {
             // The environment panel is a fifth renderer of the same rows:
             // its lights and its names come from the assembly, never from
             // a second read of podman and git.
-            filetree_for_strip
-                .backlog()
-                .set_restored(environments_for_strip.restored());
             filetree_for_strip.set_fleet(rows);
             let snapshot = crate::fleet::snapshot(rows, &workspace_name);
             service.publish(snapshot.clone());
@@ -2988,72 +2860,37 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         if std::env::var("TASTE_PROBE_CHAT").as_deref() != Ok("none") {
             chats.seed_for_probe(probe_env);
         }
-        // `TASTE_PROBE_HANDOFF=1`: the chat's environment as the user's
-        // Start leaves it — its agent idle, the issue's brief drafted in
-        // Dispatch by the same `hand_to_user` the Start calls, once the
-        // seeded backlog has the issue. Instead of the half-typed draft and
-        // its chips, which the brief would otherwise wait behind.
-        let handoff_pose = std::env::var_os("TASTE_PROBE_HANDOFF").is_some();
-        if let (true, Some(pane)) = (handoff_pose, chats.selected()) {
-            let (compose, chats, backlog) =
-                (compose.clone(), chats.clone(), filetree.backlog().clone());
-            glib::timeout_add_local_once(std::time::Duration::from_millis(2000), move || {
-                let env = chats.current();
-                let issue = backlog
-                    .started_issue(env.as_str(), taste_core::environment::Host::Local)
-                    .unwrap_or_else(|| crate::backlog::StartedIssue {
-                        id: env.to_string(),
-                        title: "The composer loses a half-typed follow-up on switch".into(),
-                        body: String::new(),
-                        host: taste_core::environment::Host::Local,
-                    });
-                // The aim the window's own path gives the box, which a
-                // probe's seeded chat skips.
-                compose.follow_aim(&env);
-                hand_to_user(&pane, &compose, &env, &issue);
-                compose.focus();
-            });
-        }
         if let Some(pane) = chats.selected() {
-            if !handoff_pose {
-                // A half-typed follow-up while a turn is still running — which
-                // is also why the send button reads "Queue" rather than "Send".
-                compose.seed_for_probe("Also keep the Dirty filter's place while you are in there");
-                // `TASTE_PROBE_DICTATING=1`: the words the microphone has heard
-                // so far, dimmed and slanted in the box, which is the only way
-                // to see that styling without a microphone and a model.
-                if std::env::var("TASTE_PROBE_DICTATING").is_ok() {
-                    compose.seed_dictating_for_probe("and while you are at it check the gauge");
-                }
-                // Chips on the box: they wrap, and each one is removable.
-                for label in ["filetree.rs:4136–4152", "ENVIRONMENTS.md"] {
-                    compose.add_attachment(
-                        label.into(),
-                        agent_client_protocol::schema::v1::ContentBlock::Text(
-                            agent_client_protocol::schema::v1::TextContent::new("…"),
-                        ),
-                    );
-                }
-                // ...and a picture among them, because an image chip is the one
-                // that is drawn differently — a stamp of itself before its
-                // name — and a fixture with no picture in it cannot show that.
+            // A half-typed follow-up while a turn is still running — which
+            // is also why the send button reads "Queue" rather than "Send".
+            compose.seed_for_probe("Also keep the Dirty filter's place while you are in there");
+            // `TASTE_PROBE_DICTATING=1`: the words the microphone has heard
+            // so far, dimmed and slanted in the box, which is the only way
+            // to see that styling without a microphone and a model.
+            if std::env::var("TASTE_PROBE_DICTATING").is_ok() {
+                compose.seed_dictating_for_probe("and while you are at it check the gauge");
+            }
+            // Chips on the box: they wrap, and each one is removable.
+            for label in ["filetree.rs:4136–4152", "ENVIRONMENTS.md"] {
                 compose.add_attachment(
-                    "hillside.png".into(),
-                    agent_client_protocol::schema::v1::ContentBlock::Image(
-                        agent_client_protocol::schema::v1::ImageContent::new(
-                            PROBE_IMAGE.to_string(),
-                            "image/png".to_string(),
-                        ),
+                    label.into(),
+                    agent_client_protocol::schema::v1::ContentBlock::Text(
+                        agent_client_protocol::schema::v1::TextContent::new("…"),
                     ),
                 );
             }
-            // The queue first, because the transcript's issue pills read
-            // their titles from it as they render (`issue_pill`): seeded
-            // after, the coordinator's "Filed i-0012" would be a pill of
-            // an id alone. In the running app the issues are read at
-            // startup and a transcript replays after its agent spawns, so
-            // the order here is the order there.
-            console.seed_issues_for_probe();
+            // ...and a picture among them, because an image chip is the one
+            // that is drawn differently — a stamp of itself before its
+            // name — and a fixture with no picture in it cannot show that.
+            compose.add_attachment(
+                "hillside.png".into(),
+                agent_client_protocol::schema::v1::ContentBlock::Image(
+                    agent_client_protocol::schema::v1::ImageContent::new(
+                        PROBE_IMAGE.to_string(),
+                        "image/png".to_string(),
+                    ),
+                ),
+            );
             // A transcript with something in it: the plan/prompt/plan
             // sequence whose card count the geometry dump below is there to
             // check.
@@ -3141,7 +2978,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             // does, not the state it is normally in. That includes
             // `backlog`, whose whole subject is the panel at home:
             // untinted, with "Personal" the selected row.
-            "hero" | "backlog" | "backlog-composer" | "dirty" | "stashed" | "search" | "port" => {}
+            "hero" | "backlog" | "dirty" | "stashed" | "search" | "port" => {}
             view if view.starts_with("consolidated") => {}
             // After the window's own aim has landed: the file the pose
             // opens is the watched environment's, and opening it aims the
@@ -3174,7 +3011,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             let ids: Vec<&str> = ids.split(',').filter(|id| !id.is_empty()).collect();
             filetree.backlog().seed_checked_for_probe(&ids);
         }
-        // `TASTE_PROBE_HOLD=0.65`: the bar's trash held that far towards
+        // `TASTE_PROBE_HOLD=0.65`: the bar's Remove held that far towards
         // confirming, its icon given way to the completion ring — a hold
         // is a gesture, and a shot has no finger.
         if let Some(progress) = std::env::var("TASTE_PROBE_HOLD")
@@ -3245,7 +3082,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         // `=row` leaves the question shut, and any other value is typed
         // into its field.
         if let Ok(text) = std::env::var("TASTE_PROBE_NEW_ENVIRONMENT") {
-            console.seed_issueless_for_probe();
+            console.seed_new_environment_for_probe();
             if text != "row" {
                 let entry = filetree.backlog().ask_environment_name();
                 if text != "1" {
@@ -3269,24 +3106,16 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         // environment is one row about the IDE's own container, and not
         // what any caption about this pane is describing.
         console.select_terminal_for_probe();
-        // A queue with something on it, always. It is the backlog panel
-        // that draws it now, in the file-tree flank under the environment
-        // panel, and it appears in every shot that frames that flank — so
-        // there is no view that seeds it and no view that does not. Seeded
-        // again here, after the fleet, so the rows carry the fleet's facts;
-        // the first seed, above, is for the transcript's pills.
-        console.seed_issues_for_probe();
-        // ...and the shot that is ABOUT the backlog has a row's context
-        // menu open on it. Reordering is a drag or this menu, and a drag
-        // cannot be photographed mid-flight — so the frame would otherwise
-        // be missing the half of this panel that does anything. The second
-        // row, because it is the one where all four moves are available.
+        // The fabricated environments' names, as the state file would hold
+        // them, so every shot that frames the Environments panel reads as a
+        // fleet rather than as a list of ids.
+        console.seed_names_for_probe();
+        // ...and the shot that is ABOUT the panel has a row's context menu
+        // open on it: Open Review, Rename, and Nuke, which are what a row
+        // does beyond the bar's buttons.
         if view == "backlog" {
             filetree.seed_backlog_actions_for_probe("i-0002");
         }
-        // ...and the shot that is about WRITING one poses the universal
-        // composer on Backlog, half-written: the destination lit, the pill
-        // saying "File issue".
         // `TASTE_PROBE_REVEAL=1` holds F1 for the shot, every key's bubble
         // up; `=controller` holds the logo button instead.
         if let Ok(probe_reveal_kind) = std::env::var("TASTE_PROBE_REVEAL") {
@@ -3298,19 +3127,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                     crate::reveal::Kind::Keyboard
                 });
             });
-        }
-        if view == "backlog-composer" {
-            // The ghost row at the list's foot is what points at the
-            // composer, so this face shows both.
-            let backlog = filetree.backlog().clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
-                backlog.scroll_to_foot();
-            });
-            compose.set_text(
-                "Relocation waits for the container\n\nOpening a chat in a stopped environment \
-                 must not try to relocate: the agent starts outside and moves in when the \
-                 container comes up.",
-            );
         }
         // The one query, posed: a word that is in file names, file contents,
         // definitions, the backlog and a branch, so every surface has
@@ -3529,10 +3345,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         // instead of forcing the stack's child, so what the screenshot
         // shows is the real transition and not a pose of it.
         let gadget_probe = view == "gadget";
-        // Both backlog shots are of the same pane, and want the same
-        // targets and the same geometry — they differ only in what is open
-        // inside it.
-        let backlog_probe = view == "backlog" || view == "backlog-composer" || view == "dirty";
+        // The Environments shot and the Dirty one are of the same pane, and
+        // want the same targets and the same geometry.
+        let backlog_probe = view == "backlog" || view == "dirty";
         let review_probe = view == "review";
         let review_diff_probe = view == "review-diff";
         // The middle rung, shot at a real width rather than posed: the
@@ -4277,11 +4092,10 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let d_hold = Rc::new(crate::compose::Hold::new());
         let f_hold = Rc::new(crate::compose::Hold::new());
-        // F5 and F6 held send to the backlog and commit (compose.rs); a
-        // tap only lights the button. On this CAPTURE controller because
-        // GtkPaned binds F6 in the bubble phase and the layout is paneds
-        // all the way down (David, 2026-09-08: "F6 isn't working").
-        let f5_hold = Rc::new(crate::compose::Hold::new());
+        // F6 held commits (compose.rs); a tap only lights the button. On
+        // this CAPTURE controller because GtkPaned binds F6 in the bubble
+        // phase and the layout is paneds all the way down (David,
+        // 2026-09-08: "F6 isn't working").
         let f6_hold = Rc::new(crate::compose::Hold::new());
         {
             let compose = compose.clone();
@@ -4289,7 +4103,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             let reveal = reveal.clone();
             let backlog = filetree.backlog().clone();
             let (d_hold, f_hold) = (d_hold.clone(), f_hold.clone());
-            let (f5_hold, f6_hold) = (f5_hold.clone(), f6_hold.clone());
+            let f6_hold = f6_hold.clone();
             let window_for_focus = window.clone();
             keys.connect_key_pressed(move |_, key, _, modifier| {
                 use gtk::gdk::Key;
@@ -4298,15 +4112,11 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                     reveal.show(crate::reveal::Kind::Keyboard);
                     return glib::Propagation::Stop;
                 }
-                if let Some((hold, destination)) = match key {
-                    Key::F5 => Some((&f5_hold, crate::compose::Destination::Backlog)),
-                    Key::F6 => Some((&f6_hold, crate::compose::Destination::Commit)),
-                    _ => None,
-                } {
-                    if !hold.is_down() {
+                if key == Key::F6 {
+                    if !f6_hold.is_down() {
                         let compose = compose.clone();
-                        hold.press(move || {
-                            compose.dispatch(destination);
+                        f6_hold.press(move || {
+                            compose.dispatch(crate::compose::Destination::Commit);
                         });
                     }
                     return glib::Propagation::Stop;
@@ -4316,9 +4126,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                     return glib::Propagation::Proceed;
                 }
                 match key {
-                    // Step the backlog, in the order and the set the filter
-                    // and the query leave on screen, from anywhere in the
-                    // window (David, 2026-09-16: "Make Ctrl + Up/Down
+                    // Step the environments, in the order and the set the
+                    // filter and the query leave on screen, from anywhere in
+                    // the window (David, 2026-09-16: "Make Ctrl + Up/Down
                     // hotkeys to move between backlog items (for the
                     // current filtered set and in that order)").
                     Key::Up => {
@@ -4376,11 +4186,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         let outcome = f_hold.release();
                         if outcome == crate::compose::Release::Held {
                             search.stop_dictation();
-                        }
-                    }
-                    Key::F5 => {
-                        if f5_hold.release() == crate::compose::Release::Tap {
-                            compose.pulse(crate::compose::Destination::Backlog);
                         }
                     }
                     Key::F6 => {
@@ -4703,12 +4508,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         filetree.on_git_status_changed();
                         editor.sync_git_state();
                         semantic_keeper.schedule_refresh();
-                        // The issue queue is git state in the user's own
-                        // checkout, and every issue tool publishes this
-                        // after it writes the ref. No second event, and no
-                        // polling: an agent filing or claiming something
-                        // moves the queue the user is looking at.
-                        console.refresh_issues();
                     }
                     Event::FileChanged(path) => {
                         if path
@@ -5228,12 +5027,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         }
                         open_url(&url, &toast_overlay);
                     }
-                    // A pill in a transcript was clicked: the backlog
-                    // selects the issue, which aims the panes at its
-                    // environment when it has one.
-                    Event::RevealIssueRequested(id) => {
-                        filetree.reveal_issue(&id);
-                    }
                     // The proxy telling one chat what it is doing about a
                     // sleeping custom endpoint — a note in that transcript,
                     // where the turn it concerns is.
@@ -5364,8 +5157,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         // ...and its conversation goes with it. A chat is
                         // an environment's; there is nowhere else for it.
                         chats.forget_environment(&env);
-                        // ...and a brief drafted for it.
-                        compose.forget_handoff(&env);
                         // Including the copy stashed on this machine: it is
                         // a record of work in a checkout that no longer
                         // exists. The seven-day sweep would take it
@@ -5389,9 +5180,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         // and the selection if it was pointed here.
                         console.forget_environment(&env);
                     }
-                    // Filed on the backlog: nothing wakes the coordinator
-                    // for it any more (David, 2026-12-02).
-                    Event::IssueFiled { .. } => {}
                     Event::AgentSessionUpdate { .. } => {}
                 }
             }
@@ -6211,13 +5999,12 @@ fn present_shortcuts_dialog(parent: &adw::ApplicationWindow) {
         ("Tab / Shift+Tab", "Next / previous section of results"),
         ("Ctrl+D", "Dispatch — hold to talk, twice to clear"),
         ("Enter / Shift+Enter", "Send to Chat / new line"),
-        ("F5 (hold)", "File the draft as an issue"),
         ("F6 (hold)", "Commit what is staged with the draft"),
         ("Ctrl+Shift+M", "Start or stop talking into Dispatch"),
         ("Ctrl+S", "Save the current file"),
         ("Ctrl+W", "Close the current tab"),
         ("Ctrl+O", "A new window, which asks for its folder"),
-        ("Ctrl+Shift+E", "The backlog"),
+        ("Ctrl+Shift+E", "Environments"),
         ("Ctrl+Q", "Quit (state is saved)"),
         ("Ctrl+Shift+C / V", "Copy / paste in terminals"),
         ("Ctrl+Click", "Open a link from a terminal"),
@@ -6392,94 +6179,7 @@ fn start_url_bridge(window: &adw::ApplicationWindow, root: &std::path::Path) {
     });
 }
 
-/// The user's Start on an issue (see the wiring in `build_window`): the
-/// environment that IS the issue's, made and started by
-/// [`start_environment`], then the start recorded and the issue's brief
-/// drafted in Dispatch.
-#[allow(clippy::too_many_arguments)]
-fn start_issue(
-    environments: &std::sync::Arc<taste_devcontainer::EnvironmentRegistry>,
-    chats: &std::rc::Rc<crate::chats::Chats>,
-    compose: &std::rc::Rc<crate::compose::Compose>,
-    workspace: &taste_core::Workspace,
-    aim_panes: &std::rc::Rc<dyn Fn(Option<taste_core::environment::EnvironmentId>)>,
-    console: &std::rc::Rc<crate::console::Console>,
-    aim_pending: &std::rc::Rc<std::cell::RefCell<Option<taste_core::environment::EnvironmentId>>>,
-    issue: crate::backlog::StartedIssue,
-) {
-    let env = match crate::environments::for_issue(&issue.id) {
-        Ok(env) => env,
-        Err(e) => {
-            workspace
-                .events
-                .publish(taste_core::Event::Toast(format!("{e:#}")));
-            return;
-        }
-    };
-    let events = workspace.events.clone();
-    let root = workspace.root().to_path_buf();
-    let compose = compose.clone();
-    let host = issue.host;
-    start_environment(
-        environments,
-        chats,
-        workspace,
-        aim_panes,
-        console,
-        aim_pending,
-        env,
-        None,
-        host,
-        Box::new(move |env, pane| {
-            // The store records who started it, and under which agent and
-            // model — off this thread, and after the clone exists, so a
-            // failed clone records nothing.
-            let settings = pane.as_ref().map(|pane| {
-                let facts = pane.chat_facts(env.clone());
-                (pane.agent_id(), facts.model)
-            });
-            {
-                let id = issue.id.clone();
-                let events = events.clone();
-                let handle = crate::runtime::runtime().spawn_blocking(move || {
-                    let git = taste_git::GitWorkspace::discover(&root)
-                        .ok_or_else(|| anyhow::anyhow!("this workspace is not a git repository"))?;
-                    let (agent, model) = match &settings {
-                        Some((agent, model)) => (Some(agent.as_str()), model.as_deref()),
-                        None => (None, None),
-                    };
-                    git.issue_start_with(&id, &git.starter_identity(), agent, model)
-                        .map(|_| ())
-                });
-                glib::spawn_future_local(async move {
-                    match handle.await {
-                        Ok(Ok(())) => events.publish(taste_core::Event::GitStatusChanged),
-                        Ok(Err(e)) => events.publish(taste_core::Event::Toast(format!(
-                            "the environment exists, but recording the start failed: {e:#}"
-                        ))),
-                        Err(e) => events.publish(taste_core::Event::Toast(format!(
-                            "recording the start did not finish: {e}"
-                        ))),
-                    }
-                });
-            }
-            // The chat, its agent brought up idle, and the issue's brief
-            // drafted in Dispatch rather than sent (`start_brief`): Enter
-            // hands the issue over, and a draft deleted or ignored leaves
-            // the environment the user's.
-            if let Some(pane) = pane {
-                pane.activate();
-                hand_to_user(&pane, &compose, env, &issue);
-            }
-            events.publish(taste_core::Event::Toast(format!(
-                "Started {} — {}",
-                env, issue.title
-            )));
-        }),
-    );
-}
-
-/// The user's New environment (the backlog's header): a fresh `e-` id,
+/// The user's New environment (the Environments header): a fresh `e-` id,
 /// drawn off this thread since it looks at the disk, then the environment
 /// made and started as a Start makes one, under the name the user gave
 /// it, its chat's agent brought up idle.
@@ -6544,8 +6244,8 @@ fn new_environment(
     });
 }
 
-/// What a start does once its environment exists and its chat is made:
-/// the issue's record and brief, or a new environment's word to the user.
+/// What a start does once its environment exists and its chat is made: a
+/// new environment's word to the user.
 type Started =
     Box<dyn FnOnce(&taste_core::environment::EnvironmentId, Option<Rc<crate::chat::ChatPane>>)>;
 
@@ -6554,8 +6254,7 @@ type Started =
 /// aimed at it from the first stage. Once it exists it is named (when
 /// `name` is given), its container brought up, its chat made, and
 /// `started` told; a failed making toasts and brings the panes home.
-/// Shared by the user's Start on an issue and the backlog's New
-/// environment.
+/// Shared by the Environments panel's Start and its New environment.
 #[allow(clippy::too_many_arguments)]
 fn start_environment(
     environments: &std::sync::Arc<taste_devcontainer::EnvironmentRegistry>,
@@ -6676,29 +6375,14 @@ fn start_environment(
     );
 }
 
-/// What the user's Start does with the issue's brief: drafts it in Dispatch,
-/// aimed at `env`, and tells the chat it is withheld, so a session the user
-/// opens there instead knows where it is (`start_brief`).
-fn hand_to_user(
-    pane: &Rc<crate::chat::ChatPane>,
-    compose: &crate::compose::Compose,
-    env: &taste_core::environment::EnvironmentId,
-    issue: &crate::backlog::StartedIssue,
-) {
-    use taste_core::orchestration::{start_brief, BriefDelivery};
-    let BriefDelivery::Draft { text, withheld } = start_brief(&issue.id, &issue.title, &issue.body);
-    pane.withhold_brief(withheld);
-    compose.offer_handoff(env, &text);
-}
-
-/// The editor's call to action for `env` while it is not running: stopped,
-/// failed to start, not yet built, or not made here at all — what it is,
-/// and a play that starts it as the backlog's Start would. `None` while it
-/// runs, or while it is on its way up, which its startup page shows.
+/// The editor's call to action for `env` while it is stopped: stopped,
+/// failed to start, or not yet built — what it is, and a play that starts
+/// it as the Environments panel's Start would. `None` while it runs, while
+/// it is on its way up, which its startup page shows, or when it does not
+/// exist.
 fn call_to_action(
     env: &taste_core::environment::EnvironmentId,
     environments: &std::sync::Arc<taste_devcontainer::EnvironmentRegistry>,
-    filetree: &Rc<crate::filetree::FileTree>,
     events: &taste_core::EventBus,
 ) -> Option<crate::editor::CallToAction> {
     use taste_devcontainer::supervisor::SupervisorState as S;
@@ -6710,15 +6394,8 @@ fn call_to_action(
     let start: Rc<dyn Fn()> = {
         let env = env.clone();
         let environments = environments.clone();
-        let backlog = filetree.backlog().clone();
         let events = events.clone();
         Rc::new(move || {
-            // An issue's environment starts as its Start does — made, or
-            // started where it is; Personal's container is brought up.
-            if !env.is_primary() && backlog.has_issue(env.as_str()) {
-                backlog.start_issue_by_id(env.as_str(), environments.host_of(&env));
-                return;
-            }
             if let Some(supervisor) = environments.get(&env) {
                 let events = events.clone();
                 let env = env.clone();
@@ -6751,16 +6428,7 @@ fn call_to_action(
             "Start builds its container and brings it up.".to_string(),
             "Start",
         ),
-        // Not here: being made, which its start shows, or an issue with no
-        // environment on this machine.
-        None if environments.creating().iter().any(|(made, _)| made == env) => return None,
-        None if !env.is_primary() && filetree.backlog().has_issue(env.as_str()) => (
-            format!("{name} Has No Environment"),
-            "Start makes one on this machine: a clone of the project, its own container, and \
-             an agent beside it, the issue's brief drafted for you to send."
-                .to_string(),
-            "Start",
-        ),
+        // Not here: being made, which its start shows, or gone.
         None => return None,
     };
     Some(crate::editor::CallToAction {

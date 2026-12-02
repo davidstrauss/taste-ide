@@ -43,25 +43,6 @@ use crate::environment::EnvironmentId;
 /// conversation.
 pub type ChatId = EnvironmentId;
 
-/// An issue as an agent's first prompt — the one the user's Start drafts
-/// in Dispatch ([`start_brief`]). The standing instructions are here
-/// rather than in a system prompt because they are about THIS
-/// environment: publish to its one branch of record.
-pub fn issue_brief(id: &str, title: &str, body: &str) -> String {
-    let body = body.trim();
-    let body_block = if body.is_empty() {
-        String::new()
-    } else {
-        format!("\n\n---\n\n{body}")
-    };
-    format!(
-        "You are working issue {id} — \"{title}\" — and this environment is that issue's: \
-         its id is yours, and its branch of record (agents/{id}) is where your work \
-         goes. Publish with `publish` as often as you like; the work is done when the \
-         user has merged that branch.{body_block}"
-    )
-}
-
 /// The first prompt of an environment made without an issue
 /// (`environment_create`): where it is, where its work goes, and the task.
 /// No review step: an environment is a place to work, and the user decides
@@ -72,66 +53,6 @@ pub fn environment_brief(id: &str, name: &str, task: &str) -> String {
         "This environment is {id} — \"{name}\" — a checkout and container of its own. \
          Your branch of record is agents/{id}: commit there and `publish` to hand work \
          to the user's checkout.\n\n---\n\n{task}"
-    )
-}
-
-/// What the user's Start does with the issue's brief.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BriefDelivery {
-    /// Put in Dispatch as a draft aimed at the environment, its agent left
-    /// idle: Enter hands the issue over, and a draft deleted or ignored
-    /// leaves the environment the user's (David, 2026-11-15: "I want to be
-    /// able to work in these other environments without an agent taking
-    /// over"). The [`WithheldBrief`] is what the chat keeps until the draft
-    /// is sent, so its agent is told where it is all the same
-    /// ([`issue_assist_preamble`]).
-    Draft {
-        text: String,
-        withheld: WithheldBrief,
-    },
-}
-
-/// The brief the user's Start of issue `id` delivers, and how.
-pub fn start_brief(id: &str, title: &str, body: &str) -> BriefDelivery {
-    BriefDelivery::Draft {
-        text: issue_brief(id, title, body),
-        withheld: WithheldBrief {
-            issue: id.to_string(),
-            title: title.to_string(),
-            body: body.to_string(),
-        },
-    }
-}
-
-/// An issue environment whose brief was drafted and not sent: the user
-/// started it to work in themselves. Kept with the environment's chat in
-/// workspace state (`ChatEntry::withheld_brief`), so a restart and a
-/// `session/load` keep it, and taken off it when the drafted brief is
-/// sent, which hands the issue to the agent after all.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct WithheldBrief {
-    pub issue: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub body: String,
-}
-
-/// What goes ahead of the first prompt of a session in an issue
-/// environment whose brief was withheld ([`WithheldBrief`]): where the
-/// agent is, and that the user is the one working the issue. The issue
-/// brief's counterpart, so it names the same branch and the same tool.
-pub fn issue_assist_preamble(id: &str, title: &str, body: &str) -> String {
-    let body = body.trim();
-    let body_block = if body.is_empty() {
-        String::new()
-    } else {
-        format!("\n\nThe issue as filed:\n\n{body}")
-    };
-    format!(
-        "THE USER IS WORKING HERE. This environment is issue {id}'s — \"{title}\" — and its \
-         branch of record is agents/{id}, but the user started it to work in themselves: \
-         the issue was not handed to you. Do what they ask. Call `publish` only when they \
-         ask you to publish.{body_block}"
     )
 }
 
@@ -617,50 +538,6 @@ mod tests {
             other => panic!("unexpected reply: {other:?}"),
         }
         responder.join().unwrap();
-    }
-
-    #[test]
-    fn the_users_start_drafts_the_brief() {
-        let brief = issue_brief("i-0007", "Keep the place", "The body.");
-        assert!(!brief.contains("ready"), "{brief}");
-        let BriefDelivery::Draft { text, withheld } =
-            start_brief("i-0007", "Keep the place", "The body.");
-        assert_eq!(text, brief);
-        assert_eq!(withheld.issue, "i-0007");
-        assert_eq!(withheld.title, "Keep the place");
-        assert_eq!(withheld.body, "The body.");
-    }
-
-    #[test]
-    fn the_assist_preamble_names_the_issue_and_leaves_publishing_to_the_user() {
-        let text = issue_assist_preamble("i-b0do6j", "Data provenance", "");
-        assert!(text.contains("i-b0do6j"));
-        assert!(text.contains("\"Data provenance\""));
-        assert!(text.contains("agents/i-b0do6j"));
-        assert!(text.contains("the user started it to work in themselves"));
-        assert!(!text.contains("ready"));
-        assert!(text.contains("only when they ask"));
-        assert!(
-            !text.contains("The issue as filed"),
-            "no body, no body block"
-        );
-        let with_body = issue_assist_preamble("i-1", "T", "  Why it matters.\n");
-        assert!(with_body.ends_with("The issue as filed:\n\nWhy it matters."));
-    }
-
-    #[test]
-    fn a_withheld_brief_round_trips_and_omits_an_empty_body() {
-        let withheld = WithheldBrief {
-            issue: "i-1".into(),
-            title: "T".into(),
-            body: String::new(),
-        };
-        let json = serde_json::to_string(&withheld).unwrap();
-        assert!(!json.contains("body"));
-        assert_eq!(
-            serde_json::from_str::<WithheldBrief>(&json).unwrap(),
-            withheld
-        );
     }
 
     /// A minimal block_on (park/unpark): these futures only await channels.

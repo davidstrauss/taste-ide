@@ -113,9 +113,8 @@ the app screenshot its own panes to `/tmp/probe-*.png`, dump their
 computed geometry, and quit — the headless way to *see* a UI change.
 `TASTE_PROBE_VIEW` picks which face gets shot (`hero`,
 `watching`, `review`, `review-diff`, `gadget`, `consolidated`,
-`consolidated-console`, `backlog`, `backlog-composer` — the universal
-composer on Backlog, half-written, the list scrolled to the ghost row
-that points at it —, `orchestrator`,
+`consolidated-console`, `backlog` — the Environments panel, a row's menu
+open on it —, `orchestrator`,
 `port` (a forwarded port's tab on its REST face),
 `utilization`, `search` — the one query posed, every pane answering it,
 the index mid-build on the meaning button (`TASTE_PROBE_INDEX=held`: waiting
@@ -244,19 +243,19 @@ so a real index answers instead (a store and manifest under
 `XDG_STATE_HOME`, the model under `XDG_DATA_HOME`) — the way to check the
 semantic path end to end rather than its rendering; `TASTE_PROBE_REVEAL=1` holds F1 for the shot, every
 key's bubble up, `=controller` the logo button's set instead;
-`TASTE_PROBE_CHECKED=i-0002,i-0004` marks backlog rows for the
-intervention bar — checking is a hover gesture and a shot has no pointer,
+`TASTE_PROBE_CHECKED=i-0002,i-0004` marks those environments' rows for
+the intervention bar — checking is a hover gesture and a shot has no pointer,
 so what gets posed is the state it leaves: boxes in the slots the status
 glyphs came out of, and the bar naming how many;
-`TASTE_PROBE_HOLD=0.65` poses the bar's trash held that far towards
+`TASTE_PROBE_HOLD=0.65` poses the bar's Remove held that far towards
 confirming — the completion ring in place of its icon — and, with a chat
 pose that shows Stop (`busy`), Stop held that far towards dropping the
 messages waiting behind the turn;
 `TASTE_PROBE_GUEST_FETCH=612/976` poses the backlog header's guest image
 indicator that far into a fetch (MiB), rate and time left in its tooltip
 — a download is a minute of a machine's life and a shot has none of it;
-`TASTE_PROBE_BACKLOG_FILTER=done` (or `all`, `active`, `live`)
-poses the backlog's status filter on that button, through the toggle
+`TASTE_PROBE_BACKLOG_FILTER=stopped` (or `all`, `live`)
+poses the Environments panel's status filter on that button, through the toggle
 itself — the filtered list, and the panel's height, which a filter must
 not move;
 `TASTE_PROBE_NEW_ENVIRONMENT=1` adds an environment made with New
@@ -451,18 +450,13 @@ under a running baseline; `=ask` poses git's
 question on the strip (a key's passphrase, hidden, with its send button and close) and
 `=touch` its notice (a security key waiting for a touch), which
 otherwise need a Pull over a remote that asks;
-`TASTE_PROBE_AIM=i-0002` aims the panes as a click on that row does — an
-issue with no environment, or a stopped one, poses the editor's play in
-the middle of the window (`Editor::set_call_to_action`);
-`TASTE_PROBE_PENDING=i-0901` aims the panes at an environment still being
-made, as Start does — its own tab set, its chat's page, its row lit, and
+`TASTE_PROBE_AIM=i-0002` aims the panes as a click on that environment's
+row does — a stopped one poses the editor's play in the middle of the
+window (`Editor::set_call_to_action`);
+`TASTE_PROBE_PENDING=e-p3n9wd` aims the panes at an environment still being
+made, as New environment does — its own tab set, its chat's page, its row lit, and
 the files area saying its files come with its checkout (`FileTree::
 aim_pending`) — pair it with `TASTE_PROBE_STARTUP=vm` for its start in front;
-`TASTE_PROBE_HANDOFF=1` poses the chat's environment as the user's Start
-leaves it: its agent idle and the issue's brief drafted in Dispatch, the
-header naming it unsent, by the same `hand_to_user` the Start calls
-(`compose::Handoffs`) — pair it with `TASTE_PROBE_VIEW=watching` (i-0007,
-a seeded issue) and `TASTE_PROBE_CHAT=loading` for the agent on its way;
 `TASTE_PROBE_DICTATING=1` puts the words the microphone has heard so far in
 Dispatch, dimmed and slanted, which is the only way to see that styling
 without a microphone and a model;
@@ -783,7 +777,7 @@ to.
   File icons are Material Icon Theme, vendored and pinned by
   `build-aux/vendor-file-icons.sh` (`file_icons.rs` resolves a name).
   Its one-box-and-a-pad layer: `compose.rs` (Dispatch, the universal
-  composer — one field, three send buttons: Enter, F5 held, F6 held; Ctrl+D
+  composer — one field, two send buttons: Enter, and F6 held; Ctrl+D
   to focus),
   `controller.rs` (an Xbox-layout
   pad off evdev, published as `Event::Controller`), `reveal.rs` (hold F1:

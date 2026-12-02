@@ -272,23 +272,6 @@ pub enum Event {
         checkout: crate::environment::Checkout,
         files: crate::files::Files,
     },
-    /// An item was filed on the backlog (`refs/issues/queue`), by an agent
-    /// through `issue_create` or by the user in the IDE's own composer.
-    ///
-    /// `by` is who filed it: `None` is the user, the one filer that is not
-    /// an environment. The coordinator is woken by this, and skips its own
-    /// filings — being told about the issue it just wrote would be a turn
-    /// spent to learn nothing, and a loop if it filed another in reply.
-    ///
-    /// Published where the issue is written, not derived from a re-read of
-    /// the ref: the read cannot say who filed it (an agent's issue and the
-    /// user's both carry `primary` as the reporter when the coordinator is
-    /// the one asking), and who filed it is the whole of the question.
-    IssueFiled {
-        id: String,
-        title: String,
-        by: Option<EnvironmentId>,
-    },
     /// An environment's shell roster changed — a shell appeared, ended, or
     /// was released ([`crate::shells`]). Deliberately coarse: subscribers
     /// re-list, because the alternative is a per-byte event, and terminal
@@ -337,9 +320,6 @@ pub enum Event {
     /// A user clicked a URL (terminal Ctrl+click): open it in the
     /// browser, or fall back to the clipboard when there is none.
     OpenUrlRequested(String),
-    /// A user clicked an issue reference in a chat (`issue_pill`): select
-    /// that issue — or its environment, once it has one — in the backlog.
-    RevealIssueRequested(String),
     /// A sentence for one environment's chat from something that is not
     /// the agent: the auth proxy waking the custom endpoint's server before its turn
     /// (`taste_authproxy::wake`). Drawn as a note in that chat's
@@ -483,10 +463,6 @@ impl Event {
             | Event::ContainerOutput { env, .. }
             | Event::EnvironmentCreated { env }
             | Event::ShellRosterChanged { env } => Some(env),
-            // An agent filing an issue is that agent working, so it draws
-            // its row's sparkline; the user's own filing carries no
-            // environment and belongs to no row.
-            Event::IssueFiled { by, .. } => by.as_ref(),
             // Named, but not activity: nothing is happening in an
             // environment that has just stopped existing.
             // Nor is the IDE telling an agent the user wants a turn: the
@@ -512,7 +488,6 @@ impl Event {
             | Event::CommandTabExited { .. }
             | Event::QuitRequested
             | Event::OpenUrlRequested(_)
-            | Event::RevealIssueRequested(_)
             | Event::ChatNotice { .. }
             | Event::VmLog { .. }
             | Event::VmProgress { .. }

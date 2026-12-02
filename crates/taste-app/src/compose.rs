@@ -1,38 +1,30 @@
-//! The universal composer: one box, one place, three destinations.
+//! The universal composer: one box, one place, two destinations.
 //!
 //! David, 2026-09-07: "a universal composition and dispatch box, that
 //! actually only has one position in the interface, but allows speech
 //! input, attachments, and then, using various keyboard or controller
-//! commands allows sending it to either the backlog, as a commit message
-//! for stuff that is currently staged, or sending it to chat." It sits
-//! under the chat as a section of its own, folded like the flank's.
+//! commands allows sending it to" the chat or, as a commit message, to
+//! what is staged. It sits under the chat as a section of its own, folded
+//! like the flank's. Filing to the backlog was a third destination until
+//! the issue system was dropped (David, 2026-12-02).
 //!
-//! **How the dispatch is directed.** Three buttons under the field, one per
+//! **How the dispatch is directed.** A button under the field per
 //! destination, each sending directly (David, 2026-09-08: "each dispatch
 //! option to have its own button under the compose box that directly
 //! sends"): **Send to Chat** rightmost, where Enter and the controller's A
-//! go; **To backlog** and **Commit** beside it, which are HOLDS — F5 or B
-//! held files the issue, F6 or Y held commits — because a slip must not
-//! file or commit a prompt, and a tap only lights the button to say so.
-//! Not autodetection, which would make Enter mean something different
-//! depending on what the project is doing; not a mode, which a half-typed
-//! prompt would be sent by. A destination the draft cannot go to is
-//! disabled and says why.
+//! go; **Commit** beside it, which is a HOLD — F6 or Y held commits —
+//! because a slip must not commit a prompt, and a tap only lights the
+//! button to say so. Not autodetection, which would make Enter mean
+//! something different depending on what the project is doing; not a
+//! mode, which a half-typed prompt would be sent by. A destination the
+//! draft cannot go to is disabled and says why.
 //!
 //! **The controller** (Xbox layout): X taps focus the box, X held dictates
-//! into it for as long as it is held, A sends to the chat, B held files,
-//! Y held commits. Ctrl+D is the keyboard's X.
+//! into it for as long as it is held, A sends to the chat, and Y held
+//! commits. Ctrl+D is the keyboard's X.
 //!
-//! **An issue's brief, drafted.** The user's Start brings an issue's
-//! environment up with its agent idle and puts the brief Start used to send
-//! here instead, aimed at that environment ([`Handoffs`]): Enter hands the
-//! issue to the agent, and a draft deleted or ignored leaves the environment
-//! the user's (David, 2026-11-15: "I want to be able to work in these other
-//! environments without an agent taking over"). The header says whose brief
-//! the box holds while it does.
-//!
-//! Nothing here knows how a chat sends, how an issue is filed or how a
-//! commit is written: the window hands in three hooks.
+//! Nothing here knows how a chat sends or how a commit is written: the
+//! window hands in the hooks.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -41,7 +33,6 @@ use adw::prelude::*;
 use gtk::glib;
 
 use crate::composer::{Attachment, Composer};
-use taste_core::environment::EnvironmentId;
 use taste_core::{ControllerButton, Event, Workspace};
 
 /// The chat column's inset: where the transcript's cards stand, and so
@@ -52,20 +43,18 @@ const COLUMN_INSET: i32 = 12;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Destination {
     Chat,
-    Backlog,
     Commit,
 }
 
 impl Destination {
-    /// The three, in the order the buttons stand in; the tests walk it.
+    /// The destinations, in the order the buttons stand in; the tests walk
+    /// it.
     #[cfg(test)]
-    pub const ORDER: [Destination; 3] =
-        [Destination::Chat, Destination::Backlog, Destination::Commit];
+    pub const ORDER: [Destination; 2] = [Destination::Chat, Destination::Commit];
 
     pub fn label(self) -> &'static str {
         match self {
             Destination::Chat => "Chat",
-            Destination::Backlog => "Backlog",
             Destination::Commit => "Commit",
         }
     }
@@ -73,19 +62,17 @@ impl Destination {
     pub fn icon(self) -> &'static str {
         match self {
             Destination::Chat => "chat-message-new-symbolic",
-            Destination::Backlog => crate::backlog::BACKLOG_ICON,
             Destination::Commit => "object-select-symbolic",
         }
     }
 
-    /// The key that sends to it — held, for the two that are not the chat
+    /// The key that sends to it — held, for the one that is not the chat
     /// ([`Destination::held`]) — and the controller button that does. The
     /// tests pin them; the UI writes them only in F1's bubbles (reveal.rs).
     #[cfg(test)]
     pub fn key(self) -> &'static str {
         match self {
             Destination::Chat => "Enter",
-            Destination::Backlog => "F5",
             Destination::Commit => "F6",
         }
     }
@@ -100,7 +87,6 @@ impl Destination {
     pub fn button(self) -> &'static str {
         match self {
             Destination::Chat => "A",
-            Destination::Backlog => "B",
             Destination::Commit => "Y",
         }
     }
@@ -155,7 +141,7 @@ pub fn availability(
                 ChatReadiness::Ready => {}
                 ChatReadiness::Gone => {
                     return Err(
-                        "the environment on screen no longer exists — pick another in the backlog",
+                        "the environment on screen no longer exists — pick another in Environments",
                     )
                 }
                 ChatReadiness::NoCredential => {
@@ -167,12 +153,6 @@ pub fn availability(
             }
             if !draft.has_text && draft.attachments == 0 {
                 return Err("nothing to send yet");
-            }
-            Ok(())
-        }
-        Destination::Backlog => {
-            if !draft.has_text {
-                return Err("an issue needs a title — the first line");
             }
             Ok(())
         }
@@ -197,132 +177,12 @@ pub fn availability(
     }
 }
 
-/// The briefs the user's Start drafted, and which one the box holds.
-///
-/// The box is one box for every environment, so a brief is aimed by where
-/// it is shown: it is in the box only while the panes are aimed at its
-/// environment. Going elsewhere parks it — as the user left it, edited or
-/// not — and arriving back with the box empty brings it back. It is never
-/// written over the user's own words: a brief drafted while the box holds
-/// something waits, parked, for the next arrival at its environment with
-/// the box empty. What ends a brief is the user's: emptying the box, which
-/// leaves the environment theirs, or sending it — to the chat, which hands
-/// the issue over, or anywhere else, which uses the words. A message of
-/// the user's own sent to that environment's chat ends a parked one, since
-/// they have chosen to work there.
-#[derive(Debug, Default)]
-pub struct Handoffs {
-    parked: std::collections::HashMap<EnvironmentId, String>,
-    in_box: Option<EnvironmentId>,
-    aim: Option<EnvironmentId>,
-}
-
-/// What [`Handoffs`] asks of the box.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BoxEdit {
-    Leave,
-    /// Put this brief in the empty box, the caret at its end.
-    Fill(String),
-    /// Take the parked brief out: the box is empty again.
-    Clear,
-}
-
-impl Handoffs {
-    /// Start drafted `text` for `env`; `box_text` is what the box holds.
-    pub fn offer(&mut self, env: &EnvironmentId, text: &str, box_text: &str) -> BoxEdit {
-        if self.in_box.as_ref() == Some(env) {
-            return BoxEdit::Leave;
-        }
-        self.parked.insert(env.clone(), text.to_string());
-        self.arrive(box_text)
-    }
-
-    /// The panes are aimed at `env` now.
-    pub fn aim(&mut self, env: &EnvironmentId, box_text: &str) -> BoxEdit {
-        if self.aim.as_ref() == Some(env) {
-            return BoxEdit::Leave;
-        }
-        self.aim = Some(env.clone());
-        if let Some(held) = self.in_box.take() {
-            if !box_text.trim().is_empty() {
-                self.parked.insert(held, box_text.to_string());
-            }
-            return match self.arrive("") {
-                BoxEdit::Leave => BoxEdit::Clear,
-                fill => fill,
-            };
-        }
-        self.arrive(box_text)
-    }
-
-    /// The parked brief for where the panes are, into an empty box.
-    fn arrive(&mut self, box_text: &str) -> BoxEdit {
-        let Some(aim) = self.aim.clone() else {
-            return BoxEdit::Leave;
-        };
-        if !box_text.trim().is_empty() {
-            return BoxEdit::Leave;
-        }
-        match self.parked.remove(&aim) {
-            Some(text) => {
-                self.in_box = Some(aim);
-                BoxEdit::Fill(text)
-            }
-            None => BoxEdit::Leave,
-        }
-    }
-
-    /// The box changed: emptied, the brief in it is gone.
-    pub fn edited(&mut self, box_text: &str) {
-        if box_text.trim().is_empty() {
-            self.in_box = None;
-        }
-    }
-
-    /// The environment whose brief the box holds, if it holds one.
-    pub fn in_box(&self) -> Option<&EnvironmentId> {
-        self.in_box.as_ref()
-    }
-
-    /// What the box held went to `destination`. Says which environment's
-    /// brief went to the chat, if one did; a send of the user's own to the
-    /// chat ends the brief parked for where the panes are.
-    pub fn sent(&mut self, destination: Destination) -> Option<EnvironmentId> {
-        let held = self.in_box.take();
-        if destination != Destination::Chat {
-            return None;
-        }
-        if held.is_none() {
-            if let Some(aim) = &self.aim {
-                self.parked.remove(aim);
-            }
-        }
-        held
-    }
-
-    /// `env` is gone: so is its brief.
-    pub fn forget(&mut self, env: &EnvironmentId) -> BoxEdit {
-        self.parked.remove(env);
-        if self.in_box.as_ref() == Some(env) {
-            self.in_box = None;
-            return BoxEdit::Clear;
-        }
-        BoxEdit::Leave
-    }
-}
-
-/// The header's words while the box holds `env`'s brief.
-pub fn handoff_caption(env: &EnvironmentId) -> String {
-    format!("{env}'s brief, unsent")
-}
-
-/// The button's words for the destination — fixed, so three buttons keep
+/// The button's words for the destination — fixed, so the buttons keep
 /// fitting the chat column's floor; the staged count is the tooltip's
 /// ([`staged_words`]).
 pub fn verb(destination: Destination) -> &'static str {
     match destination {
         Destination::Chat => "Send to Chat",
-        Destination::Backlog => "Backlog",
         Destination::Commit => "Commit",
     }
 }
@@ -345,28 +205,27 @@ fn enter_sends(shift: bool, preedit: bool) -> bool {
     !shift && !preedit
 }
 
-const PLACEHOLDER: &str = "A message, an issue, or a commit message";
+const PLACEHOLDER: &str = "A message, or a commit message";
 
-/// The send glyph, said once for the three buttons rather than on each.
+/// The send glyph, said once for the buttons rather than on each.
 pub(crate) const SEND_ICON: &str = "document-send-symbolic";
 
 /// A destination's button face: its own glyph alone. The send glyph used
 /// to open every button (David, 2026-09-08: "'<Send icon> <Type icon>' on
 /// the buttons"); it stands before the set now, outside the buttons, so
-/// three equal buttons read as three ways to send rather than three
-/// things that each half-say it (David, 2026-09-16). The words are the
-/// tooltip's.
+/// equal buttons read as ways to send rather than things that each
+/// half-say it (David, 2026-09-16). The words are the tooltip's.
 fn button_content(destination: Destination) -> gtk::Image {
     gtk::Image::from_icon_name(destination.icon())
 }
 
-/// The glyph that stands before the set: what all three buttons do, said
-/// once. Dim, because it is a caption on the buttons and not a fourth one.
+/// The glyph that stands before the set: what every button does, said
+/// once. Dim, because it is a caption on the buttons and not another one.
 fn send_glyph() -> gtk::Image {
     let glyph = gtk::Image::from_icon_name(SEND_ICON);
     glyph.add_css_class("dim-label");
     glyph.set_tooltip_text(Some(
-        "Send — to the chat with Enter, to the backlog with F5 held, as a commit with F6 held",
+        "Send — to the chat with Enter, as a commit with F6 held",
     ));
     glyph
 }
@@ -466,11 +325,7 @@ impl Hold {
 }
 
 pub type ChatHook = Box<dyn Fn(String, Vec<Attachment>) -> Result<(), String>>;
-pub type BacklogHook = Box<dyn Fn(String, String, Vec<Attachment>) -> Result<(), String>>;
 pub type CommitHook = Box<dyn Fn(String) -> Result<(), String>>;
-/// The brief drafted for an environment went to its chat (`true`), or that
-/// send was refused (`false`).
-pub type HandoffHook = Box<dyn Fn(&EnvironmentId, bool)>;
 
 pub struct Compose {
     /// The whole section: header, then the folding body.
@@ -483,13 +338,7 @@ pub struct Compose {
     commit_blocked: Cell<bool>,
     chat_available: RefCell<Option<Box<dyn Fn() -> ChatReadiness>>>,
     on_chat: RefCell<Option<ChatHook>>,
-    on_backlog: RefCell<Option<BacklogHook>>,
     on_commit: RefCell<Option<CommitHook>>,
-    on_handoff: RefCell<Option<HandoffHook>>,
-    /// The briefs the user's Start drafted, and which the box holds.
-    handoffs: RefCell<Handoffs>,
-    /// The header's word on a brief in the box: whose it is, unsent.
-    handoff_caption: gtk::Label,
     /// The last text sent, for Up in an empty box.
     last_sent: RefCell<Option<String>>,
     /// An input method is mid-composition in the box. Enter belongs to the
@@ -500,8 +349,7 @@ pub struct Compose {
     events: taste_core::EventBus,
     /// X down: a tap focuses, a hold dictates until released.
     x_hold: Rc<Hold>,
-    /// B and Y down: a hold sends, a tap lights the button.
-    b_hold: Rc<Hold>,
+    /// Y down: a hold commits, a tap lights the button.
     y_hold: Rc<Hold>,
 }
 
@@ -524,37 +372,19 @@ impl Compose {
                 crate::hover::full_text_on_hover(&label);
             }
         }
-        // Whose brief the box holds, at the header's end while it holds
-        // one: the draft is in the box to be read and edited, and this is
-        // what says it is a draft Start wrote and not words of the user's.
-        let handoff_caption = gtk::Label::builder()
-            .css_classes(["caption", "dim-label"])
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .xalign(1.0)
-            .visible(false)
-            .tooltip_text(
-                "Start wrote the issue's brief here instead of sending it. Send it to hand \
-                 the issue to the agent, or clear the box to work in the environment yourself.",
-            )
-            .build();
-        header.append(&handoff_caption);
-        // The three buttons, in the composer's action row: To backlog and
-        // Commit between the microphone and the pill, Send to Chat the
-        // pill itself, rightmost.
+        // The buttons, in the composer's action row: Commit between the
+        // microphone and the pill, Send to Chat the pill itself, rightmost.
         let mut buttons: Vec<(Destination, gtk::Button)> = Vec::new();
-        let mut extras = Vec::new();
-        for destination in [Destination::Backlog, Destination::Commit] {
-            let button = gtk::Button::builder()
-                .child(&button_content(destination))
-                .build();
-            extras.push(button.clone());
-            buttons.push((destination, button));
-        }
+        let commit = gtk::Button::builder()
+            .child(&button_content(Destination::Commit))
+            .build();
+        let extras = vec![commit.clone()];
+        buttons.push((Destination::Commit, commit));
         let composer = Composer::new(workspace, verb(Destination::Chat), &extras);
         composer
             .primary
             .set_child(Some(&button_content(Destination::Chat)));
-        // Three equal buttons at the row's end, the send glyph before them.
+        // Equal buttons at the row's end, the send glyph before them.
         composer.trail_actions(&send_glyph());
         buttons.push((Destination::Chat, composer.primary.clone()));
         composer.set_placeholder(PLACEHOLDER);
@@ -586,17 +416,12 @@ impl Compose {
             commit_blocked: Cell::new(false),
             chat_available: RefCell::new(None),
             on_chat: RefCell::new(None),
-            on_backlog: RefCell::new(None),
             on_commit: RefCell::new(None),
-            on_handoff: RefCell::new(None),
-            handoffs: RefCell::new(Handoffs::default()),
-            handoff_caption,
             last_sent: RefCell::new(None),
             preedit: Cell::new(false),
             provider: RefCell::new(None),
             events: workspace.events.clone(),
             x_hold: Rc::new(Hold::new()),
-            b_hold: Rc::new(Hold::new()),
             y_hold: Rc::new(Hold::new()),
         });
 
@@ -613,9 +438,6 @@ impl Compose {
             let weak = Rc::downgrade(&compose);
             composer.set_on_change(move || {
                 if let Some(compose) = weak.upgrade() {
-                    let text = compose.composer.text();
-                    compose.handoffs.borrow_mut().edited(&text);
-                    compose.sync_handoff();
                     compose.sync();
                 }
             });
@@ -687,71 +509,8 @@ impl Compose {
         *self.on_chat.borrow_mut() = Some(Box::new(hook));
     }
 
-    pub fn set_on_backlog(
-        &self,
-        hook: impl Fn(String, String, Vec<Attachment>) -> Result<(), String> + 'static,
-    ) {
-        *self.on_backlog.borrow_mut() = Some(Box::new(hook));
-    }
-
     pub fn set_on_commit(&self, hook: impl Fn(String) -> Result<(), String> + 'static) {
         *self.on_commit.borrow_mut() = Some(Box::new(hook));
-    }
-
-    /// Who is told that a drafted brief went to its chat, or that the send
-    /// was refused.
-    pub fn set_on_handoff(&self, hook: impl Fn(&EnvironmentId, bool) + 'static) {
-        *self.on_handoff.borrow_mut() = Some(Box::new(hook));
-    }
-
-    // --- the drafted briefs -------------------------------------------------
-
-    /// The user's Start drafted `text` for `env` ([`Handoffs`]).
-    pub fn offer_handoff(&self, env: &EnvironmentId, text: &str) {
-        let edit = self
-            .handoffs
-            .borrow_mut()
-            .offer(env, text, &self.composer.text());
-        self.apply(edit);
-    }
-
-    /// The panes are aimed at `env` now: a brief follows its environment.
-    pub fn follow_aim(&self, env: &EnvironmentId) {
-        let edit = self.handoffs.borrow_mut().aim(env, &self.composer.text());
-        self.apply(edit);
-    }
-
-    /// `env` was destroyed: its brief goes with it.
-    pub fn forget_handoff(&self, env: &EnvironmentId) {
-        let edit = self.handoffs.borrow_mut().forget(env);
-        self.apply(edit);
-    }
-
-    /// Do what [`Handoffs`] asked of the box — outside its borrow, since
-    /// changing the text tells it of the edit.
-    fn apply(&self, edit: BoxEdit) {
-        match edit {
-            BoxEdit::Leave => {}
-            BoxEdit::Fill(text) => {
-                self.composer.set_text(&text);
-                // The caret at the end, where Enter sends it as it stands.
-                let buffer = self.composer.entry.buffer();
-                buffer.place_cursor(&buffer.end_iter());
-            }
-            BoxEdit::Clear => self.composer.set_text(""),
-        }
-        self.sync_handoff();
-    }
-
-    /// The header's caption, as the box stands.
-    fn sync_handoff(&self) {
-        match self.handoffs.borrow().in_box() {
-            Some(env) => {
-                self.handoff_caption.set_label(&handoff_caption(env));
-                self.handoff_caption.set_visible(true);
-            }
-            None => self.handoff_caption.set_visible(false),
-        }
     }
 
     /// Whether the chat on screen can take a message, asked at every
@@ -891,29 +650,11 @@ impl Compose {
             return false;
         }
         let attachments = self.composer.take_attachments();
-        // A drafted brief going to its chat hands the issue over, and the
-        // chat hears so first, so the brief goes without the preamble meant
-        // for an environment the user works in.
-        let handing = match destination {
-            Destination::Chat => self.handoffs.borrow().in_box().cloned(),
-            _ => None,
-        };
-        if let (Some(env), Some(hook)) = (&handing, self.on_handoff.borrow().as_ref()) {
-            hook(env, true);
-        }
         let result = match destination {
             Destination::Chat => match self.on_chat.borrow().as_ref() {
                 Some(hook) => hook(text.clone(), attachments.clone()),
                 None => Err("no chat to send to".into()),
             },
-            Destination::Backlog => {
-                let (title, body) = crate::backlog::split_issue_text(&text)
-                    .unwrap_or_else(|| ("Attachment".to_string(), String::new()));
-                match self.on_backlog.borrow().as_ref() {
-                    Some(hook) => hook(title, body, attachments.clone()),
-                    None => Err("no backlog to file on".into()),
-                }
-            }
             Destination::Commit => match self.on_commit.borrow().as_ref() {
                 Some(hook) => hook(text.trim().to_string()),
                 None => Err("nothing to commit with".into()),
@@ -924,16 +665,12 @@ impl Compose {
                 if !text.trim().is_empty() {
                     *self.last_sent.borrow_mut() = Some(text);
                 }
-                self.handoffs.borrow_mut().sent(destination);
                 self.composer.clear();
                 self.composer.entry.grab_focus();
                 self.sync();
                 true
             }
             Err(why) => {
-                if let (Some(env), Some(hook)) = (&handing, self.on_handoff.borrow().as_ref()) {
-                    hook(env, false);
-                }
                 // Nothing lost: the text is still in the box, and the
                 // attachments go back on it.
                 for attachment in attachments {
@@ -966,8 +703,8 @@ impl Compose {
     }
 
     /// A button on the controller: X taps focus the box and X held dictates
-    /// into it until released; A sends to the chat; B and Y held file and
-    /// commit, and tapped only light their buttons.
+    /// into it until released; A sends to the chat; Y held commits, and
+    /// tapped only lights its button.
     pub fn controller(self: &Rc<Self>, button: ControllerButton, pressed: bool) {
         match (button, pressed) {
             (ControllerButton::X, true) => {
@@ -988,10 +725,6 @@ impl Compose {
             },
             (ControllerButton::A, true) => {
                 self.dispatch(Destination::Chat);
-            }
-            (ControllerButton::B, true) => self.hold_to_send(&self.b_hold, Destination::Backlog),
-            (ControllerButton::B, false) => {
-                self.release_to_send(&self.b_hold, Destination::Backlog)
             }
             (ControllerButton::Y, true) => self.hold_to_send(&self.y_hold, Destination::Commit),
             (ControllerButton::Y, false) => self.release_to_send(&self.y_hold, Destination::Commit),
@@ -1028,7 +761,7 @@ impl Compose {
     }
 
     /// What the F1 reveal labels (reveal.rs): the field, the microphone,
-    /// and the row the three buttons sit in.
+    /// and the row the buttons sit in.
     pub fn reveal_targets(&self) -> (gtk::Widget, gtk::Widget, gtk::Widget) {
         let primary: gtk::Widget = self.composer.primary.clone().upcast();
         (
@@ -1111,8 +844,8 @@ impl Compose {
 /// Put the keyboard in a widget, even when it was hidden a moment ago or
 /// something else is about to take the focus back.
 ///
-/// Two things break a bare `grab_focus`, and the backlog's ghost row hit
-/// both (David, 2026-09-08: "clicking the ghost backlog item doesn't
+/// Two things break a bare `grab_focus`, and the backlog's old ghost row
+/// hit both (David, 2026-09-08: "clicking the ghost backlog item doesn't
 /// reliably set focus in dispatch"). A widget only holds focus once it is
 /// MAPPED, and a box unfolded in this same tick is mapped in the next
 /// layout pass — so the grab that follows `set_visible(true)` silently
@@ -1159,89 +892,6 @@ mod tests {
         chat: ChatReadiness::Ready,
     };
 
-    fn env(slug: &str) -> EnvironmentId {
-        EnvironmentId::parse(slug).unwrap()
-    }
-
-    #[test]
-    fn a_drafted_brief_fills_the_empty_box_of_its_environment() {
-        let mut drafts = Handoffs::default();
-        // Start aims the panes there first, then drafts.
-        assert_eq!(drafts.aim(&env("i-0007"), ""), BoxEdit::Leave);
-        assert_eq!(
-            drafts.offer(&env("i-0007"), "You are working issue i-0007", ""),
-            BoxEdit::Fill("You are working issue i-0007".into())
-        );
-        assert_eq!(drafts.in_box(), Some(&env("i-0007")));
-        // Sent to the chat: the issue is handed over, once.
-        assert_eq!(drafts.sent(Destination::Chat), Some(env("i-0007")));
-        assert_eq!(drafts.in_box(), None);
-        assert_eq!(drafts.sent(Destination::Chat), None);
-    }
-
-    #[test]
-    fn a_drafted_brief_never_overwrites_the_users_words() {
-        let mut drafts = Handoffs::default();
-        drafts.aim(&env("i-0007"), "my own words");
-        assert_eq!(
-            drafts.offer(&env("i-0007"), "brief", "my own words"),
-            BoxEdit::Leave
-        );
-        assert_eq!(drafts.in_box(), None);
-        // It waits for the next arrival with the box empty.
-        drafts.aim(&env("primary"), "my own words");
-        assert_eq!(
-            drafts.aim(&env("i-0007"), ""),
-            BoxEdit::Fill("brief".into())
-        );
-    }
-
-    #[test]
-    fn a_drafted_brief_follows_its_environment_and_ends_when_emptied() {
-        let mut drafts = Handoffs::default();
-        drafts.aim(&env("i-0007"), "");
-        drafts.offer(&env("i-0007"), "brief", "");
-        // Away, edited: parked as the user left it, and the box emptied.
-        assert_eq!(drafts.aim(&env("primary"), "brief, edited"), BoxEdit::Clear);
-        assert_eq!(drafts.in_box(), None);
-        // Back: there again.
-        assert_eq!(
-            drafts.aim(&env("i-0007"), ""),
-            BoxEdit::Fill("brief, edited".into())
-        );
-        // Deleted: gone, and the environment is the user's.
-        drafts.edited("   ");
-        assert_eq!(drafts.in_box(), None);
-        drafts.aim(&env("primary"), "");
-        assert_eq!(drafts.aim(&env("i-0007"), ""), BoxEdit::Leave);
-    }
-
-    #[test]
-    fn a_message_of_the_users_own_ends_the_parked_brief() {
-        let mut drafts = Handoffs::default();
-        drafts.aim(&env("i-0007"), "my own words");
-        drafts.offer(&env("i-0007"), "brief", "my own words");
-        // The user's words go to that environment's chat: they work there.
-        assert_eq!(drafts.sent(Destination::Chat), None);
-        drafts.aim(&env("primary"), "");
-        assert_eq!(drafts.aim(&env("i-0007"), ""), BoxEdit::Leave);
-        // A brief sent elsewhere is used up, and hands nothing over.
-        drafts.offer(&env("i-0007"), "brief", "");
-        assert_eq!(drafts.in_box(), Some(&env("i-0007")));
-        assert_eq!(drafts.sent(Destination::Backlog), None);
-        assert_eq!(drafts.in_box(), None);
-    }
-
-    #[test]
-    fn a_destroyed_environments_brief_goes_with_it() {
-        let mut drafts = Handoffs::default();
-        drafts.aim(&env("i-0007"), "");
-        drafts.offer(&env("i-0007"), "brief", "");
-        assert_eq!(drafts.forget(&env("i-0007")), BoxEdit::Clear);
-        assert_eq!(drafts.in_box(), None);
-        assert_eq!(handoff_caption(&env("i-0007")), "i-0007's brief, unsent");
-    }
-
     #[test]
     fn a_destination_refuses_a_draft_it_cannot_take_and_says_why() {
         let words = Draft {
@@ -1264,10 +914,9 @@ mod tests {
             );
         }
         assert!(availability(Destination::Commit, picture, CALM).is_err());
-        assert_eq!(availability(Destination::Backlog, picture, CALM), Ok(()));
         assert_eq!(availability(Destination::Chat, picture, CALM), Ok(()));
         assert!(availability(Destination::Chat, nothing, CALM).is_err());
-        assert!(availability(Destination::Backlog, nothing, CALM).is_err());
+        assert!(availability(Destination::Commit, nothing, CALM).is_err());
         assert_eq!(
             availability(
                 Destination::Commit,
@@ -1290,9 +939,9 @@ mod tests {
                 availability(Destination::Chat, words, Surroundings { chat, ..CALM }).is_err(),
                 "{chat:?}"
             );
-            // The other two destinations do not need a chat.
+            // A commit does not need a chat.
             assert_eq!(
-                availability(Destination::Backlog, words, Surroundings { chat, ..CALM }),
+                availability(Destination::Commit, words, Surroundings { chat, ..CALM }),
                 Ok(())
             );
         }
@@ -1301,7 +950,6 @@ mod tests {
     #[test]
     fn the_pill_names_the_destination_and_counts_the_staged_files() {
         assert_eq!(verb(Destination::Chat), "Send to Chat");
-        assert_eq!(verb(Destination::Backlog), "Backlog");
         assert_eq!(verb(Destination::Commit), "Commit");
         assert_eq!(staged_words(1), "1 staged file");
         assert_eq!(staged_words(3), "3 staged files");
@@ -1317,15 +965,9 @@ mod tests {
 
     #[test]
     fn keys_and_buttons_read_in_the_same_order() {
-        assert_eq!(
-            Destination::ORDER.map(Destination::key),
-            ["Enter", "F5", "F6"]
-        );
-        assert_eq!(Destination::ORDER.map(Destination::button), ["A", "B", "Y"]);
-        assert_eq!(
-            Destination::ORDER.map(Destination::held),
-            [false, true, true]
-        );
+        assert_eq!(Destination::ORDER.map(Destination::key), ["Enter", "F6"]);
+        assert_eq!(Destination::ORDER.map(Destination::button), ["A", "Y"]);
+        assert_eq!(Destination::ORDER.map(Destination::held), [false, true]);
     }
 
     /// The rule that is invisible until it destroys somebody's sentence:

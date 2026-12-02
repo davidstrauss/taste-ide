@@ -83,37 +83,6 @@ pub struct Attachment {
     pub block: ContentBlock,
 }
 
-impl Attachment {
-    /// The bytes and a file name, for a home that stores files (the
-    /// backlog) rather than sending blocks (the chat).
-    pub fn as_file(&self) -> Option<(String, Vec<u8>)> {
-        match &self.block {
-            ContentBlock::Image(image) => {
-                use base64::Engine;
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(&image.data)
-                    .ok()?;
-                let ext = match image.mime_type.as_str() {
-                    "image/jpeg" => "jpg",
-                    "image/webp" => "webp",
-                    "image/gif" => "gif",
-                    _ => "png",
-                };
-                let stem = self.label.trim_end_matches(&format!(".{ext}"));
-                Some((format!("{stem}.{ext}"), bytes))
-            }
-            ContentBlock::Resource(resource) => match &resource.resource {
-                EmbeddedResourceResource::TextResourceContents(text) => {
-                    Some((self.label.clone(), text.text.clone().into_bytes()))
-                }
-                _ => None,
-            },
-            ContentBlock::Text(text) => Some((self.label.clone(), text.text.clone().into_bytes())),
-            _ => None,
-        }
-    }
-}
-
 type Hook = Box<dyn Fn()>;
 type NoticeHook = Box<dyn Fn(String)>;
 

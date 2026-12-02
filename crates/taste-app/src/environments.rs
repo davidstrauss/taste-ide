@@ -1,11 +1,11 @@
 //! Making an environment: the one path, and the names it uses.
 //!
-//! An environment is created by a person — Start on an issue, or the
-//! backlog's New environment — or by the coordinator's
-//! `environment_create`, and all three come through here. One started for
-//! an issue takes the issue's id; one made without an issue takes a fresh
-//! `e-` id ([`fresh_id`]). What every path must agree on is that the clone
-//! never runs on the GTK thread.
+//! An environment is created by a person — the Environments panel's New
+//! environment — or by the coordinator's `environment_create`, and both
+//! come through here, under a fresh `e-` id ([`fresh_id`]). Environments
+//! made for issues, before the issue system was dropped, keep the issue's
+//! `i-` id. What every path must agree on is that the clone never runs on
+//! the GTK thread.
 
 use std::sync::Arc;
 
@@ -33,27 +33,8 @@ pub fn create(
     });
 }
 
-/// An id for an environment made without an issue: `e-` and a random
-/// slug the registry does not already hold
-/// (`EnvironmentRegistry::fresh_id`).
+/// An id for a new environment: `e-` and a random slug the registry does
+/// not already hold (`EnvironmentRegistry::fresh_id`).
 pub fn fresh_id(registry: &EnvironmentRegistry) -> anyhow::Result<EnvironmentId> {
     registry.fresh_id()
-}
-
-/// The environment an issue gets when it is started: the issue's own id,
-/// which is a valid environment id by construction (`i-0007`).
-pub fn for_issue(issue_id: &str) -> anyhow::Result<EnvironmentId> {
-    EnvironmentId::parse(issue_id)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_issue_id_is_an_environment_id() {
-        let env = for_issue("i-0007").unwrap();
-        assert_eq!(env.as_str(), "i-0007");
-        assert!(!env.is_primary());
-    }
 }

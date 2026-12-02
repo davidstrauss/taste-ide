@@ -51,7 +51,6 @@ mod hover;
 mod html_view;
 mod inset;
 mod intervention;
-mod issue_pill;
 mod kernel;
 mod kernels;
 mod languages;
@@ -882,11 +881,11 @@ fn main() -> glib::ExitCode {
                     Padding inside the wash, so the box hugs one line of \
                     monospace instead of floating around it. */\n\
                  .permission-code { padding: 6px 8px; }\n\
-                 /* The backlog (backlog.rs): a full-bleed band of rows at \
-                    the bottom of the file-tree pane — the user's own \
-                    checkout first, then the issues, the ones with an \
-                    environment at the top. Full-bleed so its rows keep \
-                    the pane's edges rather than sitting in it. */\n\
+                 /* Environments (backlog.rs): a full-bleed band of rows \
+                    at the bottom of the file-tree pane — the user's own \
+                    checkout first, then the rest by name. Full-bleed so \
+                    its rows keep the pane's edges rather than sitting in \
+                    it. */\n\
                  /* The list is a switcher, not a document: tighter than \
                     .navigation-sidebar's default so seven rows fit where \
                     a file tree also has to live. */\n\
@@ -1148,25 +1147,6 @@ fn main() -> glib::ExitCode {
                  /* A namespace's heading in the Tasks outline: a line, \
                     not a row's height. */\n\
                  .section-list > row.task-heading { min-height: 28px; }\n\
-                 /* A row is reordered by dragging it or by its own menu, \
-                    so it carries no action chrome at all — the flank's \
-                    narrowest pane spends its width on titles. What is \
-                    left is the drop indicator: a line in the accent \
-                    colour on the edge the row would land against, drawn \
-                    with box-shadow so it takes no space and cannot \
-                    shift the list under a drag in flight. */\n\
-                 .backlog-list > row.drop-above { \
-                   box-shadow: inset 0 2px 0 0 @accent_color; }\n\
-                 .backlog-list > row.drop-below { \
-                   box-shadow: inset 0 -2px 0 0 @accent_color; }\n\
-                 /* The row being carried stays visible in place, dimmed: \
-                    a gap where it was would move every other row while \
-                    the pointer is trying to aim between two of them. */\n\
-                 .backlog-list > row.dragging { opacity: 0.35; }\n\
-                 /* Asking to delete is not a state to be subtle about, \
-                    and it is the row's own shape while it is asking. */\n\
-                 .backlog-confirm button { min-width: 20px; \
-                   min-height: 20px; padding: 0; }\n\
                  .backlog-composer { padding: 8px; }",
             );
             gtk::style_context_add_provider_for_display(

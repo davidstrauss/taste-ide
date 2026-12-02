@@ -1182,10 +1182,6 @@ pub struct ChatPane {
     /// credential file, and nothing else ever provisions one (David,
     /// 2026-09-16: "It's not properly re-authing to Claude Code").
     credential_form: CredentialForm,
-    /// The window's issues by id, for the pills the transcript draws on
-    /// issue references (`crate::issue_pill`). Shared with every other
-    /// pane and refilled with the backlog.
-    issues: crate::issue_pill::SharedIssueIndex,
     /// The one wakeup that gauge needs. A reading goes stale an hour after
     /// it was taken ([`taste_core::quota::STALE_AFTER`]) and nothing else
     /// would redraw it then: the snapshot changes only when a turn ends,
@@ -1389,15 +1385,6 @@ pub struct ChatPane {
     /// The revision of the IDE's guidance this conversation was last given
     /// (`taste_mcp::GUIDANCE_REVISION`), kept with it in workspace state.
     guidance_seen: Cell<u32>,
-    /// The issue this environment is, while its brief is withheld: the
-    /// user's Start drafted it in Dispatch rather than sending it, so the
-    /// user is the one working here, and each session's first prompt says
-    /// so ([`first_brief`]). Kept with the chat in workspace state.
-    withheld_brief: RefCell<Option<taste_core::orchestration::WithheldBrief>>,
-    /// The withheld brief while the drafted brief is on its way to the
-    /// agent, given back if the send is refused
-    /// ([`ChatPane::brief_handed_over`]).
-    handing_brief: RefCell<Option<taste_core::orchestration::WithheldBrief>>,
     /// A resumed session's replay is about to arrive, and the transcript
     /// on screen is the previous rendering of the same record: cleared
     /// when the first replayed update lands, not when the spawn begins,
@@ -1828,25 +1815,16 @@ fn revive_wanted(state: &taste_devcontainer::SupervisorState, user_initiated: bo
 enum FirstBrief {
     /// The primary's chat: the coordinator's brief.
     Coordinator,
-    /// An issue environment whose brief the user's Start withheld: the
-    /// agent is told it is there to help the user
-    /// (`taste_core::orchestration::issue_assist_preamble`).
-    Assistant,
     Nothing,
 }
 
 /// What goes ahead of a prompt, by the facts it turns on: only the first
-/// prompt of a session is briefed — a resumed one replays its history
-/// first and already has content — and an issue environment's only while
-/// its brief is withheld. One handed the brief has it as its first prompt.
-fn first_brief(primary: bool, withheld: bool, session_has_content: bool) -> FirstBrief {
-    if session_has_content {
-        return FirstBrief::Nothing;
-    }
-    if primary {
+/// prompt of a session in the primary is briefed — a resumed one replays
+/// its history first and already has content. Another environment's agent
+/// has its task as its first prompt.
+fn first_brief(primary: bool, session_has_content: bool) -> FirstBrief {
+    if primary && !session_has_content {
         FirstBrief::Coordinator
-    } else if withheld {
-        FirstBrief::Assistant
     } else {
         FirstBrief::Nothing
     }
@@ -2911,7 +2889,6 @@ impl ChatPane {
         workspace: Workspace,
         environments: Arc<EnvironmentRegistry>,
         bridge_command: String,
-        issues: crate::issue_pill::SharedIssueIndex,
         environment: EnvironmentId,
     ) -> Rc<Self> {
         // Session controls are all AdwComboRows in boxed lists — labeled,
@@ -4060,7 +4037,6 @@ impl ChatPane {
             probe_identity: RefCell::new(None),
             custom_form,
             credential_form,
-            issues,
             quota_bar,
             quota_fade: RefCell::new(None),
             usage_tab: usage_tab.clone(),
@@ -4117,8 +4093,6 @@ impl ChatPane {
             channel_failed: Cell::new(false),
             session_has_content: Cell::new(false),
             guidance_seen: Cell::new(0),
-            withheld_brief: RefCell::new(None),
-            handing_brief: RefCell::new(None),
             clear_on_replay: Cell::new(false),
             replaying: Cell::new(false),
             stash_replayed: Cell::new(false),
@@ -5261,14 +5235,6 @@ impl ChatPane {
         } else {
             GET_TOKEN_TOOLTIP
         }));
-    }
-
-    /// A step's title as markup: every issue id in it drawn as its pill,
-    /// and a title the sentence already spells after the id ("Filed
-    /// i-0042 · The flicker") left to the pill, which carries it.
-    fn pillify_headline(&self, text: &str) -> String {
-        let text = crate::issue_pill::without_repeated_titles(text, &self.issues);
-        crate::issue_pill::pillify(&text, &self.issues)
     }
 
     /// The agent this chat is set to, as the registry describes it.
@@ -6735,30 +6701,7 @@ impl ChatPane {
             restart_when_silent: self.restart_picker.is_active(),
             environment: self.environment.clone(),
             guidance_seen: self.guidance_seen.get(),
-            withheld_brief: self.withheld_brief.borrow().clone(),
         }
-    }
-
-    /// The user's Start drafted this issue environment's brief rather than
-    /// sending it: the user is working here until the draft is sent, and
-    /// the agent's first prompt of a session says so ([`first_brief`]).
-    pub fn withhold_brief(&self, withheld: taste_core::orchestration::WithheldBrief) {
-        *self.withheld_brief.borrow_mut() = Some(withheld);
-        self.notify_persist();
-    }
-
-    /// The drafted brief went to this chat (`true`), so the issue is the
-    /// agent's after all — or that send was refused (`false`), and the
-    /// environment is the user's again. Called before the send, so the
-    /// brief is not prefaced with the preamble that would contradict it.
-    pub fn brief_handed_over(&self, handed: bool) {
-        if handed {
-            let taken = self.withheld_brief.borrow_mut().take();
-            *self.handing_brief.borrow_mut() = taken;
-        } else if let Some(withheld) = self.handing_brief.borrow_mut().take() {
-            *self.withheld_brief.borrow_mut() = Some(withheld);
-        }
-        self.notify_persist();
     }
 
     /// The registry id of the agent this chat is set to.
@@ -6788,7 +6731,6 @@ impl ChatPane {
         *self.model_value.borrow_mut() = entry.model_value.clone();
         *self.permission_mode.borrow_mut() = entry.permission_mode.clone();
         self.guidance_seen.set(entry.guidance_seen);
-        *self.withheld_brief.borrow_mut() = entry.withheld_brief.clone();
         *self.config_values.borrow_mut() = entry.config_values.clone();
         self.syncing.set(true);
         self.approval_picker.set_active(entry.auto_approve);
@@ -8307,28 +8249,13 @@ impl ChatPane {
         }
         let mut taken: Vec<String> = Vec::new();
         let mut front: Vec<String> = Vec::new();
-        let withheld = self.withheld_brief.borrow().clone();
         match first_brief(
             self.environment.is_primary(),
-            withheld.is_some(),
             self.session_has_content.get(),
         ) {
             FirstBrief::Coordinator => {
                 self.meta_row("briefed as the coordinator with this prompt");
                 front.push(taste_core::orchestration::coordinator_brief());
-            }
-            FirstBrief::Assistant => {
-                if let Some(withheld) = withheld {
-                    self.meta_row(&format!(
-                        "told it that {} is the user's to work, with this prompt",
-                        withheld.issue
-                    ));
-                    front.push(taste_core::orchestration::issue_assist_preamble(
-                        &withheld.issue,
-                        &withheld.title,
-                        &withheld.body,
-                    ));
-                }
             }
             FirstBrief::Nothing => {}
         }
@@ -8420,13 +8347,6 @@ impl ChatPane {
                 "the primary environment, the user's own checkout at {root}. The editor \
                  and file tree show this tree, so your edits land in what they are \
                  looking at."
-            )
-        } else if self.withheld_brief.borrow().is_some() {
-            format!(
-                "environment {}, a clone of the user's checkout at {root} with its own \
-                 container. The user is working in it themselves; do what they ask here, \
-                 and publish when they ask.",
-                self.environment
             )
         } else {
             format!(
@@ -19016,18 +18936,11 @@ mod tests {
     }
 
     #[test]
-    fn the_assist_preamble_goes_on_a_sessions_first_prompt_only_while_withheld() {
-        // An issue environment the user started to work in: its first
-        // prompt carries it.
-        assert_eq!(first_brief(false, true, false), FirstBrief::Assistant);
-        // ...and only its first.
-        assert_eq!(first_brief(false, true, true), FirstBrief::Nothing);
-        // One whose brief was sent has the brief, and nothing more.
-        assert_eq!(first_brief(false, false, false), FirstBrief::Nothing);
-        // The primary's is the coordinator's, as before.
-        assert_eq!(first_brief(true, false, false), FirstBrief::Coordinator);
-        assert_eq!(first_brief(true, true, false), FirstBrief::Coordinator);
-        assert_eq!(first_brief(true, false, true), FirstBrief::Nothing);
+    fn only_the_primarys_first_prompt_of_a_session_is_briefed() {
+        assert_eq!(first_brief(true, false), FirstBrief::Coordinator);
+        assert_eq!(first_brief(true, true), FirstBrief::Nothing);
+        assert_eq!(first_brief(false, false), FirstBrief::Nothing);
+        assert_eq!(first_brief(false, true), FirstBrief::Nothing);
     }
 
     #[test]

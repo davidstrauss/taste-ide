@@ -436,8 +436,7 @@ impl ChatPane {
         let (head, hidden) = clip_prompt(text);
         if !text.is_empty() {
             let label = gtk::Label::builder()
-                .use_markup(true)
-                .label(crate::issue_pill::pillify(&head, &self.issues))
+                .label(head.as_str())
                 .attributes(&no_hyphens())
                 .wrap(true)
                 .wrap_mode(gtk::pango::WrapMode::WordChar)
@@ -451,19 +450,6 @@ impl ChatPane {
                 .margin_start(CARD_INSET)
                 .margin_end(CARD_INSET)
                 .build();
-            crate::issue_pill::install_tooltips(&label, self.issues.clone());
-            {
-                let events = self.workspace.events.clone();
-                label.connect_activate_link(move |_, url| {
-                    match url.strip_prefix(crate::issue_pill::SCHEME) {
-                        Some(id) => {
-                            events.publish(taste_core::Event::RevealIssueRequested(id.to_string()));
-                            glib::Propagation::Stop
-                        }
-                        None => glib::Propagation::Proceed,
-                    }
-                });
-            }
             // At the card's right edge, centred on the first line of text
             // (David, 2026-09-16).
             let copy = gtk::Button::builder()
@@ -482,10 +468,8 @@ impl ChatPane {
             crate::copy::button(&copy, Ok(text.to_string()));
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             line.set_hexpand(true);
-            let text_frame = crate::issue_pill::PillText::wrap(&label);
-            text_frame.set_hexpand(true);
-            text_frame.set_halign(gtk::Align::Fill);
-            line.append(&text_frame);
+            label.set_halign(gtk::Align::Fill);
+            line.append(&label);
             line.append(&copy);
             card.append(&line);
             if hidden > 0 {
@@ -608,20 +592,10 @@ impl ChatPane {
     fn answer_widget(&self, row: &Row, answer: &Answer) -> (Railed, Rc<AnswerView>) {
         let rail = row.rail.unwrap_or_default();
         let events = self.workspace.events.clone();
-        let on_link: Rc<dyn Fn(&str)> =
-            Rc::new(
-                move |url: &str| match url.strip_prefix(crate::issue_pill::SCHEME) {
-                    Some(id) => {
-                        events.publish(taste_core::Event::RevealIssueRequested(id.to_string()))
-                    }
-                    None => events.publish(taste_core::Event::OpenUrlRequested(url.to_string())),
-                },
-            );
-        let doc = crate::markdown_view::Incremental::new(
-            on_link,
-            Some(self.issues.clone()),
-            self.document_base(),
-        );
+        let on_link: Rc<dyn Fn(&str)> = Rc::new(move |url: &str| {
+            events.publish(taste_core::Event::OpenUrlRequested(url.to_string()))
+        });
+        let doc = crate::markdown_view::Incremental::new(on_link, self.document_base());
         // As a response's prose is set: flush to the column, its blocks a
         // little closer than a document's.
         doc.root.set_margin_top(0);
@@ -913,10 +887,9 @@ impl ChatPane {
             .hexpand(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["tool-title"])
-            .use_markup(true)
+            .label(shown.as_str())
             .build()
             .full_text_on_hover();
-        title_label.set_markup(&self.pillify_headline(&shown));
         // The whole sentence on hover; the raw name never (David,
         // 2026-10-09).
         title_label.set_tooltip_text(Some(&match step.act {
@@ -924,19 +897,6 @@ impl ChatPane {
             None => step_title(step.key(), step.input.as_ref(), step.output.as_ref())
                 .unwrap_or_else(|| step.title.clone()),
         }));
-        crate::issue_pill::install_tooltips(&title_label, self.issues.clone());
-        {
-            let events = self.workspace.events.clone();
-            title_label.connect_activate_link(move |_, url| {
-                match url.strip_prefix(crate::issue_pill::SCHEME) {
-                    Some(id) => {
-                        events.publish(taste_core::Event::RevealIssueRequested(id.to_string()));
-                        glib::Propagation::Stop
-                    }
-                    None => glib::Propagation::Proceed,
-                }
-            });
-        }
         // Only what shows is built: a row is styled, measured, and laid
         // out for every widget in it, hidden or not, each time it comes on
         // screen.
@@ -963,7 +923,7 @@ impl ChatPane {
         if command_title {
             title_label.add_css_class("monospace");
         }
-        header.append(&crate::issue_pill::PillText::wrap(&title_label));
+        header.append(&title_label);
         // Right-hand end of the header: who said yes, not how it went.
         if let Some((icon, tooltip)) = &step.permission {
             let permission = gtk::Image::from_icon_name(icon);

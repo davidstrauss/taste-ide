@@ -59,7 +59,7 @@ impl DocumentBase {
         if href.contains("://") || href.starts_with("mailto:") {
             return None;
         }
-        if href.starts_with(crate::issue_pill::SCHEME) || href.starts_with('#') {
+        if href.starts_with('#') {
             return None;
         }
         let (path_part, at) = taste_core::anchor::split_reference(href);
@@ -128,7 +128,7 @@ pub(crate) fn percent_decode(text: &str) -> String {
 /// Render `text` to a widget tree. `on_link` receives activated http(s)
 /// links (the caller decides how to open them).
 pub fn render(text: &str, on_link: Rc<dyn Fn(&str)>) -> gtk::Widget {
-    render_full(text, on_link, None, None, None)
+    render_full(text, on_link, None, None)
 }
 
 /// What a rendering still has on its way: its pictures read and decoded,
@@ -180,28 +180,16 @@ impl Drop for Hold {
     }
 }
 
-/// [`render`] with issue references drawn as pills when an index is
-/// given (`crate::issue_pill`) — the chat's transcript passes its window's
-/// index, and a pill's click reaches `on_link` as `taste-issue:<id>` —
-/// and with a place when the document has one, so its paths open and its
-/// images show.
-pub fn render_in(
-    text: &str,
-    on_link: Rc<dyn Fn(&str)>,
-    issues: Option<crate::issue_pill::SharedIssueIndex>,
-    base: Option<DocumentBase>,
-) -> gtk::Widget {
-    render_full(text, on_link, issues, base, None)
+/// [`render`] with a place when the document has one, so its paths open
+/// and its images show.
+pub fn render_in(text: &str, on_link: Rc<dyn Fn(&str)>, base: Option<DocumentBase>) -> gtk::Widget {
+    render_full(text, on_link, base, None)
 }
 
 /// `text` laid out as the blocks it is drawn as ([`Item`]), with no
 /// widget made: what a rendering builds ([`render_full`]), and what an
 /// incremental one compares with what it has built ([`Incremental`]).
-fn layout(
-    text: &str,
-    issues: Option<&crate::issue_pill::SharedIssueIndex>,
-    images: Option<&DocumentBase>,
-) -> Vec<Item> {
+fn layout(text: &str, images: Option<&DocumentBase>) -> Vec<Item> {
     let items: RefCell<Vec<Item>> = RefCell::new(Vec::new());
 
     let mut options = Options::empty();
@@ -226,8 +214,8 @@ fn layout(
     // Tables: the column alignments and the rows, the first row the head,
     // rendered as a grid of labels (`table_card`).
     let mut table: Option<(Vec<pulldown_cmark::Alignment>, Vec<Vec<String>>)> = None;
-    // Inside a markdown link the text is the link's, and a pill there
-    // would nest one <a> in another.
+    // Inside a markdown link the text is the link's, and a link made of
+    // a code span there would nest one <a> in another.
     let mut in_link = false;
     // Inside an image: its source and the alt text accumulating, until
     // the end decides what the image becomes.
@@ -503,8 +491,6 @@ fn layout(
                     .and_then(|r| r.last_mut())
                 {
                     cell.push_str(&glib::markup_escape_text(&text));
-                } else if let Some(index) = issues.filter(|_| !in_link) {
-                    markup.push_str(&crate::issue_pill::pillify(&text, index));
                 } else {
                     markup.push_str(&glib::markup_escape_text(&text));
                 }
@@ -522,22 +508,6 @@ fn layout(
                 {
                     cell.push_str(&cell_code(&code));
                     continue;
-                }
-                // An issue id in backticks is the issue, not six characters
-                // to copy: agents write ids as code as often as as prose,
-                // and a reader should not get a copy link for one and a
-                // pill for the other (David, 2026-09-16: "These issues
-                // aren't pills").
-                if let Some(index) = issues.filter(|_| !in_link) {
-                    let bare = code.trim();
-                    let whole = matches!(
-                        crate::issue_pill::find_refs(bare).as_slice(),
-                        [range] if *range == (0..bare.len())
-                    );
-                    if whole {
-                        markup.push_str(&crate::issue_pill::pillify(bare, index));
-                        continue;
-                    }
                 }
                 // A URL written as code is the URL: a link to it, which a
                 // click opens and the label's menu copies as itself.
@@ -634,11 +604,10 @@ enum Item {
     Rule,
 }
 
-/// What a document's links and pills answer to, for building its items.
+/// What a document's links answer to, for building its items.
 #[derive(Clone)]
 struct Context {
     on_link: Rc<dyn Fn(&str)>,
-    issues: Option<crate::issue_pill::SharedIssueIndex>,
     images: Option<DocumentBase>,
 }
 
@@ -672,9 +641,6 @@ fn build(item: &Item, context: &Context, readiness: Option<&Readiness>) -> Built
                 label.set_margin_start(14 * *quote_depth as i32);
                 label.add_css_class("dim-label");
             }
-            if let Some(index) = context.issues.as_ref() {
-                crate::issue_pill::install_tooltips(&label, index.clone());
-            }
             let span_texts = Rc::new(RefCell::new(spans.clone()));
             let on_link = context.on_link.clone();
             let base = context.images.clone();
@@ -687,10 +653,7 @@ fn build(item: &Item, context: &Context, readiness: Option<&Readiness>) -> Built
                         }
                         return glib::Propagation::Stop;
                     }
-                    if href.starts_with("http://")
-                        || href.starts_with("https://")
-                        || href.starts_with(crate::issue_pill::SCHEME)
-                    {
+                    if href.starts_with("http://") || href.starts_with("https://") {
                         on_link(href);
                         return glib::Propagation::Stop;
                     }
@@ -704,10 +667,7 @@ fn build(item: &Item, context: &Context, readiness: Option<&Readiness>) -> Built
                 });
             }
             run = Some((label.clone(), span_texts));
-            // In its frame, which paints the pills' capsules under the text
-            // (`issue_pill::PillText`); the label itself is still the thing
-            // selected, clicked, and asked for tooltips above.
-            crate::issue_pill::PillText::wrap(&label).upcast()
+            label.upcast()
         }
         Item::Code {
             code,
@@ -759,17 +719,12 @@ fn document_box() -> gtk::Box {
 fn render_full(
     text: &str,
     on_link: Rc<dyn Fn(&str)>,
-    issues: Option<crate::issue_pill::SharedIssueIndex>,
     images: Option<DocumentBase>,
     readiness: Option<&Readiness>,
 ) -> gtk::Widget {
     let root = document_box();
-    let context = Context {
-        on_link,
-        issues,
-        images,
-    };
-    for item in layout(text, context.issues.as_ref(), context.images.as_ref()) {
+    let context = Context { on_link, images };
+    for item in layout(text, context.images.as_ref()) {
         root.append(&build(&item, &context, readiness).widget);
     }
     root.upcast()
@@ -796,18 +751,10 @@ pub struct Incremental {
 }
 
 impl Incremental {
-    pub fn new(
-        on_link: Rc<dyn Fn(&str)>,
-        issues: Option<crate::issue_pill::SharedIssueIndex>,
-        images: Option<DocumentBase>,
-    ) -> Self {
+    pub fn new(on_link: Rc<dyn Fn(&str)>, images: Option<DocumentBase>) -> Self {
         Self {
             root: document_box(),
-            context: Context {
-                on_link,
-                issues,
-                images,
-            },
+            context: Context { on_link, images },
             built: RefCell::new(Vec::new()),
             starts_cut: std::cell::Cell::new(false),
         }
@@ -822,11 +769,7 @@ impl Incremental {
 
     /// Draw `text`, keeping what is drawn of it already.
     pub fn set_text(&self, text: &str) {
-        let items = layout(
-            text,
-            self.context.issues.as_ref(),
-            self.context.images.as_ref(),
-        );
+        let items = layout(text, self.context.images.as_ref());
         self.set_items(items);
     }
 
@@ -836,11 +779,7 @@ impl Incremental {
     /// the lines shown (David, 2026-11-06: "This copy button should copy
     /// the entire response").
     pub fn set_clipped(&self, head: &str, whole: &str) {
-        let mut items = layout(
-            head,
-            self.context.issues.as_ref(),
-            self.context.images.as_ref(),
-        );
+        let mut items = layout(head, self.context.images.as_ref());
         if head != whole {
             with_whole_blocks(&mut items, &code_blocks(whole));
         }
@@ -1318,7 +1257,7 @@ mod tests {
     #[test]
     fn a_cells_styles_are_the_cells() {
         let doc = "Before.\n\n| **Name** | Kind |\n|---|---|\n| *x* & ~~y~~ | `a<b` [docs](https://e.org) |\n\nAfter.\n";
-        let items = super::layout(doc, None, None);
+        let items = super::layout(doc, None);
         let rows = items
             .iter()
             .find_map(|item| match item {
@@ -1357,7 +1296,7 @@ mod tests {
         );
         let (head, hidden) = crate::chatdoc::clip_prose(&whole, 10, 10_000);
         assert!(hidden > 0, "the fixture is clipped: {head:?}");
-        let mut items = super::layout(&head, None, None);
+        let mut items = super::layout(&head, None);
         super::with_whole_blocks(&mut items, &super::code_blocks(&whole));
         let codes: Vec<(String, Option<String>)> = items
             .into_iter()
@@ -1413,7 +1352,7 @@ mod tests {
             let text = "# Plan\n\nFirst we **read** the `config`.\n\n- one\n- two\n\n\
                         ```rust\nfn main() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
                         ---\n\nAnd a last paragraph, long enough to wrap in the column.";
-            let doc = Incremental::new(Rc::new(|_: &str| {}), None, None);
+            let doc = Incremental::new(Rc::new(|_: &str| {}), None);
             let children = |root: &gtk::Box| {
                 let mut out = Vec::new();
                 let mut child = root.first_child();
@@ -1443,7 +1382,7 @@ mod tests {
                 }
                 seen = now;
             }
-            let whole = render_in(text, Rc::new(|_: &str| {}), None, None);
+            let whole = render_in(text, Rc::new(|_: &str| {}), None);
             let drawn = children(&doc.root);
             let rendered = children(whole.downcast_ref::<gtk::Box>().unwrap());
             assert_eq!(drawn.len(), rendered.len());
@@ -1470,7 +1409,7 @@ mod tests {
                      point\n- another point\n\n```rust\nfn f{n}() -> u32 {{ {n} }}\n```\n\n"
                 ));
             }
-            let doc = Incremental::new(Rc::new(|_: &str| {}), None, None);
+            let doc = Incremental::new(Rc::new(|_: &str| {}), None);
             let mut slowest = std::time::Duration::ZERO;
             let mut total = std::time::Duration::ZERO;
             let mut updates = 0u32;
@@ -1504,11 +1443,7 @@ mod tests {
     /// code links to the URL itself.
     #[test]
     fn a_code_span_links_to_what_it_says() {
-        let items = layout(
-            "see `https://example.org/a?b=1` then `cargo test`",
-            None,
-            None,
-        );
+        let items = layout("see `https://example.org/a?b=1` then `cargo test`", None);
         let Some(Item::Run { markup, spans, .. }) = items.first() else {
             panic!("a run: {items:?}");
         };
@@ -1617,7 +1552,7 @@ mod tests {
     /// right-aligned on their periods.
     #[test]
     fn an_ordered_lists_numbers_are_right_aligned() {
-        let items = layout("8. eight\n9. nine\n10. ten\n", None, None);
+        let items = layout("8. eight\n9. nine\n10. ten\n", None);
         let Some(Item::Run { markup, .. }) = items.first() else {
             panic!("a run: {items:?}");
         };
@@ -1638,7 +1573,7 @@ mod tests {
     #[test]
     fn a_padded_number_ends_where_a_wider_one_does() {
         crate::gtk_test::on_gtk_thread("markdown lists: no display — skipped", || {
-            let items = layout("8. eight\n9. nine\n10. ten\n11. eleven\n", None, None);
+            let items = layout("8. eight\n9. nine\n10. ten\n11. eleven\n", None);
             let Some(Item::Run { markup, .. }) = items.first() else {
                 panic!("a run: {items:?}");
             };

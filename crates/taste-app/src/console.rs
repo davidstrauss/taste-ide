@@ -258,15 +258,6 @@ impl ReviewFacts {
     }
 }
 
-/// The workspace's issue queue, handed to whoever draws it — the backlog
-/// panel in the file-tree flank.
-///
-/// A hook rather than a widget the console owns, for the same reason the
-/// fleet is one: the console is where the off-thread git passes live, and
-/// the queue is a *workspace* fact that has no business being a tab inside
-/// the pane that is about the environment you are in.
-pub type IssuesChangedHook = Box<dyn Fn(&[taste_git::Issue])>;
-
 /// Who renders the subscription pool. Separate from the fleet hook on
 /// purpose: the fleet is per-environment and this is the one pool all of
 /// it draws on, so they change for different reasons and at different
@@ -458,10 +449,6 @@ pub struct Console {
     /// walks and directory walks. Filled by explicit refreshes, cached
     /// until the next one.
     git_facts: RefCell<HashMap<EnvironmentId, EnvGit>>,
-    /// What each environment has claimed off the issue queue — the "working
-    /// on" half of the env↔issue link. Read from the issues ref in the same
-    /// off-thread pass as the git facts, because it is the same ref walk.
-    claim_facts: RefCell<HashMap<EnvironmentId, Vec<taste_git::Claim>>>,
     disk_facts: RefCell<HashMap<EnvironmentId, taste_devcontainer::DiskUsage>>,
     /// `agents/*` branches in the USER's checkout — where publishing lands.
     published: RefCell<Vec<String>>,
@@ -485,7 +472,6 @@ pub struct Console {
     /// The console assembles once and tells them; neither goes back to the
     /// six sources for a second opinion.
     on_fleet_changed: RefCell<Option<FleetChangedHook>>,
-    on_issues_changed: RefCell<Option<IssuesChangedHook>>,
     /// The subscription pool the whole fleet spends out of, as the proxy
     /// last saw it described, with the breakdown of who drew on it. The
     /// console is the one place that reads the proxy — everything else
@@ -512,15 +498,10 @@ pub struct Console {
     /// holds a live VTE — the user's own terminal among them — so it is
     /// moved out of sight, never closed.
     stowed_shells: RefCell<HashMap<EnvironmentId, adw::TabView>>,
-    /// The workspace's issue queue, read off `refs/issues/queue` in the
-    /// main checkout, in the order the `order` file puts it in.
-    ///
-    /// **Read here, rendered elsewhere.** The console owns the read because
-    /// this is where the off-thread git passes live; the backlog panel in
-    /// the file-tree flank is what draws it (`backlog.rs`), and gets it
-    /// through [`Console::set_on_issues_changed`]. One read of the ref per
-    /// change, rather than one per surface that shows it.
-    issues: RefCell<Vec<taste_git::Issue>>,
+    /// Whether this launch has copied the issues' titles onto the
+    /// environments made for them ([`Console::name_from_issues`]): once a
+    /// launch is enough, since a name once written stays.
+    named_from_issues: Cell<bool>,
     /// Where each environment's branch stands against the merge target.
     /// Only environments that have left `Working` are in here — asking a
     /// merge-base question about every environment on every git pass would
@@ -529,11 +510,12 @@ pub struct Console {
     /// Created lazily on the first Flatpak log line, so projects without a
     /// manifest never see the tab.
     flatpak_log: RefCell<Option<gtk::TextView>>,
-    /// Probe-only fabricated issues: set, the queue stops re-reading the
-    /// real (empty) ref out from under the screenshot.
-    probe_issues: Cell<bool>,
     /// Probe-only fabricated environments (TASTE_PROBE_CHECK).
     probe_rows: RefCell<Vec<EnvFacts>>,
+    /// Probe-only names for those environments, held in memory rather than
+    /// written to a state file a probe must not touch, and laid over
+    /// whatever state the window hands in later.
+    probe_names: RefCell<Vec<(EnvironmentId, String)>>,
     /// A fabricated limit snapshot for the probe, standing in for the
     /// account the screenshots cannot have.
     probe_quota: RefCell<Option<QuotaSnapshot>>,
@@ -643,7 +625,6 @@ impl Console {
             restored_seen: Cell::new(false),
             selected: RefCell::new(EnvironmentId::primary()),
             git_facts: RefCell::new(HashMap::new()),
-            claim_facts: RefCell::new(HashMap::new()),
             disk_facts: RefCell::new(HashMap::new()),
             published: RefCell::new(Vec::new()),
             state: RefCell::new(taste_core::state::WorkspaceState::default()),
@@ -654,19 +635,18 @@ impl Console {
             on_open_intervention: RefCell::new(None),
             on_close_intervention: RefCell::new(None),
             on_fleet_changed: RefCell::new(None),
-            on_issues_changed: RefCell::new(None),
             pool: RefCell::new(PoolFacts::default()),
             on_pool_changed: RefCell::new(None),
             lifecycle: RefCell::new(HashMap::new()),
             resources_list,
             shell_tabs: RefCell::new(HashMap::new()),
             stowed_shells: RefCell::new(HashMap::new()),
-            issues: RefCell::new(Vec::new()),
+            named_from_issues: Cell::new(false),
             review_facts: RefCell::new(HashMap::new()),
             flatpak_log: RefCell::new(None),
             probe_rows: RefCell::new(Vec::new()),
+            probe_names: RefCell::new(Vec::new()),
             probe_quota: RefCell::new(None),
-            probe_issues: Cell::new(false),
             workspace,
             environments,
         });
@@ -1402,7 +1382,24 @@ impl Console {
     /// in it. Read once by the window, never by a render.
     pub fn set_workspace_state(self: &Rc<Self>, state: taste_core::state::WorkspaceState) {
         *self.state.borrow_mut() = state;
+        self.apply_probe_names();
         self.refresh_fleet();
+    }
+
+    /// Lay the probe's names over the state in hand (`probe_names`).
+    fn apply_probe_names(&self) {
+        let mut state = self.state.borrow_mut();
+        for (env, name) in self.probe_names.borrow().iter() {
+            state.set_environment_name(env, Some(name));
+        }
+    }
+
+    /// TASTE_PROBE_CHECK only: name a fabricated environment.
+    fn name_for_probe(&self, id: &str, name: &str) {
+        if let Ok(env) = EnvironmentId::parse(id) {
+            self.probe_names.borrow_mut().push((env, name.to_string()));
+        }
+        self.apply_probe_names();
     }
 
     // --- the fleet -------------------------------------------------------
@@ -1473,8 +1470,8 @@ impl Console {
         // Who drew on it, off the rows the fleet was just assembled from
         // rather than a second read of the proxy. Biggest first, because
         // the question this answers is "what is eating it". Named by id —
-        // an environment's name is its issue's title now, and three titles
-        // in one line is a paragraph where a reference was wanted.
+        // an environment's name is a title, and three titles in one line
+        // is a paragraph where a reference was wanted.
         let mut spenders: Vec<(String, u64)> = self
             .rows
             .borrow()
@@ -1522,20 +1519,6 @@ impl Console {
     /// fleet, so a subscriber here is woken by change and not by events.
     /// `published` rides along because the notification digest needs the
     /// branch names, not just the counts the rows carry.
-    /// Who draws the queue. Called on every read of `refs/issues/queue`,
-    /// including the first.
-    pub fn set_on_issues_changed(&self, hook: impl Fn(&[taste_git::Issue]) + 'static) {
-        *self.on_issues_changed.borrow_mut() = Some(Box::new(hook));
-    }
-
-    /// Hand the queue to whoever draws it.
-    fn announce_issues(&self) {
-        let hook = self.on_issues_changed.borrow();
-        if let Some(hook) = hook.as_ref() {
-            hook(&self.issues.borrow());
-        }
-    }
-
     pub fn set_on_fleet_changed(&self, hook: impl Fn(&[FleetRow]) + 'static) {
         *self.on_fleet_changed.borrow_mut() = Some(Box::new(hook));
     }
@@ -1556,104 +1539,30 @@ impl Console {
         }
     }
 
-    // --- the issue queue ---------------------------------------------------
-
-    /// Re-read `refs/issues/queue` from the user's main checkout, in the
-    /// order the `order` file puts it in.
-    ///
-    /// Off the main thread, like every other git pass here: this is a tree
-    /// walk plus a blob read per issue, and the queue moves whenever an
-    /// agent files or claims something — or whenever the user reorders it
-    /// from the backlog panel, which is the caller that makes the round
-    /// trip visible.
-    ///
-    /// `ordered_issues` rather than `issues`: the order file is the user's
-    /// authored sequence, and a surface that re-sorted by id would silently
-    /// undo every move they made.
-    pub fn refresh_issues(self: &Rc<Self>) {
-        if self.probe_issues.get() {
-            return; // a fabricated queue is the point of a probe instance
+    /// An environment made for an issue, and never named, takes the
+    /// issue's title as its name — once, into the state file, so it keeps
+    /// the name when the issue store goes (David, 2026-12-02: "I want to
+    /// drop the whole local issue system"). Read off `refs/issues/queue`
+    /// in the user's checkout, off the main thread, the first time a launch
+    /// has its environments' git facts. A name the user gave is never
+    /// written over: the check is made again against the file, inside the
+    /// update.
+    fn name_from_issues(self: &Rc<Self>) {
+        // After this launch has its environments back, so none is missed.
+        if self.named_from_issues.get()
+            || !self.probe_rows.borrow().is_empty()
+            || !self.environments.restored()
+        {
+            return;
         }
-        let main_checkout = self.workspace.root().to_path_buf();
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let handle = crate::runtime::runtime().spawn_blocking(move || {
-                taste_git::GitWorkspace::discover(&main_checkout)
-                    .and_then(|git| git.ordered_issues().ok())
-                    .unwrap_or_default()
-            });
-            let Ok(issues) = handle.await else { return };
-            let Some(console) = weak.upgrade() else {
-                return;
-            };
-            if *console.issues.borrow() == issues {
-                return; // nothing moved
-            }
-            console.adopt_claims(&issues);
-            console.name_from_claims();
-            *console.issues.borrow_mut() = issues;
-            console.announce_issues();
-            console.announce_fleet();
-        });
-    }
-
-    /// Who is working on what, from the queue that was just read.
-    ///
-    /// The env↔issue link's environment end, derived on the main thread
-    /// from issues already in hand — one walk of the ref answers both
-    /// questions, where it used to be read once for the backlog and again
-    /// on the environment pass for this. That was not only a duplicate
-    /// read: the two refreshed on different triggers, so an agent claiming
-    /// an issue moved the backlog row immediately and left the panel's work
-    /// line saying nothing until an unrelated environment event came along.
-    fn adopt_claims(&self, issues: &[taste_git::Issue]) {
-        let mut claims: HashMap<EnvironmentId, Vec<taste_git::Claim>> = HashMap::new();
-        for issue in issues {
-            // Completed and declined alike: an environment that still
-            // happens to be the started_by of a settled issue is history, not
-            // work in flight, and the panel would go on saying it was
-            // working on it.
-            if issue.resolution.is_resolved() {
-                continue;
-            }
-            let Some(env) = issue
-                .started_by
-                .as_deref()
-                .and_then(|slug| EnvironmentId::parse(slug).ok())
-            else {
-                continue;
-            };
-            claims.entry(env).or_default().push(taste_git::Claim {
-                id: issue.id.clone(),
-                title: issue.title.clone(),
-            });
-        }
-        // Replaced wholesale, so a released claim disappears rather than
-        // lingering as the last thing an environment was seen holding.
-        *self.claim_facts.borrow_mut() = claims;
-    }
-
-    /// An environment working an issue, and never named, takes the issue's
-    /// title as its name — once, into the state file, so it keeps the name
-    /// when issues go (David, 2026-12-02: "I want to drop the whole local
-    /// issue system"). A name the user gave is never written over: the
-    /// check is made again against the file, inside the update.
-    fn name_from_claims(self: &Rc<Self>) {
-        let unnamed: Vec<(EnvironmentId, String)> = {
+        self.named_from_issues.set(true);
+        let unnamed: Vec<EnvironmentId> = {
             let state = self.state.borrow();
-            self.claim_facts
-                .borrow()
+            self.environments
+                .list()
                 .iter()
-                .filter(|(env, _)| {
-                    !env.is_primary()
-                        && state.environment_name(env).is_none()
-                        && self.environments.get(env).is_some()
-                })
-                .filter_map(|(env, claims)| {
-                    claims
-                        .first()
-                        .map(|claim| (env.clone(), claim.title.clone()))
-                })
+                .map(|supervisor| supervisor.id().clone())
+                .filter(|env| !env.is_primary() && state.environment_name(env).is_none())
                 .collect()
         };
         if unnamed.is_empty() {
@@ -1663,15 +1572,34 @@ impl Console {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let handle = crate::runtime::runtime().spawn_blocking(move || {
+                let issues = taste_git::GitWorkspace::discover(&root)
+                    .and_then(|git| git.issues().ok())
+                    .unwrap_or_default();
+                let titles: Vec<(EnvironmentId, String)> = unnamed
+                    .into_iter()
+                    .filter_map(|env| {
+                        let issue = issues.iter().find(|issue| {
+                            issue.id == env.as_str()
+                                || issue.started_by.as_deref() == Some(env.as_str())
+                        })?;
+                        Some((env, issue.title.clone()))
+                    })
+                    .collect();
+                if titles.is_empty() {
+                    return None;
+                }
                 taste_core::state::update(&root, |state| {
-                    for (env, title) in &unnamed {
+                    for (env, title) in &titles {
                         if state.environment_name(env).is_none() {
                             state.set_environment_name(env, Some(title));
                         }
                     }
                 })
+                .ok()
             });
-            let Ok(Ok(state)) = handle.await else { return };
+            let Ok(Some(state)) = handle.await else {
+                return;
+            };
             let Some(console) = weak.upgrade() else {
                 return;
             };
@@ -1722,12 +1650,6 @@ impl Console {
                         ..Default::default()
                     })
             }),
-            working_on: self
-                .claim_facts
-                .borrow()
-                .get(&env)
-                .cloned()
-                .unwrap_or_default(),
             spend: taste_acp::authproxy::handle()
                 .map(|handle| {
                     let spend = handle.spend(env.as_str());
@@ -2076,16 +1998,6 @@ impl Console {
                         },
                     ));
                 }
-                // No walk of the issues ref here. It used to be read a
-                // second time on this pass, for the claims — which meant
-                // "what is this environment working on" was only as fresh
-                // as the last environment event, while the queue itself
-                // refreshed on every `GitStatusChanged`. An agent claiming
-                // an issue moved the backlog row and left the panel's work
-                // line stale until something unrelated happened.
-                //
-                // One read now, in `refresh_issues`, which derives both —
-                // and this pass ends by calling it.
                 let mut facts: Vec<(EnvironmentId, EnvGit)> = Vec::new();
                 for (env, root) in clones {
                     let Some(git) = taste_git::GitWorkspace::discover(&root) else {
@@ -2150,7 +2062,7 @@ impl Console {
                 console.announce_review_facts();
             }
             console.refresh_fleet();
-            console.refresh_issues();
+            console.name_from_issues();
             if deep {
                 console.refresh_disk();
             }
@@ -2912,7 +2824,6 @@ impl Console {
     pub fn forget_environment(self: &Rc<Self>, env: &EnvironmentId) {
         forget_in_workspace_state(self.workspace.root(), env);
         self.git_facts.borrow_mut().remove(env);
-        self.claim_facts.borrow_mut().remove(env);
         self.review_facts.borrow_mut().remove(env);
         self.announce_review_facts();
         self.disk_facts.borrow_mut().remove(env);
@@ -3613,124 +3524,24 @@ impl Console {
     /// minutes; what a screenshot has to show is the rendering, and the
     /// rendering's only input is [`EnvFacts`]. So the facts are the seam,
     /// the same way the roster is for a terminal.
-    /// TASTE_PROBE_CHECK only: a queue with something on it, for the
-    /// backlog's screenshot.
-    ///
-    /// A probe instance has an empty issues ref — nothing has ever been
-    /// filed in a workspace that exists for two seconds — so without this
-    /// every shot would show the honest empty state. What is fabricated is
-    /// the *issues*; the ordering, the claim lookup against the real fleet
-    /// and the action columns are the genuine ones, which is why the
-    /// fixture claims environments the fleet seed actually contains.
-    pub fn seed_issues_for_probe(self: &Rc<Self>) {
-        self.probe_issues.set(true);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let issue =
-            |id: &str, title: &str, resolution, started_by: Option<&str>, age: i64, body: &str| {
-                taste_git::Issue {
-                    id: id.into(),
-                    title: title.into(),
-                    resolution,
-                    reporter: "primary".into(),
-                    started_by: started_by.map(str::to_string),
-                    agent: None,
-                    model: None,
-                    created: now - age,
-                    updated: now - age / 2,
-                    labels: Vec::new(),
-                    links: Vec::new(),
-                    body: body.into(),
-                    comments: Vec::new(),
-                    attachments: Vec::new(),
-                }
-            };
-        // In the order the `order` file would put them: what the user
-        // wants next is at the top, and it is NOT the lowest id — a
-        // screenshot of a backlog that happened to be in id order would
-        // not show that the order is authored.
-        //
-        // All four states are here, because the leading glyph is now the
-        // whole of what a row says and a shot that showed two of them
-        // would be a shot of half the vocabulary: two Active (claimed by
-        // environments the fleet fixture really contains), one Queued, one
-        // Completed, one Declined.
-        *self.issues.borrow_mut() = vec![
-            issue(
+    /// TASTE_PROBE_CHECK only: the fabricated environments' names, as the
+    /// state file would hold them — held in memory, since a probe must not
+    /// write the state file. The ids are the `i-` ones environments made
+    /// for issues kept, so the old id shape stays exercised beside the
+    /// `e-` one New environment mints.
+    pub fn seed_names_for_probe(self: &Rc<Self>) {
+        for (id, name) in [
+            (
                 "i-0007",
                 "The composer loses a half-typed follow-up on switch",
-                taste_git::Resolution::Open,
-                Some("david@atelier"),
-                9_000,
-                "Type into the prompt box, switch environments, come back: the text \
-                 is gone. The pane is never destroyed, so the buffer should still be \
-                 there.",
             ),
-            issue(
-                "i-0002",
-                "Decide what a stopped environment costs",
-                taste_git::Resolution::Open,
-                // Started, and its environment (the fleet row with this id)
-                // has published its branch: the two fixtures have to agree,
-                // or the row contradicts itself in one frame.
-                Some("david@atelier"),
-                52_000,
-                "Idle-stop keeps the clone and the volumes, so the footprint does not \
-                 move when a container stops — worth saying so on the row.",
-            ),
-            issue(
-                "i-0005",
-                "Serve the fleet over varlink",
-                taste_git::Resolution::Open,
-                Some("david@atelier"),
-                30_000,
-                "One socket the gadget and the shell read the same rows from, so a \
-                 second renderer is never a second derivation of podman and git.",
-            ),
-            issue(
-                "i-0009",
-                "Sparklines should survive a fleet rebuild",
-                taste_git::Resolution::Open,
-                None,
-                4_000,
-                "The panel rebuilds its list when the entries change, and each rebuild \
-                 starts every sparkline empty for up to a second.",
-            ),
-            issue(
-                "i-0004",
-                "Terminal tabs should keep their output after the process exits",
-                taste_git::Resolution::Completed,
-                Some("david@atelier"),
-                260_000,
-                "Closing on exit throws away the record of what happened.",
-            ),
-            // Declined, with the decision on its trail — which is the
-            // whole difference between declining and deleting, and the
-            // thing the state glyph's tooltip reads back.
-            {
-                let mut declined = issue(
-                    "i-0011",
-                    "Add a per-project settings file",
-                    taste_git::Resolution::Declined,
-                    None,
-                    180_000,
-                    "One file per project for the things the IDE currently decides.",
-                );
-                declined.comments = vec![taste_git::Comment {
-                    seq: 1,
-                    author: "primary".into(),
-                    created: now - 90_000,
-                    body: "Declined: convention over configuration — this is the \
-                           extension point the architecture refuses."
-                        .into(),
-                }];
-                declined
-            },
-        ];
-        self.announce_issues();
-        self.announce_fleet();
+            ("i-0005", "Serve the fleet over varlink"),
+            ("i-0002", "Decide what a stopped environment costs"),
+            ("i-0004", "Keep terminal output after exit"),
+        ] {
+            self.name_for_probe(id, name);
+        }
+        self.refresh_fleet();
     }
 
     /// `keep` bounds how many fabricated environments are seeded.
@@ -3746,18 +3557,13 @@ impl Console {
         // Disk is per environment on purpose: four rows carrying one
         // identical number is how a fabricated fleet gives itself away, and
         // the footprint really does diverge once each clone has built.
-        let claim = |id: &str, title: &str| taste_git::Claim {
-            id: id.into(),
-            title: title.into(),
-        };
         let make = |slug: &str,
                     state,
                     chat: Option<(&str, bool, bool, bool)>,
                     git,
                     disk_mib: (u64, u64),
                     spend,
-                    shells,
-                    working_on| EnvFacts {
+                    shells| EnvFacts {
             cloud: false,
             env: EnvironmentId::parse(slug).expect("valid probe slug"),
             state,
@@ -3773,7 +3579,6 @@ impl Console {
                 orchestrator,
             }),
             git: Some(git),
-            working_on,
             disk: Some(taste_devcontainer::DiskUsage {
                 checkout_bytes: 1024 * 1024 * disk_mib.0,
                 volume_bytes: 1024 * 1024 * disk_mib.1,
@@ -3806,10 +3611,6 @@ impl Console {
                     output_tokens: 21_400,
                 },
                 3,
-                vec![claim(
-                    "i-0007",
-                    "The composer loses a half-typed follow-up on switch",
-                )],
             ),
             make(
                 "i-0005",
@@ -3831,7 +3632,6 @@ impl Console {
                     output_tokens: 2_800,
                 },
                 0,
-                vec![claim("i-0005", "Serve the fleet over varlink")],
             ),
             // Done, its branch published and its container stopped.
             make(
@@ -3850,7 +3650,6 @@ impl Console {
                     output_tokens: 5_100,
                 },
                 0,
-                vec![claim("i-0002", "Decide what a stopped environment costs")],
             ),
             make(
                 "i-0004",
@@ -3870,10 +3669,6 @@ impl Console {
                     output_tokens: 9_600,
                 },
                 2,
-                vec![claim(
-                    "i-0004",
-                    "Terminal tabs should keep their output after the process exits",
-                )],
             ),
         ];
         // The order here is truncation order, not display order (the rows
@@ -3925,14 +3720,12 @@ impl Console {
     }
 
     /// `TASTE_PROBE_NEW_ENVIRONMENT` only: an environment made with New
-    /// environment — an `e-` id, no issue, and the name it was given, held
+    /// environment — an `e-` id and the name it was given, held
     /// in memory rather than written to a state file a probe must not
     /// touch — beside the seeded fleet.
-    pub fn seed_issueless_for_probe(self: &Rc<Self>) {
+    pub fn seed_new_environment_for_probe(self: &Rc<Self>) {
         let env = EnvironmentId::parse("e-k7m2qx").expect("valid probe slug");
-        self.state
-            .borrow_mut()
-            .set_environment_name(&env, Some("Payments spike"));
+        self.name_for_probe("e-k7m2qx", "Payments spike");
         self.probe_rows.borrow_mut().push(EnvFacts {
             cloud: false,
             env,
@@ -3955,7 +3748,6 @@ impl Console {
                 unpublished: 0,
                 dirty: 0,
             }),
-            working_on: Vec::new(),
             disk: None,
             spend: fleet::Spend::default(),
             shells: 0,
@@ -4381,7 +4173,6 @@ mod tests {
             disk: None,
             spend: fleet::Spend::default(),
             shells: 0,
-            working_on: Vec::new(),
         }
     }
 

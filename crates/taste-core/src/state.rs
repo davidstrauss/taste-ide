@@ -339,14 +339,6 @@ pub struct ChatEntry {
     /// from before the revisions were counted.
     #[serde(default)]
     pub guidance_seen: u32,
-    /// The issue this environment is, when the user's Start drafted its
-    /// brief rather than sending it and the draft has not been sent: the
-    /// user is working here, and the first prompt of each session tells
-    /// the agent so (`orchestration::issue_assist_preamble`). Absent for
-    /// an environment whose agent was handed its issue, and for every
-    /// chat from before Start drafted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub withheld_brief: Option<crate::orchestration::WithheldBrief>,
 }
 
 impl Default for ChatEntry {
@@ -364,7 +356,6 @@ impl Default for ChatEntry {
             restart_when_silent: false,
             environment: EnvironmentId::primary(),
             guidance_seen: 0,
-            withheld_brief: None,
         }
     }
 }
@@ -859,6 +850,34 @@ mod tests {
                 .as_deref(),
             Some("s")
         );
+    }
+
+    /// A chat saved while an issue's drafted brief was withheld still
+    /// loads, its environment and session kept: the issue system is gone,
+    /// and nothing denies an unknown key, so the old `withheld_brief` is
+    /// read past and dropped at the next save — no version bump.
+    #[test]
+    fn a_chat_saved_with_a_withheld_brief_still_loads() {
+        let base = tempfile::tempdir().unwrap();
+        let root = Path::new("/work/drafted");
+        std::fs::create_dir_all(base.path()).unwrap();
+        std::fs::write(
+            file_for(base.path(), root),
+            format!(
+                r#"{{"version":{STATE_VERSION},
+                     "chats":[{{"agent_id":"claude-code","session_id":"s","environment":"i-0007",
+                                "withheld_brief":{{"issue":"i-0007","title":"T","body":"B"}}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let (state, reset) = load_reporting_from(base.path(), root);
+        assert!(!reset, "nothing is discarded");
+        assert_eq!(state.chats().len(), 1);
+        assert_eq!(state.chats()[0].session_id.as_deref(), Some("s"));
+        assert_eq!(state.chats()[0].environment, env("i-0007"));
+        save_to(base.path(), root, &state).unwrap();
+        let written = std::fs::read_to_string(file_for(base.path(), root)).unwrap();
+        assert!(!written.contains("withheld"), "{written}");
     }
 
     /// The agent's session options the user chose — effort, fast mode —

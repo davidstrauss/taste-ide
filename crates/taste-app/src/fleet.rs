@@ -139,11 +139,6 @@ pub struct EnvFacts {
     /// enough for a render, and the monitor's answer to "is anything
     /// happening in there".
     pub shells: usize,
-    /// The issues this environment has claimed: what it is working ON,
-    /// as opposed to what it is doing. Read from the issues ref in the
-    /// same off-thread pass as the git facts, so it is `Vec::new()` until
-    /// that has run.
-    pub working_on: Vec<taste_git::Claim>,
 }
 
 impl EnvFacts {
@@ -164,7 +159,6 @@ impl EnvFacts {
             disk: None,
             spend: Spend::default(),
             shells: 0,
-            working_on: Vec::new(),
         }
     }
 }
@@ -248,10 +242,6 @@ pub struct FleetRow {
     pub spend: Spend,
     /// Live shells in this environment. See [`EnvFacts::shells`].
     pub shells: usize,
-    /// See [`EnvFacts::working_on`].
-    /// Zero or one now: the issue this environment IS the environment of
-    /// (`taste_git::GitWorkspace::started_issues_for`).
-    pub working_on: Vec<taste_git::Claim>,
 }
 
 impl FleetRow {
@@ -470,22 +460,6 @@ impl FleetRow {
             && !self.chat.as_ref().is_some_and(|chat| chat.busy)
     }
 
-    /// The one-line answer to "what is this environment working on", or
-    /// `None` when nothing has been claimed for it.
-    ///
-    /// Read by the backlog row's tooltip for the PRIMARY row only. Every
-    /// other row IS its claim — the issue is the environment — so saying it
-    /// there would be the same fact twice; the user's own checkout is the
-    /// one environment that can be working on an issue without being one,
-    /// which is what the coordinator does.
-    pub fn working_on_text(&self) -> Option<String> {
-        let first = self.working_on.first()?;
-        Some(match self.working_on.len() {
-            1 => format!("{} — {}", first.id, first.title),
-            n => format!("{} — {} (+{} more)", first.id, first.title, n - 1),
-        })
-    }
-
     /// The footprint column: a size, or an honest dash.
     pub fn disk_text(&self) -> String {
         match &self.disk {
@@ -533,14 +507,11 @@ pub fn assemble(
             let named = state.environment_name(&facts.env);
             // The name the user reads it by: the one recorded for it — given
             // at its making, by a rename, or copied from the issue it was
-            // started for (`Console::name_from_claims`) — then that issue's
-            // title until the copy lands, then its id.
-            let title = facts.working_on.first().map(|issue| issue.title.clone());
+            // made for (`Console::name_from_issues`) — else its id.
             FleetRow {
                 primary: facts.env.is_primary(),
                 name: named
                     .map(str::to_string)
-                    .or(title)
                     .unwrap_or_else(|| facts.env.to_string()),
                 named: named.is_some(),
                 published: counts.get(facts.env.as_str()).copied().unwrap_or(0),
@@ -557,7 +528,6 @@ pub fn assemble(
                 disk: facts.disk,
                 spend: facts.spend,
                 shells: facts.shells,
-                working_on: facts.working_on,
             }
         })
         .collect();
@@ -687,7 +657,6 @@ mod tests {
             disk: None,
             spend: Spend::default(),
             shells: 0,
-            working_on: Vec::new(),
         }
     }
 
@@ -864,34 +833,6 @@ mod tests {
         );
         assert!(dirty_only.has_unpublished_work());
         assert!(!dirty_only.is_stalled(), "nothing committed to warn about");
-    }
-
-    /// What an environment is working ON, as one line.
-    #[test]
-    fn the_row_says_which_issue_an_environment_claimed() {
-        let state = WorkspaceState::default();
-        let claim = |id: &str, title: &str| taste_git::Claim {
-            id: id.into(),
-            title: title.into(),
-        };
-        let with = |held: Vec<taste_git::Claim>| {
-            let mut facts = facts("calm-1", running());
-            facts.working_on = held;
-            assemble(vec![facts], &state, &[]).remove(0)
-        };
-        assert_eq!(with(Vec::new()).working_on_text(), None);
-        assert_eq!(
-            with(vec![claim("i-0003", "The parser drops commas")]).working_on_text(),
-            Some("i-0003 — The parser drops commas".to_string())
-        );
-        assert_eq!(
-            with(vec![
-                claim("i-0003", "The parser drops commas"),
-                claim("i-0009", "And the lexer"),
-            ])
-            .working_on_text(),
-            Some("i-0003 — The parser drops commas (+1 more)".to_string())
-        );
     }
 
     /// A row must say what a state means, including the two that are easy

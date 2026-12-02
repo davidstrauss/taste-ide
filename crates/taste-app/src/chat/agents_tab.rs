@@ -752,28 +752,17 @@ impl ChatPane {
             body.append(&heading(text, first));
             first = false;
         };
-        // A report's links, issue pills, and paths go where an answer's
-        // do (`rows.rs`, `answer_widget`).
+        // A report's links and paths go where an answer's do (`rows.rs`,
+        // `answer_widget`).
         let events = self.workspace.events.clone();
-        let on_link: Rc<dyn Fn(&str)> =
-            Rc::new(
-                move |url: &str| match url.strip_prefix(crate::issue_pill::SCHEME) {
-                    Some(id) => {
-                        events.publish(taste_core::Event::RevealIssueRequested(id.to_string()))
-                    }
-                    None => events.publish(taste_core::Event::OpenUrlRequested(url.to_string())),
-                },
-            );
+        let on_link: Rc<dyn Fn(&str)> = Rc::new(move |url: &str| {
+            events.publish(taste_core::Event::OpenUrlRequested(url.to_string()))
+        });
         let base = self.document_base();
         let prose = |text: &str, title: &str, what: &str| {
             let (head, hidden) =
                 crate::chatdoc::clip_prose(text, PROSE_CLIP_LINES, PROSE_CLIP_CHARS);
-            let shown = crate::markdown_view::render_in(
-                &head,
-                on_link.clone(),
-                Some(self.issues.clone()),
-                base.clone(),
-            );
+            let shown = crate::markdown_view::render_in(&head, on_link.clone(), base.clone());
             // Flush to the column, as an answer's prose is set.
             shown.set_margin_top(0);
             shown.set_margin_bottom(0);

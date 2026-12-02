@@ -506,7 +506,6 @@ impl Session {
                     let drawn = crate::markdown_view::render_in(
                         &source,
                         on_link.clone(),
-                        None,
                         Some(base.clone()),
                     );
                     for side in [
@@ -2011,7 +2010,6 @@ fn output_widget(
                 let drawn = crate::markdown_view::render_in(
                     &joined(&data["text/markdown"]),
                     on_link.clone(),
-                    None,
                     Some(base.clone()),
                 );
                 drawn.set_margin_top(0);

@@ -456,11 +456,6 @@ pub struct FileTree {
     /// indicator of where the panes are aimed, and the way to aim them
     /// somewhere else — one row per environment, always visible (see
     /// `backlog.rs`).
-    /// The backlog, the panel's sibling below it: the workspace's issue
-    /// queue in the order the user put it in (see `backlog.rs`). Below
-    /// rather than above because the environment panel names where you
-    /// ARE, and the backlog is something you consult — and collapsible for
-    /// the same reason.
     backlog: Rc<crate::backlog::BacklogPanel>,
     /// The project-folder row's label: it names whichever checkout is on
     /// screen.
@@ -1334,26 +1329,6 @@ async fn observe_push_tip(root: PathBuf, branch: Option<String>, envs: Vec<(Stri
     }
 }
 
-/// A commit time as a review row wants it: coarse, short, and never a
-/// timestamp the reader has to subtract from today's date. Shared with the
-/// issue queue, which reads ages the same way for the same reason.
-pub(crate) fn relative_age(unix_seconds: i64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(unix_seconds);
-    let elapsed = now.saturating_sub(unix_seconds);
-    match elapsed {
-        // A clock skew (or a commit from a container an hour ahead) reads
-        // as "now" rather than as a negative age.
-        i64::MIN..=59 => "now".to_string(),
-        60..=3599 => format!("{}m", elapsed / 60),
-        3600..=86_399 => format!("{}h", elapsed / 3600),
-        86_400..=2_591_999 => format!("{}d", elapsed / 86_400),
-        _ => format!("{}w", elapsed / 604_800),
-    }
-}
-
 /// A sync-row button whose content is a stack of its face and a spinner,
 /// homogeneous both ways, so the two pages are one size and swapping them
 /// moves nothing (David, 2026-09-21: "The spinner should simply swap in
@@ -1883,18 +1858,10 @@ impl FileTree {
         // project row above (David, 2026-10-20).
 
         // Which environment the panes are aimed at is said once, by the
-        // panel at the bottom of this pane — the backlog, whose first row
-        // is the user's own checkout and whose other rows are the issues,
-        // each started one with its environment's marks on it. Workspace-
-        // scoped: it reads the main checkout's root rather than whatever
-        // the panes are aimed at, because the queue lives on one ref for
-        // the whole workspace, and watching an environment does not change
-        // whose backlog this is.
-        let backlog = crate::backlog::BacklogPanel::new(
-            workspace.root().to_path_buf(),
-            workspace.activity.clone(),
-            &workspace,
-        );
+        // panel at the bottom of this pane — Environments, whose first row
+        // is the user's own checkout and whose other rows are the rest of
+        // the workspace's environments, each with its marks on it.
+        let backlog = crate::backlog::BacklogPanel::new(workspace.activity.clone());
 
         let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
         header.set_margin_top(6);
@@ -3122,12 +3089,6 @@ impl FileTree {
         self.backlog.set_on_select(hook);
     }
 
-    /// Start, from the backlog's composer: the window makes the issue's
-    /// environment and its chat (`window.rs`).
-    pub fn set_on_start_issue(&self, hook: impl Fn(crate::backlog::StartedIssue) + 'static) {
-        self.backlog.set_on_start(hook);
-    }
-
     pub fn set_on_stop_environment(
         &self,
         hook: impl Fn(taste_core::environment::EnvironmentId) + 'static,
@@ -3218,36 +3179,14 @@ impl FileTree {
         self.backlog.set_on_tick(hook);
     }
 
-    /// The assembled fleet: the panel's rows, their lights, their names and
-    /// what each is working on — and the backlog's started_by lookup, which
-    /// resolves a slug through these same rows so the queue's tooltip and
-    /// the panel cannot disagree about what an environment is called.
+    /// The assembled fleet: the Environments panel's rows, their lights,
+    /// and their names.
     pub fn set_fleet(&self, rows: &[crate::fleet::FleetRow]) {
         self.backlog.set_fleet(rows);
     }
 
-    /// The workspace's issue queue, in the ref's own order. Read by the
-    /// console (which is where the off-thread git passes live) and handed
-    /// here, so there is one read of `refs/issues/queue` per change and not
-    /// one per surface that renders it.
-    pub fn set_issues(&self, issues: &[taste_git::Issue]) {
-        self.backlog.set_issues(issues);
-    }
-
-    /// Select an issue in the backlog by id — a pill in a transcript was
-    /// clicked (`crate::issue_pill`).
-    pub fn reveal_issue(&self, id: &str) {
-        self.backlog.reveal_issue(id);
-    }
-
-    /// Asked for after the backlog writes to the issues ref: the write is
-    /// optimistic on screen, and this is what makes it true.
-    pub fn set_on_backlog_changed(&self, hook: impl Fn() + 'static) {
-        self.backlog.set_on_refresh(hook);
-    }
-
-    /// How a refused issue write reaches the user — the window's own toast,
-    /// like every other action outcome.
+    /// How the Environments panel's word reaches the user — the window's
+    /// own toast, like every other action outcome.
     pub fn set_on_backlog_error(&self, hook: impl Fn(String) + 'static) {
         self.backlog.set_on_toast(hook);
     }
@@ -4593,10 +4532,9 @@ impl FileTree {
         );
     }
 
-    /// Aim at an environment with no checkout here — being made, or not
-    /// made at all (an issue not started on this machine): where the panes
+    /// Aim at an environment with no checkout here yet: where the panes
     /// are, with `title` and `note` where its files would be.
-    pub fn aim_absent(
+    fn aim_absent(
         self: &Rc<Self>,
         env: taste_core::environment::EnvironmentId,
         title: &str,
