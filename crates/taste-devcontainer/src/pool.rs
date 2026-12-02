@@ -293,7 +293,17 @@ impl Pool {
             .position(|vm| pinned.as_deref() == Some(vm.domain.as_str()))
             .unwrap_or(0);
         let vm = match vms.into_iter().nth(preferred) {
-            Some(vm) => vm,
+            // Starting a VM that is down commits its memory as making one
+            // does, so it is refused on the same terms: reopening a
+            // workspace whose VM was stopped started it past the host's
+            // capacity.
+            // One still shutting down is counted among those running, and
+            // is waited for by the bring-up.
+            Some(vm) if vm.state != VmState::ShutOff => vm,
+            Some(vm) => {
+                self.check_room_for(&vm).await?;
+                vm
+            }
             None => self.make_one(report).await?,
         };
         let facts = self
@@ -384,6 +394,16 @@ impl Pool {
             candidates.push((vm, facts, used));
         }
         let vm = match best_fit(demand, &candidates) {
+            // A VM that is down fits by what it would give once started,
+            // and starting it commits its memory: room is made for it, and
+            // asked for, as for a new one.
+            Some((vm, _, _)) if vm.state == VmState::ShutOff => {
+                if let Err(short) = self.check_room_for(vm).await {
+                    self.free_retiring(retiring, short).await?;
+                    self.check_room_for(vm).await?;
+                }
+                vm.clone()
+            }
             Some((vm, _, _)) => vm.clone(),
             None => {
                 let sizing = Sizing::for_host();
@@ -497,6 +517,9 @@ impl Pool {
                 error: anyhow::anyhow!("this workspace's pool has no VM {domain}"),
             });
         };
+        if !vm.is_cloud() && vm.state == VmState::ShutOff {
+            self.check_room_for(&vm).await?;
+        }
         let facts = self
             .bring_up(&vm)
             .await
@@ -568,6 +591,16 @@ impl Pool {
             return Ok(());
         }
         self.session.ensure_running(vm).await.map(|_| ())
+    }
+
+    /// [`Self::check_room`] for starting `vm`, which is down: its memory,
+    /// as its record has it, beside what runs.
+    async fn check_room_for(&self, vm: &Vm) -> std::result::Result<(), PoolError> {
+        let mut sizing = Sizing::for_host();
+        if let Ok(facts) = self.session.facts(vm).await {
+            sizing.memory_mib = facts.memory_mib;
+        }
+        self.check_room(&sizing).await
     }
 
     async fn check_room(&self, sizing: &Sizing) -> std::result::Result<(), PoolError> {

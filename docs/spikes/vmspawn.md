@@ -296,3 +296,78 @@ five more, fixed the same day:
   remount ended the whole tuning and could leave `/boot` writable; it now
   closes `/boot` whatever happened, sets `changed` only for a write that
   landed, and says what failed, which `tune_guest` logs at warn.
+
+A third review the same day, of the VM's lifecycle, found ten more,
+fixed the same day:
+
+- **A stop of the VM's unit was a power cut.** systemd-vmspawn meets
+  `SIGTERM` by halting qemu — "Trying to halt qemu. Send SIGTERM again to
+  trigger vmspawn to immediately terminate.", measured on 262.1 against a
+  throwaway overlay of the golden base: the guest's console ends at its
+  login prompt, no shutdown — and the unit's default
+  `KillMode=control-group` sent `SIGTERM` to qemu itself besides, so
+  `KillMode=mixed` alone would not have saved it. Every `systemctl --user
+  stop` was one: the IDE's fallbacks, the sweep, and the user's manager at
+  every logout and host shutdown. The unit now has an `ExecStop=` that asks
+  machined for the power-off and, when it was taken, waits for vmspawn
+  with util-linux's `waitpid` (40 s), `KillMode=mixed`, and
+  `TimeoutStopSec=50s`, inside the user manager's minute
+  (`provision::vm_unit_stop`). A stop of an idle guest's unit took 0.8 s
+  and its console ends on `reboot: Power down`; a guest that went down by
+  itself has no power-off to wait for, and the line succeeds without
+  failing the unit. A frozen unit cannot be stopped at all ("Cannot
+  perform operation on frozen unit"), so the IDE's stops thaw first.
+- **Two bring-ups of one VM raced**: each read it shut off and ran
+  `systemd-run`, and the second failed on the unit the first had made. A
+  per-VM async lock holds `ensure_running` one at a time, and "already
+  loaded" with the unit up is success, for a bring-up from another window.
+- **A VM could lose its pinned host key.** `create` wrote the record before
+  the pin, and the pin was a read-modify-write of `known_hosts` with no
+  lock, so two VMs made or removed together could drop each other's line —
+  and a VM with none waited out the whole ready timeout at every bring-up,
+  ssh's "Host key verification failed." going to `/dev/null`. The pin is
+  written first and again at every bring-up, `known_hosts` is rewritten
+  under a file lock with a synced rename (`Keys::edit_known_hosts`), and a
+  failed bring-up says what ssh said last, and the podman forward's state,
+  result, and last journal lines.
+- **A relaunch as the deferred shutdown fired** took a guest going down for
+  one up: transient timers stay `active (elapsed)` after firing, so the
+  cancel reported one it could not cancel, and a guest powering off stays
+  `active` until qemu exits. The timer goes when it fires
+  (`RemainAfterElapse=no`), and a shutdown that has gone out is waited for,
+  up to three minutes, before its VMs are started again — at the top of
+  every reconcile and in every bring-up (`settle_deferred_shutdown`).
+- **Disposal judged a snapshot**: a VM another window brought into use
+  between the listing and the removal lost its disk. A removal for room or
+  age now goes through `VmSession::dispose`, which re-checks shut-off, the
+  marker, and the owner at the moment, under the bring-up's lock in this
+  process and the VM's use lock (`<name>.lock`, a `flock`) across windows,
+  which a bring-up holds from withdrawing the marker until its unit has
+  started; it never terminates.
+- **Records** are synced, file and directory, and one that cannot be read
+  is said in the app log and by the sweep, which leaves it and its disk.
+- **The orphan sweep** terminated any running VM unit whose record it could
+  not see — another install's, or one outside the Flatpak's view. It now
+  judges only records in this install's disks and builder directories, and
+  asks the host whether the record exists.
+- **The disk sparkline counted every byte twice** on an encrypted disk:
+  systemd's `IOWriteBytes` sums every device in `io.stat`, and the LUKS
+  mapping (252:0) and the NVMe under it (259:0) were equal to the byte.
+  The meter reads `io.stat` itself and counts only devices with nothing
+  stacked on them or their partitions. A part of a reading that failed is
+  `None`, not zero, so the next good one is a baseline rather than
+  everything since boot in one bucket; a unit not up is an error; and the
+  timed-out ssh reads are killed with their future. The disk guard's write
+  rates still read `IOWriteBytes`, doubled on such a disk, which makes it
+  freeze at half the rate it means to.
+- **A stopped VM was never started again** by an environment's Start: the
+  Resources Stop put its substrate back, and `wake_vm_of` took any
+  substrate for a running VM. It asks the VM's state now. And starting a VM
+  that is down — reopening a workspace, a placement choosing it, the
+  Resources Start — is refused when the host has no room for its memory,
+  as making one is.
+- **The paused row**, never looked at until a probe posed it
+  (`TASTE_PROBE_VM=paused`): the pause glyph in the kind's place was the
+  heaviest glyph on the row, said nothing of a VM, and read as one more of
+  the transport buttons at the row's end. The VM's glyph stays, with an
+  amber pause on its screen.

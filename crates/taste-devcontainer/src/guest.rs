@@ -781,6 +781,34 @@ pub(crate) async fn lock_file(path: PathBuf) -> Result<std::fs::File> {
     .context("waiting for a lock on the guest images")?
 }
 
+/// [`lock_file`] if it can be had at once: `None` when someone holds it —
+/// another process, or this one through another open of the file.
+pub(crate) async fn try_lock_file(path: PathBuf) -> Result<Option<std::fs::File>> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    tokio::task::spawn_blocking(move || {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: the descriptor is the open file's, alive for the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(error).with_context(|| format!("locking {}", path.display()));
+        }
+        Ok(Some(file))
+    })
+    .await
+    .context("waiting for a lock")?
+}
+
 /// `$XDG_DATA_HOME/taste-ide/guests`, beside the models directory and
 /// separate from it: a bootable operating system is not a model, and a
 /// directory that said otherwise would be the kind of small lie that
@@ -1108,6 +1136,19 @@ pub fn check_stream(path: &Path, arch: &str) -> Result<StreamRelease> {
 
 #[cfg(test)]
 mod tests {
+    /// A lock someone holds is not had, and is had once they let go.
+    #[tokio::test]
+    async fn a_lock_held_is_not_taken_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm.lock");
+        let held = lock_file(path.clone()).await.unwrap();
+        assert!(try_lock_file(path.clone()).await.unwrap().is_none());
+        drop(held);
+        let had = try_lock_file(path.clone()).await.unwrap();
+        assert!(had.is_some());
+        assert!(try_lock_file(path).await.unwrap().is_none());
+    }
+
     /// A qcow2 header, as much of it as the backing-file reader looks at,
     /// overlaying `backing` (or nothing).
     fn fake_qcow2(path: &Path, backing: Option<&str>) {

@@ -157,6 +157,61 @@ pub const DEFERRED_SHUTDOWN_SCRIPT: &str =
 /// minute is a guest that is not going to.
 pub const DEFERRED_POWER_OFF_WAIT: Duration = Duration::from_secs(60);
 
+/// How long a bring-up waits for a deferred shutdown that went out as it
+/// began ([`VmSession::settle_deferred_shutdown`]): the shutdown's own
+/// minute for its guests ([`DEFERRED_POWER_OFF_WAIT`]), the re-checks it
+/// runs before, and its terminates after.
+pub const FIRED_SHUTDOWN_WAIT: Duration = Duration::from_secs(180);
+
+/// What a closed window's deferred shutdown was when a bring-up looked
+/// ([`VmSession::settle_deferred_shutdown`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredShutdown {
+    /// None was set, or it has finished.
+    Nothing,
+    /// Its timer was still waiting, and was stopped: nothing went out.
+    Cancelled,
+    /// Its timer had fired and its service was powering the VMs off.
+    Fired,
+}
+
+/// `systemctl show --property=Id,ActiveState,SubState` of a deferred
+/// shutdown's `timer` and `service`, as what settling it would make of it
+/// ([`DeferredShutdown`]): a timer active and `waiting` has not fired, and
+/// is cancelled; a service up is one that has. A timer left `active (elapsed)` — set before timers were made
+/// to go when they fire — is one that fired, whose service is read for
+/// whether it is still at work.
+fn deferred_shutdown_of(text: &str, timer: &str, service: &str) -> DeferredShutdown {
+    let mut timer_waiting = false;
+    let mut service_up = false;
+    for block in text.split("\n\n") {
+        let field = |name: &str| {
+            block
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let (id, active, sub) = (field("Id"), field("ActiveState"), field("SubState"));
+        if id == timer {
+            timer_waiting = active == "active" && sub == "waiting";
+        } else if id == service {
+            service_up = matches!(
+                active.as_str(),
+                "active" | "activating" | "deactivating" | "reloading"
+            );
+        }
+    }
+    if service_up {
+        DeferredShutdown::Fired
+    } else if timer_waiting {
+        DeferredShutdown::Cancelled
+    } else {
+        DeferredShutdown::Nothing
+    }
+}
+
 /// The guest's user: Fedora CoreOS's default, uid 1000, and the one that
 /// owns every checkout in the VM.
 pub const GUEST_USER: &str = "core";
@@ -269,12 +324,26 @@ impl MachineRecord {
         serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))
     }
 
-    /// Written whole or not at all: a part file, renamed into place.
+    /// Written whole or not at all, and kept: a part file, synced, renamed
+    /// into place, and the directory synced after, so a power cut leaves
+    /// the old record or the new one — a rename that reached the disk
+    /// before the bytes it names left an empty file, which no VM could be
+    /// read back from.
     pub fn write(&self, path: &Path) -> Result<()> {
+        use std::io::Write as _;
         let part = path.with_extension("json.part");
-        std::fs::write(&part, serde_json::to_string_pretty(self)? + "\n")
+        let mut file =
+            std::fs::File::create(&part).with_context(|| format!("writing {}", part.display()))?;
+        file.write_all((serde_json::to_string_pretty(self)? + "\n").as_bytes())
+            .and_then(|()| file.sync_all())
             .with_context(|| format!("writing {}", part.display()))?;
-        std::fs::rename(&part, path).with_context(|| format!("writing {}", path.display()))
+        std::fs::rename(&part, path).with_context(|| format!("writing {}", path.display()))?;
+        if let Some(dir) = path.parent() {
+            std::fs::File::open(dir)
+                .and_then(|dir| dir.sync_all())
+                .with_context(|| format!("syncing {}", dir.display()))?;
+        }
+        Ok(())
     }
 }
 
@@ -318,6 +387,37 @@ pub fn podman_unit(name: &str) -> String {
     format!("taste-podman-{name}.service")
 }
 
+/// The `systemd-run` arguments of a workspace's deferred shutdown
+/// ([`VmSession::shutdown_deferred`]): a transient timer `grace` from now,
+/// and the service it starts running [`DEFERRED_SHUTDOWN_SCRIPT`].
+fn shutdown_timer_argv(workspace_root: &Path, grace: Duration) -> Vec<String> {
+    vec![
+        "--user".to_string(),
+        format!("--unit={}", shutdown_unit(workspace_root)),
+        "--collect".into(),
+        "--expand-environment=no".into(),
+        format!("--on-active={}", grace.as_secs().max(1)),
+        "--timer-property=AccuracySec=1s".into(),
+        // Gone once it has fired, so a timer still loaded is one still
+        // waiting: a transient timer otherwise stays `active (elapsed)`,
+        // and a relaunch read that as a shutdown it could still cancel
+        // while the power-off was going out.
+        "--timer-property=RemainAfterElapse=no".into(),
+        format!(
+            "--description=taste-ide: power off {}'s VMs",
+            workspace_root.display()
+        ),
+        "--".into(),
+        "sh".into(),
+        "-c".into(),
+        DEFERRED_SHUTDOWN_SCRIPT.into(),
+        "taste-shutdown".into(),
+        vm_prefix(workspace_root),
+        disks_dir().display().to_string(),
+        DEFERRED_POWER_OFF_WAIT.as_secs().to_string(),
+    ]
+}
+
 /// The deferred shutdown's units for a workspace, a timer and the service
 /// it starts, without their suffix ([`VmSession::shutdown_deferred`]).
 fn shutdown_unit(workspace_root: &Path) -> String {
@@ -355,6 +455,53 @@ pub const VMSPAWN_TMP: &str = "/var/tmp:mode=0700";
 /// without end fills no disk. The console's follower empties it, and
 /// reads the emptied file as "the guest's console starts over".
 pub const SERIAL_LOG_CAP: u64 = 32 * 1024 * 1024;
+
+/// How long a stop of a VM's unit waits for its guest to power off before
+/// the unit is ended by signal ([`vm_unit_stop`]). A guest's units each
+/// stop in ten seconds and its user manager in fifteen
+/// ([`GUEST_STOP_DROPINS`]), and the user's own manager gives all of its
+/// units a minute at a logout (`user@.service`'s `TimeoutStopSec=`), so
+/// the wait fits inside that with room for the guest's last writes.
+pub const VM_UNIT_STOP_WAIT: Duration = Duration::from_secs(40);
+
+/// The unit's own stop timeout: [`VM_UNIT_STOP_WAIT`] and a little for
+/// what follows it, then systemd's `SIGKILL`.
+pub const VM_UNIT_STOP_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// The properties that make a stop of `name`'s unit a power-off of its
+/// guest. systemd-vmspawn meets `SIGTERM` by halting qemu ("Trying to halt
+/// qemu", measured on 262.1: the guest's console ends mid-line, no
+/// shutdown), and the unit's default `KillMode=control-group` sends
+/// `SIGTERM` to qemu itself as well — either is a power cut. So:
+///
+/// - an **`ExecStop=`** that asks machined for the power-off (the same
+///   ACPI power-down `machinectl poweroff` is everywhere else) and, when it
+///   was taken, waits for vmspawn — the unit's main process, which exits
+///   with qemu — for up to [`VM_UNIT_STOP_WAIT`] (`waitpid`, util-linux,
+///   which [`VmSession::available`] asks for). A VM that already went down
+///   by itself, or that machined does not have yet (vmspawn starting), has
+///   no power-off to wait for, and the line succeeds at once rather than
+///   failing the unit. The shell's `$` are `$$`, systemd's escape for one,
+///   and `MAINPID` is read from the environment systemd gives a control
+///   process, so nothing is expanded by systemd at all.
+/// - **`KillMode=mixed`**: what is still there after it gets `SIGTERM` in
+///   vmspawn alone, and qemu is ended only by the final `SIGKILL`.
+/// - **`TimeoutStopSec=`** of [`VM_UNIT_STOP_TIMEOUT`].
+///
+/// A frozen unit cannot be stopped at all (systemd 262: "Cannot perform
+/// operation on frozen unit"), so whoever stops one thaws it first
+/// ([`VmSession::stop_unit`]).
+pub fn vm_unit_stop(name: &str) -> [String; 3] {
+    [
+        "KillMode=mixed".into(),
+        format!("TimeoutStopSec={}s", VM_UNIT_STOP_TIMEOUT.as_secs()),
+        format!(
+            "ExecStop=sh -c 'machinectl --user poweroff \"$$1\" >/dev/null 2>&1 && \
+             waitpid --exited --timeout={} \"$$MAINPID\"; exit 0' taste-vm-stop {name}",
+            VM_UNIT_STOP_WAIT.as_secs()
+        ),
+    ]
+}
 
 fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
@@ -402,6 +549,11 @@ fn runtime_dir() -> PathBuf {
 ///   run alone, not in a file beside the disk that would outlive the VM.
 ///   Fedora CoreOS boots from its disk's fallback loader, so every boot
 ///   from the firmware's template is as its first was.
+/// - **A stop of the unit is the guest's power-off** ([`vm_unit_stop`]):
+///   whoever stops it — the IDE's fallbacks, the user's manager at a
+///   logout or a host shutdown, a person with `systemctl` — the guest
+///   shuts down as it does for `machinectl poweroff`, rather than losing
+///   its power with its filesystem and podman's storage mid-write.
 pub fn vmspawn_argv(record: &MachineRecord, record_path: &Path) -> Result<Vec<String>> {
     if record.name.is_empty()
         || record
@@ -441,6 +593,12 @@ pub fn vmspawn_argv(record: &MachineRecord, record_path: &Path) -> Result<Vec<St
         format!("Environment=\"{RECORD_ENV}={}\"", record_path.display()),
         "-p".into(),
         format!("TemporaryFileSystem={VMSPAWN_TMP}"),
+    ];
+    for property in vm_unit_stop(&record.name) {
+        argv.push("-p".into());
+        argv.push(property);
+    }
+    argv.extend([
         "--".into(),
         "systemd-vmspawn".into(),
         "--user".into(),
@@ -457,7 +615,7 @@ pub fn vmspawn_argv(record: &MachineRecord, record_path: &Path) -> Result<Vec<St
         "--console-transport=serial".into(),
         "--efi-nvram-state=off".into(),
         format!("--vsock-cid={}", record.vsock_cid),
-    ];
+    ]);
     for name in &record.credentials {
         argv.push(format!(
             "--load-credential={name}:{}",
@@ -821,7 +979,7 @@ pub const GUEST_MASKED_UNITS: [&str; 4] = [
 
 /// How long a closed window's VM keeps running before its shutdown is
 /// sent: a relaunch inside this cancels it and finds the VM up
-/// (`VmSession::shutdown_deferred`, `cancel_deferred_shutdown`),
+/// (`VmSession::shutdown_deferred`, `settle_deferred_shutdown`),
 /// where before it found the VM half-way down and waited for the whole
 /// shutdown and the boot after it.
 pub const CLOSE_SHUTDOWN_GRACE: Duration = Duration::from_secs(120);
@@ -1528,48 +1686,118 @@ fn is_frozen(freezer_state: &str) -> bool {
 
 /// One VM's counters. `cpu_time_ns` is the CPU its unit has used since it
 /// started; the byte counts are cumulative; `rss_kib` is what the guest's
-/// memory holds of the host's now.
+/// memory holds of the host's now. A part that could not be read this
+/// time is `None`, never zero: a zero followed by a good reading put
+/// everything since boot in one bucket of the sparkline.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VmStats {
     pub cpu_time_ns: u64,
-    pub rss_kib: u64,
-    pub read_bytes: u64,
-    pub written_bytes: u64,
-    pub received_bytes: u64,
-    pub sent_bytes: u64,
+    pub rss_kib: Option<u64>,
+    /// Bytes read from and written to this host's disks
+    /// ([`parse_cgroup_reading`]).
+    pub disk: Option<(u64, u64)>,
+    /// Bytes the guest received and sent ([`parse_net_dev`]).
+    pub network: Option<(u64, u64)>,
     /// Its unit frozen ([`VmState::Paused`]): nothing in the guest
     /// answers, so nothing is asked of it.
     pub frozen: bool,
 }
 
-/// `systemctl show`'s `key=value` lines for a VM's unit, into the CPU and
-/// disk counters. A counter systemd does not keep reads as the largest
-/// number there is, which counts as nothing here, as does one that does
-/// not parse.
+/// `systemctl show`'s `key=value` lines for a VM's unit, into its CPU
+/// counter and whether it is frozen. A counter systemd does not keep reads
+/// as the largest number there is, which counts as nothing here, as does
+/// one that does not parse.
 pub fn parse_unit_stats(text: &str) -> VmStats {
     let mut stats = VmStats::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        if key.trim() == "FreezerState" {
-            stats.frozen = is_frozen(value);
-            continue;
-        }
-        let value = value
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|v| *v != u64::MAX)
-            .unwrap_or(0);
         match key.trim() {
-            "CPUUsageNSec" => stats.cpu_time_ns = value,
-            "IOReadBytes" => stats.read_bytes = value,
-            "IOWriteBytes" => stats.written_bytes = value,
+            "FreezerState" => stats.frozen = is_frozen(value),
+            "CPUUsageNSec" => {
+                stats.cpu_time_ns = value
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|v| *v != u64::MAX)
+                    .unwrap_or(0)
+            }
             _ => {}
         }
     }
     stats
+}
+
+/// What [`VmSession::vm_stats`] reads of a VM's cgroup on the host, as
+/// `sh -c` with the cgroup's directory: its `memory.stat`, its `io.stat`,
+/// and which of the devices there have something stacked on them — a
+/// holder of the device or of one of its partitions, as LUKS or LVM is of
+/// the disk under it. Each in a section of its own, `@@failed` in one that
+/// could not be read.
+pub const CGROUP_READING_SCRIPT: &str = "echo @@memory; cat \"$1/memory.stat\" || echo @@failed; \
+     echo @@io; cat \"$1/io.stat\" || echo @@failed; echo @@held; \
+     for d in $(cut -d' ' -f1 \"$1/io.stat\" 2>/dev/null); do \
+     [ -n \"$(find \"/sys/dev/block/$d/holders\" \"/sys/dev/block/$d/\"*/holders \
+     -mindepth 1 -maxdepth 1 2>/dev/null | head -n 1)\" ] && echo \"$d\"; done; true";
+
+/// [`CGROUP_READING_SCRIPT`]'s output, as the guest's memory as qemu holds
+/// it ([`anon_kib`]) and the bytes read and written to this host's disks.
+/// The disks are the cgroup's `io.stat` counted only on the devices
+/// nothing is stacked on: systemd's `IOReadBytes` and `IOWriteBytes` sum
+/// every device the I/O passed, so on an encrypted disk every byte was
+/// counted twice, once on the LUKS mapping and again on the NVMe under it
+/// (measured: 259:0 and 252:0, equal to the byte).
+pub fn parse_cgroup_reading(text: &str) -> (Option<u64>, Option<(u64, u64)>) {
+    let mut sections: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    let mut current = "";
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("@@") {
+            if name == "failed" {
+                sections.remove(current);
+                current = "";
+            } else {
+                current = name;
+                sections.entry(name).or_default();
+            }
+            continue;
+        }
+        if let Some(lines) = sections.get_mut(current) {
+            lines.push(line);
+        }
+    }
+    let memory = sections
+        .get("memory")
+        .and_then(|lines| anon_kib(&lines.join("\n")));
+    let held: Vec<&str> = sections
+        .get("held")
+        .map(|lines| lines.iter().map(|l| l.trim()).collect())
+        .unwrap_or_default();
+    let disk = sections.get("io").map(|lines| {
+        let mut totals = (0u64, 0u64);
+        for line in lines {
+            let mut fields = line.split_whitespace();
+            let Some(device) = fields.next() else {
+                continue;
+            };
+            if held.contains(&device) {
+                continue;
+            }
+            for field in fields {
+                let Some((key, value)) = field.split_once('=') else {
+                    continue;
+                };
+                let value: u64 = value.parse().unwrap_or(0);
+                match key {
+                    "rbytes" => totals.0 = totals.0.saturating_add(value),
+                    "wbytes" => totals.1 = totals.1.saturating_add(value),
+                    _ => {}
+                }
+            }
+        }
+        totals
+    });
+    (memory, disk)
 }
 
 /// A cgroup's `memory.stat`'s `anon`, in KiB: the guest's memory as qemu
@@ -1928,24 +2156,39 @@ impl VmSession {
         self.run("qemu-img", vec!["--version".into()])
             .await
             .context("qemu-img is not installed; the VM's disk needs it")?;
+        // What a stop of a VM's unit waits for its guest with
+        // ([`vm_unit_stop`]): without it, a logout would cut the guests'
+        // power rather than shut them down.
+        self.run("waitpid", vec!["--version".into()])
+            .await
+            .context(
+                "waitpid (util-linux) is not installed; a VM's unit waits with it for its \
+                 guest to power off",
+            )?;
         Ok(())
     }
 
     /// This install's records in `dir` whose names start with `prefix`,
-    /// sorted by name.
+    /// sorted by name. One that cannot be read is left out, and said in the
+    /// app log once per process ([`unreadable_records`]): a VM the pool
+    /// cannot see is a disk nobody reclaims, and silence is how one sat
+    /// there.
     fn records(dir: &Path, prefix: &str) -> Vec<MachineRecord> {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return Vec::new();
-        };
-        let mut records: Vec<MachineRecord> = entries
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with(prefix) && n.ends_with(".machine.json"))
-            })
-            .filter_map(|e| MachineRecord::read(&e.path()).ok())
-            .collect();
+        let (mut records, unreadable) = read_records(dir, prefix);
+        for (path, why) in unreadable {
+            let first = UNREADABLE_TOLD.lock().unwrap().insert(path.clone());
+            if first {
+                taste_core::app_log::push(
+                    "warn",
+                    "substrate",
+                    &format!(
+                        "the VM record {} cannot be read ({why}); its VM is left out, and its \
+                         disk is kept until it is",
+                        path.display()
+                    ),
+                );
+            }
+        }
         records.sort_by(|a, b| a.name.cmp(&b.name));
         records
     }
@@ -2027,10 +2270,18 @@ impl VmSession {
     ///   copy of what was in it; the hour keeps another window's making,
     ///   between the two, out of reach.
     /// - a record with no disk, and its credentials: a VM that cannot boot.
+    /// - a use lock ([`use_lock_path`]) with neither, that nobody holds.
     /// - a running VM unit whose record is gone — nobody can attribute,
     ///   reach, or stop it any other way — terminated, with its podman
-    ///   forward.
-    pub async fn sweep_orphans(&self) -> Result<Vec<PathBuf>> {
+    ///   forward. Only a unit whose record was THIS install's, under its
+    ///   disks or its golden builder's directory, and gone as the host sees
+    ///   it: another install's VM names a record in a data directory of its
+    ///   own, and a record this process cannot see — the Flatpak's view of
+    ///   the host is not the host's — is not one that is gone.
+    ///
+    /// The records that cannot be read are reported, and left with their
+    /// disks: a person decides about those.
+    pub async fn sweep_orphans(&self) -> Result<Sweep> {
         let dir = disks_dir();
         let mut removed = Vec::new();
         let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60);
@@ -2066,21 +2317,67 @@ impl VmSession {
                     if std::fs::remove_file(&path).is_ok() {
                         removed.push(path);
                     }
+                } else if let Some(vm) = name.strip_suffix(".lock") {
+                    if dir.join(format!("{vm}.machine.json")).exists()
+                        || dir.join(format!("{vm}.qcow2")).exists()
+                    {
+                        continue;
+                    }
+                    // Held is in use, by a bring-up or a disposal that has
+                    // not finished; let go with the file at the block's end.
+                    if let Ok(Some(_held)) = crate::guest::try_lock_file(path.clone()).await {
+                        if std::fs::remove_file(&path).is_ok() {
+                            removed.push(path);
+                        }
+                    }
                 }
             }
         }
+        let ours = [dir.clone(), crate::golden::builder_dir()];
         for (name, state, record) in self.units().await? {
-            if state == VmState::ShutOff || record.as_ref().is_some_and(|path| path.exists()) {
+            if state == VmState::ShutOff {
+                continue;
+            }
+            let Some(record) = record.filter(|path| record_is_ours(path, &ours)) else {
+                continue;
+            };
+            if self.host_has(&record).await {
                 continue;
             }
             self.say(&name, "running with no record of what it is; terminated");
             if !self.machinectl("terminate", &name).await.unwrap_or(false) {
-                let _ = self.systemctl(&["stop", &vm_unit(&name)]).await;
+                let _ = self.stop_unit(&vm_unit(&name), true).await;
             }
             let _ = self.systemctl(&["stop", &podman_unit(&name)]).await;
             removed.push(PathBuf::from(vm_unit(&name)));
         }
-        Ok(removed)
+        Ok(Sweep {
+            removed,
+            unreadable: unreadable_records(),
+        })
+    }
+
+    /// Whether `path` exists as the host sees it: `test -e` there, through
+    /// the same way out of the sandbox every host command takes. Anything
+    /// but a clear "no" — a `test` that could not run — is a yes, since
+    /// this decides whether a VM is terminated.
+    async fn host_has(&self, path: &Path) -> bool {
+        let (program, args) = host_argv(
+            self.sandboxed,
+            "test",
+            vec!["-e".to_string(), path.display().to_string()],
+        );
+        match tokio::process::Command::new(&program)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+        {
+            Ok(status) => status.code() != Some(1),
+            Err(_) => true,
+        }
     }
 
     /// Make a VM for a workspace: the disk, the credentials, the record.
@@ -2155,6 +2452,10 @@ impl VmSession {
         let SshAddr::Vsock(cid) = vm.ssh else {
             unreachable!("a VM here is reached over vsock");
         };
+        // Its host key pinned before there is a record to list it by: a VM
+        // the pool can see has a key its ssh trusts, and a making cut off
+        // here leaves a line for a CID nothing holds, which costs nothing.
+        keys.record_host(vm.ssh)?;
 
         let guest = GuestSpec {
             ssh_public_key: keys.identity_public()?,
@@ -2210,9 +2511,9 @@ impl VmSession {
         if let Err(e) = made.and_then(|_| record.write(&vm.record_path())) {
             let _ = std::fs::remove_file(&disk);
             let _ = std::fs::remove_dir_all(vm.credentials_dir());
+            let _ = keys.forget_host(vm.ssh);
             return Err(e);
         }
-        keys.record_host(vm.ssh)?;
         self.say(
             &domain,
             format!(
@@ -2291,10 +2592,17 @@ impl VmSession {
                 record.memory_mib
             ),
         );
-        self.run("systemd-run", argv)
-            .await
-            .with_context(|| format!("starting {}", vm.domain))?;
-        Ok(())
+        match self.run("systemd-run", argv).await {
+            Ok(_) => Ok(()),
+            // Started meanwhile by someone else — another window's bring-up,
+            // which this process's lock does not reach: up is what was
+            // wanted.
+            Err(e) if already_loaded(&e) && self.state(vm).await.is_ok_and(|s| s.is_up()) => {
+                self.say(&vm.domain, "started meanwhile by another bring-up");
+                Ok(())
+            }
+            Err(e) => Err(e).with_context(|| format!("starting {}", vm.domain)),
+        }
     }
 
     /// Raise a VM's vCPUs to what this host's sizing gives now, for the
@@ -2320,20 +2628,62 @@ impl VmSession {
         record.write(&path)
     }
 
-    /// Whether `vm`'s sshd lets the IDE in: one `true`, over vsock.
-    async fn ssh_answers(&self, vm: &Vm) -> bool {
+    /// Whether `vm`'s sshd lets the IDE in: one `true`, over vsock. `Err`
+    /// is what ssh said last, which is the one place a refusal names its
+    /// reason ("Host key verification failed.", "Permission denied").
+    async fn ssh_answers(&self, vm: &Vm) -> std::result::Result<(), String> {
         let keys = Keys::for_workspace(&vm.workspace_root);
         let (program, argv) = keys.ssh_argv(vm.ssh, ["true"]);
         let run = tokio::process::Command::new(&program)
             .args(&argv)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        matches!(
-            tokio::time::timeout(Duration::from_secs(30), run).await,
-            Ok(Ok(status)) if status.success()
-        )
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .output();
+        match tokio::time::timeout(Duration::from_secs(30), run).await {
+            Ok(Ok(output)) if output.status.success() => Ok(()),
+            Ok(Ok(output)) => Err(last_line(&String::from_utf8_lossy(&output.stderr))
+                .unwrap_or_else(|| format!("ssh exited with {}", output.status))),
+            Ok(Err(e)) => Err(format!("ssh could not run: {e}")),
+            Err(_) => Err("ssh did not finish within 30s".into()),
+        }
+    }
+
+    /// What the podman forward's unit says of itself, for a bring-up that
+    /// failed waiting on it: its state and result, and the last lines its
+    /// ssh wrote — a forward that cannot log in says why only there.
+    async fn forward_said(&self, vm: &Vm) -> String {
+        let unit = podman_unit(&vm.domain);
+        let shown = self
+            .systemctl(&["show", "--property=ActiveState,SubState,Result", &unit])
+            .await
+            .unwrap_or_default()
+            .replace('\n', ", ");
+        let journal = self
+            .run(
+                "journalctl",
+                vec![
+                    "--user".into(),
+                    "--unit".into(),
+                    unit.clone(),
+                    "--lines=3".into(),
+                    "--output=cat".into(),
+                    "--no-pager".into(),
+                ],
+            )
+            .await
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        if journal.is_empty() {
+            format!("its podman forward ({unit}): {shown}")
+        } else {
+            format!("its podman forward ({unit}): {shown}; it said: {journal}")
+        }
     }
 
     /// Wait for the guest to be usable: sshd answering over vsock, the
@@ -2352,9 +2702,10 @@ impl VmSession {
             ),
         );
         loop {
-            if self.ssh_answers(vm).await {
-                break;
-            }
+            let ssh_said = match self.ssh_answers(vm).await {
+                Ok(()) => break,
+                Err(said) => said,
+            };
             // A guest that is going down while we wait for it to come up —
             // the last window's shutdown landing, or vmspawn refusing to
             // start it — is not going to answer; say so at once rather than
@@ -2375,7 +2726,7 @@ impl VmSession {
             }
             if Instant::now() > deadline {
                 bail!(
-                    "{} did not let ssh in over {} within {}s\n{}",
+                    "{} did not let ssh in over {} within {}s (ssh said: {ssh_said})\n{}",
                     vm.domain,
                     vm.ssh,
                     timeout.as_secs(),
@@ -2411,10 +2762,11 @@ impl VmSession {
                     bail!("{} went down while coming up", vm.domain);
                 }
                 Err(e) if Instant::now() > deadline => bail!(
-                    "podman in {} did not answer over connection {} within {}s ({e})\n{}",
+                    "podman in {} did not answer over connection {} within {}s ({e}); {}\n{}",
                     vm.domain,
                     vm.domain,
                     timeout.as_secs(),
+                    self.forward_said(vm).await,
                     serial_tail(&vm.serial_log_path(), 20)
                 ),
                 Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
@@ -2429,18 +2781,27 @@ impl VmSession {
             return Ok(());
         };
         let unit = podman_unit(&vm.domain);
-        let active = self
-            .systemctl(&["show", "--property=ActiveState", "--value", &unit])
-            .await
-            .unwrap_or_default();
-        if VmState::of_unit(&active) == VmState::Running {
+        if self.unit_is_up(&unit).await {
             return Ok(());
         }
         let keys = Keys::for_workspace(&vm.workspace_root);
-        self.run("systemd-run", podman_forward_argv(&keys, &vm.domain, cid))
+        match self
+            .run("systemd-run", podman_forward_argv(&keys, &vm.domain, cid))
             .await
-            .context("forwarding the guest's podman socket")?;
-        Ok(())
+        {
+            Ok(_) => Ok(()),
+            Err(e) if already_loaded(&e) && self.unit_is_up(&unit).await => Ok(()),
+            Err(e) => Err(e).context("forwarding the guest's podman socket"),
+        }
+    }
+
+    /// Whether `unit` is active, or on its way there.
+    async fn unit_is_up(&self, unit: &str) -> bool {
+        let active = self
+            .systemctl(&["show", "--property=ActiveState", "--value", unit])
+            .await
+            .unwrap_or_default();
+        VmState::of_unit(&active) == VmState::Running
     }
 
     /// `podman system connection add`, named for the VM. Replaces a stale
@@ -2449,8 +2810,23 @@ impl VmSession {
         register_connection(vm, self.sandboxed).await
     }
 
-    /// Bring a VM up if it is not, and report what it costs.
+    /// Bring a VM up if it is not, and report what it costs. One at a time
+    /// per VM in this process ([`BRINGING_UP`]): a second caller waits for
+    /// the first, and then finds it running and only waits for it to be
+    /// ready, which is at once.
     pub async fn ensure_running(&self, vm: &Vm) -> Result<VmFacts> {
+        let lock = bring_up_lock(&vm.domain);
+        let _one = lock.lock().await;
+        // Its host key pinned again before anything connects: a VM whose
+        // line went missing — a `known_hosts` written over by a racing
+        // writer, before the writes were locked — waited out the whole
+        // ready timeout at every bring-up, its ssh refused as an unknown
+        // host. Idempotent.
+        if let SshAddr::Vsock(_) = vm.ssh {
+            Keys::for_workspace(&vm.workspace_root)
+                .record_host(vm.ssh)
+                .with_context(|| format!("pinning {}'s host key", vm.domain))?;
+        }
         self.bring_up(vm).await?;
         if let Err(first) = self.wait_ready(vm, READY_TIMEOUT).await {
             // A window closed a moment before this one opened sent the VM
@@ -2478,18 +2854,17 @@ impl VmSession {
     /// because that is a state a VM leaves on its own within seconds, and
     /// a launch that met it used to give up on the whole workspace.
     async fn bring_up(&self, vm: &Vm) -> Result<()> {
+        // Held until its unit has started: no window's disposal removes
+        // it from here on ([`Self::dispose`]).
+        let _in_use = crate::guest::lock_file(use_lock_path(&vm.domain)).await?;
         // Whether it returns marked — down or still up — is read before
         // the marker goes.
         crate::disposable::note_return(vm);
         // In use from here on, so what it holds is no longer known: the
         // marker its last window left goes before anything can write.
         crate::disposable::withdraw(&vm.domain);
-        if self.cancel_deferred_shutdown(&vm.workspace_root) {
-            self.say(
-                &vm.domain,
-                "a shutdown was pending from the last window; cancelled, the VM stays up",
-            );
-        }
+        self.settle_deferred_shutdown(&vm.workspace_root, Some(&vm.domain))
+            .await;
         let deadline = Instant::now() + SHUTDOWN_WAIT;
         let mut said_waiting = false;
         loop {
@@ -2544,20 +2919,29 @@ impl VmSession {
         }
     }
 
-    /// A running VM's counters: CPU time and disk bytes from its unit's
-    /// cgroup, the guest's memory as qemu holds it from the cgroup's own
-    /// accounting ([`anon_kib`]), and the network from the guest
+    /// A running VM's counters: CPU time from its unit, the disk's bytes
+    /// and the guest's memory as qemu holds it from its cgroup
+    /// ([`parse_cgroup_reading`]), and the network from the guest
     /// ([`parse_net_dev`]), since user-mode networking keeps no counter on
     /// this side. Cumulative where they are counters; the meter takes
-    /// differences. A part that cannot be read is zero.
+    /// differences. A part that cannot be read is `None`, and a VM whose
+    /// unit is not up is an error, for its last reading not to be the
+    /// baseline of the next boot's first.
     pub async fn vm_stats(&self, vm: &Vm) -> Result<VmStats> {
         let shown = self
             .systemctl(&[
                 "show",
-                "--property=CPUUsageNSec,IOReadBytes,IOWriteBytes,ControlGroup,FreezerState",
+                "--property=ActiveState,CPUUsageNSec,ControlGroup,FreezerState",
                 &vm_unit(&vm.domain),
             ])
             .await?;
+        let active = shown
+            .lines()
+            .find_map(|line| line.strip_prefix("ActiveState="))
+            .unwrap_or("");
+        if !VmState::of_unit(active).is_up() {
+            bail!("{} is not running ({active})", vm.domain);
+        }
         let mut stats = parse_unit_stats(&shown);
         if stats.frozen {
             return Ok(stats);
@@ -2568,10 +2952,18 @@ impl VmSession {
             .filter(|group| group.starts_with('/'))
         {
             if let Ok(text) = self
-                .run("cat", vec![format!("/sys/fs/cgroup{group}/memory.stat")])
+                .run(
+                    "sh",
+                    vec![
+                        "-c".into(),
+                        CGROUP_READING_SCRIPT.into(),
+                        "sh".into(),
+                        format!("/sys/fs/cgroup{group}"),
+                    ],
+                )
                 .await
             {
-                stats.rss_kib = anon_kib(&text).unwrap_or(0);
+                (stats.rss_kib, stats.disk) = parse_cgroup_reading(&text);
             }
         }
         let keys = Keys::for_workspace(&vm.workspace_root);
@@ -2581,13 +2973,13 @@ impl VmSession {
             tokio::process::Command::new(&program)
                 .args(&argv)
                 .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
                 .output(),
         )
         .await
         {
             if output.status.success() {
-                (stats.received_bytes, stats.sent_bytes) =
-                    parse_net_dev(&String::from_utf8_lossy(&output.stdout));
+                stats.network = Some(parse_net_dev(&String::from_utf8_lossy(&output.stdout)));
             }
         }
         Ok(stats)
@@ -2595,7 +2987,7 @@ impl VmSession {
 
     /// Power off every VM of this workspace after `grace`, from a transient
     /// user timer that outlives this process — the window is closing — and
-    /// that a relaunch inside the grace stops ([`Self::cancel_deferred_shutdown`])
+    /// that a relaunch inside the grace stops ([`Self::settle_deferred_shutdown`])
     /// to find the VMs up. A VM's memory is committed while it runs, so
     /// they do stop; a relaunch within two minutes, the common case while
     /// working on the IDE itself, no longer costs a whole shutdown and a
@@ -2613,32 +3005,10 @@ impl VmSession {
         // name is taken while it is (2026-10-02's sleeper that stopped the
         // VM under the window that cancelled "it").
         self.cancel_deferred_shutdown(workspace_root);
-        let unit = shutdown_unit(workspace_root);
-        let prefix = vm_prefix(workspace_root);
-        let disks = disks_dir().display().to_string();
         let (program, args) = host_argv(
             self.sandboxed,
             "systemd-run",
-            [
-                "--user".to_string(),
-                format!("--unit={unit}"),
-                "--collect".into(),
-                "--expand-environment=no".into(),
-                format!("--on-active={}", grace.as_secs().max(1)),
-                "--timer-property=AccuracySec=1s".into(),
-                format!(
-                    "--description=taste-ide: power off {}'s VMs",
-                    workspace_root.display()
-                ),
-                "--".into(),
-                "sh".into(),
-                "-c".into(),
-                DEFERRED_SHUTDOWN_SCRIPT.into(),
-                "taste-shutdown".into(),
-                prefix,
-                disks,
-                DEFERRED_POWER_OFF_WAIT.as_secs().to_string(),
-            ],
+            shutdown_timer_argv(workspace_root, grace),
         );
         let status = std::process::Command::new(program)
             .args(args)
@@ -2654,35 +3024,84 @@ impl VmSession {
         Ok(())
     }
 
-    /// Cancel a shutdown [`Self::shutdown_deferred`] left pending for this
-    /// workspace, if one is: its timer stopped so it never fires, and its
-    /// service with it — a re-check it is running
-    /// (`disposable::recheck_script`) stops containers, and must not go on
-    /// doing that under the window that cancelled it. `true` when one was
-    /// pending. Blocking, briefly.
-    pub fn cancel_deferred_shutdown(&self, workspace_root: &Path) -> bool {
+    /// Clear whatever [`Self::shutdown_deferred`] left for this workspace,
+    /// its timer and its service, whatever state they are in — what a
+    /// close does before it sets a timer of its own, whose names these
+    /// are. Blocking, briefly: the close runs off the GTK thread.
+    pub fn cancel_deferred_shutdown(&self, workspace_root: &Path) {
+        let unit = shutdown_unit(workspace_root);
+        let mut argv = vec!["--user".to_string(), "stop".to_string()];
+        argv.extend([format!("{unit}.timer"), format!("{unit}.service")]);
+        let (program, args) = host_argv(self.sandboxed, "systemctl", argv);
+        let _ = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
+    /// The last window's deferred shutdown of this workspace's VMs, dealt
+    /// with before one of them is brought up — at the top of a reconcile,
+    /// and in every bring-up — and what it was:
+    ///
+    /// - **still waiting**: its timer stopped, so it never fires, and its
+    ///   service with it.
+    /// - **gone out**: its service is running, and has asked, or is about
+    ///   to ask, the workspace's guests to power off — a guest that heard it
+    ///   stays `active` until qemu exits, and would be taken for a running
+    ///   one. Waited for, up to [`FIRED_SHUTDOWN_WAIT`], so every guest it
+    ///   reached is down before anything starts it again; only then is a
+    ///   service still at it stopped. Not stopped at once: a re-check it
+    ///   is running (`disposable::recheck_script`) is half done, and which
+    ///   guests had the power-off would be anybody's guess.
+    /// - **nothing**.
+    ///
+    /// `domain` is the VM being brought up, for its log, or `None`.
+    pub async fn settle_deferred_shutdown(
+        &self,
+        workspace_root: &Path,
+        domain: Option<&str>,
+    ) -> DeferredShutdown {
         let unit = shutdown_unit(workspace_root);
         let (timer, service) = (format!("{unit}.timer"), format!("{unit}.service"));
-        let systemctl = |args: &[&str]| {
-            let mut argv = vec!["--user".to_string()];
-            argv.extend(args.iter().map(|s| s.to_string()));
-            let (program, args) = host_argv(self.sandboxed, "systemctl", argv);
-            std::process::Command::new(program)
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-                .unwrap_or_default()
+        let read = || async {
+            let shown = self
+                .systemctl(&[
+                    "show",
+                    "--property=Id,ActiveState,SubState",
+                    &timer,
+                    &service,
+                ])
+                .await
+                .unwrap_or_default();
+            deferred_shutdown_of(&shown, &timer, &service)
         };
-        let states = systemctl(&["is-active", &timer, &service]);
-        let pending = states
-            .lines()
-            .any(|state| VmState::of_unit(state) == VmState::Running);
-        if pending {
-            systemctl(&["stop", &timer, &service]);
+        let say = |line: &str| match domain {
+            Some(domain) => self.say(domain, line),
+            None => tracing::info!("{}: {line}", workspace_root.display()),
+        };
+        match read().await {
+            DeferredShutdown::Cancelled => {
+                let _ = self.systemctl(&["stop", &timer, &service]).await;
+                say("a shutdown was pending from the last window; cancelled, its VMs stay up");
+                DeferredShutdown::Cancelled
+            }
+            DeferredShutdown::Fired => {
+                say(&format!(
+                    "the last window's shutdown went out as this one opened; waiting for it to \
+                     power its VMs off (up to {}s) before starting them again",
+                    FIRED_SHUTDOWN_WAIT.as_secs()
+                ));
+                let deadline = Instant::now() + FIRED_SHUTDOWN_WAIT;
+                while read().await == DeferredShutdown::Fired && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                let _ = self.systemctl(&["stop", &timer, &service]).await;
+                DeferredShutdown::Fired
+            }
+            DeferredShutdown::Nothing => DeferredShutdown::Nothing,
         }
-        pending
     }
 
     /// Bring a running VM up to what a new VM's credentials write — the
@@ -2984,10 +3403,22 @@ impl VmSession {
         // A unit up whose machine is not registered yet — vmspawn starting
         // — is told by its manager instead.
         if !asked && self.state(vm).await? != VmState::ShutOff {
-            self.systemctl(&["stop", "--no-block", &vm_unit(&vm.domain)])
-                .await?;
+            self.stop_unit(&vm_unit(&vm.domain), false).await?;
         }
         Ok(())
+    }
+
+    /// `systemctl --user stop` of a VM's unit, thawed first: a frozen unit
+    /// is refused a stop outright ([`vm_unit_stop`]). Which is a power-off
+    /// of its guest, waited for unless `wait` is false.
+    pub(crate) async fn stop_unit(&self, unit: &str, wait: bool) -> Result<()> {
+        let _ = self.systemctl(&["thaw", unit]).await;
+        if wait {
+            self.systemctl(&["stop", unit]).await
+        } else {
+            self.systemctl(&["stop", "--no-block", unit]).await
+        }
+        .map(drop)
     }
 
     /// Ended now: the machine terminated, or its unit stopped where
@@ -2999,7 +3430,7 @@ impl VmSession {
             let _ = self.thaw(&vm.domain).await;
         }
         if !self.machinectl("terminate", &vm.domain).await? {
-            self.systemctl(&["stop", &vm_unit(&vm.domain)]).await?;
+            self.stop_unit(&vm_unit(&vm.domain), true).await?;
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         while self.state(vm).await? != VmState::ShutOff && Instant::now() < deadline {
@@ -3053,7 +3484,10 @@ impl VmSession {
 
     /// Remove a VM entirely: its machine, its disk, its record, its
     /// credentials, its log, its podman forward and connection, and its
-    /// `known_hosts` line. The base image stays.
+    /// `known_hosts` line. The base image stays. A VM still up is
+    /// terminated first: this is for a VM the user, or a Rebuild, said to
+    /// remove. One removed because it is disposable goes through
+    /// [`Self::dispose`], which never ends one that came into use.
     pub async fn destroy(&self, vm: &Vm) -> Result<()> {
         if self.state(vm).await? != VmState::ShutOff {
             self.terminate(vm)
@@ -3061,12 +3495,46 @@ impl VmSession {
                 .with_context(|| format!("terminating {}", vm.domain))?;
         }
         self.end(vm).await;
+        self.remove(vm).await
+    }
+
+    /// `vm` removed to make room, or after long disuse, only if it may
+    /// still go at the moment it goes — not as a snapshot taken a while
+    /// before judged it: shut off, carrying its disposable marker, and
+    /// held by no open window (`disposable::still_disposable`). A
+    /// bring-up in this process holds it off ([`BRINGING_UP`]), and one in
+    /// another window does too, through the VM's use lock
+    /// ([`use_lock_path`]), which a bring-up holds from the moment it
+    /// withdraws the marker until its unit has started. `Ok(false)` when it
+    /// had come into use and was kept; never terminated.
+    pub async fn dispose(&self, vm: &Vm) -> Result<bool> {
+        let lock = bring_up_lock(&vm.domain);
+        let Ok(_quiet) = lock.try_lock() else {
+            return Ok(false);
+        };
+        let Some(_held) = crate::guest::try_lock_file(use_lock_path(&vm.domain)).await? else {
+            return Ok(false);
+        };
+        if self.state(vm).await? != VmState::ShutOff || !crate::disposable::still_disposable(vm) {
+            return Ok(false);
+        }
+        self.remove(vm).await?;
+        Ok(true)
+    }
+
+    /// What is left of a VM that is down, removed: its files, its
+    /// connection, and its pinned host key.
+    async fn remove(&self, vm: &Vm) -> Result<()> {
+        // Bound to the VM's unit, so already gone; stopped all the same for
+        // a forward that outlived it some other way.
+        let _ = self.systemctl(&["stop", &podman_unit(&vm.domain)]).await;
         for path in [
             vm.disk_path(),
             vm.record_path(),
             crate::disposable::marker_path(&vm.domain),
             crate::disposable::recheck_path(&vm.domain),
             vm.serial_log_path(),
+            use_lock_path(&vm.domain),
         ] {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -3122,6 +3590,68 @@ impl VmSession {
     }
 }
 
+/// The records in `dir` whose file names start with `prefix`, read, and
+/// those that could not be, with why.
+fn read_records(dir: &Path, prefix: &str) -> (Vec<MachineRecord>, Vec<(PathBuf, String)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut records = Vec::new();
+    let mut unreadable = Vec::new();
+    for entry in entries.flatten() {
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(prefix) && n.ends_with(".machine.json"));
+        if !named {
+            continue;
+        }
+        match MachineRecord::read(&entry.path()) {
+            Ok(record) => records.push(record),
+            Err(e) => unreadable.push((entry.path(), format!("{e:#}"))),
+        }
+    }
+    (records, unreadable)
+}
+
+/// The records this install's disks directory holds that cannot be read,
+/// with why: what the sweep reports, and leaves, since the disk beside
+/// one may be the only copy of what its VM held.
+pub fn unreadable_records() -> Vec<(PathBuf, String)> {
+    read_records(&disks_dir(), "taste-").1
+}
+
+/// What [`VmSession::sweep_orphans`] did and found.
+#[derive(Debug, Default)]
+pub struct Sweep {
+    /// What it removed or terminated: files, and units by name.
+    pub removed: Vec<PathBuf>,
+    /// The records it could not read, with why, left with their disks.
+    pub unreadable: Vec<(PathBuf, String)>,
+}
+
+/// Whether a running VM unit's record, as its [`RECORD_ENV`] names it, is
+/// this install's to judge: directly in one of `ours` (the disks
+/// directory, the golden builder's), with no `..` to step out of it.
+fn record_is_ours(record: &Path, ours: &[PathBuf]) -> bool {
+    record.is_absolute()
+        && !record
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        && record
+            .parent()
+            .is_some_and(|dir| ours.iter().any(|o| o == dir))
+        && record
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".machine.json"))
+}
+
+/// The unreadable records already said in the app log
+/// ([`VmSession::records`]).
+static UNREADABLE_TOLD: tracing_mutex::stdsync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    tracing_mutex::stdsync::Mutex::new(std::collections::BTreeSet::new());
+
 /// `systemctl show`'s blocks for the VM units, as `(name, state, record)`:
 /// the VM's name from the unit's, its state from `ActiveState` and
 /// `FreezerState`, and the record its [`RECORD_ENV`] names.
@@ -3164,6 +3694,20 @@ fn systemd_version(text: &str) -> Option<u32> {
         .next()?
         .parse()
         .ok()
+}
+
+/// The last line of what a tool wrote that says anything, trimmed.
+fn last_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+/// Whether `systemd-run` refused because the unit it was to make is there
+/// already — made a moment earlier by another bring-up of the same VM.
+fn already_loaded(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("already loaded or has a fragment file")
 }
 
 /// What a command was asked to do, for its error: the first argument that
@@ -3233,6 +3777,36 @@ static PAUSED_WHY: tracing_mutex::stdsync::Mutex<std::collections::BTreeMap<Stri
 static WRITE_READINGS: tracing_mutex::stdsync::Mutex<
     std::collections::BTreeMap<String, (Instant, u64)>,
 > = tracing_mutex::stdsync::Mutex::new(std::collections::BTreeMap::new());
+
+/// One bring-up of each VM at a time in this process, by name: two
+/// environments woken together, or the Resources row's Start racing the
+/// reconcile, each read the VM shut off and each ran `systemd-run`, and the
+/// second failed on the unit the first had just made ("Unit … was already
+/// loaded or has a fragment file"). An async lock, held across the
+/// bring-up's awaits; the map's own lock only while an entry is looked up.
+static BRINGING_UP: tracing_mutex::stdsync::Mutex<
+    std::collections::BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
+> = tracing_mutex::stdsync::Mutex::new(std::collections::BTreeMap::new());
+
+/// `domain`'s entry in [`BRINGING_UP`].
+fn bring_up_lock(domain: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    BRINGING_UP
+        .lock()
+        .unwrap()
+        .entry(domain.to_string())
+        .or_default()
+        .clone()
+}
+
+/// Where a VM's use lock is, beside its disk: held by any window's
+/// bring-up from the moment it withdraws the VM's disposable marker until
+/// its unit has started, and by a disposal while it looks and removes
+/// ([`VmSession::dispose`]) — so a VM another window is bringing into use
+/// is never removed under it. A file lock, since the windows are
+/// processes.
+pub fn use_lock_path(domain: &str) -> PathBuf {
+    disks_dir().join(format!("{domain}.lock"))
+}
 
 /// When each guest was last trimmed by [`VmSession::trim_guests`].
 static TRIMMED: tracing_mutex::stdsync::Mutex<std::collections::BTreeMap<String, Instant>> =
@@ -3928,16 +4502,18 @@ mod tests {
     /// nothing.
     #[test]
     fn a_vms_counters_are_read_off_its_unit_and_its_guest() {
-        let shown =
-            "CPUUsageNSec=149020000000\nIOReadBytes=1024\nIOWriteBytes=18446744073709551615\n\
+        let shown = "CPUUsageNSec=149020000000\nIOReadBytes=1024\n\
                      ControlGroup=/user.slice/x.service\nOther=garbage\n";
         assert_eq!(
             parse_unit_stats(shown),
             VmStats {
                 cpu_time_ns: 149_020_000_000,
-                read_bytes: 1024,
                 ..VmStats::default()
             }
+        );
+        assert_eq!(
+            parse_unit_stats("CPUUsageNSec=18446744073709551615\n").cpu_time_ns,
+            0
         );
         assert!(parse_unit_stats("IOWriteBytes=5\nFreezerState=frozen\n").frozen);
         assert!(!parse_unit_stats("FreezerState=running\n").frozen);
@@ -4079,6 +4655,263 @@ mod tests {
             !argv.iter().any(|a| a.starts_with("--set-credential")),
             "{argv:?}"
         );
+    }
+
+    /// A stop of the VM's unit, whoever asks for it, is a power-off of its
+    /// guest, waited for, and never `SIGTERM` to qemu: its `ExecStop=`
+    /// asks machined and waits for vmspawn when the power-off was taken,
+    /// and succeeds at once when there was none to take — a guest gone by
+    /// itself — without failing the unit. Run here as systemd runs it,
+    /// `$$` made `$` and `MAINPID` in the environment, with machinectl and
+    /// waitpid stood in for.
+    #[test]
+    fn a_unit_stop_is_the_guests_power_off() {
+        let argv = argv();
+        let at = argv.iter().position(|a| a == "--").unwrap();
+        let unit = &argv[..at];
+        for want in ["KillMode=mixed", "TimeoutStopSec=50s"] {
+            assert!(
+                unit.iter().any(|a| a == want),
+                "{want} missing from {unit:?}"
+            );
+        }
+        assert!(VM_UNIT_STOP_WAIT < VM_UNIT_STOP_TIMEOUT);
+        assert!(
+            VM_UNIT_STOP_TIMEOUT < Duration::from_secs(60),
+            "inside the user manager's minute at a logout"
+        );
+        let stop = unit
+            .iter()
+            .find_map(|a| a.strip_prefix("ExecStop="))
+            .expect("an ExecStop");
+        let (script, rest) = stop
+            .strip_prefix("sh -c '")
+            .and_then(|s| s.split_once("' "))
+            .expect("sh -c '…' and its arguments");
+        assert_eq!(rest, "taste-vm-stop taste-799fd7acd369bf5c-k7m2qx");
+        // systemd expands nothing in it: every `$` is the shell's.
+        assert!(!script.replace("$$", "").contains('$'), "{script}");
+        let script = script.replace("$$", "$");
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let run = |machinectl_ok: bool| {
+            let _ = std::fs::remove_file(&log);
+            let stubs = format!(
+                "machinectl() {{ echo \"machinectl $*\" >> '{log}'; return {code}; }}\n\
+                 waitpid() {{ echo \"waitpid $*\" >> '{log}'; }}\n",
+                log = log.display(),
+                code = if machinectl_ok { 0 } else { 1 },
+            );
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{stubs}{script}"))
+                .args(["taste-vm-stop", "taste-799fd7acd369bf5c-k7m2qx"])
+                .env("MAINPID", "4242")
+                .output()
+                .unwrap();
+            (
+                output.status.success(),
+                std::fs::read_to_string(&log).unwrap_or_default(),
+            )
+        };
+        let (ok, said) = run(true);
+        assert!(ok);
+        assert_eq!(
+            said,
+            "machinectl --user poweroff taste-799fd7acd369bf5c-k7m2qx\n\
+             waitpid --exited --timeout=40 4242\n"
+        );
+        let (ok, said) = run(false);
+        assert!(ok, "a guest already gone does not fail the unit");
+        assert_eq!(
+            said,
+            "machinectl --user poweroff taste-799fd7acd369bf5c-k7m2qx\n"
+        );
+    }
+
+    /// Two bring-ups of one VM: the second's `systemd-run` meets the unit
+    /// the first made, which is what was wanted, not a failure.
+    #[test]
+    fn a_unit_made_meanwhile_is_told_apart() {
+        let made = anyhow::anyhow!(
+            "systemd-run --user: Failed to start transient service unit: Unit \
+             taste-vm-taste-a-x.service was already loaded or has a fragment file."
+        );
+        assert!(already_loaded(&made));
+        assert!(already_loaded(&made.context("starting taste-a-x")));
+        assert!(!already_loaded(&anyhow::anyhow!(
+            "systemd-run --user: Failed to start transient service unit: Access denied"
+        )));
+        assert_eq!(
+            last_line("Warning: x\n\nHost key verification failed.\r\n\n").as_deref(),
+            Some("Host key verification failed.")
+        );
+        assert_eq!(last_line("\n \n"), None);
+    }
+
+    /// One bring-up of a VM at a time, and a disposal never goes ahead
+    /// while one is under way: it gives the VM up rather than wait, and
+    /// before it has asked anything of the host.
+    #[tokio::test]
+    async fn a_vm_being_brought_up_is_never_disposed_of() {
+        let lock = bring_up_lock("taste-held-k7m2qx");
+        assert!(std::sync::Arc::ptr_eq(
+            &lock,
+            &bring_up_lock("taste-held-k7m2qx")
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &lock,
+            &bring_up_lock("taste-other-k7m2qx")
+        ));
+        let _bringing_up = lock.lock().await;
+        let vm = Vm {
+            domain: "taste-held-k7m2qx".into(),
+            ssh: SshAddr::Vsock(4711),
+            workspace_root: "/nonexistent/ws".into(),
+            state: VmState::ShutOff,
+            cloud: None,
+        };
+        assert!(!VmSession::new().dispose(&vm).await.unwrap());
+    }
+
+    /// The last window's shutdown, as its units say: waiting is cancelled,
+    /// gone out is waited for, and one that fired and finished — or a
+    /// timer left `elapsed` by a release before timers went when they
+    /// fired — is nothing to wait for.
+    #[test]
+    fn a_deferred_shutdown_is_read_as_waiting_gone_out_or_nothing() {
+        let (timer, service) = ("taste-shutdown-k.timer", "taste-shutdown-k.service");
+        let shown = |timer_state: &str, service_state: &str| {
+            format!(
+                "Id={timer}\n{timer_state}\n\nId={service}\n{service_state}\n",
+                timer = timer,
+                service = service
+            )
+        };
+        let of = |text: String| deferred_shutdown_of(&text, timer, service);
+        assert_eq!(
+            of(shown(
+                "ActiveState=active\nSubState=waiting",
+                "ActiveState=inactive\nSubState=dead"
+            )),
+            DeferredShutdown::Cancelled
+        );
+        assert_eq!(
+            of(shown(
+                "ActiveState=inactive\nSubState=dead",
+                "ActiveState=active\nSubState=running"
+            )),
+            DeferredShutdown::Fired
+        );
+        assert_eq!(
+            of(shown(
+                "ActiveState=active\nSubState=elapsed",
+                "ActiveState=active\nSubState=running"
+            )),
+            DeferredShutdown::Fired
+        );
+        assert_eq!(
+            of(shown(
+                "ActiveState=active\nSubState=elapsed",
+                "ActiveState=inactive\nSubState=dead"
+            )),
+            DeferredShutdown::Nothing
+        );
+        assert_eq!(
+            of(shown(
+                "ActiveState=inactive\nSubState=dead",
+                "ActiveState=inactive\nSubState=dead"
+            )),
+            DeferredShutdown::Nothing
+        );
+        assert_eq!(of(String::new()), DeferredShutdown::Nothing);
+    }
+
+    /// A disk's bytes are counted once, on the device at the top of its
+    /// stack: on this host the LUKS mapping (252:0) over the NVMe disk
+    /// (259:0, its partition the mapping's holder) — swap's zram counted
+    /// as itself. A part that could not be read is none, not zero.
+    #[test]
+    fn a_vms_disk_is_counted_once_on_a_stacked_device() {
+        let reading = "@@memory\nanon 2400952320\nfile 8001536000\n\
+                       @@io\n\
+                       251:0 rbytes=0 wbytes=60776448 rios=0 wios=2574 dbytes=0 dios=0\n\
+                       259:0 rbytes=199585792 wbytes=4937154560 rios=3788 wios=381033 dbytes=0 dios=0\n\
+                       252:0 rbytes=199585792 wbytes=4937154560 rios=3788 wios=381033 dbytes=0 dios=0\n\
+                       @@held\n259:0\n";
+        assert_eq!(
+            parse_cgroup_reading(reading),
+            (
+                Some(2_344_680),
+                Some((199_585_792, 60_776_448 + 4_937_154_560))
+            )
+        );
+        // No I/O yet is a reading of nothing, not an absence of one.
+        assert_eq!(
+            parse_cgroup_reading("@@memory\nanon 1024\n@@io\n@@held\n"),
+            (Some(1), Some((0, 0)))
+        );
+        assert_eq!(
+            parse_cgroup_reading("@@memory\n@@failed\n@@io\n@@failed\n@@held\n"),
+            (None, None)
+        );
+        assert_eq!(parse_cgroup_reading(""), (None, None));
+        // Its holders are asked of the device and of its partitions.
+        assert!(CGROUP_READING_SCRIPT.contains("/sys/dev/block/$d/holders"));
+        assert!(CGROUP_READING_SCRIPT.contains("/sys/dev/block/$d/\"*/holders"));
+    }
+
+    /// The script that reads a cgroup, run against a directory made to
+    /// look like one: each part in its section, and a part missing said so.
+    #[test]
+    fn a_cgroup_reading_says_which_parts_it_could_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory.stat"), "anon 4096\n").unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(CGROUP_READING_SCRIPT)
+            .args(["sh", &dir.path().display().to_string()])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            parse_cgroup_reading(&String::from_utf8_lossy(&output.stdout)),
+            (Some(4), None)
+        );
+    }
+
+    /// Only a record in this install's own directories is one whose
+    /// absence ends its VM: another install's, or one stepped out of ours
+    /// with `..`, is not this install's to judge.
+    #[test]
+    fn the_sweep_judges_only_its_own_records() {
+        let ours = [PathBuf::from("/d/machines"), PathBuf::from("/d/builder")];
+        let is = |path: &str| record_is_ours(Path::new(path), &ours);
+        assert!(is("/d/machines/taste-a-x.machine.json"));
+        assert!(is("/d/builder/taste-golden-y.machine.json"));
+        assert!(!is("/other/install/machines/taste-a-x.machine.json"));
+        assert!(!is("/d/machines/../machines/taste-a-x.machine.json"));
+        assert!(!is("/d/machines/sub/taste-a-x.machine.json"));
+        assert!(!is("/d/machines/taste-a-x.qcow2"));
+        assert!(!is("machines/taste-a-x.machine.json"));
+    }
+
+    /// A record that cannot be read is reported, not dropped in silence;
+    /// the rest are read.
+    #[test]
+    fn an_unreadable_record_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        record()
+            .write(&dir.path().join("taste-a-x.machine.json"))
+            .unwrap();
+        std::fs::write(dir.path().join("taste-b-y.machine.json"), "").unwrap();
+        std::fs::write(dir.path().join("taste-c-z.qcow2"), "").unwrap();
+        let (records, unreadable) = read_records(dir.path(), "taste-");
+        assert_eq!(records.len(), 1);
+        assert_eq!(unreadable.len(), 1);
+        assert!(unreadable[0].0.ends_with("taste-b-y.machine.json"));
+        assert!(!unreadable[0].1.is_empty());
     }
 
     /// Nothing is forwarded into the guest: no port, no host network. The
@@ -4396,6 +5229,15 @@ mod tests {
     #[test]
     fn a_workspaces_shutdown_is_a_timer_named_for_it() {
         let root = Path::new("/work/proj");
+        let argv = shutdown_timer_argv(root, Duration::from_secs(120));
+        for want in [
+            format!("--unit={}", shutdown_unit(root)),
+            "--on-active=120".into(),
+            // Gone when it fires, so a timer still there is still waiting.
+            "--timer-property=RemainAfterElapse=no".into(),
+        ] {
+            assert!(argv.contains(&want), "{want} missing from {argv:?}");
+        }
         let unit = shutdown_unit(root);
         assert!(unit.starts_with("taste-shutdown-"));
         assert_ne!(unit, shutdown_unit(Path::new("/work/other")));

@@ -3131,10 +3131,15 @@ is shouted, but nothing runs either. The rows say what is missing, and
   containers stopped then, when that costs nothing, and the marker taken
   back unless the report is byte for byte the one the close saw. A
   relaunch stops the shutdown's timer and its service, re-check included,
-  and finds the containers up. Ignored files, volumes, and images are not counted: they are derived,
+  and finds the containers up — or, when the timer has already fired,
+  waits for the shutdown to finish and starts the VMs it powered off
+  (`VmSession::settle_deferred_shutdown`). Ignored files, volumes, and images are not counted: they are derived,
   and an environment is its refs plus its config. The marker is withdrawn
   before the VM is used again, in `VmSession::bring_up`, the one
-  path every local VM takes back into use. An IDE whose new VM does not
+  path every local VM takes back into use, under the VM's use lock
+  (`<domain>.lock`), which a removal for room takes too and re-checks
+  under (`VmSession::dispose`): a VM another window brought into use
+  after the listing that chose it is kept. An IDE whose new VM does not
   fit clears marked VMs that are shut off and whose owner is not open,
   least recently used first (by the disk's modification time, which a
   running guest keeps current), until it does, then the base images no disk overlays any
@@ -4011,7 +4016,10 @@ GiB free. It runs as a transient user service, `taste-vm-<name>`, of
 `-cpu max`, a free-page-reporting balloon, user-mode networking, no TPM,
 the console on the serial port and to a file, registered with the user's
 `systemd-machined` and powered off through it (`machinectl --user
-poweroff`). Being the user's service, it outlives the window that started
+poweroff`). A stop of its unit, by whoever — the user's manager at a
+logout or a host shutdown among them — is that same power-off, waited
+for (`provision::vm_unit_stop`): vmspawn meets `SIGTERM` by halting qemu,
+which is a power cut. Being the user's service, it outlives the window that started
 it, and no other program on the desktop can save or pause it — which is
 why it left session libvirt, after GNOME Boxes, quitting, saved every VM
 there (2026-12-01, docs/spikes/vmspawn.md). Podman in the guest is **rootless, as

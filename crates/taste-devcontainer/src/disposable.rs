@@ -568,8 +568,15 @@ pub async fn mark_workspace_vms(workspace_root: &Path) -> Vec<(String, Result<Ve
 /// and not owned by an IDE that is open — which could bring it up at any
 /// moment, and would withdraw the marker as it did.
 fn may_clear(vm: &Vm) -> bool {
-    vm.state == VmState::ShutOff
-        && is_marked(vm)
+    vm.state == VmState::ShutOff && still_disposable(vm)
+}
+
+/// Whether `vm` carries its marker and no open window owns it, as of now:
+/// what a disposal asks again at the moment it removes the VM
+/// (`VmSession::dispose`), after [`may_clear`] chose it from a listing a
+/// while before.
+pub(crate) fn still_disposable(vm: &Vm) -> bool {
+    is_marked(vm)
         && !(!vm.workspace_root.as_os_str().is_empty()
             && taste_core::instance::held_elsewhere(&vm.workspace_root))
 }
@@ -622,8 +629,9 @@ pub async fn clear_for_room(session: &VmSession) -> Result<()> {
     let mut cleared = false;
     for vm in vms.iter().filter(|vm| may_clear(vm)) {
         let size = allocated(vm);
-        match session.destroy(vm).await {
-            Ok(()) => {
+        match session.dispose(vm).await {
+            Ok(false) => kept_in_use(&vm.domain),
+            Ok(true) => {
                 cleared = true;
                 session.say(
                     &vm.domain,
@@ -687,8 +695,9 @@ pub async fn clear_for_floor(session: &VmSession, vm: &Vm) -> std::result::Resul
     let mut cleared = false;
     for other in vms.iter().filter(|o| o.domain != vm.domain && may_clear(o)) {
         let size = allocated(other);
-        match session.destroy(other).await {
-            Ok(()) => {
+        match session.dispose(other).await {
+            Ok(false) => kept_in_use(&other.domain),
+            Ok(true) => {
                 cleared = true;
                 session.say(
                     &other.domain,
@@ -758,8 +767,9 @@ pub async fn retire_idle(session: &VmSession, opening: &Path) -> Vec<(String, u6
             continue;
         }
         let size = allocated(&vm);
-        match session.destroy(&vm).await {
-            Ok(()) => {
+        match session.dispose(&vm).await {
+            Ok(false) => kept_in_use(&vm.domain),
+            Ok(true) => {
                 session.say(
                     &vm.domain,
                     format!(
@@ -837,8 +847,9 @@ pub async fn clear_strays(
     for vm in strays {
         let bytes = allocated(&vm);
         if may_clear(&vm) {
-            match session.destroy(&vm).await {
-                Ok(()) => {
+            match session.dispose(&vm).await {
+                Ok(false) => kept_in_use(&vm.domain),
+                Ok(true) => {
                     session.say(
                         &vm.domain,
                         format!(
@@ -864,6 +875,12 @@ pub async fn clear_strays(
         crate::guest::prune_unused_bases();
     }
     (cleared, kept)
+}
+
+/// A VM chosen for removal that had come into use by the time it was to
+/// go, kept: said in the log, since nothing went wrong.
+fn kept_in_use(domain: &str) {
+    tracing::info!("{domain}: came into use as it was to be removed; kept");
 }
 
 fn folder_name(root: &Path) -> String {

@@ -1655,7 +1655,13 @@ impl EnvironmentRegistry {
                     if vm.is_cloud() {
                         continue;
                     }
+                    // Down, or not read: no baseline kept, so the next
+                    // reading starts one rather than being measured against
+                    // a boot that is over.
                     let Ok(stats) = session.vm_stats(vm).await else {
+                        if let Some(meter) = registry.vm_meters.lock().unwrap().get_mut(&domain) {
+                            meter.last = None;
+                        }
                         continue;
                     };
                     let now = std::time::Instant::now();
@@ -1677,22 +1683,10 @@ impl EnvironmentRegistry {
                                 * 100.0)
                                 .round()
                                 .clamp(0.0, 100.0) as u16;
-                            let per_second = |now: u64, before: u64| -> u32 {
-                                (now.saturating_sub(before) as f64 / 1024.0 / seconds).round()
-                                    as u32
-                            };
-                            // Saturating: the network's are the guest's
-                            // own numbers, which it may make anything.
-                            let disk = per_second(
-                                stats.read_bytes.saturating_add(stats.written_bytes),
-                                before.read_bytes.saturating_add(before.written_bytes),
-                            );
-                            let network = per_second(
-                                stats.received_bytes.saturating_add(stats.sent_bytes),
-                                before.received_bytes.saturating_add(before.sent_bytes),
-                            );
-                            let memory_mib =
-                                u32::try_from(stats.rss_kib / 1024).unwrap_or(u32::MAX);
+                            let (disk, network, memory_mib) = meter_rates(&before, &stats, seconds);
+                            // A memory not read this time is the last one
+                            // drawn, not a dip to nothing.
+                            let memory_mib = memory_mib.unwrap_or(meter.usage.memory_now_mib);
                             meter.usage.push(cpu, memory_mib, disk, network);
                         }
                         meter.last = Some((now, stats));
@@ -3320,6 +3314,19 @@ impl EnvironmentRegistry {
         // and two reconciles placing the same checkouts would be two of
         // everything.
         let _one_at_a_time = self.reconciling.lock().await;
+        // The last window's deferred shutdown first, before any VM's state
+        // is read: cancelled while it waits, and waited out once it has
+        // gone out, so no guest it is powering off is taken for a running
+        // one (`VmSession::settle_deferred_shutdown`). Every bring-up asks
+        // again, for the paths that come here without a reconcile. Not
+        // from a probe, which provisions nothing and must not cancel the
+        // real window's shutdown of the folder it opened.
+        if crate::pool::Pool::provisioning_allowed() {
+            self.pool()
+                .session()
+                .settle_deferred_shutdown(&self.workspace_root, None)
+                .await;
+        }
         // Where the containers live, before anything asks podman anything.
         // This is the first await of the workspace's life and the only
         // place a VM is allowed to cost a minute — or, once per machine,
@@ -3554,20 +3561,48 @@ impl EnvironmentRegistry {
                 swept.stray_vms = kept;
             }
             match pool.session().sweep_orphans().await {
-                Ok(removed) if !removed.is_empty() => taste_core::app_log::push(
-                    "info",
-                    "substrate",
-                    &format!(
-                        "cleared {} leftover(s) of VMs that were never made or were lost: {}",
-                        removed.len(),
-                        removed
-                            .iter()
-                            .map(|path| path.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                ),
-                Ok(_) => {}
+                Ok(sweep) => {
+                    if !sweep.removed.is_empty() {
+                        taste_core::app_log::push(
+                            "info",
+                            "substrate",
+                            &format!(
+                                "cleared {} leftover(s) of VMs that were never made or were \
+                                 lost: {}",
+                                sweep.removed.len(),
+                                sweep
+                                    .removed
+                                    .iter()
+                                    .map(|path| path.display().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        );
+                    }
+                    // Left, with their disks: the pool cannot see these VMs,
+                    // and only a person can say what their disks are worth.
+                    for (record, why) in sweep.unreadable {
+                        let disk = record.with_file_name(
+                            record
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .and_then(|n| n.strip_suffix(".machine.json"))
+                                .map(|vm| format!("{vm}.qcow2"))
+                                .unwrap_or_default(),
+                        );
+                        taste_core::app_log::push(
+                            "warn",
+                            "substrate",
+                            &format!(
+                                "the VM record {} cannot be read ({why}), so its VM is left out \
+                                 of every pool and its disk {} is kept; remove both to reclaim \
+                                 the disk",
+                                record.display(),
+                                disk.display()
+                            ),
+                        );
+                    }
+                }
                 Err(e) => tracing::debug!("sweeping VMs' leftovers: {e:#}"),
             }
             // What is no longer wanted, though nothing is short of room yet:
@@ -5115,11 +5150,25 @@ impl EnvironmentRegistry {
         else {
             return Ok(());
         };
-        if self.substrate_of_vm(&domain).is_some() {
-            return Ok(());
-        }
         let handle =
             tokio::runtime::Handle::try_current().context("bringing a VM up needs the runtime")?;
+        // A substrate the registry has is not a VM that runs: the
+        // Resources row's Stop puts the stopped VM's back, and a guest's
+        // own idle power-off leaves its substrate as it was, and an
+        // environment started in either went on into a VM that was down.
+        // A VM on this machine is asked; a cloud host's state is GCP's, and
+        // what the registry last had of it stands.
+        if let Some(substrate) = self.substrate_of_vm(&domain) {
+            let running = match substrate.vm_details() {
+                Some(vm) if !vm.is_cloud() => handle
+                    .block_on(self.pool().state(vm))
+                    .is_ok_and(|state| state == crate::provision::VmState::Running),
+                _ => substrate.vm_facts().is_none_or(|facts| facts.running),
+            };
+            if running {
+                return Ok(());
+            }
+        }
         self.note_vm(&domain, format!("{env}: starting the VM it is in"));
         let (vm, facts) = handle
             .block_on(self.pool().ensure_vm(&domain))
@@ -6315,6 +6364,37 @@ pub(crate) fn duration_words(took: std::time::Duration) -> String {
 /// anything of it ([`EnvironmentRegistry::pool_naming`]).
 type VmNamed = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// One VM's disk and network rates, in KiB/s, between two readings
+/// `seconds` apart, and its memory now in MiB. A side either reading lacks
+/// is zero for this bucket, never the difference to a reading further
+/// back, which put everything since boot in one bucket; a memory not read
+/// is `None`. Saturating: the network's are the guest's own numbers, which
+/// it may make anything.
+fn meter_rates(
+    before: &crate::provision::VmStats,
+    now: &crate::provision::VmStats,
+    seconds: f64,
+) -> (u32, u32, Option<u32>) {
+    let rate = |then: Option<(u64, u64)>, now: Option<(u64, u64)>| -> u32 {
+        match (then, now) {
+            (Some(then), Some(now)) => {
+                let bytes = now
+                    .0
+                    .saturating_add(now.1)
+                    .saturating_sub(then.0.saturating_add(then.1));
+                (bytes as f64 / 1024.0 / seconds.max(0.001)).round() as u32
+            }
+            _ => 0,
+        }
+    };
+    (
+        rate(before.disk, now.disk),
+        rate(before.network, now.network),
+        now.rss_kib
+            .map(|kib| u32::try_from(kib / 1024).unwrap_or(u32::MAX)),
+    )
+}
+
 fn push_vm_log(
     logs: &Mutex<BTreeMap<String, VecDeque<String>>>,
     events: &EventBus,
@@ -6544,6 +6624,28 @@ pub fn mint_environment_id(
 
 #[cfg(test)]
 mod tests {
+    /// A meter's bucket is a difference between two readings of the same
+    /// side, and nothing when either lacks it: a side read again after a
+    /// miss is a baseline, not everything since boot.
+    #[test]
+    fn a_meter_carries_nothing_over_a_side_it_missed() {
+        use crate::provision::VmStats;
+        let reading = |disk: Option<(u64, u64)>, network: Option<(u64, u64)>, rss| VmStats {
+            disk,
+            network,
+            rss_kib: rss,
+            ..VmStats::default()
+        };
+        let before = reading(Some((1024, 1024)), None, Some(4096));
+        let now = reading(Some((1024, 11_264)), Some((1 << 40, 1 << 40)), None);
+        // 10 KiB written in two seconds; the network missed last time.
+        assert_eq!(meter_rates(&before, &now, 2.0), (5, 0, None));
+        let later = reading(None, Some(((1 << 40) + 2048, 1 << 40)), Some(2 << 20));
+        assert_eq!(meter_rates(&now, &later, 1.0), (0, 2, Some(2048)));
+        // Counters that went backwards — a guest's own numbers — are none.
+        assert_eq!(meter_rates(&later, &now, 1.0).1, 0);
+    }
+
     /// A fresh id is `e-` and a slug, drawn again past every one already
     /// taken, and a run of collisions ends in a refusal rather than a loop.
     #[test]

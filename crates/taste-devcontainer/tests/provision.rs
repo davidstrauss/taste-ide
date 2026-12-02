@@ -854,6 +854,61 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+
+    // Up again, by two bring-ups at once — two environments woken
+    // together — with its host key's pin lost meanwhile: both succeed, the
+    // second waiting on the first rather than meeting the unit it made, and
+    // the pin is put back before anything connects rather than every ssh
+    // being refused as an unknown host until the timeout.
+    keys.forget_host(vm.ssh).expect("unpin");
+    let rebooted = std::time::Instant::now();
+    let (first, second) = tokio::join!(session.ensure_running(&vm), session.ensure_running(&vm));
+    first.expect("the first bring-up");
+    second.expect("the second bring-up, at the same time");
+    eprintln!("up again, twice at once, in {:.1?}", rebooted.elapsed());
+    assert!(
+        rebooted.elapsed() < Duration::from_secs(150),
+        "a bring-up waited out its timeout"
+    );
+    assert!(
+        std::fs::read_to_string(keys.known_hosts())
+            .unwrap()
+            .contains(&format!("{} ", vm.ssh.known_hosts_name())),
+        "the host key is pinned again"
+    );
+
+    // A stop of its unit — what the user's manager does to it at a logout
+    // or a host shutdown — is the guest's own clean shutdown, waited for,
+    // never qemu halted under it: the console ends on the kernel's power
+    // down, and vmspawn never says it halted qemu.
+    let stopped = std::time::Instant::now();
+    let status = std::process::Command::new("systemctl")
+        .args(["--user", "stop", &unit])
+        .status()
+        .unwrap();
+    assert!(status.success(), "systemctl stop {unit}: {status}");
+    eprintln!("its unit stopped in {:.1?}", stopped.elapsed());
+    assert_eq!(session.state(&vm).await.unwrap(), VmState::ShutOff);
+    let console =
+        String::from_utf8_lossy(&std::fs::read(vm.serial_log_path()).unwrap()).into_owned();
+    let tail = console
+        .char_indices()
+        .rev()
+        .nth(2000)
+        .map_or(console.as_str(), |(at, _)| &console[at..]);
+    assert!(
+        !console.contains("Trying to halt qemu"),
+        "the unit's stop halted qemu under the guest"
+    );
+    assert!(
+        console.contains("Reached target") && console.contains("System Power Off"),
+        "the guest did not shut down cleanly: {tail}"
+    );
+    assert!(
+        console.contains("reboot: Power down"),
+        "the guest's kernel did not power down: {tail}"
+    );
+
     session.destroy(&vm).await.expect("destroy");
     cleanup.vm = None;
     assert!(
