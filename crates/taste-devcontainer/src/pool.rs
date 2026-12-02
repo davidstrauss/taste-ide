@@ -535,7 +535,12 @@ impl Pool {
         let Some(old) = vms.iter().find(|vm| vm.domain == domain) else {
             return Err(short);
         };
-        if self.session.state(old).await.ok() != Some(VmState::Running) {
+        if !self
+            .session
+            .state(old)
+            .await
+            .is_ok_and(|state| state.is_up())
+        {
             return Err(short);
         }
         self.session.say(
@@ -629,7 +634,7 @@ impl Pool {
             .list_all()
             .await?
             .into_iter()
-            .filter(|vm| vm.state == VmState::Running)
+            .filter(|vm| vm.state.is_up())
             .filter(|vm| !vm.domain.starts_with(&mine))
             .filter(|vm| {
                 vm.workspace_root.as_os_str().is_empty()
@@ -642,7 +647,7 @@ impl Pool {
     pub async fn stop_all(&self) -> Result<usize> {
         let mut stopped = 0;
         for vm in self.vms().await? {
-            if vm.state == VmState::Running {
+            if vm.state.is_up() {
                 self.session.stop(&vm).await?;
                 stopped += 1;
             }

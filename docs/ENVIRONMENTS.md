@@ -2882,10 +2882,11 @@ There is no substrate setting, no sizing knob, and no per-project
 substrate. VM sizing is IDE-decided and derived from the host
 (`taste_devcontainer::sizing`): vCPUs are every thread of the host's but
 two, which are the desktop's, memory a third of host RAM clamped to 4–16 GiB, the disk a sparse
-overlay on the shared base image as large as the host's own filesystem,
-which reserves nothing and takes only what the guest writes
-(`sizing::disk_ceiling_gib`; David, 2026-12-02: "I just don't want it all
-reserved on my host machine up front"), and a VM is refused when the disk
+overlay on the shared base image as large as the host's own filesystem up
+to 256 GiB, which reserves nothing and takes only what the guest writes
+(`sizing::disk_ceiling_gib`, `sizing::DISK_VIRTUAL_MAX_GIB` for why the
+cap; David, 2026-12-02: "I just don't want it all reserved on my host
+machine up front"), and a VM is refused when the disk
 has under 22 GiB free or when the running VMs plus this one would take
 the host past its reserve (`sizing::room_for`). Memory is creation-time: a VM
 is never given more of the one commitment, because a VM is never updated
@@ -2895,9 +2896,15 @@ a boot when the sizing gives more than the VM has (`VmSession::start`
 reads them from its record, `raise_vcpus`), since a vCPU idle costs the
 host nothing. The disk never needs growing: the guest's filesystem fills
 its whole size at bring-up, and it is the HOST whose room is watched,
-every fifteen seconds while VMs run — under 6 GiB past the floor, VMs
-marked as holding nothing the machine lacks are cleared, and what is
-still short is said (`VmSession::watch_disk`).
+every fifteen seconds while VMs run — under 6 GiB past the floor, the
+running guests are trimmed (`VmSession::trim_guests`; each also trims
+itself hourly), then VMs marked as holding nothing the machine lacks are
+cleared, and what is still short is said (`VmSession::watch_disk`) — and
+every three seconds for the guard: under the floor itself, the VMs that
+are writing are frozen, the busiest first (`systemctl --user freeze`, so
+the guest stands still with everything it was doing), paused on their
+rows in amber and in the app log, and thawed once the host is 6 GiB past
+the floor again (`sizing::disk_guard`, `VmSession::guard_disk`).
 
 **Never degrade silently — and there is nothing to degrade to.** A VM
 that exists for this workspace and will not come up, a connection the

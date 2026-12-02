@@ -314,6 +314,36 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         in_guest(&["cat", provision::GUEST_IDLE_OFF_SCRIPT_PATH]).contains("podman.sock"),
         "the guest's idle power-off is not the current one"
     );
+    // Its disk is capped, and its journal held to the cap's size.
+    assert!(
+        facts.disk_ceiling_gib <= taste_devcontainer::sizing::DISK_VIRTUAL_MAX_GIB,
+        "a {} GiB disk",
+        facts.disk_ceiling_gib
+    );
+    assert!(
+        in_guest(&["cat", provision::GUEST_JOURNALD_CONF.0]).contains("SystemMaxUse=256M"),
+        "the guest's journal is not capped"
+    );
+
+    // Frozen, as the disk guard freezes a VM writing the host full, through
+    // the same calls: paused, as its unit says, with nothing asked of the
+    // guest; then thawed, running, and answering ssh as before. This VM
+    // only — the guard itself would look at every VM on the host.
+    session.freeze(&vm.domain).await.expect("freeze");
+    assert_eq!(session.state(&vm).await.unwrap(), VmState::Paused);
+    assert!(session.vm_stats(&vm).await.unwrap().frozen);
+    assert!(session
+        .list(root)
+        .await
+        .unwrap()
+        .iter()
+        .any(|listed| listed.domain == vm.domain && listed.state == VmState::Paused));
+    session.thaw(&vm.domain).await.expect("thaw");
+    assert_eq!(session.state(&vm).await.unwrap(), VmState::Running);
+    assert!(
+        in_guest(&["echo", "thawed"]).contains("thawed"),
+        "the guest answers after a thaw"
+    );
 
     // The guest is a different kernel from the host. That difference IS
     // the isolation the whole design exists to buy.
@@ -808,7 +838,10 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
     let row = substrate.resource().expect("a VM is worth a row");
     eprintln!("resources row: {} — {}", row.name, row.status);
 
-    // Down: a clean power-off, then gone.
+    // Down: a clean power-off, then gone — from frozen, which the
+    // power-off thaws first, since a frozen guest hears nothing.
+    session.freeze(&vm.domain).await.expect("freeze");
+    assert_eq!(session.state(&vm).await.unwrap(), VmState::Paused);
     session.stop(&vm).await.expect("shutdown");
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {

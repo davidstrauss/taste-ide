@@ -124,6 +124,39 @@ pub use crate::keys::SshAddr;
 use crate::keys::{HostKey, Keys};
 use crate::sizing::Sizing;
 
+/// What a closed window's deferred shutdown runs when its timer fires
+/// ([`VmSession::shutdown_deferred`]), as `sh -c` with the workspace's VM
+/// prefix, the disks' directory, and how long the guests get, in seconds.
+/// Each of the workspace's running VMs is thawed — a frozen guest
+/// ([`VmSession::freeze`]) hears no power-off, and its vmspawn, in the same
+/// frozen cgroup, cannot pass one on — then its disposable marker's
+/// re-check is run when the close left one (`disposable::recheck_script`),
+/// the look again with the containers stopped, which only now costs
+/// nothing, and the guest is asked to power off. Then the guests are
+/// waited for, and any still up at the end is terminated: a guest that
+/// ignores the power-off — one qemu paused itself because the host's disk
+/// was full is the one that will — would otherwise hold its memory until
+/// the next launch, which is what the deferred shutdown exists to prevent.
+/// One line, as the transient unit's command it becomes is.
+pub const DEFERRED_SHUTDOWN_SCRIPT: &str =
+    "up() { systemctl --user list-units --plain --no-legend \
+     --state=active \"taste-vm-$1*.service\" | cut -d' ' -f1; }; \
+     for u in $(up \"$1\"); do m=${u#taste-vm-}; m=${m%.service}; \
+     systemctl --user thaw \"$u\" >/dev/null 2>&1; \
+     r=\"$2/$m.recheck\"; [ -f \"$r\" ] && timeout 60 sh \"$r\"; \
+     machinectl --user poweroff \"$m\" >/dev/null 2>&1; done; \
+     waited=0; while [ \"$waited\" -lt \"$3\" ] && [ -n \"$(up \"$1\")\" ]; do \
+     sleep 1; waited=$((waited + 1)); done; \
+     for u in $(up \"$1\"); do m=${u#taste-vm-}; m=${m%.service}; \
+     machinectl --user terminate \"$m\" >/dev/null 2>&1 || \
+     systemctl --user stop \"$u\" >/dev/null 2>&1; done; true";
+
+/// How long the guests of a closed window get to power off before its
+/// deferred shutdown terminates them ([`DEFERRED_SHUTDOWN_SCRIPT`]): every
+/// unit in a guest stops in ten seconds ([`GUEST_STOP_DROPINS`]), so a
+/// minute is a guest that is not going to.
+pub const DEFERRED_POWER_OFF_WAIT: Duration = Duration::from_secs(60);
+
 /// The guest's user: Fedora CoreOS's default, uid 1000, and the one that
 /// owns every checkout in the VM.
 pub const GUEST_USER: &str = "core";
@@ -753,6 +786,8 @@ pub const GUEST_RECLAIM_TIMER: &str = "[Unit]\nDescription=Hand the host back co
 /// what a guest has freed is the host's to have back, and a host short of
 /// room while its guests held tens of gibibytes already freed waited up to
 /// six hours for them when this ran every six (the review of 2026-12-02).
+/// A host that is short does not wait for the hour at all: the IDE trims
+/// every running guest itself first ([`VmSession::trim_guests`]).
 pub const GUEST_PRUNE_SCRIPT_PATH: &str = "/usr/local/bin/taste-prune-images";
 pub const GUEST_PRUNE_SCRIPT: &str = include_str!("../../../build-aux/prune-images.sh");
 pub const GUEST_TIDY_SERVICE: &str = "[Unit]\nDescription=Collect stale images and hand freed disk back to the host\n\n[Service]\nType=oneshot\nNice=19\nIOSchedulingClass=idle\nExecStart=-runuser -u core -- env XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/taste-prune-images --apply --dangling\nExecStart=sync\nExecStart=sleep 30\nExecStart=fstrim --all --quiet-unsupported\n";
@@ -1446,6 +1481,10 @@ pub const GUEST_VSOCK_SSH_POLICY: (&str, &str) = (
 pub enum VmState {
     Running,
     ShutOff,
+    /// Up, its unit frozen ([`VmSession::freeze`]): it holds its memory and
+    /// everything it was doing, and runs nothing until it is thawed. The
+    /// host's disk guard is what freezes a VM (`crate::sizing::disk_guard`).
+    Paused,
     /// Shutting down, or a state the IDE does not bring a VM up from by
     /// itself.
     Other(String),
@@ -1463,6 +1502,28 @@ impl VmState {
             other => Self::Other(other.to_string()),
         }
     }
+
+    /// A VM unit's `ActiveState` and its `FreezerState`: a unit that is up
+    /// and frozen, or freezing, is [`Self::Paused`]. systemd's freezer
+    /// states are `running`, `freezing`, `frozen`, and `thawing`, and newer
+    /// ones say why after a dash (`frozen-by-parent`).
+    pub fn of_unit_freezer(active_state: &str, freezer_state: &str) -> Self {
+        match Self::of_unit(active_state) {
+            Self::Running if is_frozen(freezer_state) => Self::Paused,
+            state => state,
+        }
+    }
+
+    /// Whether the VM holds its memory: running, or paused.
+    pub fn is_up(&self) -> bool {
+        matches!(self, Self::Running | Self::Paused)
+    }
+}
+
+/// Whether a unit's `FreezerState` is frozen, or on its way there.
+fn is_frozen(freezer_state: &str) -> bool {
+    let state = freezer_state.trim();
+    state.starts_with("frozen") || state.starts_with("freezing")
 }
 
 /// One VM's counters. `cpu_time_ns` is the CPU its unit has used since it
@@ -1476,6 +1537,9 @@ pub struct VmStats {
     pub written_bytes: u64,
     pub received_bytes: u64,
     pub sent_bytes: u64,
+    /// Its unit frozen ([`VmState::Paused`]): nothing in the guest
+    /// answers, so nothing is asked of it.
+    pub frozen: bool,
 }
 
 /// `systemctl show`'s `key=value` lines for a VM's unit, into the CPU and
@@ -1488,6 +1552,10 @@ pub fn parse_unit_stats(text: &str) -> VmStats {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
+        if key.trim() == "FreezerState" {
+            stats.frozen = is_frozen(value);
+            continue;
+        }
         let value = value
             .trim()
             .parse::<u64>()
@@ -1888,7 +1956,7 @@ impl VmSession {
         let text = self
             .systemctl(&[
                 "show",
-                "--property=Id,ActiveState,Environment",
+                "--property=Id,ActiveState,FreezerState,Environment",
                 "taste-vm-*.service",
             ])
             .await?;
@@ -2163,17 +2231,48 @@ impl VmSession {
         Ok(vm)
     }
 
+    /// Whether `vm` runs, as its unit says: its `ActiveState`, and its
+    /// `FreezerState`, so a VM the disk guard froze is
+    /// [`VmState::Paused`] rather than running.
     pub async fn state(&self, vm: &Vm) -> Result<VmState> {
-        Ok(VmState::of_unit(
-            &self
-                .systemctl(&[
-                    "show",
-                    "--property=ActiveState",
-                    "--value",
-                    &vm_unit(&vm.domain),
-                ])
-                .await?,
+        let shown = self
+            .systemctl(&[
+                "show",
+                "--property=ActiveState,FreezerState",
+                &vm_unit(&vm.domain),
+            ])
+            .await?;
+        let property = |name: &str| {
+            shown
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                .unwrap_or("")
+                .to_string()
+        };
+        Ok(VmState::of_unit_freezer(
+            &property("ActiveState"),
+            &property("FreezerState"),
         ))
+    }
+
+    /// Freeze `vm`'s unit — its cgroup, and qemu in it — through the
+    /// user's manager (`systemctl --user freeze`, documented since 246).
+    /// The guest stands still where it is, its memory held, until
+    /// [`Self::thaw`].
+    pub async fn freeze(&self, domain: &str) -> Result<()> {
+        self.systemctl(&["freeze", &vm_unit(domain)])
+            .await
+            .with_context(|| format!("freezing {domain}"))
+            .map(drop)
+    }
+
+    /// Thaw `vm`'s unit after [`Self::freeze`]: the guest goes on from
+    /// where it stood. A unit that is not frozen is left as it is.
+    pub async fn thaw(&self, domain: &str) -> Result<()> {
+        self.systemctl(&["thaw", &vm_unit(domain)])
+            .await
+            .with_context(|| format!("thawing {domain}"))
+            .map(drop)
     }
 
     /// Run `vm` as its user service, as its record says it is.
@@ -2399,6 +2498,18 @@ impl VmSession {
                     self.say(&vm.domain, "the VM is already running");
                     return Ok(());
                 }
+                // Frozen by the disk guard: it goes on once the host has
+                // room, and not before, since what froze it was its
+                // writing the host full.
+                VmState::Paused => {
+                    if crate::sizing::host_short(&disks_dir()) {
+                        bail!("{} is paused: {}", vm.domain, paused_reason(&vm.domain));
+                    }
+                    self.thaw(&vm.domain).await?;
+                    PAUSED_WHY.lock().unwrap().remove(&vm.domain);
+                    self.say(&vm.domain, "thawed: this host has room again");
+                    return Ok(());
+                }
                 VmState::ShutOff => {
                     if let Err(e) = self.raise_vcpus(vm) {
                         self.say(&vm.domain, format!("its vCPUs could not be raised: {e:#}"));
@@ -2443,11 +2554,14 @@ impl VmSession {
         let shown = self
             .systemctl(&[
                 "show",
-                "--property=CPUUsageNSec,IOReadBytes,IOWriteBytes,ControlGroup",
+                "--property=CPUUsageNSec,IOReadBytes,IOWriteBytes,ControlGroup,FreezerState",
                 &vm_unit(&vm.domain),
             ])
             .await?;
         let mut stats = parse_unit_stats(&shown);
+        if stats.frozen {
+            return Ok(stats);
+        }
         if let Some(group) = shown
             .lines()
             .find_map(|line| line.strip_prefix("ControlGroup="))
@@ -2499,13 +2613,6 @@ impl VmSession {
         // name is taken while it is (2026-10-02's sleeper that stopped the
         // VM under the window that cancelled "it").
         self.cancel_deferred_shutdown(workspace_root);
-        // Before each VM goes down, its disposable marker's re-check, when
-        // the close left one (`disposable::recheck_script`): the look again
-        // with the containers stopped, which only now costs nothing.
-        let script = "for u in $(systemctl --user list-units --plain --no-legend --state=active \
-             \"taste-vm-$1*.service\" | cut -d' ' -f1); do m=${u#taste-vm-}; m=${m%.service}; \
-             r=\"$2/$m.recheck\"; [ -f \"$r\" ] && timeout 60 sh \"$r\"; \
-             machinectl --user poweroff \"$m\" >/dev/null 2>&1; done; true";
         let unit = shutdown_unit(workspace_root);
         let prefix = vm_prefix(workspace_root);
         let disks = disks_dir().display().to_string();
@@ -2526,10 +2633,11 @@ impl VmSession {
                 "--".into(),
                 "sh".into(),
                 "-c".into(),
-                script.into(),
+                DEFERRED_SHUTDOWN_SCRIPT.into(),
                 "taste-shutdown".into(),
                 prefix,
                 disks,
+                DEFERRED_POWER_OFF_WAIT.as_secs().to_string(),
             ],
         );
         let status = std::process::Command::new(program)
@@ -2636,11 +2744,12 @@ impl VmSession {
 
     /// Whether this host still has room for what its VMs write, checked at
     /// every [`crate::sizing::DISK_CHECK_EVERY`] while `vm` runs. A VM's
-    /// disk is sparse and as large as the host's own, so nothing was
-    /// reserved for it and it never needs growing: it is the HOST that runs
-    /// short. When the room past the desktop's floor is under
-    /// [`crate::sizing::DISK_LOW_GIB`], marked VMs nobody is using go,
-    /// least recently used first (`disposable::clear_for_floor`), and what
+    /// disk is sparse and large, so nothing was reserved for it and it
+    /// never needs growing: it is the HOST that runs short. When the room
+    /// past the desktop's floor is under [`crate::sizing::DISK_LOW_GIB`],
+    /// the running guests are trimmed ([`Self::trim_guests`]), and then
+    /// marked VMs nobody is using go, least recently used first
+    /// (`disposable::clear_for_floor`), and what
     /// is still short is said once, until there is room again — and is what
     /// a build that ran out of space quotes ([`disk_short_reason`]). A VM
     /// on a cloud host is its own host.
@@ -2665,7 +2774,6 @@ impl VmSession {
                 if SHORT_TOLD.lock().unwrap().contains_key(&vm.domain) {
                     return Ok(());
                 }
-                const GIB: u64 = 1024 * 1024 * 1024;
                 let free = taste_core::environment::free_bytes(&dir).unwrap_or(0);
                 let said = format!(
                     "this host has {:.1} GiB free, and {} GiB of it is kept free for the \
@@ -2682,10 +2790,192 @@ impl VmSession {
         Ok(())
     }
 
+    /// The host's disk guarded against the guests writing it full
+    /// ([`crate::sizing::disk_guard`]), once per
+    /// [`crate::sizing::DISK_GUARD_EVERY`] from any window, for every VM on
+    /// this host whichever window's it is — the disk is the host's: under
+    /// the desktop's floor the VMs writing are frozen, the busiest first,
+    /// and once the host is no longer short every frozen one is thawed.
+    /// The VMs' units are read only while the host is short, or when
+    /// `look_anyway` asks (the slower tick, which thaws a VM an earlier
+    /// window froze), since a statfs is all a host with room needs. What
+    /// it did, said on each VM's log and in the app log.
+    pub async fn guard_disk(&self, look_anyway: bool) -> Vec<crate::sizing::DiskGuardAct> {
+        use crate::sizing::{DiskGuardAct, GuestWriting};
+        let Some(free) = taste_core::environment::free_bytes(&disks_dir()) else {
+            return Vec::new();
+        };
+        let short = free.saturating_sub(taste_core::environment::MIN_FREE_DISK_BYTES)
+            < crate::sizing::DISK_LOW_GIB * GIB;
+        if !short && !look_anyway {
+            return Vec::new();
+        }
+        let Ok(text) = self
+            .systemctl(&[
+                "show",
+                "--property=Id,ActiveState,FreezerState,IOWriteBytes",
+                "taste-vm-*.service",
+            ])
+            .await
+        else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let units = parse_unit_writes(&text);
+        let vms: Vec<GuestWriting> = {
+            let mut readings = WRITE_READINGS.lock().unwrap();
+            readings.retain(|name, _| units.iter().any(|(unit, _, _)| unit == name));
+            units
+                .iter()
+                .filter(|(_, state, _)| state.is_up())
+                .map(|(name, state, written)| {
+                    let rate = readings.insert(name.clone(), (now, *written)).and_then(
+                        |(then, before)| {
+                            let seconds = now.duration_since(then).as_secs_f64();
+                            (seconds > 0.0 && seconds <= RATE_FRESH_FOR.as_secs_f64())
+                                .then(|| (written.saturating_sub(before) as f64 / seconds) as u64)
+                        },
+                    );
+                    GuestWriting {
+                        name: name.clone(),
+                        bytes_per_sec: rate,
+                        frozen: *state == VmState::Paused,
+                    }
+                })
+                .collect()
+        };
+        let acts = crate::sizing::disk_guard(free, &vms);
+        let floor = taste_core::environment::MIN_FREE_DISK_BYTES;
+        let room = floor + crate::sizing::DISK_LOW_GIB * GIB;
+        for act in &acts {
+            match act {
+                DiskGuardAct::Freeze(name) => {
+                    let rate = vms
+                        .iter()
+                        .find(|vm| vm.name == *name)
+                        .and_then(|vm| vm.bytes_per_sec)
+                        .unwrap_or(0);
+                    if let Err(e) = self.freeze(name).await {
+                        tracing::warn!("{name}: could not be frozen: {e:#}");
+                        continue;
+                    }
+                    let why = format!(
+                        "this host's disk was down to {:.1} GiB free, under the {} GiB kept for \
+                         the desktop, while this VM wrote {} MiB/s to it; it goes on by itself \
+                         once {} GiB are free",
+                        free as f64 / GIB as f64,
+                        floor / GIB,
+                        rate >> 20,
+                        room / GIB,
+                    );
+                    self.say(name, format!("paused: {why}"));
+                    taste_core::app_log::push(
+                        "warn",
+                        "substrate",
+                        &format!("{name} paused: {why}. Free some space on this host."),
+                    );
+                    PAUSED_WHY.lock().unwrap().insert(name.clone(), why);
+                }
+                DiskGuardAct::Thaw(name) => {
+                    if let Err(e) = self.thaw(name).await {
+                        tracing::warn!("{name}: could not be thawed: {e:#}");
+                        continue;
+                    }
+                    let said = format!(
+                        "going on: this host has {:.1} GiB free again",
+                        free as f64 / GIB as f64
+                    );
+                    self.say(name, said.clone());
+                    taste_core::app_log::push("info", "substrate", &format!("{name} {said}"));
+                    PAUSED_WHY.lock().unwrap().remove(name);
+                }
+            }
+        }
+        acts
+    }
+
+    /// Every running guest on this host trimmed now, whichever window's it
+    /// is — `fstrim` over its ssh, as root, as its hourly tidy does
+    /// ([`GUEST_TIDY_SERVICE`]) — so what the guests have freed since their
+    /// last tidy is the host's again: the first thing a host short of room
+    /// tries, before any VM is cleared for it (`disposable::clear_for_floor`,
+    /// `disposable::clear_for_room`). A guest trimmed in the last
+    /// [`TRIM_AGAIN_AFTER`] is not asked again, and a frozen one cannot be.
+    /// The guests trimmed.
+    pub async fn trim_guests(&self) -> usize {
+        let vms: Vec<Vm> = self
+            .list_all()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|vm| vm.state == VmState::Running && vm.cloud.is_none())
+            .filter(|vm| {
+                TRIMMED
+                    .lock()
+                    .unwrap()
+                    .get(&vm.domain)
+                    .is_none_or(|then| then.elapsed() >= TRIM_AGAIN_AFTER)
+            })
+            .collect();
+        let mut trims = tokio::task::JoinSet::new();
+        for vm in vms {
+            TRIMMED
+                .lock()
+                .unwrap()
+                .insert(vm.domain.clone(), Instant::now());
+            trims.spawn(async move {
+                let keys = Keys::for_workspace(&vm.workspace_root);
+                let (program, argv) = keys.ssh_argv(
+                    vm.ssh,
+                    [
+                        "sudo",
+                        "-n",
+                        "sh",
+                        "-c",
+                        "sync && fstrim --all --quiet-unsupported",
+                    ],
+                );
+                let ran = tokio::time::timeout(
+                    TRIM_TIMEOUT,
+                    tokio::process::Command::new(&program)
+                        .args(&argv)
+                        .stdin(std::process::Stdio::null())
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+                let trimmed = matches!(&ran, Ok(Ok(output)) if output.status.success());
+                (vm.domain, trimmed)
+            });
+        }
+        let mut trimmed = 0;
+        while let Some(done) = trims.join_next().await {
+            if let Ok((domain, ok)) = done {
+                if ok {
+                    trimmed += 1;
+                    self.say(
+                        &domain,
+                        "trimmed, for this host is short of room: what the guest had freed is \
+                         the host's again",
+                    );
+                } else {
+                    tracing::warn!("{domain}: could not be trimmed for a host short of room");
+                }
+            }
+        }
+        trimmed
+    }
+
     /// An ACPI power-off, through the user's machined. The guest stops
     /// cleanly and keeps its disk; the next `start` is a warm boot. A VM
     /// already down is stopped.
     pub async fn stop(&self, vm: &Vm) -> Result<()> {
+        // A frozen guest hears nothing, and its vmspawn, frozen with it,
+        // cannot pass the power-off on: thawed first.
+        if self.state(vm).await? == VmState::Paused {
+            self.say(&vm.domain, "thawed, to be powered off");
+            self.thaw(&vm.domain).await?;
+        }
         self.say(&vm.domain, "asked the guest to power off (ACPI)");
         let asked = self
             .machinectl("poweroff", &vm.domain)
@@ -2703,6 +2993,11 @@ impl VmSession {
     /// Ended now: the machine terminated, or its unit stopped where
     /// machined does not have it, and waited for.
     async fn terminate(&self, vm: &Vm) -> Result<()> {
+        // Thawed, so it ends at once: a frozen process takes its signal
+        // only once it runs.
+        if self.state(vm).await.ok() == Some(VmState::Paused) {
+            let _ = self.thaw(&vm.domain).await;
+        }
         if !self.machinectl("terminate", &vm.domain).await? {
             self.systemctl(&["stop", &vm_unit(&vm.domain)]).await?;
         }
@@ -2828,13 +3123,13 @@ impl VmSession {
 }
 
 /// `systemctl show`'s blocks for the VM units, as `(name, state, record)`:
-/// the VM's name from the unit's, its state from `ActiveState`, and the
-/// record its [`RECORD_ENV`] names.
+/// the VM's name from the unit's, its state from `ActiveState` and
+/// `FreezerState`, and the record its [`RECORD_ENV`] names.
 fn parse_units(text: &str) -> Vec<(String, VmState, Option<PathBuf>)> {
     let mut units = Vec::new();
     for block in text.split("\n\n") {
         let mut name = None;
-        let mut state = VmState::ShutOff;
+        let (mut active, mut freezer) = ("", "");
         let mut record = None;
         for line in block.lines() {
             if let Some(id) = line.strip_prefix("Id=") {
@@ -2842,8 +3137,10 @@ fn parse_units(text: &str) -> Vec<(String, VmState, Option<PathBuf>)> {
                     .strip_prefix("taste-vm-")
                     .and_then(|rest| rest.strip_suffix(".service"))
                     .map(str::to_string);
-            } else if let Some(active) = line.strip_prefix("ActiveState=") {
-                state = VmState::of_unit(active);
+            } else if let Some(state) = line.strip_prefix("ActiveState=") {
+                active = state;
+            } else if let Some(state) = line.strip_prefix("FreezerState=") {
+                freezer = state;
             } else if let Some(env) = line.strip_prefix("Environment=") {
                 let env = env.trim().trim_matches('"');
                 record = env
@@ -2852,7 +3149,7 @@ fn parse_units(text: &str) -> Vec<(String, VmState, Option<PathBuf>)> {
             }
         }
         if let Some(name) = name {
-            units.push((name, state, record));
+            units.push((name, VmState::of_unit_freezer(active, freezer), record));
         }
     }
     units
@@ -2925,6 +3222,86 @@ async fn disk_budget() -> Option<DiskBudget> {
 /// ([`VmSession::watch_disk`]): said once, not at every check.
 static SHORT_TOLD: tracing_mutex::stdsync::Mutex<std::collections::BTreeMap<String, String>> =
     tracing_mutex::stdsync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The VMs [`VmSession::guard_disk`] froze, and why, for the VM's row
+/// ([`paused_reason`]).
+static PAUSED_WHY: tracing_mutex::stdsync::Mutex<std::collections::BTreeMap<String, String>> =
+    tracing_mutex::stdsync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Each VM unit's last `IOWriteBytes`, and when it was read, for
+/// [`VmSession::guard_disk`]'s rates.
+static WRITE_READINGS: tracing_mutex::stdsync::Mutex<
+    std::collections::BTreeMap<String, (Instant, u64)>,
+> = tracing_mutex::stdsync::Mutex::new(std::collections::BTreeMap::new());
+
+/// When each guest was last trimmed by [`VmSession::trim_guests`].
+static TRIMMED: tracing_mutex::stdsync::Mutex<std::collections::BTreeMap<String, Instant>> =
+    tracing_mutex::stdsync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How long a guest [`VmSession::trim_guests`] trimmed is left before it is
+/// trimmed again for a host still short.
+pub const TRIM_AGAIN_AFTER: Duration = Duration::from_secs(300);
+
+/// How long one guest's trim is waited for.
+const TRIM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The oldest reading [`VmSession::guard_disk`] makes a rate of: an older
+/// one averages a burst away.
+const RATE_FRESH_FOR: Duration = Duration::from_secs(30);
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Why `domain` is paused, as its row says it: what the disk guard said
+/// when this process froze it, or what it freezes a VM for, when another
+/// window did.
+pub fn paused_reason(domain: &str) -> String {
+    PAUSED_WHY
+        .lock()
+        .unwrap()
+        .get(domain)
+        .cloned()
+        .unwrap_or_else(|| {
+            format!(
+                "frozen while this host's disk was under the {} GiB kept for the desktop; it goes \
+             on by itself once {} GiB are free",
+                taste_core::environment::MIN_FREE_DISK_BYTES / GIB,
+                (taste_core::environment::MIN_FREE_DISK_BYTES / GIB) + crate::sizing::DISK_LOW_GIB,
+            )
+        })
+}
+
+/// `systemctl show`'s blocks for the VM units, as `(name, state, bytes
+/// written)`, for the disk guard.
+fn parse_unit_writes(text: &str) -> Vec<(String, VmState, u64)> {
+    let mut units = Vec::new();
+    for block in text.split("\n\n") {
+        let mut name = None;
+        let (mut active, mut freezer, mut written) = ("", "", 0);
+        for line in block.lines() {
+            if let Some(id) = line.strip_prefix("Id=") {
+                name = id
+                    .strip_prefix("taste-vm-")
+                    .and_then(|rest| rest.strip_suffix(".service"))
+                    .map(str::to_string);
+            } else if let Some(state) = line.strip_prefix("ActiveState=") {
+                active = state;
+            } else if let Some(state) = line.strip_prefix("FreezerState=") {
+                freezer = state;
+            } else if let Some(bytes) = line.strip_prefix("IOWriteBytes=") {
+                written = bytes
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|b| *b != u64::MAX)
+                    .unwrap_or(0);
+            }
+        }
+        if let Some(name) = name {
+            units.push((name, VmState::of_unit_freezer(active, freezer), written));
+        }
+    }
+    units
+}
 
 /// Why the host was short of room when `domain` was last checked, while it
 /// still is: what a build that ran out of space quotes, since "no space
@@ -3562,6 +3939,8 @@ mod tests {
                 ..VmStats::default()
             }
         );
+        assert!(parse_unit_stats("IOWriteBytes=5\nFreezerState=frozen\n").frozen);
+        assert!(!parse_unit_stats("FreezerState=running\n").frozen);
         let stat = "anon 2400952320\nfile 8001536000\nkernel 4096\n";
         assert_eq!(anon_kib(stat), Some(2_344_680));
         assert_eq!(anon_kib("file 1\n"), None);
@@ -3826,11 +4205,13 @@ mod tests {
     /// the record it names — quoted when the path has a space.
     #[test]
     fn the_units_say_which_vms_run_and_what_they_are() {
-        let shown = "Id=taste-vm-taste-a-x.service\nActiveState=active\n\
+        let shown = "Id=taste-vm-taste-a-x.service\nActiveState=active\nFreezerState=running\n\
                      Environment=\"TASTE_VM_RECORD=/d d/taste-a-x.machine.json\"\n\n\
                      Id=taste-vm-taste-golden-y.service\nActiveState=deactivating\n\
                      Environment=TASTE_VM_RECORD=/b/taste-golden-y.machine.json\n\n\
-                     Id=taste-vm-taste-b-z.service\nActiveState=inactive\nEnvironment=\n";
+                     Id=taste-vm-taste-b-z.service\nActiveState=inactive\nEnvironment=\n\n\
+                     Id=taste-vm-taste-c-w.service\nActiveState=active\nFreezerState=frozen\n\
+                     Environment=TASTE_VM_RECORD=/d/taste-c-w.machine.json\n";
         let units = parse_units(shown);
         assert_eq!(
             units,
@@ -3846,6 +4227,11 @@ mod tests {
                     Some(PathBuf::from("/b/taste-golden-y.machine.json"))
                 ),
                 ("taste-b-z".to_string(), VmState::ShutOff, None),
+                (
+                    "taste-c-w".to_string(),
+                    VmState::Paused,
+                    Some(PathBuf::from("/d/taste-c-w.machine.json"))
+                ),
             ]
         );
         assert_eq!(parse_units(""), vec![]);
@@ -3949,6 +4335,62 @@ mod tests {
         assert!(ok, "{err}");
         assert_eq!(out, "after changed=1\n");
         assert!(err.contains("left writable"), "{err}");
+    }
+
+    /// A closed window's shutdown thaws each guest before asking it to
+    /// power off, waits for them, and terminates the one that did not go.
+    #[test]
+    fn a_deferred_shutdown_thaws_and_terminates_a_guest_that_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = dir.path().join("up");
+        let log = dir.path().join("log");
+        std::fs::write(
+            &up,
+            "taste-vm-taste-ws-a.service\ntaste-vm-taste-ws-b.service\n",
+        )
+        .unwrap();
+        // `a` goes when asked; `b` ignores the power-off, as a guest qemu
+        // paused does.
+        let stubs = format!(
+            "systemctl() {{ case \"$*\" in *list-units*) cat '{up}';; \
+             *thaw*) echo \"thaw $3\" >> '{log}';; *) echo \"systemctl $*\" >> '{log}';; esac; }}\n\
+             machinectl() {{ echo \"$2 $3\" >> '{log}'; \
+             if [ \"$2 $3\" = 'poweroff taste-ws-a' ]; then grep -v ws-a '{up}' > '{up}.n'; mv '{up}.n' '{up}'; fi; }}\n\
+             sleep() {{ echo sleep >> '{log}'; }}\n",
+            up = up.display(),
+            log = log.display(),
+        );
+        let (ok, _, err) = sh(
+            &format!("{stubs}{DEFERRED_SHUTDOWN_SCRIPT}"),
+            &["taste-shutdown", "taste-ws-", "/nonexistent", "3"],
+        );
+        assert!(ok, "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "thaw taste-vm-taste-ws-a.service\npoweroff taste-ws-a\n\
+             thaw taste-vm-taste-ws-b.service\npoweroff taste-ws-b\n\
+             sleep\nsleep\nsleep\nterminate taste-ws-b\n"
+        );
+        assert!(!DEFERRED_SHUTDOWN_SCRIPT.contains('\n'), "one line");
+    }
+
+    /// The disk guard's reading of every VM unit: what each has written,
+    /// and whether it is frozen.
+    #[test]
+    fn the_guard_reads_what_each_vm_wrote_and_whether_it_is_frozen() {
+        let shown = "Id=taste-vm-taste-a-x.service\nActiveState=active\nFreezerState=running\n\
+                     IOWriteBytes=1048576\n\n\
+                     Id=taste-vm-taste-b-y.service\nActiveState=active\nFreezerState=frozen\n\
+                     IOWriteBytes=18446744073709551615\n\n\
+                     Id=other.service\nActiveState=active\n";
+        assert_eq!(
+            parse_unit_writes(shown),
+            vec![
+                ("taste-a-x".to_string(), VmState::Running, 1_048_576),
+                ("taste-b-y".to_string(), VmState::Paused, 0),
+            ]
+        );
+        assert!(paused_reason("taste-nobody-froze").contains("GiB"));
     }
 
     #[test]
@@ -4714,6 +5156,30 @@ mod tests {
             VmState::of_unit("maintenance"),
             VmState::Other("maintenance".into())
         );
+        // A frozen unit is up and paused, whatever its freezer says after
+        // the dash; a stopped one is stopped, frozen or not.
+        assert_eq!(
+            VmState::of_unit_freezer("active", "running"),
+            VmState::Running
+        );
+        assert_eq!(VmState::of_unit_freezer("active", ""), VmState::Running);
+        assert_eq!(
+            VmState::of_unit_freezer("active", "thawing"),
+            VmState::Running
+        );
+        for frozen in ["frozen", "freezing", "frozen-by-parent\n"] {
+            assert_eq!(
+                VmState::of_unit_freezer("active", frozen),
+                VmState::Paused,
+                "{frozen}"
+            );
+        }
+        assert_eq!(
+            VmState::of_unit_freezer("inactive", "frozen"),
+            VmState::ShutOff
+        );
+        assert!(VmState::Paused.is_up() && VmState::Running.is_up());
+        assert!(!VmState::ShutOff.is_up());
     }
 
     /// The connection is the VM's name, and the URI the socket its forward

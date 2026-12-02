@@ -2459,6 +2459,15 @@ impl Console {
                 ResourceKind::Volume => "Volume",
                 ResourceKind::Substrate => "Virtual machine",
             }));
+            // A VM the disk guard froze wears the pause glyph, amber — it
+            // is waiting on room, not broken — and says why on hover, the
+            // row's own sentence being a tooltip too
+            // (`EnvironmentRegistry::pool_resources`, "paused — …").
+            if resource.kind == ResourceKind::Substrate && resource.status.starts_with("paused") {
+                icon.set_icon_name(Some("media-playback-pause-symbolic"));
+                icon.add_css_class("warning");
+                icon.set_tooltip_text(Some(&sentence_case(&resource.status)));
+            }
             // The name takes what is left, and asks for little: a VM's
             // row carries four graphs and three buttons, and at the
             // strip's narrowest rung a fourteen-character floor pushed the

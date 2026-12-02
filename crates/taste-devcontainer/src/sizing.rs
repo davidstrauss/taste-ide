@@ -24,19 +24,19 @@
 //! counts the configured number whole, and two VMs are never admitted on
 //! the strength of one being quiet.
 //!
-//! # Why a disk is as large as the host's, and reserves nothing
+//! # Why a disk is large, and reserves nothing
 //!
 //! Disk is the other way round. A VM's disk is a qcow2 overlay on the
-//! shared base image with a virtual size of the host filesystem's own
-//! ([`disk_ceiling_gib`]), sparse, so it takes from the host only what its
-//! guest writes, and nothing is set aside for it up front (David,
-//! 2026-12-02: "Giving them large disks that auto-grow is fine. I just
-//! don't want it all reserved on my host machine up front"). Its guest's
-//! filesystem fills that size from its first bring-up, so a build never
-//! meets a ceiling of the IDE's making — one once stopped a project's
-//! `target/` with 352 GiB free on the host (2026-11-15; David: "I never
-//! asked you to set that as a hard limit") — and there is no growing to
-//! wait on.
+//! shared base image with a large virtual size — the host filesystem's
+//! own, up to [`DISK_VIRTUAL_MAX_GIB`] ([`disk_ceiling_gib`]) — sparse, so
+//! it takes from the host only what its guest writes, and nothing is set
+//! aside for it up front (David, 2026-12-02: "Giving them large disks that
+//! auto-grow is fine. I just don't want it all reserved on my host machine
+//! up front"). Its guest's filesystem fills that size from its first
+//! bring-up, so a build never meets a ceiling of the IDE's making short of
+//! a quarter of a tebibyte — one once stopped a project's `target/` with
+//! 352 GiB free on the host (2026-11-15; David: "I never asked you to set
+//! that as a hard limit") — and there is no growing to wait on.
 //!
 //! What that gives up is a promise that the disks together fit: a guest
 //! can write until the host is full. So the host's room is what is
@@ -45,11 +45,23 @@
 //! MIN_FREE_DISK_BYTES`, review 2026-09-23: "focus on preventing resource
 //! exhaustion on the desktop, specifically on disk"), and while VMs run the
 //! host is looked at every [`DISK_CHECK_EVERY`]: under [`DISK_LOW_GIB`] past
-//! the floor, VMs marked as holding nothing the machine lacks are cleared
-//! to make room, and what is still short is said (`provision::VmSession::
-//! watch_disk`). qcow2 gives back what the guest frees only once it is
-//! trimmed, which the guest does every six hours
-//! (`provision::GUEST_TIDY_SERVICE`).
+//! the floor, the running guests are trimmed first, which hands back what
+//! they have freed since their last hourly trim
+//! (`provision::GUEST_TIDY_SERVICE`), then VMs marked as holding nothing
+//! the machine lacks are cleared to make room, and what is still short is
+//! said (`provision::VmSession::watch_disk`).
+//!
+//! # A guest that writes the host full is frozen
+//!
+//! None of that stops the guest that is doing the writing, and a build
+//! writes sixteen gibibytes in half a minute. qemu meets a full host by
+//! pausing the VM itself, which nothing on this side can see or undo, and
+//! the user's home is full by then. So the host is looked at every
+//! [`DISK_GUARD_EVERY`] as well, and under the floor itself the VMs that
+//! are writing ([`WRITER_MIN_BYTES_PER_SEC`]) are frozen — their units'
+//! cgroups, by `systemctl --user freeze`, the busiest first — and thawed
+//! once the host is no longer short ([`disk_guard`]). A frozen guest keeps
+//! its memory and everything it was doing, and goes on from there.
 
 use std::path::Path;
 
@@ -80,6 +92,35 @@ pub const DISK_LOW_GIB: u64 = 6;
 /// How often the host's room is looked at while VMs run: a statfs, which
 /// costs nothing, and a build can write gigabytes in a minute.
 pub const DISK_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+/// How often the host's room is looked at for [`disk_guard`]: a statfs,
+/// and, while the host is short, one `systemctl show` of every VM's unit.
+/// A build writes half a gibibyte a second, and the guard's line is the
+/// desktop's floor, ten gibibytes, so a look every three seconds leaves the
+/// desktop most of its floor however fast the guest writes.
+pub const DISK_GUARD_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+/// The write rate past which a running VM is one that is filling the host,
+/// when [`disk_guard`] freezes: a guest at rest writes its journal and its
+/// metadata, in kilobytes a second.
+pub const WRITER_MIN_BYTES_PER_SEC: u64 = 1024 * 1024;
+/// The largest virtual size a VM's disk is made at, in GiB. Sparse either
+/// way, so the number reserves nothing; what it bounds is what one guest
+/// can do with a host far larger than anything a project needs:
+///
+/// - **qemu's L2 table cache** covers 256 GiB of a qcow2 by default on
+///   Linux (32 MiB of 64 KiB clusters); a guest writing across more than
+///   that misses it, and every miss is a read of the table off the host's
+///   disk.
+/// - **XFS's allocation groups** are sized when the base is made, 12 GiB
+///   of root in four, and growing the filesystem adds more of the same
+///   size: to a 928 GiB host's size was some three hundred of them, each
+///   with its own metadata to search, where 256 GiB is some eighty.
+/// - **One guest's reach**: with the guard ([`disk_guard`]) a guest can
+///   still write what the host has past its floor before it is frozen,
+///   and capping the disk caps that at a quarter of a tebibyte however
+///   large the host's disk is.
+///
+/// A disk made before the cap keeps its size: a qcow2 does not shrink.
+pub const DISK_VIRTUAL_MAX_GIB: u64 = 256;
 /// Memory held back for the host — the IDE, its helpers, and the desktop —
 /// when deciding whether another VM fits.
 pub const HOST_RESERVE_MIB: u64 = 8192;
@@ -91,7 +132,7 @@ pub const GUEST_RESERVE: crate::config::Grant = crate::config::Grant {
 };
 
 /// What one VM is given. Its disk is not sized here: it is the host's own
-/// size, sparse ([`disk_ceiling_gib`]).
+/// size up to a cap, sparse ([`disk_ceiling_gib`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sizing {
     pub vcpus: u32,
@@ -165,10 +206,67 @@ fn short_with(free: u64) -> bool {
 
 /// The virtual size, in GiB, a VM's disk in `dir` is made at: the size of
 /// the filesystem that holds it, which no guest could outgrow without the
-/// host being full first; at least [`DISK_START_GIB`]. Sparse, so the size
-/// reserves nothing.
+/// host being full first, up to [`DISK_VIRTUAL_MAX_GIB`]; at least
+/// [`DISK_START_GIB`]. Sparse, so the size reserves nothing.
 pub fn disk_ceiling_gib(dir: &Path) -> u64 {
-    filesystem_bytes(dir).map_or(DISK_START_GIB, |bytes| (bytes / GIB).max(DISK_START_GIB))
+    filesystem_bytes(dir).map_or(DISK_START_GIB, ceiling_for)
+}
+
+/// [`disk_ceiling_gib`] for a filesystem of `bytes`.
+fn ceiling_for(bytes: u64) -> u64 {
+    (bytes / GIB).clamp(DISK_START_GIB, DISK_VIRTUAL_MAX_GIB)
+}
+
+/// One running VM as [`disk_guard`] sees it: what it has been writing to
+/// the host, in bytes a second since the last look (`None` before a second
+/// look), and whether it is frozen already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestWriting {
+    pub name: String,
+    pub bytes_per_sec: Option<u64>,
+    pub frozen: bool,
+}
+
+/// What [`disk_guard`] has done to a VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskGuardAct {
+    Freeze(String),
+    Thaw(String),
+}
+
+/// What to do about the running VMs with `free` bytes left on the host:
+///
+/// - **under the floor** the whole IDE keeps
+///   (`taste_core::environment::MIN_FREE_DISK_BYTES`), every VM writing
+///   [`WRITER_MIN_BYTES_PER_SEC`] or more is frozen, the busiest first; one
+///   not yet measured is measured at the next look, and one at rest is
+///   left running, since freezing it gives nothing back;
+/// - **once the host is no longer short** (past [`DISK_LOW_GIB`] above the
+///   floor) every frozen VM is thawed — a band of six gibibytes, so a
+///   thawed build is not frozen again a moment later;
+/// - between the two, nothing: what is frozen stays so, and what runs runs.
+pub fn disk_guard(free: u64, vms: &[GuestWriting]) -> Vec<DiskGuardAct> {
+    if free < taste_core::environment::MIN_FREE_DISK_BYTES {
+        let mut writers: Vec<(&str, u64)> = vms
+            .iter()
+            .filter(|vm| !vm.frozen)
+            .filter_map(|vm| Some((vm.name.as_str(), vm.bytes_per_sec?)))
+            .filter(|(_, rate)| *rate >= WRITER_MIN_BYTES_PER_SEC)
+            .collect();
+        writers.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        return writers
+            .into_iter()
+            .map(|(name, _)| DiskGuardAct::Freeze(name.to_string()))
+            .collect();
+    }
+    if !short_with(free) {
+        return vms
+            .iter()
+            .filter(|vm| vm.frozen)
+            .map(|vm| DiskGuardAct::Thaw(vm.name.clone()))
+            .collect();
+    }
+    Vec::new()
 }
 
 /// The size of the filesystem holding `path`, or of the nearest ancestor
@@ -280,20 +378,79 @@ mod tests {
         assert!(short_with(0));
     }
 
-    /// A disk is as large as the filesystem that holds it, and never less
-    /// than a new VM's start.
+    /// A disk is as large as the filesystem that holds it, up to the cap,
+    /// and never less than a new VM's start.
     #[test]
-    fn a_disk_is_as_large_as_its_hosts_filesystem() {
+    fn a_disk_is_as_large_as_its_hosts_filesystem_up_to_the_cap() {
+        assert_eq!(ceiling_for(928 * GIB), DISK_VIRTUAL_MAX_GIB);
+        assert_eq!(ceiling_for(DISK_VIRTUAL_MAX_GIB * GIB), 256);
+        assert_eq!(ceiling_for(200 * GIB + GIB / 2), 200);
+        assert_eq!(ceiling_for(4 * GIB), DISK_START_GIB);
+        assert_eq!(ceiling_for(u64::MAX), DISK_VIRTUAL_MAX_GIB);
         let dir = tempfile::tempdir().unwrap();
         let size = filesystem_bytes(dir.path()).expect("statvfs answers for a tempdir");
         assert_eq!(
             disk_ceiling_gib(dir.path()),
-            (size / GIB).max(DISK_START_GIB)
+            (size / GIB).clamp(DISK_START_GIB, DISK_VIRTUAL_MAX_GIB)
         );
         // A directory not made yet is judged by the nearest that is.
         assert_eq!(
             disk_ceiling_gib(&dir.path().join("not/yet")),
             disk_ceiling_gib(dir.path())
+        );
+    }
+
+    fn writing(name: &str, rate: Option<u64>, frozen: bool) -> GuestWriting {
+        GuestWriting {
+            name: name.into(),
+            bytes_per_sec: rate,
+            frozen,
+        }
+    }
+
+    /// Under the floor the writers are frozen, the busiest first, and a
+    /// VM at rest, one not measured yet, and one frozen already are not.
+    #[test]
+    fn under_the_floor_the_writers_are_frozen_busiest_first() {
+        let floor = taste_core::environment::MIN_FREE_DISK_BYTES;
+        let mib = 1024 * 1024;
+        let vms = [
+            writing("slow", Some(4 * mib), false),
+            writing("idle", Some(20 * 1024), false),
+            writing("new", None, false),
+            writing("fast", Some(600 * mib), false),
+            writing("held", Some(900 * mib), true),
+            writing("edge", Some(WRITER_MIN_BYTES_PER_SEC), false),
+        ];
+        assert_eq!(
+            disk_guard(floor - 1, &vms),
+            vec![
+                DiskGuardAct::Freeze("fast".into()),
+                DiskGuardAct::Freeze("slow".into()),
+                DiskGuardAct::Freeze("edge".into()),
+            ]
+        );
+        assert_eq!(disk_guard(0, &[writing("idle", Some(0), false)]), vec![]);
+    }
+
+    /// Frozen VMs stay frozen while the host is short, and are thawed once
+    /// it is not; nothing is frozen above the floor, however fast it writes.
+    #[test]
+    fn frozen_vms_are_thawed_only_once_the_host_has_room() {
+        let floor = taste_core::environment::MIN_FREE_DISK_BYTES;
+        let vms = [
+            writing("held", Some(0), true),
+            writing("fast", Some(800 * 1024 * 1024), false),
+        ];
+        assert_eq!(disk_guard(floor, &vms), vec![]);
+        assert_eq!(disk_guard(floor + (DISK_LOW_GIB * GIB) - 1, &vms), vec![]);
+        assert_eq!(
+            disk_guard(floor + DISK_LOW_GIB * GIB, &vms),
+            vec![DiskGuardAct::Thaw("held".into())]
+        );
+        assert_eq!(
+            disk_guard(500 * GIB, &[writing("fast", Some(u64::MAX), false)]),
+            vec![]
         );
     }
 

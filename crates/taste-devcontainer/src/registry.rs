@@ -778,9 +778,7 @@ impl EnvironmentRegistry {
         // The facts, once it is down: `running` is what the row's buttons
         // read. A guest takes a few seconds to stop; wait for it, bounded.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while pool.state(&vm).await? == crate::provision::VmState::Running
-            && std::time::Instant::now() < deadline
-        {
+        while pool.state(&vm).await?.is_up() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         if let Ok(facts) = pool.facts(&vm).await {
@@ -1224,7 +1222,7 @@ impl EnvironmentRegistry {
                         .session()
                         .state(vm)
                         .await
-                        .is_ok_and(|state| state == crate::provision::VmState::Running)
+                        .is_ok_and(|state| state.is_up())
                 {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
@@ -1352,6 +1350,11 @@ impl EnvironmentRegistry {
                     // right and the memory is stale.
                     .filter(|facts| facts.running == (vm.state == VmState::Running));
                 let status = match (brought_up, &vm.state) {
+                    // Frozen by the disk guard, and amber on the console
+                    // for its first word.
+                    (_, VmState::Paused) => {
+                        format!("paused — {}", crate::provision::paused_reason(&vm.domain))
+                    }
                     (Some(facts), _) => facts.summary(),
                     (None, VmState::ShutOff) if vm.is_cloud() => {
                         "stopped — starts with the next environment started in it".into()
@@ -1583,6 +1586,25 @@ impl EnvironmentRegistry {
                 }
             });
         }
+        // The host's disk guarded against a guest writing it full
+        // (`VmSession::guard_disk`): a statfs every three seconds, and the
+        // VMs' units read only while the host is short, or every fifth look
+        // to thaw what an earlier window froze.
+        {
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let session = crate::provision::VmSession::new();
+                let mut looks: u32 = 0;
+                loop {
+                    tokio::time::sleep(crate::sizing::DISK_GUARD_EVERY).await;
+                    if weak.strong_count() == 0 {
+                        break;
+                    }
+                    session.guard_disk(looks.is_multiple_of(5)).await;
+                    looks = looks.wrapping_add(1);
+                }
+            });
+        }
         // The host's room, watched while its VMs write to it
         // (`VmSession::watch_disk`), on a clock of its own: a build can
         // write gigabytes in a minute.
@@ -1676,7 +1698,11 @@ impl EnvironmentRegistry {
                         meter.last = Some((now, stats));
                     }
                     // The ports' counters, from the same VM on the same
-                    // cadence: one `nft -j list` over ssh, off the reactor.
+                    // cadence: one `nft -j list` over ssh, off the reactor —
+                    // and not from a frozen guest, which answers nothing.
+                    if stats.frozen {
+                        continue;
+                    }
                     let keys = crate::keys::Keys::for_workspace(&registry.workspace_root);
                     let vm_for_ports = vm.clone();
                     let counters = tokio::task::spawn_blocking(move || {
@@ -3411,9 +3437,7 @@ impl EnvironmentRegistry {
         // now.
         let mut was_running = false;
         if let Ok(vms) = pool.vms().await {
-            was_running = vms
-                .iter()
-                .any(|vm| vm.state == crate::provision::VmState::Running);
+            was_running = vms.iter().any(|vm| vm.state.is_up());
             self.follow_vm_consoles(&vms);
         }
         let bringing_up = std::time::Instant::now();

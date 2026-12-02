@@ -600,7 +600,9 @@ fn gib(bytes: u64) -> f64 {
 }
 
 /// Room on the host for a new VM ([`crate::sizing::room_for_new_vm`]),
-/// made first when there is not enough: marked VMs that may go
+/// made first when there is not enough: the running guests trimmed, which
+/// hands back what they have freed (`VmSession::trim_guests`), then marked
+/// VMs that may go
 /// ([`may_clear`]) are removed, least recently used first ([`last_used`]),
 /// until the new one fits — and then the base images no disk is built on
 /// any more. Still short, the refusal names the VMs that were kept and
@@ -611,6 +613,10 @@ pub async fn clear_for_room(session: &VmSession) -> Result<()> {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
+    // What the running guests have freed first: it costs nobody anything.
+    if session.trim_guests().await > 0 && crate::sizing::room_for_new_vm(&dir).is_ok() {
+        return Ok(());
+    }
     let mut vms = session.list_all().await.unwrap_or_default();
     oldest_first(&mut vms, last_used);
     let mut cleared = false;
@@ -658,9 +664,10 @@ pub async fn clear_for_room(session: &VmSession) -> Result<()> {
 }
 
 /// The host above its floor again while `vm` runs ([`crate::sizing::
-/// host_short`]), as [`clear_for_room`] makes room for a new VM: marked VMs
-/// that may go ([`may_clear`]) — shut off, held by no open window — removed,
-/// least recently used first, until it is. Every VM's disk takes from the
+/// host_short`]), as [`clear_for_room`] makes room for a new VM: the running
+/// guests trimmed first (`VmSession::trim_guests`), then marked VMs that may
+/// go ([`may_clear`]) — shut off, held by no open window — removed, least
+/// recently used first, until it is. Every VM's disk takes from the
 /// host as its guest writes, so a running VM whose build is filling the
 /// host is helped by the VMs nobody is using giving their room back
 /// (2026-11-13: a Rails project's image build ran out of space while
@@ -669,6 +676,10 @@ pub async fn clear_for_room(session: &VmSession) -> Result<()> {
 pub async fn clear_for_floor(session: &VmSession, vm: &Vm) -> std::result::Result<(), String> {
     let dir = disks_dir();
     if !crate::sizing::host_short(&dir) {
+        return Ok(());
+    }
+    // What the running guests have freed first: it costs nobody anything.
+    if session.trim_guests().await > 0 && !crate::sizing::host_short(&dir) {
         return Ok(());
     }
     let mut vms = session.list_all().await.unwrap_or_default();

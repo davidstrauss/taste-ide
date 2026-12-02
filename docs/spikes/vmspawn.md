@@ -154,8 +154,8 @@ What was not checked: the vmgenid/clock behaviour after a host suspend.
    (`CPUUsageNSec`, `IOReadBytes`, `IOWriteBytes`, with `IOAccounting=yes`),
    memory the cgroup's `anon` rather than `MemoryCurrent`, which counts the
    host page cache qemu's writes pass through, and the network the
-   guest's `/proc/net/dev`. Disks are made at the host filesystem's size,
-   sparse, and the guest's root grown to fill it in the tuning; the host's
+   guest's `/proc/net/dev`. Disks are made at the host filesystem's size
+   (up to 256 GiB since the second review, below), sparse, and the guest's root grown to fill it in the tuning; the host's
    room is watched in growth's place. Running it found four more things:
    vmspawn keeps the firmware's variables in `<disk>.efinvramstate` unless
    told `--efi-nvram-state=off`, which a Fedora CoreOS guest does not need;
@@ -258,3 +258,41 @@ left as they were, fixed the same day:
   at most 16 KiB.
 - **A guest's network counters could overflow** the IDE's sums, a panic
   in a debug build; they saturate.
+
+A second review the same day, of the disks and the guest's tuning, found
+five more, fixed the same day:
+
+- **A guest could fill the host.** The host's room was watched only to
+  clear shut-off VMs and to say so; nothing stopped the VM that was
+  writing, and a build writes sixteen gibibytes in half a minute. vmspawn
+  sets no `werror`, so qemu meets ENOSPC by pausing the guest, which no
+  documented interface shows (the unit stays `active`) and which then
+  ignores the power-off. Now the host is looked at every three seconds,
+  and under the desktop's ten-gibibyte floor the VMs writing a mebibyte a
+  second or more are frozen, the busiest first, with `systemctl --user
+  freeze` on their units (documented since 246, the cgroup freezer, so
+  qemu stands still), and thawed once the host is six gibibytes past the
+  floor (`sizing::disk_guard`, `VmSession::guard_disk`). A frozen VM is
+  `VmState::Paused`, read off the unit's `FreezerState`, and says why on
+  its row, amber, and in the app log. A power-off thaws first (systemd
+  thaws only for a job of its own, and machined's power-off goes to
+  vmspawn, frozen with qemu), and the deferred shutdown waits a minute for
+  its guests and then terminates any still up — the qemu-paused one
+  included.
+- **Freed space came back every six hours.** The guest's tidy trims
+  hourly now, and a host short of room trims every running guest over its
+  ssh before it clears any VM (`VmSession::trim_guests`).
+- **A disk the host's size** — 928 GiB here — grew the golden base's
+  12 GiB root some eighty-fold, into some three hundred allocation groups,
+  past the 256 GiB qemu's default L2 cache covers, and let journald size
+  itself to four gibibytes. Disks are made at most 256 GiB
+  (`sizing::DISK_VIRTUAL_MAX_GIB`; a disk made before keeps its size), and
+  the guest's journal is held to 256 MiB (`GUEST_JOURNALD_CONF`).
+- **A release published mid golden build** pruned the base under the
+  builder and the golden base just made: the prune now counts the
+  builder's overlay as a user and passes over a base whose lock is held,
+  and `VmSession::create` holds its base's lock until its disk is on it.
+- **The tuning's GRUB step** ran under `set -e`, so a failing `mv` or
+  remount ended the whole tuning and could leave `/boot` writable; it now
+  closes `/boot` whatever happened, sets `changed` only for a write that
+  landed, and says what failed, which `tune_guest` logs at warn.
