@@ -749,12 +749,27 @@ pub const GUEST_RECLAIM_TIMER: &str = "[Unit]\nDescription=Hand the host back co
 /// XFS will not discard an extent freed since its last log checkpoint, and
 /// a trim straight after a delete handed back 121 MiB of a gibibyte where
 /// one ten seconds later handed back all of it (2026-10-26); thirty is the
-/// interval XFS checkpoints on. Every six hours, and ten minutes after
-/// boot.
+/// interval XFS checkpoints on. Every hour, and ten minutes after boot:
+/// what a guest has freed is the host's to have back, and a host short of
+/// room while its guests held tens of gibibytes already freed waited up to
+/// six hours for them when this ran every six (the review of 2026-12-02).
 pub const GUEST_PRUNE_SCRIPT_PATH: &str = "/usr/local/bin/taste-prune-images";
 pub const GUEST_PRUNE_SCRIPT: &str = include_str!("../../../build-aux/prune-images.sh");
 pub const GUEST_TIDY_SERVICE: &str = "[Unit]\nDescription=Collect stale images and hand freed disk back to the host\n\n[Service]\nType=oneshot\nNice=19\nIOSchedulingClass=idle\nExecStart=-runuser -u core -- env XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/taste-prune-images --apply --dangling\nExecStart=sync\nExecStart=sleep 30\nExecStart=fstrim --all --quiet-unsupported\n";
-pub const GUEST_TIDY_TIMER: &str = "[Unit]\nDescription=Tidy the guest's images and disk every six hours\n\n[Timer]\nOnBootSec=10min\nOnUnitActiveSec=6h\n\n[Install]\nWantedBy=timers.target\n";
+pub const GUEST_TIDY_TIMER: &str = "[Unit]\nDescription=Tidy the guest's images and disk every hour\n\n[Timer]\nOnBootSec=10min\nOnUnitActiveSec=1h\n\n[Install]\nWantedBy=timers.target\n";
+
+/// The guest's journal, held to a quarter of a gibibyte. journald sizes
+/// itself to the filesystem it is on — a tenth of it, up to four
+/// gibibytes — and a guest's root is grown to its disk's size
+/// ([`GUEST_GROW_SCRIPT`]), so by default it would keep four of the host's
+/// gibibytes of a guest's logs, which nobody reads past the last few days.
+/// Written by a new VM's credentials, and into one that predates it at
+/// bring-up ([`VmSession::tune_guest`]), journald restarted then, since it
+/// reads its settings when it starts.
+pub const GUEST_JOURNALD_CONF: (&str, &str) = (
+    "/etc/systemd/journald.conf.d/10-taste.conf",
+    "[Journal]\nSystemMaxUse=256M\n",
+);
 
 /// Units of Fedora CoreOS's that a VM made to be thrown away has no use
 /// for, masked. zincati updates the guest by rebooting it, which a VM
@@ -1066,13 +1081,18 @@ fn guest_preset(spec: &GuestSpec) -> String {
 
 /// Every file a VM of the IDE's carries beyond who it is, `(path, mode,
 /// contents)`: the stop timeouts, the inotify limits, sshd's settings,
-/// podman's out-of-memory score, the egress ruleset when asked for, the
-/// scripts, the IDE's units, the preset that keeps them enabled, and the
-/// vsock policy.
+/// podman's out-of-memory score, the journal's size, the egress ruleset
+/// when asked for, the scripts, the IDE's units, the preset that keeps
+/// them enabled, and the vsock policy.
 fn guest_files(spec: &GuestSpec) -> Vec<(String, u32, String)> {
     let mut files: Vec<(String, u32, String)> = GUEST_STOP_DROPINS
         .into_iter()
-        .chain([GUEST_INOTIFY_SYSCTL, GUEST_SSHD_CONF, GUEST_PODMAN_OOM])
+        .chain([
+            GUEST_INOTIFY_SYSCTL,
+            GUEST_SSHD_CONF,
+            GUEST_PODMAN_OOM,
+            GUEST_JOURNALD_CONF,
+        ])
         .map(|(path, contents)| (path.to_string(), 0o644, contents.to_string()))
         .collect();
     if spec.deny_private_networks {
@@ -2277,7 +2297,8 @@ impl VmSession {
                 Ok(()) => {
                     self.say(&vm.domain, "podman in the guest answers; the VM is ready");
                     if let Err(e) = self.tune_guest(vm).await {
-                        tracing::debug!("{}: guest not tuned: {e:#}", vm.domain);
+                        tracing::warn!("{}: guest not tuned: {e:#}", vm.domain);
+                        self.say(&vm.domain, format!("the guest was not tuned: {e:#}"));
                     }
                     return Ok(());
                 }
@@ -2581,6 +2602,14 @@ impl VmSession {
         if !output.status.success() {
             bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
         }
+        // A step that failed without ending the tuning says so on stderr.
+        for failed in String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter_map(|line| line.strip_prefix("taste-tune: "))
+        {
+            tracing::warn!("{}: guest tuning: {failed}", vm.domain);
+            self.say(&vm.domain, format!("guest tuning: {failed}"));
+        }
         let said = String::from_utf8_lossy(&output.stdout);
         if said.lines().any(|line| line == "grown") {
             self.say(
@@ -2596,8 +2625,9 @@ impl VmSession {
                  power-off five minutes after the IDE's last use of it, sshd's connection \
                  limits sized for the IDE, what containers run first in the out-of-memory \
                  killer's way, cold page cache handed back and memory compacted every \
-                 minute, stale images collected and the disk trimmed every six hours, \
-                 zincati and Fedora's countme, firmware, and RAID timers masked, \
+                 minute, stale images collected and the disk trimmed every hour, the \
+                 journal held to 256 MiB, zincati and Fedora's countme, firmware, and RAID \
+                 timers masked, \
                  systemd's vsock ssh let through SELinux, and the egress rules current",
             );
         }
@@ -3018,15 +3048,23 @@ fn guest_tuning_script() -> String {
         "sysctl -q -p {} >/dev/null 2>&1 || true\n",
         GUEST_INOTIFY_SYSCTL.0
     ));
-    // GRUB boots straight through ([`GUEST_GRUB_USER_CFG`]), from the next
-    // boot. /boot is mounted read-only, so it is opened for the write and
-    // closed again, and only when the file is not already so.
+    // The journal's cap ([`GUEST_JOURNALD_CONF`]), journald restarted when
+    // it is new, since it reads its settings when it starts.
     script.push_str(&format!(
-        "if ! printf '%s' '{cfg}' | cmp -s - {path}; then \
-         mount -o remount,rw /boot && printf '%s' '{cfg}' > {path}.new && \
-         mv {path}.new {path}; mount -o remount,ro /boot; changed=1; fi\n",
-        cfg = GUEST_GRUB_USER_CFG.1,
-        path = GUEST_GRUB_USER_CFG.0,
+        "journald=0\ncat > /tmp/taste-tune-journald <<'TASTE_EOF'\n{contents}TASTE_EOF\n\
+         cmp -s /tmp/taste-tune-journald {path} || journald=1\n\
+         put /tmp/taste-tune-journald {path} 644\n\
+         if [ \"$journald\" = 1 ]; then systemctl try-restart systemd-journald.service \
+         >/dev/null 2>&1 || true; fi\n",
+        path = GUEST_JOURNALD_CONF.0,
+        contents = GUEST_JOURNALD_CONF.1,
+    ));
+    // GRUB boots straight through ([`GUEST_GRUB_USER_CFG`]), from the next
+    // boot.
+    script.push_str(&guest_grub_step(
+        GUEST_GRUB_USER_CFG.0,
+        GUEST_GRUB_USER_CFG.1,
+        "/boot",
     ));
     // A reload keeps the sessions it has, this one included; a config
     // sshd would refuse is not reloaded into, so the old one stays.
@@ -3044,6 +3082,26 @@ fn guest_tuning_script() -> String {
         GUEST_TIMERS.join(" "),
     ));
     script
+}
+
+/// The tuning's GRUB step: `cfg` written to `path` on the `boot` mount,
+/// only when the file is not already so. `/boot` is mounted read-only, so
+/// it is opened for the write and closed again — closed whatever became
+/// of the write — and nothing in the step can end the tuning around it,
+/// which runs under `set -e`: a failure is said on stderr, prefixed
+/// `taste-tune:` for [`VmSession::tune_guest`] to log, and `changed` is
+/// set only when the file was written. A `mv` that failed once ended the
+/// whole tuning there, every step after it undone, with `/boot` left
+/// writable (the review of 2026-12-02).
+fn guest_grub_step(path: &str, cfg: &str, boot: &str) -> String {
+    format!(
+        "if ! printf '%s' '{cfg}' | cmp -s - {path}; then \
+         if mount -o remount,rw {boot}; then \
+         if printf '%s' '{cfg}' > {path}.new && mv {path}.new {path}; then changed=1; \
+         else rm -f {path}.new; echo 'taste-tune: {path} could not be written' >&2; fi; \
+         mount -o remount,ro {boot} || echo 'taste-tune: {boot} was left writable' >&2; \
+         else echo 'taste-tune: {boot} could not be made writable' >&2; fi; fi\n"
+    )
 }
 
 /// Empty a VM's serial log, or make it: `0600`, since what a guest says
@@ -3805,6 +3863,94 @@ mod tests {
     /// The deferred shutdown is a timer of the user's, named for the
     /// workspace, and its service powers off through machined: nothing of
     /// it is a process of the IDE's.
+    /// `sh -c` of `script` with `args`:
+    /// `(status, stdout, stderr)`.
+    fn sh(script: &str, args: &[&str]) -> (bool, String, String) {
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .args(args)
+            .output()
+            .expect("sh runs");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    /// The GRUB step under the tuning's `set -e`: a write that fails, or a
+    /// `/boot` that will not open, is said and the tuning goes on; `/boot`
+    /// is closed again whenever it was opened; and `changed` is set only by
+    /// a write that landed.
+    #[test]
+    fn the_grub_step_never_ends_the_tuning_and_closes_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user.cfg");
+        let log = dir.path().join("mounts");
+        let cfg = GUEST_GRUB_USER_CFG.1;
+        let step = guest_grub_step(&path.display().to_string(), cfg, "/fake-boot");
+        assert!(guest_tuning_script().contains(&guest_grub_step(
+            GUEST_GRUB_USER_CFG.0,
+            cfg,
+            "/boot"
+        )));
+        let run = |stubs: &str| {
+            let _ = std::fs::remove_file(&log);
+            let script = format!(
+                "set -e\nchanged=0\n\
+                 mount() {{ echo \"$*\" >> '{log}'; case \"$*\" in *rw*) return ${{RW:-0}};; esac; }}\n\
+                 {stubs}\n{step}echo \"after changed=$changed\"\n",
+                log = log.display()
+            );
+            let (ok, out, err) = sh(&script, &[]);
+            let mounts = std::fs::read_to_string(&log).unwrap_or_default();
+            (ok, out, err, mounts)
+        };
+
+        // Written: opened, written, closed, and changed.
+        let (ok, out, err, mounts) = run("");
+        assert!(ok, "{err}");
+        assert_eq!(out, "after changed=1\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cfg);
+        assert_eq!(
+            mounts,
+            "-o remount,rw /fake-boot\n-o remount,ro /fake-boot\n"
+        );
+
+        // Already so: /boot is not touched.
+        let (ok, out, _, mounts) = run("");
+        assert!(ok);
+        assert_eq!(out, "after changed=0\n");
+        assert_eq!(mounts, "");
+
+        // The rename fails: said, closed again, nothing changed, and the
+        // tuning goes on past it.
+        std::fs::remove_file(&path).unwrap();
+        let (ok, out, err, mounts) = run("mv() { return 1; }");
+        assert!(ok, "{err}");
+        assert_eq!(out, "after changed=0\n");
+        assert!(
+            err.contains("taste-tune: ") && err.contains("could not be written"),
+            "{err}"
+        );
+        assert!(mounts.ends_with("-o remount,ro /fake-boot\n"), "{mounts}");
+        assert!(!path.exists() && !dir.path().join("user.cfg.new").exists());
+
+        // /boot will not open: said, and nothing else tried.
+        let (ok, out, err, mounts) = run("RW=1");
+        assert!(ok, "{err}");
+        assert_eq!(out, "after changed=0\n");
+        assert!(err.contains("could not be made writable"), "{err}");
+        assert_eq!(mounts, "-o remount,rw /fake-boot\n");
+
+        // /boot will not close: said, and the write still counts.
+        let (ok, out, err, _) = run("mount() { case \"$*\" in *ro*) return 1;; esac; }");
+        assert!(ok, "{err}");
+        assert_eq!(out, "after changed=1\n");
+        assert!(err.contains("left writable"), "{err}");
+    }
+
     #[test]
     fn a_workspaces_shutdown_is_a_timer_named_for_it() {
         let root = Path::new("/work/proj");
