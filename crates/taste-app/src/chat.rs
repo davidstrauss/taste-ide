@@ -340,7 +340,7 @@ struct SendFacts {
 /// from an orchestrator cannot spend a slot (taste-mcp → `chat_send`), and
 /// a hold that started a container would quietly make it a fourth way in.
 /// So this holds only when something else is already on its way — the
-/// container the agent is waiting for, which `issue_start` started before
+/// container the agent is waiting for, which `environment_create` started before
 /// the chat existed — and refuses otherwise.
 fn delivery(facts: SendFacts) -> Delivery {
     if facts.held_ahead {
@@ -518,7 +518,7 @@ fn loading(facts: &LoadingFacts) -> Option<Loading> {
 /// a dropped first prompt taught us — a chat whose agent died before its
 /// first `Ready` has no session id at all, and giving up there strands
 /// whatever the IDE already accepted on its behalf: a held prompt, or an
-/// orchestrator owed the answer to `issue_start`. Silence is the right
+/// orchestrator owed the answer to `environment_create`. Silence is the right
 /// answer to a disconnect nobody is waiting on, and only to that.
 fn reconnect_wanted(has_session: bool, something_owed: bool) -> bool {
     has_session || something_owed
@@ -4867,7 +4867,7 @@ impl ChatPane {
     ///
     /// **And it waits for an agent exactly as a typed one does.** Outside
     /// the user's own environment the agent is held back until its
-    /// container is up, which is the ordinary state of a chat `issue_start`
+    /// container is up, which is the ordinary state of a chat `environment_create`
     /// has just created — so refusing here refused the first prompt of
     /// every start, while `issue_start`'s own description promised it was
     /// queued (i-0011). What it still does not do is *start* anything: see
@@ -12732,68 +12732,62 @@ impl ChatPane {
         };
         self.render_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
             ContentBlock::Text(TextContent::new(
-                "File the composer bug we talked about, put it at the top, and get someone on it. \
-                 And is i-0007 ready?",
+                "Give the payments client spike its own environment, with its own Postgres. \
+                 And is the cache work ready to land?",
             )),
         )));
-        say("Filing it as you worded it, then starting an environment for it.\n\n");
+        say("Making a separate environment for the spike, as you asked.\n\n");
         act(
-            "act-filed",
-            "issue_create",
-            json!({"title": "The composer loses a half-typed follow-up on switch",
-                   "body": "Switching chats mid-turn drops the composer text. Keep it per chat."}),
-            json!({"issue": {"id": "i-0012", "title": "The composer loses a half-typed follow-up on switch", "state": "open"}}),
-        );
-        act(
-            "act-moved",
-            "issue_reorder",
-            json!({"issue": "i-0012", "position": 0}),
-            json!({"order": ["i-0012", "i-0007", "i-0009", "i-0004"]}),
-        );
-        act(
-            "act-started",
-            "issue_start",
-            json!({"issue": "i-0012", "agent": "claude-code", "model": "opus[1m]"}),
-            json!({"chat": "i-0012", "agent": "Claude Code", "model": "opus[1m]", "note": "container not started"}),
+            "act-created",
+            "environment_create",
+            json!({"name": "payments spike", "task": "Try the new payments client against a Postgres of its own.",
+                   "agent": "claude-code", "model": "opus[1m]"}),
+            json!({"env": "e-k7m2qx", "chat": "e-k7m2qx", "name": "payments spike", "agent": "Claude Code",
+                   "model": "opus[1m]", "held": true}),
         );
         say(
-            "Now i-0007. Its branch is two commits over yours and merges clean; the tests \
-             pass in your checkout, so I merged it and completed the issue.\n\n",
+            "Now the cache work in e-4fq2nd. Its branch is two commits over yours and the tests \
+             pass in its container, so I merged it.\n\n",
         );
         act(
-            "act-completed",
-            "issue_update",
-            json!({"id": "i-0007", "state": "completed", "comment": "Merged into main after review."}),
-            json!({"issue": {"id": "i-0007", "state": "completed"}}),
+            "act-merged",
+            "review_merge",
+            json!({"environment": "e-4fq2nd"}),
+            json!({"environment": "e-4fq2nd", "branch": "agents/e-4fq2nd", "target": "main",
+                   "merged": true, "behind": 0}),
         );
         say(
-            "i-0009 asked for the same thing i-0012 now covers, so I declined it and told \
-             i-0004's agent what its failing test needs.\n\n",
+            "e-9vd3tp's branch has fallen behind yours, so I told its agent what to do, and \
+             took down e-2bx8wr, which you said to drop.\n\n",
         );
         act(
-            "act-declined",
-            "issue_update",
-            json!({"id": "i-0009", "state": "declined", "comment": "Superseded by i-0012."}),
-            json!({"issue": {"id": "i-0009", "state": "declined"}}),
+            "act-not-merged",
+            "review_merge",
+            json!({"environment": "e-9vd3tp"}),
+            json!({"environment": "e-9vd3tp", "branch": "agents/e-9vd3tp", "target": "main",
+                   "merged": false, "behind": 3}),
         );
-        // An id in backticks, and a table with ids and paths in its cells:
-        // the two ways an agent writes a backlog that once came out as a
-        // copy link and as a run of code spans leaked out of the grid
-        // (David, 2026-09-16: "These issues aren't pills").
-        say("The queue now reads, top first:\n\n\
-             | ID | Title | State |\n|---|---|---|\n\
-             | `i-0012` | The composer loses a half-typed follow-up on switch | active |\n\
-             | `i-0004` | Keep `.devcontainer/` writable in safe mode | active |\n\n\
-             `i-0012` is the one to watch.\n\n");
         act(
             "act-prompted",
             "chat_send",
-            json!({"chat": "i-0004", "text": "Your new test fails on main: rebase onto agents/i-0007 and rerun before publishing."}),
-            json!({"chat": "i-0004", "queued": false}),
+            json!({"chat": "e-9vd3tp", "text": "main moved past your branch: update_from_main, rebase onto origin/main, rerun the tests, and publish."}),
+            json!({"chat": "e-9vd3tp", "queued": false}),
+        );
+        act(
+            "act-destroyed",
+            "environment_destroy",
+            json!({"environment": "e-2bx8wr"}),
+            json!({"environment": "e-2bx8wr", "destroyed": true}),
+        );
+        act(
+            "act-migrated",
+            "environment_reinstantiate",
+            json!({"environment": "e-9vd3tp"}),
+            json!({"state": "moving"}),
         );
         say(
-            "**i-0012** is at the top and started under Claude Code on opus[1m]; i-0007 is merged \
-             and waits for your push.",
+            "**e-k7m2qx** is starting under Claude Code on opus[1m]; the cache work is in \
+             `main` and waits for your push.",
         );
         self.finalize_stream();
         // A one-line prompt, for the card's copy button: right-aligned,
@@ -16689,22 +16683,20 @@ fn next_notify_key() -> String {
 /// glance among its reads and shells (David, 2026-09-06: "Show me in the
 /// coordinator's chat the major things it does (issue creation, env
 /// starting for work, review and merge/rejection)"). Matched on the
-/// call's title, which for an MCP tool is its name.
+/// call's title, which for an MCP tool is its name. A call to a tool that
+/// is gone — the issue tools, dropped on 2026-12-02 — is no act, and a
+/// conversation that made one draws it as any other MCP step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActKind {
-    /// `issue_create`
-    Filed,
-    /// `issue_start`
-    Started,
-    /// `environment_create` — an environment with no issue behind it.
+    /// `environment_create`
     Created,
-    /// `issue_update` — completed (which is merged), declined, reopened,
-    /// or commented on.
-    Updated,
-    /// `issue_reorder`
-    Moved,
     /// `chat_send`
     Prompted,
+    /// `review_merge` — an environment's branch fast-forwarded into the
+    /// user's.
+    Merged,
+    /// `environment_destroy`
+    Destroyed,
     /// `environment_reinstantiate` — a move to a VM on the current guest
     /// release, or a rebuild on updated packages, approved.
     Migrated,
@@ -16718,7 +16710,7 @@ enum ActKind {
 /// IDE rewrites an edit's to "Edit <file>" itself — and a shell command
 /// may be titled anything at all, so a title that reads as one of the
 /// IDE's tools is a guess. A name is what the agent called: Claude Code's
-/// `mcp__taste-ide__issue_create` for ours, `Bash` or `Read` for its own,
+/// `mcp__taste-ide__chat_send` for ours, `Bash` or `Read` for its own,
 /// which no tool of ours is. Every reader of a call's identity
 /// ([`mcp_tool_name`] and what is built on it) takes this rather than the
 /// title, so an agent that names its calls is read by name throughout, and
@@ -16728,9 +16720,9 @@ fn call_key<'a>(name: Option<&'a str>, title: &'a str) -> &'a str {
 }
 
 /// The IDE tool this title IS, if it is one — in whichever dress the agent
-/// gives an MCP call: Claude Code's `mcp__taste-ide__issue_create`,
-/// Copilot's `taste-ide-issue_create`, a bare `issue_create`, Gemini's
-/// `issue_create (taste-ide MCP Server)`.
+/// gives an MCP call: Claude Code's `mcp__taste-ide__chat_send`,
+/// Copilot's `taste-ide-chat_send`, a bare `chat_send`, Gemini's
+/// `chat_send (taste-ide MCP Server)`.
 ///
 /// "Is", not "mentions": a grep titled "Searching for
 /// 'issue_create|mcp-bridge'" wore the Filed glyph and headlined itself
@@ -16761,12 +16753,10 @@ fn mcp_tool_name(title: &str) -> Option<String> {
 
 fn act_kind(title: &str) -> Option<ActKind> {
     match mcp_tool_name(title)?.as_str() {
-        "issue_create" => Some(ActKind::Filed),
-        "issue_start" => Some(ActKind::Started),
         "environment_create" => Some(ActKind::Created),
-        "issue_update" => Some(ActKind::Updated),
-        "issue_reorder" => Some(ActKind::Moved),
         "chat_send" => Some(ActKind::Prompted),
+        "review_merge" => Some(ActKind::Merged),
+        "environment_destroy" => Some(ActKind::Destroyed),
         "environment_reinstantiate" => Some(ActKind::Migrated),
         _ => None,
     }
@@ -16849,8 +16839,10 @@ fn compaction_headline(title: &str, output: Option<&serde_json::Value>) -> Optio
 /// mean; anybody else's is its name in words (`step_title`), which is as
 /// much as can honestly be said of a tool we did not define.
 ///
-/// The ones the coordinator ACTS with are not here — they are cards of
-/// their own (`act_kind`, `act_headline`), and they say more than a name.
+/// The ones the coordinator ACTS with are cards of their own in the
+/// transcript (`act_kind`, `act_headline`), which say more than a name;
+/// `review_merge` and `environment_destroy` are here as well for the
+/// permission card, which words a request with this.
 fn tool_headline(title: &str, input: Option<&serde_json::Value>) -> Option<String> {
     let name = mcp_tool_name(title)?;
     let text = |key: &str| {
@@ -16933,21 +16925,12 @@ fn tool_headline(title: &str, input: Option<&serde_json::Value>) -> Option<Strin
                 (None, _) => "Check a port's page".into(),
             }
         }
-        "issue_list" => "Read the backlog".into(),
-        "issue_status" => about("Read issue", "Read an issue", "issue"),
-        "issue_link" => about("Link issue", "Link two issues", "issue"),
-        "issue_attachment" => about(
-            "Attach a file to issue",
-            "Attach a file to an issue",
-            "issue",
-        ),
         "chat_status" => "Check where the other agents are".into(),
         "chat_transcript_tail" => about(
             "Read the recent messages in",
             "Read another agent's messages",
             "chat",
         ),
-        "review_list" => "Read what is waiting for review".into(),
         "environment_list" => "Read the environments".into(),
         "review_merge" => about(
             "Fast-forward the user's branch to the work of",
@@ -17030,7 +17013,6 @@ fn tool_headline(title: &str, input: Option<&serde_json::Value>) -> Option<Strin
             "environment",
         ),
         "environment_move" => about("Move environment", "Move an environment", "environment"),
-        "issue_delete" => about("Delete issue", "Delete an issue", "issue"),
         _ => return None,
     })
 }
@@ -17319,31 +17301,7 @@ fn act_headline(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     };
-    let issue_out = output.and_then(|o| o.get("issue"));
     match kind {
-        ActKind::Filed => {
-            let title = field(input, "title").unwrap_or_default();
-            match field(issue_out, "id") {
-                Some(id) => format!("Filed {id} · {title}"),
-                None => format!("Filing · {title}"),
-            }
-        }
-        ActKind::Started => {
-            let issue = field(input, "issue")
-                .or_else(|| field(output, "chat"))
-                .unwrap_or_else(|| "an issue".into());
-            if output.is_none() {
-                return format!("Starting {issue}…");
-            }
-            let mut line = format!("Started {issue}");
-            if let Some(agent) = field(output, "agent").or_else(|| field(input, "agent")) {
-                line.push_str(&format!(" · {agent}"));
-            }
-            if let Some(model) = field(output, "model").or_else(|| field(input, "model")) {
-                line.push_str(&format!(" · {model}"));
-            }
-            line
-        }
         ActKind::Created => {
             let name = field(input, "name").unwrap_or_else(|| "an environment".into());
             let Some(env) = field(output, "env") else {
@@ -17358,42 +17316,24 @@ fn act_headline(
             }
             line
         }
-        ActKind::Updated => {
-            // `id` in the tool's schema; `issue`, as the other issue tools
-            // name it, is what agents also send.
-            let id = field(input, "id")
-                .or_else(|| field(input, "issue"))
-                .unwrap_or_else(|| "an issue".into());
-            match field(input, "state").as_deref() {
-                Some("completed") | Some("closed") => {
-                    if output.is_some() {
-                        format!("Completed {id} · merged")
-                    } else {
-                        format!("Completing {id}…")
-                    }
-                }
-                // Under way until it answers, done once it has.
-                Some("declined") if output.is_none() => format!("Declining {id}…"),
-                Some("declined") => format!("Declined {id}"),
-                Some("active") | Some("open") if output.is_none() => format!("Reopening {id}…"),
-                Some("active") | Some("open") => format!("Reopened {id}"),
-                _ if field(input, "comment").is_some() && output.is_none() => {
-                    format!("Commenting on {id}…")
-                }
-                _ if field(input, "comment").is_some() => format!("Commented on {id}"),
-                _ if output.is_none() => format!("Updating {id}…"),
-                _ => format!("Updated {id}"),
+        ActKind::Merged => {
+            let env = field(input, "environment").unwrap_or_else(|| "an environment".into());
+            let merged = output
+                .and_then(|o| o.get("merged"))
+                .and_then(serde_json::Value::as_bool);
+            let target = field(output, "target");
+            match (merged, target) {
+                (None, _) => format!("Merging {env}…"),
+                (Some(true), Some(target)) => format!("Merged {env} into {target}"),
+                (Some(true), None) => format!("Merged {env}"),
+                (Some(false), _) => format!("Did not merge {env}"),
             }
         }
-        ActKind::Moved => {
-            let issue = field(input, "issue").unwrap_or_else(|| "an issue".into());
-            match input
-                .and_then(|v| v.get("position"))
-                .and_then(serde_json::Value::as_u64)
-            {
-                Some(0) => format!("Moved {issue} to the top"),
-                Some(position) => format!("Moved {issue} to #{}", position + 1),
-                None => format!("Moved {issue}"),
+        ActKind::Destroyed => {
+            let env = field(input, "environment").unwrap_or_else(|| "an environment".into());
+            match output.and_then(|o| o.get("destroyed")) {
+                Some(_) => format!("Destroyed {env}"),
+                None => format!("Destroying {env}…"),
             }
         }
         ActKind::Migrated => {
@@ -17411,26 +17351,28 @@ fn act_headline(
 }
 
 /// The glyph an act wears, and the tone it takes once its outcome is a
-/// traffic-light fact: completed is a success, declined an error.
+/// traffic-light fact: a merge that landed is a success. One refused is
+/// not a failure — nothing changed, and its answer says what to do — so
+/// it takes no tone.
 fn act_icon(
     kind: ActKind,
-    input: Option<&serde_json::Value>,
-    _output: Option<&serde_json::Value>,
+    _input: Option<&serde_json::Value>,
+    output: Option<&serde_json::Value>,
 ) -> (&'static str, Option<&'static str>) {
-    let state = input
-        .and_then(|v| v.get("state"))
-        .and_then(serde_json::Value::as_str);
     match kind {
-        ActKind::Filed => ("list-add-symbolic", None),
-        ActKind::Started => ("media-playback-start-symbolic", None),
         ActKind::Created => ("list-add-symbolic", None),
-        ActKind::Updated => match state {
-            Some("completed") | Some("closed") => ("checkbox-checked-symbolic", Some("success")),
-            Some("declined") => ("window-close-symbolic", Some("error")),
-            _ => ("document-edit-symbolic", None),
-        },
-        ActKind::Moved => ("view-sort-ascending-symbolic", None),
         ActKind::Prompted => ("mail-send-symbolic", None),
+        ActKind::Merged => {
+            let merged = output
+                .and_then(|o| o.get("merged"))
+                .and_then(serde_json::Value::as_bool);
+            match merged {
+                Some(true) => ("checkbox-checked-symbolic", Some("success")),
+                Some(false) => ("action-unavailable-symbolic", None),
+                None => ("checkbox-checked-symbolic", None),
+            }
+        }
+        ActKind::Destroyed => ("user-trash-symbolic", None),
         ActKind::Migrated => ("send-to-symbolic", None),
     }
 }
@@ -19808,8 +19750,8 @@ mod tests {
             Some("Search the project")
         );
         assert_eq!(
-            tool_headline("mcp__taste-ide__issue_list", None).as_deref(),
-            Some("Read the backlog")
+            tool_headline("mcp__taste-ide__environment_list", None).as_deref(),
+            Some("Read the environments")
         );
 
         // A tool the IDE did not define is not given the IDE's wording:
@@ -19820,9 +19762,12 @@ mod tests {
         // ...and the same "is the tool, does not merely mention it" rule
         // the acts are held to.
         assert_eq!(tool_headline("grep ide_search crates", None), None);
-        // The five acts are cards of their own, and say more than a name.
-        assert_eq!(tool_headline("mcp__taste-ide__issue_create", None), None);
+        // The acts are cards of their own, and say more than a name.
         assert_eq!(tool_headline("mcp__taste-ide__chat_send", None), None);
+        assert_eq!(
+            tool_headline("mcp__taste-ide__environment_create", None),
+            None
+        );
     }
 
     /// The coordinator's environment_create is a card of its own: under
@@ -19846,36 +19791,121 @@ mod tests {
         );
     }
 
+    /// review_merge and environment_destroy are cards too: under way by
+    /// the environment asked for, then what came of it.
+    #[test]
+    fn a_merge_and_a_destroy_say_what_came_of_them() {
+        let input = serde_json::json!({"environment": "e-k7m2qx"});
+        let title = |tool: &str, output: Option<serde_json::Value>| {
+            step_title(tool, Some(&input), output.as_ref()).unwrap()
+        };
+        assert_eq!(
+            title("mcp__taste-ide__review_merge", None),
+            "Merging e-k7m2qx…"
+        );
+        assert_eq!(
+            title(
+                "mcp__taste-ide__review_merge",
+                Some(serde_json::json!({"merged": true, "target": "main"}))
+            ),
+            "Merged e-k7m2qx into main"
+        );
+        assert_eq!(
+            title(
+                "mcp__taste-ide__review_merge",
+                Some(serde_json::json!({"merged": false, "target": "main"}))
+            ),
+            "Did not merge e-k7m2qx"
+        );
+        let refused = serde_json::json!({"merged": false});
+        assert_eq!(
+            act_icon(ActKind::Merged, None, Some(&refused)).1,
+            None,
+            "a refused merge changed nothing; it is not a failure"
+        );
+        assert_eq!(
+            title("mcp__taste-ide__environment_destroy", None),
+            "Destroying e-k7m2qx…"
+        );
+        assert_eq!(
+            title(
+                "mcp__taste-ide__environment_destroy",
+                Some(serde_json::json!({"destroyed": true}))
+            ),
+            "Destroyed e-k7m2qx"
+        );
+    }
+
     #[test]
     fn an_act_is_the_tool_itself_not_a_title_that_mentions_it() {
         for title in [
-            "mcp__taste-ide__issue_create",
-            "taste-ide-issue_create",
-            "issue_create",
-            "issue_create (taste-ide MCP Server)",
-            "MCP__TASTE-IDE__ISSUE_CREATE",
+            "mcp__taste-ide__chat_send",
+            "taste-ide-chat_send",
+            "chat_send",
+            "chat_send (taste-ide MCP Server)",
+            "MCP__TASTE-IDE__CHAT_SEND",
         ] {
-            assert_eq!(act_kind(title), Some(ActKind::Filed), "{title}");
+            assert_eq!(act_kind(title), Some(ActKind::Prompted), "{title}");
         }
-        assert_eq!(
-            act_kind("mcp__taste-ide__issue_start"),
-            Some(ActKind::Started)
-        );
         assert_eq!(
             act_kind("mcp__taste-ide__environment_create"),
             Some(ActKind::Created)
         );
+        assert_eq!(
+            act_kind("mcp__taste-ide__review_merge"),
+            Some(ActKind::Merged)
+        );
+        assert_eq!(
+            act_kind("mcp__taste-ide__environment_destroy"),
+            Some(ActKind::Destroyed)
+        );
         assert_eq!(act_kind("mcp__taste-ide__environment_list"), None);
-        assert_eq!(act_kind("mcp__taste-ide__issue_status"), None);
         for title in [
-            "Searching for 'issue_create|mcp-bridge|tas...'",
-            "Viewing crates/taste-mcp/src/server.rs issue_create",
-            "grep issue_create crates",
-            "issue_create is documented in server.rs",
-            "github-mcp-server-issue_create",
+            "Searching for 'chat_send|mcp-bridge|tas...'",
+            "Viewing crates/taste-mcp/src/server.rs chat_send",
+            "grep chat_send crates",
+            "chat_send is documented in server.rs",
+            "github-mcp-server-chat_send",
         ] {
             assert_eq!(act_kind(title), None, "{title}");
         }
+    }
+
+    /// The issue tools are gone (2026-12-02), and a conversation recorded
+    /// while they were here still draws its calls to them: as MCP steps,
+    /// their names in words, no act's card and no act's glyph.
+    #[test]
+    fn a_call_to_a_removed_issue_tool_draws_as_an_mcp_step() {
+        for tool in [
+            "issue_create",
+            "issue_start",
+            "issue_update",
+            "issue_reorder",
+            "issue_list",
+            "review_list",
+        ] {
+            let title = format!("mcp__taste-ide__{tool}");
+            assert_eq!(act_kind(&title), None, "{title}");
+            let input = serde_json::json!({"issue": "i-0007", "title": "Keep the place"});
+            let shown = step_title(&title, Some(&input), None).unwrap();
+            assert!(shown.ends_with("(IDE)"), "{title}: {shown}");
+        }
+        let mut model = model::Model::default();
+        let mut call =
+            agent_client_protocol::schema::v1::ToolCall::new("old", "mcp__taste-ide__issue_create");
+        call.raw_input = Some(serde_json::json!({"title": "Keep the place"}));
+        call.status = ToolCallStatus::Completed;
+        model.apply(SessionUpdate::ToolCall(call), false);
+        let step = model
+            .rows()
+            .iter()
+            .find_map(|row| match &row.kind {
+                model::Kind::Step(step) => Some(step.as_ref()),
+                _ => None,
+            })
+            .expect("the old call is a step");
+        assert_eq!(step.act, None);
+        assert_eq!(ChatPane::step_shown_title(step), "Issue Create (IDE)");
     }
 
     /// The shape `ide_exec` actually arrives in: an MCP tool call, so no

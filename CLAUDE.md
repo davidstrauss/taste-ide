@@ -38,7 +38,7 @@ final gate.
 CoreOS VM the IDE provisions per workspace through user-session libvirt
 (`taste_devcontainer::provision`, `pool`, `sizing`; a pool per workspace,
 environments placed across it by capacity) — or, when an environment is
-started with the cloud Start (or `issue_start`'s `where: "cloud"`), on a
+started with the cloud Start (or `environment_create`'s `where: "cloud"`), on a
 host of the same pool in the project's GCP, reached through an IAP tunnel
 (`taste_devcontainer::cloud`; ENVIRONMENTS → "Cloud hosts, as built";
 `examples/cloud-host` brings one up by hand) — and **nowhere else**: every
@@ -161,7 +161,7 @@ tab open over them (`chat/agents_tab.rs`; the list is the model's,
 `chat/subagents.rs`), `subagents-detail` with the running one's page open,
 `subagents-report` the finished one's, its report drawn, and `subagents-empty`
 the tab over a conversation that started none —, `acts` — the coordinator's transcript, its
-filed/started/completed/declined/moved/prompted cards —, `permission`,
+created/merged/destroyed/prompted/reinstantiated cards —, `permission`,
 `permission-edit`, `permission-standing`, `standing`,
 `none` — no chat seeded at all —, and with any of them
 `TASTE_PROBE_THOUGHT=open` opens the transcript's thoughts 1.5s in, as a

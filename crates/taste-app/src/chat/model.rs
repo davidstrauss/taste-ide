@@ -2401,12 +2401,12 @@ mod tests {
     #[test]
     fn a_named_call_is_read_by_its_name() {
         let mut model = Model::default();
-        let mut shell = ToolCall::new("c1", "mcp__taste-ide__issue_create");
+        let mut shell = ToolCall::new("c1", "mcp__taste-ide__chat_send");
         shell.name = Some("Bash".into());
         shell.kind = ToolKind::Execute;
         model.apply(SessionUpdate::ToolCall(shell), false);
-        let mut filed = ToolCall::new("c2", "Filing the fix");
-        filed.name = Some("mcp__taste-ide__issue_create".into());
+        let mut filed = ToolCall::new("c2", "Prompting the worker");
+        filed.name = Some("mcp__taste-ide__chat_send".into());
         model.apply(SessionUpdate::ToolCall(filed), false);
         let mut edit = ToolCall::new("c3", "Changing a file");
         edit.name = Some("mcp__taste-ide__ide_edit_file".into());
@@ -2416,7 +2416,7 @@ mod tests {
         model.apply(SessionUpdate::ToolCall(edit), false);
         // An update that says nothing of the name keeps the call's.
         let mut fields = ToolCallUpdateFields::new();
-        fields.title = Some("Still filing".into());
+        fields.title = Some("Still prompting".into());
         fields.status = Some(ToolCallStatus::Completed);
         model.apply(
             SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("c2", fields)),
@@ -2432,8 +2432,8 @@ mod tests {
             })
             .collect();
         assert_eq!(steps[0].act, None);
-        assert_eq!(steps[1].act, Some(ActKind::Filed));
-        assert_eq!(steps[1].key(), "mcp__taste-ide__issue_create");
+        assert_eq!(steps[1].act, Some(ActKind::Prompted));
+        assert_eq!(steps[1].key(), "mcp__taste-ide__chat_send");
         assert_eq!(steps[2].kind, ToolKind::Edit);
         assert_eq!(steps[2].title, "Edit src/lib.rs");
     }

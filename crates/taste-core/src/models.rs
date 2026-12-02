@@ -2,7 +2,7 @@
 //! session's model option takes, as the last session of that agent to say
 //! so said them.
 //!
-//! A model is a value in one session's advertised list, so `issue_start`
+//! A model is a value in one session's advertised list, so `environment_create`
 //! could not check one until the environment it made had a session, and a
 //! coordinator asked for ids it had no way to see: `claude-opus-5-5[1m]`,
 //! a model's full name, where Claude Code advertises `opus[1m]` (David,

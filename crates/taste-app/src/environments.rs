@@ -1,8 +1,8 @@
 //! Making an environment: the one path, and the names it uses.
 //!
 //! An environment is created by a person — Start on an issue, or the
-//! backlog's New environment — or by the coordinator — `issue_start`, or
-//! `environment_create` — and all four come through here. One started for
+//! backlog's New environment — or by the coordinator's
+//! `environment_create`, and all three come through here. One started for
 //! an issue takes the issue's id; one made without an issue takes a fresh
 //! `e-` id ([`fresh_id`]). What every path must agree on is that the clone
 //! never runs on the GTK thread.

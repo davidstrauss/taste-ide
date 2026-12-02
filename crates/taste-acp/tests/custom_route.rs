@@ -1,8 +1,8 @@
-//! `issue_start` with `agent: "claude-code-custom"` produces a chat whose
+//! `environment_create` with `agent: "claude-code-custom"` produces a chat whose
 //! placeholder is routed customly.
 //!
 //! The sentence is the gate's, and this is as much of it as a headless
-//! test can hold. What `issue_start` does with an `agent` is hand it to
+//! test can hold. What `environment_create` does with an `agent` is hand it to
 //! the chat strip, which selects that registry entry on the pane, whose
 //! spawn calls [`taste_acp::authproxy::spawn_env`] with the spec — and
 //! that mints the placeholder for the upstream the spec names
@@ -169,7 +169,7 @@ async fn a_chat_started_on_the_custom_claude_code_spends_on_the_custom_server() 
 }
 
 /// The other half of the same rule: every other agent — plain Claude Code
-/// above all, which is the default and what `issue_start` starts when no
+/// above all, which is the default and what `environment_create` starts when no
 /// agent is named — stays on the API. A chat reaches the user's hardware
 /// because somebody opened it as the agent that does.
 #[test]

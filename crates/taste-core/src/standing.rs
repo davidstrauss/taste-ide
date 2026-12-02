@@ -8,7 +8,7 @@
 //! agent home, so an answer an agent persisted would live in that one
 //! world; with eleven environments restored at startup, an answer given
 //! once would have to be given eleven times, and again for every
-//! environment `issue_start` makes tomorrow.
+//! environment `environment_create` makes tomorrow.
 //!
 //! So the IDE keeps the answer. It already mediates every permission
 //! request, from every environment, in one process, which makes a standing
@@ -359,7 +359,7 @@ mod tests {
         asked.persist().unwrap();
 
         // ...and so is an environment that did not exist when it was given.
-        // `issue_start` makes a clone and the IDE makes a pane for it; both
+        // `environment_create` makes a clone and the IDE makes a pane for it; both
         // read this book, and a book opened now is born holding the policy.
         let born_later = StandingAnswers::with_base_for_tests(base.path(), root);
         assert_eq!(born_later.answer("ide_search"), Some(StandingAnswer::Allow));

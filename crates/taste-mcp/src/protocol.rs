@@ -89,21 +89,21 @@ impl Response {
 /// `readOnlyHint: false` and `destructiveHint: true`, so an unannotated
 /// listing reads as a possibly-destructive mutation, and a client set to
 /// approve reads automatically is right to stop and ask about it. Ours
-/// carried no annotations at all, which is why `issue_list` — a query
-/// against a git ref — put a Yes/No card in front of the user on a chat
+/// carried no annotations at all, which is why a query against a git ref
+/// — the old issue list — put a Yes/No card in front of the user on a chat
 /// whose permission mode was Auto (David, 2026-09-08: "it keeps giving me
 /// these prompts even though the agent is set to use AI review").
 ///
 /// Stated here, once, for every tool the IDE serves, rather than beside
 /// each declaration: this is the same question `orchestration::is_write`
-/// answers for its own six, and the answer belongs in one place where it
+/// answers for its own, and the answer belongs in one place where it
 /// can be read down as a list and tested for completeness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     /// Reads and reports. Changes nothing, so a client may run it freely.
     Read,
-    /// Changes something, and nothing it changes is beyond recovery: a
-    /// filed issue, a reordered queue, a prompt sent to another agent.
+    /// Changes something, and nothing it changes is beyond recovery: an
+    /// edited file, a published branch, a prompt sent to another agent.
     Write,
     /// Changes something the user could not simply undo, or runs code.
     Destructive,
@@ -168,13 +168,9 @@ pub fn effect(tool: &str) -> Effect {
         // The output of a command already run. Reading it changes nothing;
         // starting the command was `ide_exec`'s business.
         | "ide_exec_output"
-        | "issue_list"
-        | "issue_attachment"
-        | "issue_status"
         | "chat_status"
         | "chat_transcript_tail"
-        | "environment_list"
-        | "review_list" => Effect::Read,
+        | "environment_list" => Effect::Read,
 
         // GET requests to the environment's own server, in a page nobody
         // sees: what a reload of its tab would do, and nothing else.
@@ -199,7 +195,6 @@ pub fn effect(tool: &str) -> Effect {
         "suggest_replies" => Effect::Read,
 
         // --- writes: recoverable, and the user can see all of them -----
-        "issue_create" | "issue_update" | "issue_link" | "issue_reorder" => Effect::Write,
         // Served only on a clone's socket. `publish` moves that
         // environment's one branch of record in the user's checkout, and
         // is fast-forward only — forcing a divergence is refused and left
@@ -212,7 +207,7 @@ pub fn effect(tool: &str) -> Effect {
         "git_fetch" => Effect::Write,
         // Makes an environment: a clone and, later, a container. Heavy,
         // but additive, and `environment_destroy` is how it is undone.
-        "issue_start" | "environment_create" => Effect::Write,
+        "environment_create" => Effect::Write,
         // Moves the user's branch forward to a published one it already
         // leads to: fast-forward only, so nothing of theirs is rewritten,
         // and an environment's work is what the user asked to be landed.
@@ -252,16 +247,14 @@ pub fn effect(tool: &str) -> Effect {
         "wait" => Effect::Read,
         "task_stop" => Effect::Write,
         "task_run" => Effect::Destructive,
-        // The two removals (i-0022). A clone can be the only copy of an
-        // agent's unreviewed work and an issue is the only record of why
-        // something was wanted; neither comes back. Both refuse on the
-        // facts before they take anyone's word, and both put the question
-        // to the user themselves on the `force` path — in the IDE, naming
-        // what dies. This annotation is the whole of what they say to the
-        // client, and it is what a client needs in order to decide whether
-        // to run one unasked; why they carry no must-ask flag on top of it
-        // is at [`must_ask`].
-        "environment_destroy" | "issue_delete" => Effect::Destructive,
+        // The removal (i-0022). A clone can be the only copy of an agent's
+        // unmerged work, and it does not come back. It refuses on the facts
+        // before it takes anyone's word, and puts the question to the user
+        // itself on the `force` path — in the IDE, naming what dies. This
+        // annotation is the whole of what it says to the client, and it is
+        // what a client needs in order to decide whether to run it unasked;
+        // why it carries no must-ask flag on top of it is at [`must_ask`].
+        "environment_destroy" => Effect::Destructive,
 
         // A tool nobody classified. Says the worst of itself, on purpose.
         _ => Effect::Destructive,
@@ -291,25 +284,25 @@ pub fn effect(tool: &str) -> Effect {
 /// so the irreversible case CLAUDE.md pairs with a reload does not exist
 /// in the tool.
 ///
-/// The two removals are not here either, and it is the flag's shape that
-/// keeps them out rather than any doubt about their stakes. `_meta` rides
+/// The removal is not here either, and it is the flag's shape that keeps
+/// it out rather than any doubt about its stakes. `_meta` rides
 /// on the DESCRIPTOR: it is written once, at `tools/list` time, long
 /// before anyone has named an environment or set `force`, so it cannot see
 /// what is at stake and cannot vary from one call to the next. Marking
-/// them would put a card in front of every call alike — including the
+/// it would put a card in front of every call alike — including the
 /// reclaim of an environment the user has already merged, where nothing is
 /// lost and there is nothing to decide — and clearing six of those would
 /// cost six cards, which is the dialog per environment the coordinator's
 /// brief exists to replace, moved one layer up.
 ///
-/// What they have instead is narrower, not weaker. Each asks the user
+/// What it has instead is narrower, not weaker. It asks the user
 /// itself, through `ui_probe`'s `Confirm`, on the `force` path only, with
 /// the branches and the commit counts in the body, and fails closed when
 /// there is nobody to ask — so the question arrives exactly when something
 /// would be lost, and says which thing. A static card can do neither. What
-/// the client is told is what they are: [`effect`] classes both
+/// the client is told is what it is: [`effect`] classes it
 /// `Destructive`, which is what it needs in order to decide whether to run
-/// one unasked (i-0022).
+/// it unasked (i-0022).
 fn must_ask(tool: &str) -> bool {
     let _ = tool;
     false
@@ -329,8 +322,8 @@ fn must_ask(tool: &str) -> bool {
 ///
 /// The three destructive names are spelled out because they are the only
 /// place the fallback and a real classification collide. `ide_exec` was
-/// the first; `environment_destroy` and `issue_delete` joined it when the
-/// coordinator's own tools landed (i-0022); `devcontainer_reload` was
+/// the first; `environment_destroy` joined it when the coordinator's own
+/// tools landed (i-0022), and `task_run` when tasks did; `devcontainer_reload` was
 /// among them until its hooks moved into the VM and it became a write.
 /// Naming one here settles nothing about what may be answered for it:
 /// each is ours, each is [`Effect::Destructive`], and [`may_stand`]
@@ -342,10 +335,7 @@ fn must_ask(tool: &str) -> bool {
 /// `every_tool_says_what_it_does` fails until it does.
 pub fn is_ide_tool(tool: &str) -> bool {
     effect(tool) != Effect::Destructive
-        || matches!(
-            tool,
-            "ide_exec" | "task_run" | "environment_destroy" | "issue_delete"
-        )
+        || matches!(tool, "ide_exec" | "task_run" | "environment_destroy")
 }
 
 /// Whether the IDE answers this tool's permission request itself, with a
@@ -354,7 +344,7 @@ pub fn is_ide_tool(tool: &str) -> bool {
 /// is always yes (David, 2026-09-21: "I only need a notification on the
 /// final success/failure of the rebuild"). Narrow on purpose: it is not
 /// "every write", because a write the user might want to see coming —
-/// filing an issue in their backlog — is still theirs to allow or settle.
+/// a file edited in their checkout — is still theirs to allow or settle.
 /// The two migration tools are here because the approval they carry IS
 /// the coordinator's (David, 2026-09-22: "Allow the orchestrator to
 /// approve relocations"); a card would put the user back in the loop the

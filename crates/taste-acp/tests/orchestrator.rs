@@ -16,8 +16,8 @@
 //!
 //! - the orchestration tools are listed on the orchestrator's environment
 //!   socket and on no other, to a real client's `tools/list`;
-//! - a real model reads them and calls `chat_create` unprompted about
-//!   *how*, with the task it was told to delegate;
+//! - a real model reads them and calls `environment_create` unprompted
+//!   about *how*, with the task it was told to delegate;
 //! - the IDE routes that call to the chat strip, creates a real
 //!   environment (a real clone, off the real registry), and delivers the
 //!   task into a *real ACP session* with another agent process, which runs
@@ -57,9 +57,6 @@ use taste_acp::{builtin_agents, AgentClient, AgentSpec, SessionEvent};
 /// An ordinary agent environment, here to prove the orchestration tools
 /// are absent from every socket but the coordinator's — the primary's.
 const HUB: &str = "hub";
-/// The environment the stand-in strip creates when the orchestrator
-/// delegates.
-const WORKER: &str = "worker-1";
 /// A token the model has no reason to emit on its own: finding it in what
 /// the sub-agent was sent is what proves the task travelled.
 const TASK_MARKER: &str = "PING-42";
@@ -111,7 +108,8 @@ fn init_repo(root: &Path) {
 /// What the stand-in strip did, in order — the assertion surface.
 #[derive(Default)]
 struct Seen {
-    created: bool,
+    /// The environment `environment_create` minted, once the strip made it.
+    created: Option<EnvironmentId>,
     sent: Vec<String>,
 }
 
@@ -133,7 +131,7 @@ fn attach_strip(
     let recorder = seen.clone();
     let root = workspace.root().to_path_buf();
     tokio::spawn(async move {
-        // The sub-agent's client, created on the first issue_start and
+        // The sub-agent's client, created on the first environment_create and
         // kept for the sends that follow — a chat outlives one prompt.
         let mut sub: Option<AgentClient> = None;
         while let Ok((request, reply)) = requests.recv().await {
@@ -141,12 +139,12 @@ fn attach_strip(
                 OrchestrationRequest::Fleet => OrchestrationReply::Fleet(serde_json::json!([
                     {"environment": HUB, "name": HUB, "mode": "safe"},
                 ])),
-                OrchestrationRequest::StartIssue {
+                OrchestrationRequest::CreateEnvironment {
                     env, agent, model, ..
                 } => {
-                    println!("strip: issue_start {env} agent={agent:?} model={model:?}");
-                    // The environment is the issue's: it takes the id the
-                    // request names rather than one this strip invents.
+                    println!("strip: environment_create {env} agent={agent:?} model={model:?}");
+                    // The server minted the id; this strip takes it rather
+                    // than inventing one.
                     let worker = env;
                     environments
                         .create(worker.clone())
@@ -183,7 +181,7 @@ fn attach_strip(
                             other => panic!("sub-agent did not come up: {}", describe(&other)),
                         }
                     }
-                    recorder.lock().unwrap().created = true;
+                    recorder.lock().unwrap().created = Some(worker.clone());
                     sub = Some(client);
                     OrchestrationReply::Created(CreatedChat {
                         chat: worker,
@@ -240,12 +238,6 @@ fn attach_strip(
                         orchestrator: false,
                         held_prompts: 0,
                     })
-                }
-                OrchestrationRequest::FinishIssue { .. } => {
-                    OrchestrationReply::Error("this strip strands nothing".into())
-                }
-                OrchestrationRequest::CreateEnvironment { .. } => {
-                    OrchestrationReply::Error("this strip makes environments for issues".into())
                 }
                 OrchestrationRequest::ChatTranscript { .. } => {
                     OrchestrationReply::Transcript(TranscriptTail::default())
@@ -350,11 +342,10 @@ async fn an_orchestrator_delegates_and_a_second_agent_starts_working() {
     let on_hub = tools_on(&hub_socket).await;
     let on_primary = tools_on(&primary_socket).await;
     for tool in [
-        "issue_start",
-        "issue_reorder",
+        "environment_create",
         "chat_send",
         "environment_destroy",
-        "issue_delete",
+        "review_merge",
     ] {
         assert!(
             on_primary.contains(&tool.to_string()),
@@ -449,8 +440,9 @@ async fn an_orchestrator_delegates_and_a_second_agent_starts_working() {
     // asking a model rather than a mock.
     orchestrator
         .prompt(format!(
-            "Delegate this to a new sub-agent: \"{TASK_MARKER}: reply with the word pong\". \
-             When it is dispatched, reply with the chat id you were given and nothing else."
+            "Make a new environment named \"ping\" and give its agent this task: \
+             \"{TASK_MARKER}: reply with the word pong\". When it is dispatched, reply with the \
+             chat id you were given and nothing else."
         ))
         .unwrap();
 
@@ -493,9 +485,8 @@ async fn an_orchestrator_delegates_and_a_second_agent_starts_working() {
     }
 
     let seen = seen.lock().unwrap();
-    assert!(
-        seen.created,
-        "the orchestrator never called chat_create: the tools were listed but not usable"
+    let worker = seen.created.clone().expect(
+        "the orchestrator never called environment_create: the tools were listed but not usable",
     );
     assert!(
         seen.sent.iter().any(|text| text.contains(TASK_MARKER)),
@@ -504,7 +495,6 @@ async fn an_orchestrator_delegates_and_a_second_agent_starts_working() {
     );
     // The environment is real: a clone on disk, in the registry, with a
     // supervisor of its own.
-    let worker = EnvironmentId::parse(WORKER).unwrap();
     assert!(
         environments.get(&worker).is_some(),
         "the worker environment is not in the registry"
@@ -514,7 +504,7 @@ async fn an_orchestrator_delegates_and_a_second_agent_starts_working() {
         "the worker environment has no clone"
     );
     println!(
-        "live orchestration: chat_create -> {WORKER} cloned, task delivered ({} send(s))",
+        "live orchestration: environment_create -> {worker} cloned, task delivered ({} send(s))",
         seen.sent.len()
     );
 }

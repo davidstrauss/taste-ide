@@ -26,7 +26,7 @@ use taste_core::Workspace;
 
 use crate::chats::Chats;
 
-/// The fleet, as rows, for `issue_list` and `issue_status`. The console
+/// The fleet, as rows, for `environment_list`. The console
 /// assembles it (it is the one place that knows all six sources), so this
 /// is a getter the window installs rather than a second derivation.
 pub type FleetLookup = Rc<dyn Fn() -> serde_json::Value>;
@@ -55,69 +55,13 @@ pub fn attach(
     name: NameEnvironment,
 ) {
     let requests = workspace.orchestration.requests();
-    let root = workspace.root().to_path_buf();
-    let events = workspace.events.clone();
     glib::spawn_future_local(async move {
         while let Ok((request, reply)) = requests.recv().await {
             match request {
                 OrchestrationRequest::Fleet => {
                     let _ = reply.send(OrchestrationReply::Fleet(fleet())).await;
                 }
-                OrchestrationRequest::StartIssue {
-                    env: id,
-                    agent,
-                    model,
-                    host,
-                    brief,
-                } => {
-                    if let Some(reopens) = chats.allowance_exhausted() {
-                        let _ = reply
-                            .send(OrchestrationReply::Error(exhausted(&reopens)))
-                            .await;
-                        continue;
-                    }
-                    // The only request answered off this loop: creating a
-                    // chat clones a repository and waits for an agent
-                    // session to come up, and a second orchestration call
-                    // queued behind it would wait for all of that. The
-                    // reply channel is what keeps them in step.
-                    let answer = answer_or_finish(
-                        reply.clone(),
-                        chats.clone(),
-                        root.clone(),
-                        events.clone(),
-                        id.clone(),
-                        brief,
-                    );
-                    // An environment, then its chat — in that order,
-                    // because a chat is an environment's conversation and
-                    // there is nowhere to put one until the clone exists.
-                    // The environment is the issue's and takes its id;
-                    // there is nothing to generate.
-                    let chats = chats.clone();
-                    crate::environments::create(
-                        environments.clone(),
-                        id,
-                        host,
-                        Box::new(move |outcome| match outcome {
-                            Err(reason) => answer(OrchestrationReply::Error(format!(
-                                "the environment could not be created: {reason}"
-                            ))),
-                            Ok(env) => chats.create_orchestrated(
-                                env,
-                                agent,
-                                model,
-                                Box::new(move |outcome| {
-                                    answer(match outcome {
-                                        Ok(created) => OrchestrationReply::Created(created),
-                                        Err(message) => OrchestrationReply::Error(message),
-                                    })
-                                }),
-                            ),
-                        }),
-                    );
-                }
-                // An environment with no issue: made as a Start makes one,
+                // A new environment: made as a Start makes one,
                 // under the id the server minted, then named, then given its
                 // chat. The task, if any, is the caller's to send — or this
                 // end's, once the caller has stopped waiting.
@@ -160,35 +104,6 @@ pub fn attach(
                                     }),
                                 )
                             }
-                        }),
-                    );
-                }
-                // A stranded start's second half: the environment exists,
-                // so only its chat is opened.
-                OrchestrationRequest::FinishIssue { env, model, brief } => {
-                    if let Some(reopens) = chats.allowance_exhausted() {
-                        let _ = reply
-                            .send(OrchestrationReply::Error(exhausted(&reopens)))
-                            .await;
-                        continue;
-                    }
-                    let answer = answer_or_finish(
-                        reply.clone(),
-                        chats.clone(),
-                        root.clone(),
-                        events.clone(),
-                        env.clone(),
-                        brief,
-                    );
-                    chats.create_orchestrated(
-                        env,
-                        None,
-                        model,
-                        Box::new(move |outcome| {
-                            answer(match outcome {
-                                Ok(created) => OrchestrationReply::Created(created),
-                                Err(message) => OrchestrationReply::Error(message),
-                            })
                         }),
                     );
                 }
@@ -259,80 +174,11 @@ pub fn attach(
     });
 }
 
-/// How a start's answer is given: to the caller, while it waits — or, once
-/// it has stopped waiting, by finishing the start here, as the caller would
-/// have on that answer. `issue_start` waits two minutes for the
-/// environment and its chat, and php-src's clone took all of them; the
-/// tool gave up, the strip went on and made the chat, and its agent sat
-/// made and idle, never told the issue, with the issue never recorded as
-/// started (2026-10-26). So a `Created` nobody receives is followed through
-/// here: the start recorded, then the brief sent — in that order, so a
-/// start that cannot be recorded leaves the chat idle rather than working
-/// on an issue nobody knows is taken.
-fn answer_or_finish(
-    reply: async_channel::Sender<OrchestrationReply>,
-    chats: Rc<Chats>,
-    root: std::path::PathBuf,
-    events: taste_core::EventBus,
-    issue: taste_core::environment::EnvironmentId,
-    brief: String,
-) -> impl FnOnce(OrchestrationReply) + 'static {
-    move |answer: OrchestrationReply| {
-        glib::spawn_future_local(async move {
-            let Err(async_channel::SendError(OrchestrationReply::Created(created))) =
-                reply.send(answer).await
-            else {
-                return;
-            };
-            tracing::info!(
-                "{issue}: issue_start stopped waiting before its chat was made; recording the \
-                 start and sending the brief here"
-            );
-            let agent = created.agent.clone();
-            let model = created.model.clone().or(created.model_pending.clone());
-            let id = issue.to_string();
-            let recorded = crate::runtime::runtime()
-                .spawn_blocking(move || {
-                    let git = taste_git::GitWorkspace::discover(&root)
-                        .ok_or_else(|| anyhow::anyhow!("this workspace is not a git repository"))?;
-                    git.issue_start_with(
-                        &id,
-                        &git.starter_identity(),
-                        Some(&agent),
-                        model.as_deref(),
-                    )
-                    .map(|_| ())
-                })
-                .await;
-            match recorded {
-                Ok(Ok(())) => events.publish(taste_core::Event::GitStatusChanged),
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        "{issue}: the start was not recorded, so no brief was sent: {e:#}"
-                    );
-                    return;
-                }
-                Err(e) => {
-                    tracing::warn!("{issue}: recording the start did not finish: {e}");
-                    return;
-                }
-            }
-            match chats
-                .pane_for(&created.chat)
-                .map(|pane| pane.submit_prompt(brief))
-            {
-                Some(Ok(_)) => tracing::info!("{issue}: the brief went to its agent"),
-                Some(Err(e)) => tracing::warn!("{issue}: the brief was not taken: {e}"),
-                None => tracing::warn!("{issue}: no chat to send the brief to"),
-            }
-        });
-    }
-}
-
-/// `environment_create`'s counterpart of [`answer_or_finish`]: the answer
-/// to the caller while it waits, and — once it has stopped waiting — the
-/// task sent here, as the caller would have on that answer. No record to
-/// write first: there is no issue.
+/// How `environment_create`'s answer is given: to the caller, while it
+/// waits — or, once it has stopped waiting, by sending the task here, as
+/// the caller would have on that answer. A large repository's clone
+/// outlasts the tool's two minutes, and an agent made and never told its
+/// task sits idle (2026-10-26).
 fn answer_or_send(
     reply: async_channel::Sender<OrchestrationReply>,
     chats: Rc<Chats>,
@@ -382,6 +228,6 @@ fn no_such_chat(chats: &Rc<Chats>, chat: &taste_core::environment::EnvironmentId
     format!(
         "no chat is working in {chat} — the environments with a chat in them are \
          {known:?}. An environment can exist with no agent in it (nobody has started \
-         one there yet); issue_list shows those too."
+         one there yet); environment_list shows those too."
     )
 }

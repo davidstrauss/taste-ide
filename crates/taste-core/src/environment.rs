@@ -96,7 +96,7 @@ pub const MAX_ORCHESTRATED_DISK_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// fine."). Thirty clones is this scope arithmetically — it is the reading
 /// under which ten gibibytes buys thirty of anything — and it is the
 /// reading that leaves the IDE usable, since under `WholeEnvironments` the
-/// very first `issue_start` on this repository would refuse, and a ceiling
+/// very first `environment_create` on this repository would refuse, and a ceiling
 /// that forbids everything is indistinguishable from a bug. What that
 /// leaves uncovered is the disk itself, which this budget cannot see past
 /// its own scope: see [`MIN_FREE_DISK_BYTES`].
@@ -116,7 +116,7 @@ pub const DISK_BUDGET_SCOPE: DiskBudgetScope = DiskBudgetScope::ClonesOnly;
 /// The budget cannot close this gap by construction. Under
 /// [`DiskBudgetScope::ClonesOnly`] the clones can total a couple of
 /// gibibytes against a ten gibibyte budget — [`MAX_ORCHESTRATED_DISK_BYTES`]
-/// unspent, `issue_start` cheerfully cloning again — while `df` reports
+/// unspent, `environment_create` cheerfully cloning again — while `df` reports
 /// 6.9 GiB free of 930 GB and 100% used, because the hundred gigabytes of
 /// `target/` that filled the disk are exactly what that scope prunes away
 /// (measured here, 2026-09-11). A ceiling that reads "plenty of room" on a

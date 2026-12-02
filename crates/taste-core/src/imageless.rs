@@ -59,8 +59,8 @@ pub fn refuses_images(text: &str) -> bool {
 /// The line the orientation carries for an agent on such a model, and what
 /// stands in for an image a tool would have returned to it.
 pub const ORIENTATION: &str = "Images: the model you run on cannot read them, and a request \
-     that carries one fails the whole turn. Do not call ide_screenshot or issue_attachment, do \
-     not read images or PDF pages with ide_read_file, and attach no images. Check UI work with \
+     that carries one fails the whole turn. Do not call ide_screenshot, do not read images \
+     or PDF pages with ide_read_file, and attach no images. Check UI work with \
      ide_widget_geometry and ide_app_log instead.";
 pub const WITHHELD: &str = "[image withheld: the model you run on cannot read images. Use \
      ide_widget_geometry or ide_app_log to check UI work.]";

@@ -951,7 +951,7 @@ impl Chats {
 
     /// Is the account's allowance exhausted right now — the API refusing
     /// turns? `Some` carries when it reopens, in words. Everything the IDE
-    /// would start on its own (waking the coordinator, `issue_start`,
+    /// would start on its own (waking the coordinator, `environment_create`,
     /// `chat_send`) asks this first and stops, because continuing to spend
     /// an exhausted allowance is the user's decision (David, 2026-09-06:
     /// "Require user intervention to continue running if session
@@ -1184,8 +1184,8 @@ impl Chats {
                 done(Err(format!(
                     "{} does not offer a model {wanted:?}; it takes one of {ids:?}, \
                      exactly as written, or no `model` for the user's choice. The chat \
-                     was not created. Call issue_start again with one of these: it \
-                     finishes the start.",
+                     was not created. Call environment_create again with one of \
+                     these.",
                     pane.agent_name()
                 )));
                 return;
@@ -1202,7 +1202,7 @@ impl Chats {
         // user's own environment is the normal case: the agent belongs in
         // the container and waits for it (`ChatPane::hold_for_container`).
         //
-        // So this branch, not the one below it, is the one `issue_start`
+        // So this branch, not the one below it, is the one `environment_create`
         // takes every time — and it cannot validate the model, because
         // only a live session knows what the agent advertises and there is
         // no session yet. Holding the tool call open for a container build

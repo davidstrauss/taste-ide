@@ -100,12 +100,6 @@ const ORCHESTRATION_CREATE_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// four seconds the hook itself waits (`taste_acp::relocate`).
 const HOOK_TAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// The most issues one `issue_list` call returns, whatever `limit` asks.
-/// The listing is compact by default — a row per issue, no bodies — so
-/// this bounds a page of rows; `detail: "full"` brings bodies and comments
-/// back and wants a smaller page.
-const ISSUE_LIST_CAP: usize = 100;
-
 /// The page sizes of the three workspace searches: what a call returns
 /// when it names no `limit`, and the most it may ask for. Every paged tool
 /// speaks the same envelope — `limit`, `offset`, and a `next_offset` that
@@ -138,26 +132,6 @@ const RELOAD_WAIT_MAX_SECS: u64 = 120;
 /// up to 600 against the watchdog's 150, so a coordinator's `wait` of 180
 /// came back as the watchdog's error instead of its answer (2026-10-25).
 const WAIT_MAX_SECS: u64 = 120;
-/// The page `issue_list` gives when nobody says: a working set a small
-/// model can hold, with `next_offset` for the rest.
-const ISSUE_LIST_DEFAULT_LIMIT: usize = 50;
-
-/// How long a flagged environment's container stays up after its agent's
-/// turn ends ([`turn_over`]).
-///
-/// The agent lives in the container being stopped, so its last words have
-/// to get out first — this is the beat after them. Deliberately short: the
-/// flag is already persisted, so the worst a lost race costs is a container
-/// that stays up until the next reload, and the worst a too-long wait costs
-/// is the resources the whole mechanism exists to save.
-const REVIEW_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// The longest a flag's stop waits for the agent's turn to end. It was
-/// three seconds from the `publish`, which stopped an agent in the middle
-/// of the summary it wrote after it (2026-10-25); a turn still going after
-/// this is one nobody is waiting on, and its container goes anyway.
-const REVIEW_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-
 /// The long-lived, per-environment state behind the environment-facing
 /// tools. Created on first use for an environment and dropped when that
 /// environment is destroyed.
@@ -315,7 +289,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 29;
+pub const GUIDANCE_REVISION: u32 = 30;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -374,9 +348,9 @@ fn last_fetched(root: &std::path::Path) -> Option<String> {
 
 /// What every agent is told before its first tool call, and what the
 /// coordinator is told besides — the MCP instructions, and what `ide_guide`
-/// answers. The backlog rule is the project's: work the user asks for is
-/// written down first, in words they have seen (David, 2026-09-06).
-/// `root` is the workspace's, for the project's memory.
+/// answers. Another environment is made only when the user asks for one
+/// (David, 2026-12-02). `root` is the workspace's, for the project's
+/// memory.
 pub fn guidance(root: &std::path::Path, env: &EnvironmentId) -> String {
     compose_guidance(env, Some(&memory_section(root)))
 }
@@ -424,19 +398,12 @@ fn compose_guidance(env: &EnvironmentId, memory: Option<&str>) -> String {
              work through the IDE's own calls, and because a shell sees only what is on \
              disk while they may still be editing the buffer you are quoting back at \
              them.\n\n\
-             THE BACKLOG. Work in this project is written down before it is done: an \
-             environment is an issue in progress, and the backlog (issue_list) is the \
-             one list of what is wanted. \"The backlog\" and \"an issue\" mean THIS \
-             queue — issue_create, issue_list and the other issue_* tools here — never \
-             GitHub issues or any other tracker, which are a separate surface you \
-             should not reach for unless asked by name. When the user asks you to do or \
-             change something, do it where you are. When it is bigger — a feature, work \
-             across many files, anything worth its own review — offer to put it on the \
-             backlog instead, and file it with issue_create only if they agree, showing \
-             them the exact title and body first, because the issue is theirs to read \
-             later. When they ask for a set of backlog items in one go, file the set and \
-             show them the list. Follow-up work you find while working an issue is a new \
-             issue, not a detour.\n\n\
+             ENVIRONMENTS. You work in your own environment: when the user asks you to \
+             do or change something, do it here. Other environments are separate \
+             container stacks, each with its own checkout, container, and agent, and one \
+             is made only when the user asks for it. This IDE keeps no issue queue of \
+             its own: \"an issue\" or \"the backlog\" means the tracker the user \
+             names.\n\n\
              TASKS. `task` (Task, taskfile.dev) is always there in your environment's \
              container: the image's own when it has one (Fedora's go-task counts; do not \
              link it to task), otherwise the IDE's, which it puts on your PATH and on \
@@ -788,10 +755,9 @@ impl McpServer {
         }
         anyhow::bail!(
             "{tool} is served only to the coordinator — the primary environment's \
-             chat — and this connection is {env}. It creates environments, prompts \
-             other agents or reorders the backlog. Reading the fleet — issue_list, \
-             issue_status, chat_status, chat_transcript_tail, review_list — is open \
-             to every socket; filing an issue (issue_create) is too."
+             chat — and this connection is {env}. It makes, merges, or destroys \
+             environments, or prompts other agents. Reading another chat — \
+             chat_status and chat_transcript_tail — is open to every socket."
         )
     }
 
@@ -1496,22 +1462,16 @@ impl McpServer {
                     true,
                 );
             }
-            // The non-JSON tools: a screenshot's payload, and an issue's
-            // image attachment, are MCP image content blocks, not
-            // JSON-as-text.
+            // The non-JSON tools: a screenshot's payload and a file read's
+            // images are MCP image content blocks, not JSON-as-text.
             if name == "ide_read_file" {
                 break 'call match self.read_file_tool(env, &args).await {
                     Ok(result) => result,
                     Err(e) => tool_result(&json!({"error": format!("{e:#}")}), true),
                 };
             }
-            if name == "ide_screenshot" || name == "issue_attachment" {
-                let result = if name == "ide_screenshot" {
-                    self.screenshot_tool(args).await
-                } else {
-                    self.issue_attachment_tool(args).await
-                };
-                break 'call match result {
+            if name == "ide_screenshot" {
+                break 'call match self.screenshot_tool(args).await {
                     Ok(result) => result,
                     Err(e) => tool_result(&json!({"error": format!("{e:#}")}), true),
                 };
@@ -1722,7 +1682,7 @@ impl McpServer {
     /// The tools this connection can see, by role.
     ///
     /// Every environment gets the tools that act on its own checkout and
-    /// container, the backlog, and the fleet's reads. The primary — the
+    /// container, and the fleet's reads. The primary — the
     /// user's own checkout, where the editor and the running IDE are — adds
     /// the tools about what the user is looking at and about the IDE's own
     /// rendering, log, and packaging: those describe the one IDE, and an
@@ -2118,8 +2078,7 @@ impl McpServer {
                      calls: name each thing it asks about (\"the Roots of Trust table fix and \
                      the design-tag removal\", never \"the two\") and what each choice does, \
                      with what the user needs to answer it (the command to run, what to look \
-                     for). Something asked only in a file, a commit, or the backlog has not \
-                     been asked. Do not ask what the user already decided or left to you. Call \
+                     for). Something asked only in a file or a commit has not been asked. Do not ask what the user already decided or left to you. Call \
                      it last, after your answer and the question are written: the choices \
                      stand under them. They are alternatives, one picked; set `several` when \
                      they combine instead, any of them together, and they are checkboxes \
@@ -2224,130 +2183,17 @@ impl McpServer {
                 ),
             ]);
         }
-        // The issue queue is served on EVERY socket, the primary's
-        // included. Issues are the workspace's, not an environment's: the
-        // user's own agent files them, worker agents claim them, and the
-        // orchestrator closes them. What the socket decides is not whether
-        // these tools exist but who the caller IS — the claim's started_by
-        // and a comment's author are the accept environment, never a
-        // parameter, so no agent can assign work to another.
-        tools.extend([
-            tool(
-                "issue_list",
-                "The backlog, one row per issue: id, title, state, `work`, who has it, \
-                 and age. Open work by default; `state: \"all\"` for history. Pages with \
-                 `limit` and `offset`; `next_offset` says where the rest starts. The tail \
-                 reports the fleet's caps.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "state": {
-                            "type": "string",
-                            "enum": ["open", "queued", "active", "completed", "declined", "all"],
-                            "description": "which issues: open (default — queued and active), one state, or all"
-                        },
-                        "started_by": { "type": "string", "description": "who started it, or \"none\" for nobody" },
-                        "detail": {
-                            "type": "string",
-                            "enum": ["compact", "full"],
-                            "description": "compact rows (default) or whole issues with bodies and comments"
-                        },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "rows per page (default 50)" },
-                        "offset": { "type": "integer", "minimum": 0, "description": "first row to return (default 0)" }
-                    }
-                }),
-            ),
-            tool(
-                "issue_attachment",
-                "One file kept beside an issue, by its number in the issue's \
-                 `attachments` list. An image comes back as an image, text as text.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "issue": { "type": "string", "description": "issue id, e.g. i-0007" },
-                        "seq": { "type": "integer", "description": "the attachment's number (1-based, as listed)" }
-                    },
-                    "required": ["issue", "seq"]
-                }),
-            ),
-            tool(
-                "issue_status",
-                "One issue by id, whole: title, body, comments, attachments, links, \
-                 `work` state, and `runtime` (the environment working it, or null). Use \
-                 it for an id you were given instead of listing the backlog.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "issue": { "type": "string", "description": "issue id, e.g. i-0007 — which is also its environment's id" }
-                    },
-                    "required": ["issue"]
-                }),
-            ),
-            tool(
-                "issue_create",
-                "File an issue on this IDE's backlog, the workspace's own queue (not \
-                 GitHub). Use it for work that should outlive this conversation. Returns \
-                 the id everything else refers to.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "title": { "type": "string", "description": "one line: what needs doing" },
-                        "body": { "type": "string", "description": "markdown — context, reproduction, acceptance" },
-                        "labels": { "type": "array", "items": { "type": "string" }, "description": "optional free-form tags" }
-                    },
-                    "required": ["title"]
-                }),
-            ),
-            tool(
-                "issue_update",
-                "Change an issue's state or body, or append a comment. `completed` is \
-                 checked: it succeeds only once every branch carrying the work is merged \
-                 into the user's branch, and the refusal names the branch otherwise. \
-                 `declined` wants a comment saying why.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "issue": { "type": "string", "description": "issue id, e.g. i-0007" },
-                        "state": {
-                            "type": "string",
-                            "enum": ["completed", "declined", "open"],
-                            "description": "completed (verified against the merge target), declined, or open (reopens it)"
-                        },
-                        "body": { "type": "string", "description": "replaces the body" },
-                        "comment": { "type": "string", "description": "appended as a new comment" }
-                    },
-                    "required": ["issue"]
-                }),
-            ),
-            tool(
-                "issue_link",
-                "Record that a branch agents/<environment> carries an issue's work. \
-                 Rarely needed: starting an issue links it to its environment. Omit \
-                 `branch` for your own.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "issue": { "type": "string", "description": "issue id, e.g. i-0007" },
-                        "branch": { "type": "string", "description": "agents/<environment> (default: your own environment's branch)" }
-                    },
-                    "required": ["issue"]
-                }),
-            ),
-        ]);
         if !env.is_primary() {
             tools.push(tool(
                 "publish",
                 "Copy your committed work to the user's checkout as your branch \
-                 agents/<your-environment>. Without `ready` it is a checkpoint. With \
-                 `ready: true` the work is done: the branch must be a fast-forward of the \
-                 user's branch (else update_from_main, rebase, publish again), and your \
-                 container stops. A publish that does not build on your last one \
-                 replaces it.",
+                 agents/<your-environment>, for the user to merge. Publish as often as \
+                 you like; your container keeps running. A publish that does not build on \
+                 your last one replaces it.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "branch": { "type": "string", "description": "branch in YOUR checkout to publish (default: the one you have checked out)" },
-                        "ready": { "type": "boolean", "description": "the work is finished — flag this environment for review and stop its container" }
+                        "branch": { "type": "string", "description": "branch in YOUR checkout to publish (default: the one you have checked out)" }
                     }
                 }),
             ));
@@ -2553,7 +2399,7 @@ impl McpServer {
                              and the budget is {} ({}), and {env} has no container — so \
                              this would start another one on a disk that is already full. \
                              Nothing was started. Destroy a finished environment \
-                             (review_list shows which are merged or rejected), or ask the \
+                             (environment_list shows which are merged), or ask the \
                              user to start this one from its row in the fleet view: their \
                              own Start is not bounded by this budget, yours is.",
                             environment::format_bytes(disk.used_bytes),
@@ -2566,7 +2412,7 @@ impl McpServer {
                     // exactly the artifacts the budget's scope prunes away,
                     // so this is the gate that notices a disk with nothing
                     // left on it. Asked of the kernel now, for the reason
-                    // it is asked now at `issue_start`: free space moves
+                    // it is asked now at `environment_create`: free space moves
                     // while a build runs.
                     let free = self.environments.free_disk();
                     if free.below_floor() {
@@ -3827,58 +3673,13 @@ impl McpServer {
                 // Measured against the branch of record as it stands in
                 // Personal's checkout, which is where it lives.
                 let personal_synced = self.sync_personal().await?;
-                let ready = args["ready"].as_bool().unwrap_or(false);
                 let main = self.workspace.root().to_path_buf();
 
-                // `ready: true` asks the user to merge, and the user merges
-                // by fast-forward only (`fast_forward_branch`), so a branch
-                // the target has moved past is refused HERE, before anything
-                // is published or flagged — asked in the clone, against the
-                // target tip the hub holds, so the refusal moves nothing
-                // and names what to do. A checkpoint (`ready: false`) is not
-                // gated: an environment mid-work is behind main most of the
-                // time, and that is what update_from_main is for.
-                if ready {
-                    let (clone, source, target) = (
-                        clone_root.clone(),
-                        branch.clone(),
-                        self.with_main_checkout(|git| Ok(git.target_branch()))
-                            .await?,
-                    );
-                    let target_name = target.clone();
-                    let readiness = self
-                        .with_main_checkout(move |git| {
-                            git.publish_readiness(&clone, source.as_deref(), &target)
-                        })
-                        .await?;
-                    match readiness {
-                        taste_git::PublishReadiness::FastForward { .. } => {}
-                        taste_git::PublishReadiness::Behind { ahead, behind } => anyhow::bail!(
-                            "refused: ready: true asks the user to merge, and merging is \
-                             fast-forward only — your branch is {behind} commit{} behind \
-                             {target_name} ({ahead} ahead). Nothing was published or flagged. \
-                             In your clone: update_from_main, then `git rebase \
-                             origin/{target_name}`, resolve anything it stops on, rerun your \
-                             gate, and publish again with ready: true. A pure rebase of what \
-                             you already published goes through, as does any rewrite of \
-                             your own branch.",
-                            if behind == 1 { "" } else { "s" },
-                        ),
-                        taste_git::PublishReadiness::TargetUnseen => anyhow::bail!(
-                            "refused: ready: true asks the user to merge, and merging is \
-                             fast-forward only — your clone has not seen {target_name}'s \
-                             current tip, so your branch cannot be a fast-forward of it. \
-                             Nothing was published or flagged. In your clone: \
-                             update_from_main, then `git rebase origin/{target_name}`, rerun \
-                             your gate, and publish again with ready: true.",
-                        ),
-                    }
-                }
-
-                // Fast-forward first, always — even when `force` was asked
-                // for. A publish that fast-forwards clobbers nothing, so
-                // there is nothing to interrupt the user about, and the
-                // attempt is what tells us exactly what a force would cost.
+                // Fast-forward first, always. A publish that fast-forwards
+                // clobbers nothing, and the attempt is what tells us exactly
+                // what a replacement would cost. Publishing never stops the
+                // container or flags anything: it only moves the branch of
+                // record, and the coordinator merges it when the user says.
                 let attempt = publish_attempt(
                     &main,
                     &clone_root,
@@ -3892,62 +3693,10 @@ impl McpServer {
                         self.workspace.events.publish(Event::GitStatusChanged);
                     }
                     self.share_published(env).await?;
-                    let review = self
-                        .flag_for_review(env, ready, attempt.outcome.updated())
-                        .await?;
                     return Ok(personal_note(
-                        publish_result(&attempt.outcome, env, review),
+                        publish_result(&attempt.outcome, env),
                         personal_synced,
                     ));
-                }
-
-                // The one rewrite a ready publish accepts on its own: the
-                // published change, rebuilt on the target's tip, which is
-                // exactly what the readiness refusal above asked for. The
-                // user answered this question when they set the rule, so it
-                // is not asked again — but only for that exact shape
-                // (`rebased_publish`); a rebase that also edited something
-                // is a real overwrite and takes the force path below.
-                let rebased = if ready {
-                    let (old, new) = (attempt.outcome.old, attempt.outcome.new);
-                    match old {
-                        Some(old) => Some(
-                            self.with_main_checkout(move |git| {
-                                let target = git.target_branch();
-                                git.rebased_publish(old, new, &target)
-                            })
-                            .await?,
-                        ),
-                        None => None,
-                    }
-                } else {
-                    None
-                };
-                if rebased.is_some_and(|verdict| verdict.accepted()) {
-                    self.workspace.ide.record_permission(
-                        "publish",
-                        "allowed",
-                        "a ready publish moved the branch of record onto the same change \
-                         rebased onto the target — the rewrite the fast-forward rule asked for",
-                    );
-                    let moved = publish_attempt(
-                        &main,
-                        &clone_root,
-                        branch.as_deref(),
-                        env,
-                        PublishMode::Force,
-                    )
-                    .await?;
-                    if moved.outcome.updated() {
-                        self.workspace.events.publish(Event::GitStatusChanged);
-                    }
-                    self.share_published(env).await?;
-                    let review = self
-                        .flag_for_review(env, ready, moved.outcome.updated())
-                        .await?;
-                    let mut result = publish_result(&moved.outcome, env, review);
-                    result["rebased_onto_target"] = json!(true);
-                    return Ok(personal_note(result, personal_synced));
                 }
 
                 // Its own branch, so it is its to rewrite: a publish that
@@ -3970,10 +3719,7 @@ impl McpServer {
                     self.workspace.events.publish(Event::GitStatusChanged);
                 }
                 self.share_published(env).await?;
-                let review = self
-                    .flag_for_review(env, ready, forced.outcome.updated())
-                    .await?;
-                let mut result = publish_result(&forced.outcome, env, review);
+                let mut result = publish_result(&forced.outcome, env);
                 result["replaced_commits"] = json!(attempt.dropped);
                 Ok(personal_note(result, personal_synced))
             }
@@ -4081,302 +3827,18 @@ impl McpServer {
                     },
                 }))
             }
-            // The issue queue. Every one of these acts on the ref in the
-            // USER's main checkout — issues are the workspace's, not an
-            // environment's — while `env` says who the caller is. Writes
-            // are host-side libgit2 on the IDE's own thread pool: no agent
-            // process touches that ref, and none can push it anywhere.
-            "issue_list" => {
-                // Open work unless told otherwise: the history is there for
-                // the asking, and a coordinator asking "what next" wants the
-                // queue, not every issue ever closed.
-                let state = match args["state"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    None => Some(StateFilter::Unresolved),
-                    Some("all") => None,
-                    Some(text) => Some(parse_state_filter(text)?),
-                };
-                let full = match args["detail"].as_str().map(str::trim) {
-                    None | Some("") | Some("compact") => false,
-                    Some("full") => true,
-                    Some(other) => {
-                        anyhow::bail!("{other:?} is not a detail level — compact or full")
-                    }
-                };
-                let limit = args["limit"]
-                    .as_u64()
-                    .map(|n| n as usize)
-                    .filter(|n| *n > 0)
-                    .unwrap_or(ISSUE_LIST_DEFAULT_LIMIT)
-                    .min(ISSUE_LIST_CAP);
-                let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-                let started_by = args["started_by"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|a| !a.is_empty())
-                    .map(str::to_string);
-                let (issues, target) = self
-                    .with_main_checkout(move |git| Ok((git.issues()?, git.target_branch())))
-                    .await?;
-                let total = issues.len();
-                let matched: Vec<&taste_git::Issue> = issues
-                    .iter()
-                    .filter(|issue| state.is_none_or(|state| state.admits(issue)))
-                    .filter(|issue| match started_by.as_deref() {
-                        None => true,
-                        Some("none") => issue.started_by.is_none(),
-                        Some(env) => issue.started_by.as_deref() == Some(env),
-                    })
-                    .collect();
-                // The runtime half rides along: the fleet the user's panel
-                // draws, joined to the issues by id. Best effort — the queue
-                // is readable when no window is attached to answer for the
-                // fleet, and says so rather than failing the whole read.
-                let fleet = self.fleet_rows().await;
-                let rows: &[Value] = fleet.as_deref().unwrap_or(&[]);
-                let shown: Vec<Value> = matched
-                    .iter()
-                    .skip(offset)
-                    .take(limit)
-                    .map(|i| {
-                        if full {
-                            issue_with_runtime(i, rows)
-                        } else {
-                            issue_row(i, rows)
-                        }
-                    })
-                    .collect();
-                let next_offset =
-                    (offset + shown.len() < matched.len()).then_some(offset + shown.len());
-                let yours = rows
-                    .iter()
-                    .find(|row| row["environment"].as_str() == Some(environment::PRIMARY))
-                    .cloned();
-                Ok(json!({
-                    "environment": env.as_str(),
-                    "target_branch": target,
-                    "total": total,
-                    "matched": matched.len(),
-                    "truncated": matched.len() > offset + shown.len(),
-                    "offset": offset,
-                    "limit": limit,
-                    "next_offset": next_offset,
-                    "detail": if full { "full" } else { "compact" },
-                    "issues": shown,
-                    "yours": yours,
-                    // Two numbers, because the cap is about one of them.
-                    // `running` is what `issue_start` weighs against `cap`;
-                    // `environments` is every clone on disk, bounded by
-                    // nothing. Reporting the total as the capped number read
-                    // as though a workspace of finished, stopped work were
-                    // already over its limit (i-0013). Both come off the
-                    // registry rather than the fleet rows above, so they
-                    // agree with the gate and do not read as zero when no
-                    // window is attached to answer for the fleet.
-                    "running": self.running_environments(),
-                    "environments": self.agent_environments(),
-                    "cap": environment::MAX_ORCHESTRATED_ENVIRONMENTS,
-                    // The second ceiling, in the unit a stopped environment
-                    // is still spent in. Reported for the same reason as
-                    // the first: the number the gate enforces has to be a
-                    // number the reader can see, or a refusal arrives with
-                    // no way to have anticipated it.
-                    "disk": disk_json(
-                        &self.environments.disk_budget(),
-                        &self.environments.free_disk(),
-                    ),
-                    "fleet_known": fleet.is_ok(),
-                    "note": "closing an issue with linked branches requires them merged into \
-                             target_branch — issue_update checks, it does not take your word. \
-                             issue_start refuses once `running` reaches `cap` — a stopped \
-                             environment holds a clone and no slot — and again once `disk.used_bytes` \
-                             reaches `disk.budget_bytes`, which stopping nothing helps. \
-                             environment_destroy is the thing that does: it removes the clone, \
-                             the container and that environment's volumes, and it is the only \
-                             way those bytes come back. review_list says which the user has \
-                             merged or rejected, and those are the safe ones. The \
-                             user's own checkout is bounded by neither",
-                }))
-            }
-            "issue_status" => {
-                let wanted = arg(&args, &["issue", "id"])
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .context("issue_status needs an `issue`: an id from issue_list, like i-0007")?
-                    .to_string();
-                let (issue, target) = self
-                    .with_main_checkout({
-                        let wanted = wanted.clone();
-                        move |git| {
-                            let issue = git
-                                .issues()?
-                                .into_iter()
-                                .find(|issue| issue.id == wanted)
-                                .with_context(|| {
-                                    format!(
-                                        "no issue {wanted:?} — it may have been deleted; \
-                                         issue_list with state \"all\" names every issue \
-                                         that exists"
-                                    )
-                                })?;
-                            Ok((issue, git.target_branch()))
-                        }
-                    })
-                    .await?;
-                let fleet = self.fleet_rows().await;
-                let rows: &[Value] = fleet.as_deref().unwrap_or(&[]);
-                Ok(json!({
-                    "environment": env.as_str(),
-                    "target_branch": target,
-                    "issue": issue_with_runtime(&issue, rows),
-                    "fleet_known": fleet.is_ok(),
-                }))
-            }
-            "issue_create" => {
-                let title = args["title"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .context("issue_create needs a `title`: one line saying what needs doing")?
-                    .to_string();
-                let body = args["body"].as_str().unwrap_or_default().to_string();
-                let labels: Vec<String> = args["labels"]
-                    .as_array()
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|l| l.as_str())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let reporter = env.as_str().to_string();
-                let issue = self
-                    .with_main_checkout(move |git| {
-                        git.issue_create(&title, &body, &labels, &reporter)
-                    })
-                    .await?;
-                self.workspace.events.publish(Event::GitStatusChanged);
-                // Who filed it, said here rather than left to be inferred
-                // from a re-read of the ref: the coordinator is woken by
-                // this and skips its own filings, and the reporter on the
-                // issue cannot tell its filing from the user's.
-                self.workspace.events.publish(Event::IssueFiled {
-                    id: issue.id.clone(),
-                    title: issue.title.clone(),
-                    by: Some(env.clone()),
-                });
-                Ok(json!({
-                    "environment": env.as_str(),
-                    "issue": issue_json(&issue),
-                    "note": "filed on refs/issues/queue in the user's checkout and visible in \
-                             their fleet view. It reaches a remote only when the user pushes.",
-                }))
-            }
-            "issue_reorder" => {
-                self.require_orchestrator(env, "issue_reorder")?;
-                let id = arg(&args, &["issue", "id"])
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|i| !i.is_empty())
-                    .context("issue_reorder needs an `issue`: an id from issue_list, like i-0007")?
-                    .to_string();
-                let to = args["position"]
-                    .as_u64()
-                    .context("issue_reorder needs a `position`: 0 is the top of the queue")?
-                    as usize;
-                let order = self
-                    .with_main_checkout(move |git| git.issue_reorder(&id, to))
-                    .await?;
-                self.workspace.events.publish(Event::GitStatusChanged);
-                Ok(json!({ "order": order }))
-            }
-            "issue_update" => {
-                let id = issue_id_arg(&args)?;
-                let resolution = args["state"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(parse_resolution)
-                    .transpose()?;
-                // `title` and `labels` are deliberately absent from the
-                // agent surface: retitling or relabelling somebody else's
-                // issue is the user's call, and the user has the queue in
-                // front of them.
-                let change = taste_git::IssueChange {
-                    resolution,
-                    body: args["body"].as_str().map(str::to_string),
-                    comment: args["comment"].as_str().map(str::to_string),
-                    ..Default::default()
-                };
-                let author = env.as_str().to_string();
-                let (issue, target, checks) = self
-                    .with_main_checkout(move |git| {
-                        let target = git.target_branch();
-                        let issue = git.issue_update(&id, &change, &target, &author)?;
-                        let checks = git.issue_merge_check(&issue, &target)?;
-                        Ok((issue, target, checks))
-                    })
-                    .await?;
-                self.workspace.events.publish(Event::GitStatusChanged);
-                Ok(json!({
-                    "environment": env.as_str(),
-                    "issue": issue_json(&issue),
-                    "target_branch": target,
-                    "links": checks
-                        .iter()
-                        .map(|c| json!({
-                            "branch": c.branch,
-                            "merged": c.merged,
-                            "ahead": c.ahead,
-                            "note": c.note,
-                        }))
-                        .collect::<Vec<Value>>(),
-                }))
-            }
-            "issue_link" => {
-                let id = issue_id_arg(&args)?;
-                // No branch means your own: with one branch per environment
-                // there is exactly one thing "my work" can name, so making
-                // the agent spell it out would only be a chance to get it
-                // wrong.
-                let branch = args["branch"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|b| !b.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| taste_git::env_branch(env.as_str()));
-                let issue = self
-                    .with_main_checkout(move |git| git.issue_link(&id, &branch))
-                    .await?;
-                self.workspace.events.publish(Event::GitStatusChanged);
-                Ok(json!({
-                    "environment": env.as_str(),
-                    "issue": issue_json(&issue),
-                    "note": "this issue can now close only once that branch is merged",
-                }))
-            }
             // --- orchestration: the orchestrator's socket only ------------
             // Every arm re-checks the role rather than trusting that the
             // tool was listed: presence is what an honest client sees, and
             // authority is what the IDE enforces.
-            "issue_start" => {
-                self.require_orchestrator(env, "issue_start")?;
-                self.issue_start(args).await
-            }
             "environment_create" => {
                 self.require_orchestrator(env, "environment_create")?;
                 self.environment_create(args).await
             }
             "environment_list" => self.environment_list().await,
-            // ...and its opposite, plus `issue_create`'s. Coordinator-only
-            // for the reason starting is: a worker removing a sibling's
-            // world, or deleting the issue it was told to argue with, is
-            // what the socket split exists to refuse (i-0022).
+            // ...and its opposite. Coordinator-only for the reason making is:
+            // a worker removing a sibling's world is what the socket split
+            // exists to refuse (i-0022).
             "environment_destroy" => {
                 self.require_orchestrator(env, "environment_destroy")?;
                 self.environment_destroy(env, args).await
@@ -4488,7 +3950,9 @@ impl McpServer {
                     );
                 }
                 if self.environments.get(&target).is_none() {
-                    anyhow::bail!("no environment {target}; issue_start makes one");
+                    anyhow::bail!(
+                        "no environment {target}; environment_list shows the ones there are"
+                    );
                 }
                 if to == environment::Host::Cloud {
                     self.environments.cloud_available()?;
@@ -4533,10 +3997,6 @@ impl McpServer {
                 let said = self.environments.approve_migration(&target)?;
                 Ok(json!({ "state": "moving", "next": said }))
             }
-            "issue_delete" => {
-                self.require_orchestrator(env, "issue_delete")?;
-                self.issue_delete(env, args).await
-            }
             // Not gated by the environment cap, and this is the third of the
             // three ways a container can come up (i-0013). A send from a
             // PERSON revives a stopped environment — that is the composer's
@@ -4545,14 +4005,14 @@ impl McpServer {
             // which never asks for a start: a stopped chat answers that it
             // has no live agent and the container stays down. So there is no
             // slot to weigh, and a cap check here would refuse prompts that
-            // spend nothing. The other two ways in are `issue_start` and
-            // `devcontainer_reload`, and both count.
+            // spend nothing. The other two ways in are `environment_create`
+            // and `devcontainer_reload`, and both count.
             //
             // A prompt into a chat whose container is ALREADY coming up is
             // held rather than refused (`chat::delivery`, i-0011), and that
             // does not change the sentence above: holding starts nothing,
-            // and what started that container was the `issue_start` which
-            // already paid for the slot.
+            // and what started that container was the `environment_create`
+            // which already paid for the slot.
             "chat_send" => {
                 self.require_orchestrator(env, "chat_send")?;
                 let chat = chat_arg(&args)?;
@@ -4606,8 +4066,7 @@ impl McpServer {
                 let taste_core::orchestration::OrchestrationReply::Status(facts) = reply else {
                     anyhow::bail!("the chat strip answered chat_status with something else");
                 };
-                let review = self.workspace.review.state(&facts.chat);
-                Ok(crate::orchestration::chat_facts_json(&facts, review))
+                Ok(crate::orchestration::chat_facts_json(&facts))
             }
             "chat_transcript_tail" => {
                 let chat = chat_arg(&args)?;
@@ -4667,7 +4126,8 @@ impl McpServer {
                     M::FastForward | M::AlreadyUpToDate => (
                         true,
                         format!(
-                            "{branch} is in {target}. Complete its issue (issue_update completed)."
+                            "{branch} is in {target}. If its environment is no longer needed, \
+                             ask the user, then environment_destroy."
                         ),
                     ),
                     M::NotFastForward => (
@@ -4675,7 +4135,7 @@ impl McpServer {
                         format!(
                             "Nothing changed: {target} has {} commit{} {branch} lacks. chat_send \
                              the agent in {id}: update_from_main, rebase onto origin/{target}, \
-                             run the tests, publish with ready: true. Then review_merge again.",
+                             run the tests, publish. Then review_merge again.",
                             outcome.behind,
                             if outcome.behind == 1 { "" } else { "s" }
                         ),
@@ -4685,18 +4145,11 @@ impl McpServer {
                         format!(
                             "Nothing changed: {branch} conflicts with {target}. chat_send the \
                              agent in {id} to rebase onto origin/{target} (after \
-                             update_from_main), resolve, and publish with ready: true."
+                             update_from_main), resolve, and publish. Then review_merge again."
                         ),
                     ),
                 };
                 if merged {
-                    let review = self.workspace.review.clone();
-                    let settled = id.clone();
-                    tokio::task::spawn_blocking(move || {
-                        review.set(&settled, taste_core::ReviewState::Merged)
-                    })
-                    .await
-                    .context("recording the merge did not finish")??;
                     self.workspace
                         .events
                         .publish(taste_core::Event::FileTreeChanged);
@@ -4713,138 +4166,6 @@ impl McpServer {
                         .map(|path| path.display().to_string())
                         .collect::<Vec<_>>(),
                     "next": next,
-                }))
-            }
-            "review_list" => {
-                let flagged_only = args["flagged_only"].as_bool().unwrap_or(false);
-                // Review is a fact about the USER's checkout — the hub every
-                // environment publishes into — not about the orchestrator's
-                // clone. Read it where it lives.
-                let (entries, dead, target) = self
-                    .with_main_checkout(move |git| {
-                        let target = git.target_branch();
-                        Ok((
-                            git.env_branches(&target)?,
-                            git.dead_generation_branches()?,
-                            target,
-                        ))
-                    })
-                    .await?;
-
-                // Whether an environment looks stalled (i-0009): still
-                // `working`, holding commits its branch of record does not
-                // have, and nobody at the keyboard for it. A best-effort
-                // join against the fleet — no window open means no fleet to
-                // ask, and every row below simply reads `stalled: false`
-                // rather than this tool failing outright.
-                let fleet = self.fleet_rows().await.unwrap_or_default();
-                let stalled_of = |env: &str| -> bool {
-                    fleet
-                        .iter()
-                        .find(|row| row["environment"].as_str() == Some(env))
-                        .and_then(|row| row["stalled"].as_bool())
-                        .unwrap_or(false)
-                };
-                let flagged = self.workspace.review.flagged();
-
-                let mut rows: Vec<Value> = Vec::new();
-                for entry in &entries {
-                    let review = EnvironmentId::parse(&entry.env)
-                        .map(|id| self.workspace.review.state(&id))
-                        .unwrap_or_default();
-                    if flagged_only && !review.flagged() {
-                        continue;
-                    }
-                    rows.push(json!({
-                        "environment": entry.env,
-                        "branch": entry.branch.name,
-                        "review": review.as_str(),
-                        "stalled": stalled_of(&entry.env),
-                        "merge_target": target,
-                        "merged": entry.merged(),
-                        "next": review_next(review, entry.merged(), stalled_of(&entry.env), &target),
-                        "ahead": entry.relation.ahead,
-                        "behind": entry.relation.behind,
-                        "summary": entry.branch.summary,
-                        "age_seconds": age_seconds(entry.branch.last_commit_time),
-                    }));
-                }
-                // An environment can be flagged before it has published
-                // anything, and hiding it would be the one omission an
-                // orchestrator cannot recover from — it would look idle.
-                for (id, record) in &flagged {
-                    if entries.iter().any(|entry| entry.env == id.as_str()) {
-                        continue;
-                    }
-                    rows.push(json!({
-                        "environment": id.as_str(),
-                        "branch": Value::Null,
-                        "review": record.state.as_str(),
-                        "stalled": false,
-                        "merge_target": target,
-                        "merged": false,
-                        "note": "flagged for review but has never published — there is \
-                                 nothing to look at yet",
-                        "next": "Nothing to review yet: chat_send this environment to publish \
-                                 with ready: true, then look at its branch.",
-                    }));
-                }
-                // The gap i-0009 was filed over: `working`, never flagged,
-                // and never published even once, so neither loop above says
-                // anything about it — yet it may hold commits nobody else
-                // has a copy of, sitting idle. It is its own bucket rather
-                // than folded into either loop above: it is not a request
-                // for review (nobody has flagged it), and it is not on a
-                // branch (nothing published), so it does not fit either row
-                // shape above.
-                if !flagged_only {
-                    for row in &fleet {
-                        let Some(env) = row["environment"].as_str() else {
-                            continue;
-                        };
-                        if row["stalled"].as_bool() != Some(true) {
-                            continue;
-                        }
-                        if entries.iter().any(|entry| entry.env == env) {
-                            continue;
-                        }
-                        if flagged.iter().any(|(id, _)| id.as_str() == env) {
-                            continue;
-                        }
-                        rows.push(json!({
-                            "environment": env,
-                            "branch": Value::Null,
-                            "review": "working",
-                            "stalled": true,
-                            "merge_target": target,
-                            "merged": false,
-                            "note": "idle, holding commits nobody else has a copy of, and \
-                                     `publish` was never called — nothing to review yet, \
-                                     but check before destroying it",
-                            "next": "Not done: nothing is published. chat_send this environment \
-                                     to publish with ready: true, or ask the user whether to \
-                                     drop the work.",
-                        }));
-                    }
-                }
-
-                Ok(json!({
-                    "merge_target": target,
-                    "count": rows.len(),
-                    "environments": rows,
-                    "dead_generation_branches": dead
-                        .iter()
-                        .map(|b| b.name.clone())
-                        .collect::<Vec<String>>(),
-                    "note": "one branch per environment: agents/<env>, moved by every \
-                             publish. `merged` means ahead == 0 against merge_target, the \
-                             same fact that lets a claimed issue close. Environments the \
-                             user has merged or rejected are safe to destroy. `stalled` \
-                             marks one still `working` that holds commits nobody else has a \
-                             copy of, with nothing at the keyboard for it — check before \
-                             destroying it, and consider whether it simply forgot to \
-                             publish. Any dead_generation_branches are leftovers from the \
-                             old agents/<env>/<topic> scheme and belong to nobody.",
                 }))
             }
             other => anyhow::bail!(
@@ -4873,12 +4194,12 @@ impl McpServer {
 
     /// How many agent environments are **running**: the number
     /// [`environment::MAX_ORCHESTRATED_ENVIRONMENTS`] bounds, and the number
-    /// `issue_list` reports against it.
+    /// `environment_list` reports against it.
     ///
     /// Read straight off the supervisors rather than out of
     /// [`Self::fleet_rows`], for two reasons. This is a gate, and the fleet
     /// is a round trip to the window which legitimately fails when no window
-    /// is attached — `issue_list` degrades to `fleet_known: false` and says
+    /// is attached — `environment_list` degrades to `fleet_known: false` and says
     /// so, but a cap that stops counting when nobody is looking is not a cap.
     /// And the fleet's own `state` is derived from these very supervisors, so
     /// reading them here is the same fact one hop earlier, with nothing
@@ -4902,7 +4223,7 @@ impl McpServer {
     ///
     /// Reported beside the running count and bounded by nothing, which is
     /// exactly why it is a number of its own rather than the one held up
-    /// against the cap (see the cap's own site in [`Self::issue_start`]).
+    /// against the cap (see the cap's own site in [`Self::check_ceilings`]).
     fn agent_environments(&self) -> usize {
         self.environments
             .list()
@@ -4911,19 +4232,6 @@ impl McpServer {
             .count()
     }
 
-    /// Start an issue: the environment that IS that issue's — a clone under
-    /// the issue's id — a chat in it, the store told who started it, and
-    /// the issue handed over as the chat's first prompt. The orchestrator's
-    /// hand on the lever the user's Start pulls in the backlog
-    /// (docs/spikes/issue-is-the-environment.md).
-    ///
-    /// Refusals come first and cheap: no such issue, a settled one, one
-    /// somebody already started (named), one that already has an
-    /// environment here, and the environment cap. Then the chat strip
-    /// creates the environment and its chat, the ref records the start,
-    /// and the first prompt goes; a start that fails between steps leaves
-    /// an idle chat rather than one working on the wrong thing, and says
-    /// which step it reached.
     /// The hook's call after each of the agent's tool calls
     /// ([`taste_core::nudge::TAKE_TOOL`]): the messages waiting behind the
     /// turn, taken. Answered here, with nothing, while none is waiting —
@@ -4954,34 +4262,25 @@ impl McpServer {
 
     /// The three ceilings a new environment is held to — the running cap,
     /// the disk budget, and the free-disk floor — checked in that order
-    /// before anything is made. `tool` names the caller in the refusal;
-    /// `finishing` is a stranded start being completed, which makes no
-    /// clone and so is weighed by the cap alone.
-    fn check_ceilings(&self, tool: &str, finishing: bool) -> Result<()> {
-        // Where the unpublished work is read from, in the caller's own terms.
-        let lister = if tool == "issue_start" {
-            "issue_list"
-        } else {
-            "environment_list"
-        };
+    /// before anything is made. `tool` names the caller in the refusal.
+    fn check_ceilings(&self, tool: &str) -> Result<()> {
         // The first is the resource cap, counted over the environments
         // that are actually RUNNING — which is what its refusal is
         // about: a container, an agent process, and a share of the
         // user's subscription. All three are released when an
-        // environment stops, and flagging one for review stops it, so
-        // counting clones on disk meant three finished-and-merged
-        // environments were enough to refuse a start (i-0013).
+        // environment stops, so counting clones on disk meant three
+        // finished-and-merged environments were enough to refuse a start
+        // (i-0013).
         let running = self.running_environments();
         if running >= environment::MAX_ORCHESTRATED_ENVIRONMENTS {
             anyhow::bail!(
                 "this workspace already has {running} agent environments running, and \
                  {tool} stops at {} — each running one is a container, an agent \
-                 process and a share of the user's subscription. Wait for one to end its \
-                 turn and be flagged for review (which stops it, freeing a slot), or \
-                 destroy one (review_list shows which are merged or rejected, and so \
-                 safe to destroy; {lister} shows which hold unpublished work). A \
-                 stopped environment costs a clone on disk, which the disk budget \
-                 counts and this cap does not.",
+                 process and a share of the user's subscription. Ask the user which to \
+                 stop or destroy (environment_list shows which are merged, and so safe \
+                 to destroy, and which hold unpublished work). A stopped environment \
+                 costs a clone on disk, which the disk budget counts and this cap does \
+                 not.",
                 environment::MAX_ORCHESTRATED_ENVIRONMENTS
             );
         }
@@ -4999,12 +4298,12 @@ impl McpServer {
         // the registry's own cadence, and a `du` on a tool call's
         // request path is what that cadence exists to avoid.
         let disk = self.environments.disk_budget();
-        if !finishing && disk.spent() {
+        if disk.spent() {
             anyhow::bail!(
                 "this workspace's agent environments already hold {} on disk, and the \
                  budget is {} ({}) — so nothing was cloned. Destroy one to get its space \
-                 back (review_list shows which are merged or rejected, and so safe to \
-                 destroy; {lister} shows which hold unpublished work). Stopping an \
+                 back (environment_list shows which are merged, and so safe to destroy, \
+                 and which hold unpublished work). Stopping an \
                  environment does not help here: a stopped environment gives back its \
                  container and its agent, and keeps every byte.",
                 environment::format_bytes(disk.used_bytes),
@@ -5029,7 +4328,7 @@ impl McpServer {
         // not refuse — `below_floor` is false on `None` — for the same
         // reason the budget does not refuse on nothing measured.
         let free = self.environments.free_disk();
-        if !finishing && free.below_floor() {
+        if free.below_floor() {
             anyhow::bail!(
                 "the disk these environments are written to has {} free, and {} is the \
                  floor this IDE will not take it below — so nothing was cloned. This is \
@@ -5061,8 +4360,7 @@ impl McpServer {
     /// The choices a new environment is made with — `agent`, `model`, and
     /// `where` — read and checked before anything is made: a clone that
     /// was made and a chat that failed on an unknown agent id is how a
-    /// start stranded (David, 2026-09-22). Shared by `issue_start` and
-    /// `environment_create`.
+    /// start stranded (David, 2026-09-22). `environment_create`'s.
     fn start_choices(
         &self,
         args: &Value,
@@ -5099,212 +4397,11 @@ impl McpServer {
         Ok((agent, model, host))
     }
 
-    async fn issue_start(&self, args: Value) -> Result<Value> {
-        use taste_core::orchestration::{OrchestrationReply, OrchestrationRequest};
-
-        let issue_id = arg(&args, &["issue", "id"])
-            .as_str()
-            .map(str::trim)
-            .filter(|i| !i.is_empty())
-            .context(
-                "issue_start needs an `issue`: the id of the issue to start. An \
-                 environment is an issue in progress, so write the issue first \
-                 (issue_create) if there is none.",
-            )?
-            .to_string();
-        let (agent, model, host) = self.start_choices(&args)?;
-
-        // 1. The issue, and whether it can be started.
-        let wanted = issue_id.clone();
-        let issue = self
-            .with_main_checkout(move |git| git.issue(&wanted))
-            .await?
-            .with_context(|| format!("no issue {issue_id} — issue_list shows what is open"))?;
-        if issue.resolution.is_resolved() {
-            anyhow::bail!(
-                "{} is {}; nothing was created. Pick an open issue from issue_list, or \
-                 reopen this one first (issue_update with state \"open\").",
-                issue.id,
-                issue.state().as_str()
-            );
-        }
-        if let Some(starter) = &issue.started_by {
-            anyhow::bail!(
-                "{} was already started by {starter} — nothing was created. Pick another \
-                 issue (issue_list with started_by \"none\" shows the unstarted ones), or \
-                 ask for it to be handed back.",
-                issue.id
-            );
-        }
-        let env = EnvironmentId::parse(&issue.id)
-            .with_context(|| format!("{} is not usable as an environment id", issue.id))?;
-        // An environment for an issue nobody started: an earlier start
-        // made the clone and stranded before its chat. This call finishes
-        // it — the chat, the record, the brief — and clones nothing.
-        let finishing = self.environments.get(&env).is_some();
-
-        // 2. The ceilings, shared with environment_create.
-        self.check_ceilings("issue_start", finishing)?;
-
-        // 3. The environment and its chat, from the strip. The brief rides
-        //    along for one case: this call giving up first, which a large
-        //    repository's clone makes ordinary (php-src's took the whole two
-        //    minutes, 2026-10-26). The strip then records the start and
-        //    sends the brief itself, and this answers that it will.
-        //    The coordinator's Start sends the brief, where the user's
-        //    drafts it (`start_brief`): supervision at the orchestrator
-        //    level is a started issue worked without anyone typing.
-        let brief = match taste_core::orchestration::start_brief(
-            taste_core::orchestration::Starter::Coordinator,
-            &issue.id,
-            &issue.title,
-            &issue.body,
-        ) {
-            taste_core::orchestration::BriefDelivery::Send(brief) => brief,
-            taste_core::orchestration::BriefDelivery::Draft { text, .. } => text,
-        };
-        let request = if finishing {
-            OrchestrationRequest::FinishIssue {
-                env: env.clone(),
-                model: model.clone(),
-                brief: brief.clone(),
-            }
-        } else {
-            OrchestrationRequest::StartIssue {
-                env: env.clone(),
-                agent: agent.clone(),
-                model: model.clone(),
-                host,
-                brief: brief.clone(),
-            }
-        };
-        let reply = match tokio::time::timeout(
-            ORCHESTRATION_CREATE_TIMEOUT,
-            self.workspace.orchestration.request(request),
-        )
-        .await
-        {
-            Err(_) => {
-                return Ok(json!({
-                    "issue": issue.id,
-                    "chat": env.as_str(),
-                    "env": env.as_str(),
-                    "state": "being made",
-                    "note": format!(
-                        "{env} is still being made: its clone and start outlasted this call. \
-                         Nothing more is needed — when its chat exists, the IDE records the \
-                         start and gives its agent the issue. Watch it with chat_status. Do \
-                         not call issue_start for it again."
-                    ),
-                }));
-            }
-            Ok(reply) => match reply? {
-                OrchestrationReply::Error(message) => anyhow::bail!("{message}"),
-                other => other,
-            },
-        };
-        let OrchestrationReply::Created(created) = reply else {
-            anyhow::bail!("the chat strip answered issue_start with something else");
-        };
-
-        // The clone exists now, so the budget is told to look at it rather
-        // than waiting for its next round: six starts inside one interval
-        // would otherwise each weigh the five before it as nothing. Off the
-        // request path — this start does not wait for a walk to finish.
-        if let Some(supervisor) = self.environments.get(&env) {
-            tokio::spawn(async move {
-                supervisor
-                    .measure_disk(environment::DISK_BUDGET_SCOPE)
-                    .await;
-            });
-        }
-
-        // 4. The record: who started it. After the clone, so a failed
-        //    clone records nothing.
-        {
-            let id = issue.id.clone();
-            let for_error = id.clone();
-            // With the agent and model the chat actually came up with —
-            // the strip's answer, not the request's wish — so the issue
-            // records what it was worked under. When the container is
-            // still coming up there is no confirmed model to record, and
-            // the choice is recorded as the choice it is; `chat_status`
-            // is the live answer, and this is the record of the decision.
-            let agent = created.agent.clone();
-            let model = created
-                .model
-                .clone()
-                .or_else(|| created.model_pending.clone());
-            self.with_main_checkout(move |git| {
-                git.issue_start_with(&id, &git.starter_identity(), Some(&agent), model.as_deref())
-            })
-            .await
-            .with_context(|| {
-                format!(
-                    "{} exists and is idle, but recording the start of {for_error} failed, \
-                     so it was NOT given the issue",
-                    created.chat
-                )
-            })?;
-            self.workspace.events.publish(Event::GitStatusChanged);
-        }
-
-        // 5. The brief — the same words the user's Start sends.
-        let reply = self
-            .orchestrate(
-                OrchestrationRequest::ChatSend {
-                    chat: created.chat.clone(),
-                    text: brief,
-                },
-                ORCHESTRATION_TIMEOUT,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "{} exists but did not take the issue; chat_send can retry it",
-                    created.chat
-                )
-            })?;
-        let (queued, held) = match reply {
-            OrchestrationReply::Sent(outcome) => (outcome.queued, outcome.held),
-            _ => (false, false),
-        };
-        Ok(json!({
-            "issue": issue.id,
-            "chat": created.chat.as_str(),
-            "env": created.chat.as_str(),
-            "agent": created.agent,
-            // The model in force and a model merely asked for are reported
-            // under different names, because the second is a wish and this
-            // call is usually answered before any session can grant it.
-            "model": created.model,
-            "model_pending": created.model_pending,
-            "queued": queued,
-            "held": held,
-            "note": format!(
-                "{}{} It is an ordinary tab: the user can read it and take it over. Watch \
-                 it with chat_status and chat_transcript_tail; it cannot answer its own \
-                 permission prompts and neither can you.",
-                created.note,
-                // The brief is the issue: saying whether it has been handed
-                // over yet is the difference between a started issue and a
-                // claimed one sitting idle, which is what a dropped first
-                // prompt used to leave behind (i-0011).
-                if held {
-                    " The brief is in that chat, held until its agent is up — it goes on \
-                     its own, with nothing to re-send."
-                } else {
-                    " The brief has been delivered."
-                },
-            ),
-        }))
-    }
-
     /// Make an environment with no issue behind it: a fresh `e-` id, the
     /// name the user reads it by, a chat in it whose agent comes up in its
     /// container, and — when a task is given — that task as the first
-    /// prompt, held until the agent is up. Held to the same three ceilings
-    /// as `issue_start` ([`Self::check_ceilings`]). The coordinator makes
+    /// prompt, held until the agent is up. Held to three ceilings first
+    /// ([`Self::check_ceilings`]). The coordinator makes
     /// one only when the user asks for it (David, 2026-12-02).
     async fn environment_create(&self, args: Value) -> Result<Value> {
         use taste_core::orchestration::{OrchestrationReply, OrchestrationRequest};
@@ -5324,7 +4421,7 @@ impl McpServer {
             .filter(|t| !t.is_empty())
             .map(str::to_string);
         let (agent, model, host) = self.start_choices(&args)?;
-        self.check_ceilings("environment_create", false)?;
+        self.check_ceilings("environment_create")?;
         let env = self.environments.fresh_id()?;
         let brief = task
             .as_deref()
@@ -5370,8 +4467,8 @@ impl McpServer {
         let OrchestrationReply::Created(created) = reply else {
             anyhow::bail!("the chat strip answered environment_create with something else");
         };
-        // As `issue_start` does: the new clone weighed now, off the request
-        // path, rather than at the budget's next round.
+        // The new clone weighed now, off the request path, rather than at
+        // the budget's next round.
         if let Some(supervisor) = self.environments.get(&env) {
             tokio::spawn(async move {
                 supervisor
@@ -5442,8 +4539,8 @@ impl McpServer {
                 Ok((git.env_branches(&target)?, target))
             })
             .await?;
-        // Best effort, as `issue_list`'s: with no window to answer for the
-        // fleet, the registry still says which environments exist.
+        // Best effort: with no window to answer for the fleet, the registry
+        // still says which environments exist.
         let fleet = self.fleet_rows().await;
         let rows: &[Value] = fleet.as_deref().unwrap_or(&[]);
         let yours = rows
@@ -5502,8 +4599,8 @@ impl McpServer {
         }))
     }
 
-    /// Destroy an environment: `issue_start`'s opposite, and the only thing
-    /// that gives the disk budget back.
+    /// Destroy an environment: `environment_create`'s opposite, and the
+    /// only thing that gives the disk budget back.
     ///
     /// **The refusals replace a dialog, so they carry what the dialog
     /// carried.** `destroy_intervention` in the console reads the clone
@@ -5511,9 +4608,8 @@ impl McpServer {
     /// branches with their commit counts and summaries, how many files are
     /// dirty, that volumes go too. An agent calling a tool sees none of
     /// that, so this enumerates the same facts and refuses with them as
-    /// data. `force: true` is the caller saying it read them, exactly as
-    /// `publish` uses the word, and exactly as `issue_update`'s completion
-    /// gate refuses on facts rather than taking the caller's word.
+    /// data. `force: true` is the caller saying it read them: the refusal
+    /// is on facts rather than on the caller's word.
     ///
     /// **And `force` is not the last word.** The thing being destroyed is
     /// the user's — their disk, their unreviewed work — so the force path
@@ -5540,14 +4636,12 @@ impl McpServer {
             .filter(|s| !s.is_empty())
             .context(
                 "environment_destroy needs an `environment`: the id of the environment \
-                 to remove, which is its issue's id. issue_list carries it as each \
-                 started issue's `runtime`, and review_list lists the ones the user has \
-                 already ruled on.",
+                 to remove, as environment_list gives it.",
             )?;
         let env = EnvironmentId::parse(wanted).with_context(|| {
             format!(
-                "{wanted:?} is not usable as an environment id; they look like i-0003, and \
-                     issue_list shows them as each started issue's `runtime`"
+                "{wanted:?} is not usable as an environment id; they look like e-k3v9qa, \
+                 and environment_list shows them"
             )
         })?;
         if env.is_primary() {
@@ -5566,8 +4660,8 @@ impl McpServer {
         }
         let supervisor = self.environments.get(&env).with_context(|| {
             format!(
-                "no environment {env} here — issue_list shows which issues have one \
-                 (`runtime`), and nothing was destroyed"
+                "no environment {env} here — environment_list shows the ones there are, \
+                 and nothing was destroyed"
             )
         })?;
 
@@ -5586,11 +4680,6 @@ impl McpServer {
         .await
         .context("the enumeration task panicked")?;
         let at_stake = !unpublished.is_empty() || dirty > 0;
-        // Whether the user has already ruled on this environment. It changes
-        // nothing about the gate — the facts are the facts, which is the
-        // line the dialog holds too — only what the refusal tells the caller
-        // to do about them.
-        let settled = self.workspace.review.state(&env).settled();
         let force = args["force"].as_bool().unwrap_or(false);
 
         if at_stake && !force {
@@ -5602,19 +4691,11 @@ impl McpServer {
             anyhow::bail!(
                 "refused: {env} holds work nobody else has a copy of, and destroying it \
                  removes the clone, the container, and that environment's volumes. \
-                 Nothing was destroyed.\n\n{}\n{}Tell the user what is in that list, in \
+                 Nothing was destroyed.\n\n{}\nTell the user what is in that list, in \
                  your own words. If it should go anyway, call again with force: true — \
                  which asks THEM to approve, and they may say no. If it should not, ask \
                  that environment to publish first (chat_send), or leave it alone.",
                 at_stake_lines(&unpublished, dirty),
-                if settled {
-                    "The user has already ruled on this environment, so what is left is \
-                     what they decided against rather than work waiting on them.\n\n"
-                } else {
-                    "Nobody has looked at it: review_list says whether it was ever \
-                     flagged, and an environment that simply forgot to publish is not an \
-                     environment that is finished.\n\n"
-                },
             );
         }
         if at_stake {
@@ -5694,7 +4775,6 @@ impl McpServer {
             "removed_volumes": report.removed_volumes,
             "kept_volumes": report.kept_volumes,
             "kept_clone": report.kept_clone.as_ref().map(|p| p.display().to_string()),
-            "released_claims": report.released_claims,
             "unpublished": report
                 .unpublished
                 .iter()
@@ -5707,153 +4787,9 @@ impl McpServer {
                 &self.environments.free_disk(),
             ),
             "note": "the clone, the container, and that environment's volumes are gone, \
-                     and so is the chat that lived in it. Any issues it had claimed are \
-                     back on the queue with a comment saying why — say so to the user, \
-                     and close or decline them deliberately rather than leaving them to \
-                     look like new work. The disk figures above are the budget as it \
-                     stood a moment ago; the walk that measures the space you just freed \
-                     runs on its own cadence.",
-        }))
-    }
-
-    /// Delete an issue: `issue_create`'s opposite, for unmaking a mistake.
-    ///
-    /// **Two objects, two acts, in the order that cannot orphan anything.**
-    /// An issue whose environment still exists is refused, naming it: the
-    /// clone would outlive the only record of what it was for, and its id
-    /// would point at nothing. So the environment goes first.
-    ///
-    /// **Deleting is not how work gets closed**, and the gate says so with
-    /// more than prose. An issue that carries a record — a resolution,
-    /// comments, linked branches, somebody's claim — is refused unless the
-    /// caller has read what it is erasing, and the user is asked before it
-    /// goes. `declined` exists precisely so a decision survives the thing
-    /// decided against; deleting a declined issue throws away the reason
-    /// with it. A duplicate filed a minute ago carries none of those and
-    /// deletes on the first call, which is the case this tool is for.
-    async fn issue_delete(&self, caller: &EnvironmentId, args: Value) -> Result<Value> {
-        let id = issue_id_arg(&args)?;
-        let wanted = id.clone();
-        let issue = self
-            .with_main_checkout(move |git| git.issue(&wanted))
-            .await?
-            .with_context(|| format!("no issue {id} — issue_list shows what there is"))?;
-
-        // The environment first, whether or not anyone claims it: an
-        // environment on disk under this id is a world that would lose its
-        // reason for existing.
-        if let Ok(env) = EnvironmentId::parse(&issue.id) {
-            if self.environments.get(&env).is_some() {
-                anyhow::bail!(
-                    "refused: {} still has an environment here — a clone, and the chat \
-                     working in it. Deleting the issue would leave that world with \
-                     nothing saying what it is for. Destroy it first \
-                     (environment_destroy {}), which hands this issue back to the queue \
-                     on its way out, and then delete. Nothing was deleted.",
-                    issue.id,
-                    env
-                );
-            }
-        }
-
-        let mut carries: Vec<String> = Vec::new();
-        if issue.resolution.is_resolved() {
-            carries.push(format!(
-                "  it is {} — a decision somebody made and wrote down",
-                issue.state().as_str()
-            ));
-        }
-        if let Some(starter) = &issue.started_by {
-            carries.push(format!("  {starter} claimed it"));
-        }
-        if !issue.comments.is_empty() {
-            carries.push(format!(
-                "  {} comment{} — the running log of what was tried",
-                issue.comments.len(),
-                if issue.comments.len() == 1 { "" } else { "s" }
-            ));
-        }
-        if !issue.links.is_empty() {
-            carries.push(format!(
-                "  {} linked branch(es): {}",
-                issue.links.len(),
-                issue
-                    .links
-                    .iter()
-                    .map(|link| link.branch.clone())
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            ));
-        }
-        let force = args["force"].as_bool().unwrap_or(false);
-
-        if !carries.is_empty() && !force {
-            self.workspace.ide.record_permission(
-                "issue_delete",
-                "denied",
-                "the issue carries a record nobody else has, and the caller had not read it",
-            );
-            anyhow::bail!(
-                "refused: {} is not a blank mistake — it carries a record that deleting \
-                 erases. Nothing was deleted.\n\n{}\n\nIf the work is done, complete it; \
-                 if it will not happen, decline it with a reason (issue_update) — \
-                 declining is how a decision survives the thing decided against, and it \
-                 is what the next person reads instead of finding nothing. If it really \
-                 should never have been written down, call again with force: true, which \
-                 asks the USER to approve.",
-                issue.id,
-                carries.join("\n"),
-            );
-        }
-        if !carries.is_empty() {
-            let answer = self
-                .confirm(taste_core::ui_probe::UiRequest::Confirm {
-                    title: format!("Delete {}?", issue.id),
-                    body: format!(
-                        "An agent asked to delete “{}” from the backlog.\n\nIt carries:\n\
-                         {}\n\nDeleting removes the issue, its comments, and its place in \
-                         the queue. Declining it instead would keep the record.",
-                        issue.title,
-                        carries.join("\n"),
-                    ),
-                    confirm_label: "Delete".into(),
-                })
-                .await;
-            let approved = answer == Ok(true);
-            if !approved {
-                self.workspace.ide.record_permission(
-                    "issue_delete",
-                    "denied",
-                    "erasing an issue that carries a record is the user call",
-                );
-                anyhow::bail!(
-                    "refused: deleting {} would erase a record nobody else has. {} Nothing \
-                     was deleted — decline it with a reason instead, if it will not happen.",
-                    issue.id,
-                    unanswered(&answer),
-                );
-            }
-            self.workspace.ide.record_permission(
-                "issue_delete",
-                "allowed",
-                "the user approved deleting an issue that carries a record",
-            );
-        }
-
-        let deleting = issue.id.clone();
-        self.with_main_checkout(move |git| git.issue_delete(&deleting))
-            .await?;
-        self.workspace.events.publish(Event::GitStatusChanged);
-        self.workspace.events.publish(Event::Toast(format!(
-            "{} deleted from the backlog",
-            issue.id
-        )));
-        Ok(json!({
-            "environment": caller.as_str(),
-            "deleted": issue.id,
-            "title": issue.title,
-            "note": "gone from refs/issues/queue in the user's checkout, comments and \
-                     queue position with it. Nothing else on the queue moved.",
+                     and so is the chat that lived in it. The disk figures above are the \
+                     budget as it stood a moment ago; the walk that measures the space you \
+                     just freed runs on its own cadence.",
         }))
     }
 
@@ -5882,9 +4818,8 @@ impl McpServer {
 
     /// Run a blocking git job against the USER's main checkout.
     ///
-    /// Not the caller's clone: the issue queue is one ref in one place, and
-    /// an environment writing issues into its own clone would file them
-    /// where nobody can read them.
+    /// Not the caller's clone: the branches of record and the user's
+    /// branch live there, and a merge lands there.
     async fn with_main_checkout<T, F>(&self, job: F) -> Result<T>
     where
         T: Send + 'static,
@@ -5892,97 +4827,22 @@ impl McpServer {
     {
         let main = self.workspace.root().to_path_buf();
         tokio::task::spawn_blocking(move || {
-            // Every backlog write lands in the user's own repository on this
-            // host, and an agent can file as often as it likes: none is
-            // made on a disk under the desktop's floor.
+            // A merge lands in the user's own repository on this host: none
+            // is made on a disk under the desktop's floor.
             let free = taste_core::environment::free_bytes(&main);
             if free.is_some_and(|f| f < taste_core::environment::MIN_FREE_DISK_BYTES) {
                 anyhow::bail!(
-                    "this machine's disk is under the {} GiB the IDE keeps free, so the backlog \
-                     takes no writes until space is freed",
+                    "this machine's disk is under the {} GiB the IDE keeps free, so the user's \
+                     checkout takes no merges until space is freed",
                     taste_core::environment::MIN_FREE_DISK_BYTES / (1024 * 1024 * 1024)
                 );
             }
             let git = GitWorkspace::discover(&main)
-                .context("the user's checkout is not a git repository, so there is no issue ref")?;
+                .context("the user's checkout is not a git repository")?;
             job(&git)
         })
         .await
-        .context("the issue task panicked")?
-    }
-
-    /// Flag an environment for review, if the publish said `ready`.
-    ///
-    /// Returns the line the tool result carries, or `None` when this was an
-    /// ordinary checkpoint. Two decisions live here:
-    ///
-    /// - **Only `ready` flags.** An agent checkpoints far more often than it
-    ///   finishes, and flagging stops the container; a publish that always
-    ///   flagged would stop environments mid-thought. The flag is a
-    ///   sentence the agent chooses to say.
-    /// - **The stop is deferred, and that is not a fudge.** The agent asking
-    ///   for this *lives in the container being stopped*, so stopping it
-    ///   inline would kill the connection carrying the answer, and the agent
-    ///   would never learn that its own request succeeded. The reply goes
-    ///   out first; the stop follows a beat later, detached. Losing that
-    ///   race in the other direction costs nothing — the flag is already
-    ///   persisted, and an environment that stays up until the next reload
-    ///   is a wasted container, not a wrong one.
-    async fn flag_for_review(
-        &self,
-        env: &EnvironmentId,
-        ready: bool,
-        moved: bool,
-    ) -> Result<Option<String>> {
-        if !ready {
-            return Ok(None);
-        }
-        let board = self.workspace.review.clone();
-        let flagged = {
-            let (board, env) = (board.clone(), env.clone());
-            tokio::task::spawn_blocking(move || {
-                board.set(&env, taste_core::ReviewState::FlaggedForReview)
-            })
-            .await
-            .context("the review board task panicked")??
-        };
-        // Flagged already, and the branch moved: what there is to review is
-        // new even though the flag is not, so it is announced as the first
-        // was and the coordinator is woken to it. A rebase it asked for came
-        // back to nobody while only a change of state was news (2026-10-25).
-        if !flagged && moved {
-            self.workspace
-                .events
-                .publish(Event::EnvironmentReviewChanged { env: env.clone() });
-        }
-        if let Ok(supervisor) = self.supervisor(env) {
-            let chats = self.workspace.orchestration.clone();
-            let env = env.clone();
-            tokio::spawn(async move {
-                turn_over(&chats, &env, REVIEW_TURN_WAIT).await;
-                tokio::time::sleep(REVIEW_STOP_GRACE).await;
-                // Asked now, not when flagged: a prompt sent since may have
-                // put it back to work (`ReviewBoard::reopen`).
-                let review = board.state(&env);
-                if let Err(e) = supervisor.apply_review_state(review).await {
-                    tracing::warn!("stopping {env} after it was flagged for review: {e:#}");
-                }
-            });
-        }
-        Ok(Some(
-            match (flagged, moved) {
-                (true, _) => {
-                    "flagged for the user's review; this environment's container stops when \
-                     this turn ends, so nothing runs here until it is started again"
-                }
-                (false, true) => {
-                    "already flagged for the user's review, and the new tip is announced as \
-                     the first was; the container stops when this turn ends"
-                }
-                (false, false) => "already flagged for the user's review",
-            }
-            .to_string(),
-        ))
+        .context("the checkout task panicked")?
     }
 
     /// The clone behind an environment that may hand work to the hub.
@@ -6392,57 +5252,6 @@ impl McpServer {
         .map_err(|_| anyhow::anyhow!("the UI did not answer within 10s"))?
     }
 
-    /// `issue_attachment`: the file's bytes, as an image block when it is
-    /// one and as text otherwise, with the record beside it. Read from the
-    /// user's main checkout like every other issue read.
-    async fn issue_attachment_tool(&self, args: Value) -> Result<Value> {
-        use base64::Engine;
-        let id = arg(&args, &["issue", "id"])
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .context(
-                "issue_attachment needs an `issue`: the issue id, e.g. i-0007, with the \
-                 attachment's number in `seq`",
-            )?
-            .to_string();
-        let seq = args["seq"]
-            .as_u64()
-            .context("issue_attachment needs a `seq`: the attachment's number")?
-            as u32;
-        let (record, bytes) = self
-            .with_main_checkout(move |git| git.issue_attachment(&id, seq))
-            .await?;
-        let about = json!({
-            "seq": record.seq,
-            "name": record.name,
-            "path": record.relative(),
-            "bytes": bytes.len(),
-        });
-        let payload = if record.is_image() {
-            let mime = match record.name.rsplit('.').next().map(str::to_ascii_lowercase) {
-                Some(ext) if ext == "jpg" || ext == "jpeg" => "image/jpeg",
-                Some(ext) if ext == "gif" => "image/gif",
-                Some(ext) if ext == "webp" => "image/webp",
-                _ => "image/png",
-            };
-            json!({
-                "type": "image",
-                "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
-                "mimeType": mime,
-            })
-        } else {
-            json!({
-                "type": "text",
-                "text": String::from_utf8_lossy(&bytes),
-            })
-        };
-        Ok(json!({
-            "content": [payload, { "type": "text", "text": about.to_string() }],
-            "isError": false,
-        }))
-    }
-
     /// `ide_screenshot`: the payload is an MCP image content block, so this
     /// builds the whole tool result rather than JSON-as-text.
     async fn screenshot_tool(&self, args: Value) -> Result<Value> {
@@ -6580,45 +5389,7 @@ async fn publish_attempt(
     .context("the publish task panicked")?
 }
 
-/// One issue on the wire, whole: an agent that lists the queue should not
-/// have to call again to read the thing it is deciding about.
-fn issue_json(issue: &taste_git::Issue) -> Value {
-    json!({
-        "id": issue.id,
-        "title": issue.title,
-        "state": issue.state().as_str(),
-        "reporter": issue.reporter,
-        "started_by": issue.started_by,
-        "agent": issue.agent,
-        "model": issue.model,
-        "created": taste_git::format_utc(issue.created),
-        "updated": taste_git::format_utc(issue.updated),
-        "labels": issue.labels,
-        "links": issue.links.iter().map(|l| l.branch.clone()).collect::<Vec<String>>(),
-        "body": issue.body,
-        "attachments": issue
-            .attachments
-            .iter()
-            .map(|a| json!({
-                "seq": a.seq,
-                "name": a.name,
-                "path": a.relative(),
-                "image": a.is_image(),
-            }))
-            .collect::<Vec<Value>>(),
-        "comments": issue
-            .comments
-            .iter()
-            .map(|c| json!({
-                "author": c.author,
-                "created": taste_git::format_utc(c.created),
-                "body": c.body,
-            }))
-            .collect::<Vec<Value>>(),
-    })
-}
-
-/// The disk budget and the disk, as `issue_list` reports them.
+/// The disk budget and the disk, as `environment_list` reports them.
 ///
 /// Bytes and a rendering of them: the bytes so a caller can compare, and
 /// the words so the number in a report and the number in a refusal are the
@@ -6659,7 +5430,7 @@ fn disk_json(
         "volume": free.volume.display().to_string(),
         "note": if free.below_floor() {
             format!(
-                "free disk is {} under the floor: issue_start and devcontainer_reload \
+                "free disk is {} under the floor: environment_create and devcontainer_reload \
                  refuse whatever the budget says, until space is freed on this machine",
                 environment::format_bytes(free.shortfall_bytes())
             )
@@ -6673,185 +5444,11 @@ fn disk_json(
     })
 }
 
-/// One compact row of the listing: what a reader scanning the backlog
-/// needs, and nothing that grows with the issue's history. Bodies,
-/// comments, and attachments are counted rather than carried; the
-/// runtime is three facts rather than the whole fleet row. The full shape
-/// (`issue_with_runtime`) is a `detail` away, and one issue's is
-/// `issue_status`.
-fn issue_row(issue: &taste_git::Issue, fleet: &[Value]) -> Value {
-    let runtime = fleet
-        .iter()
-        .find(|row| row["environment"].as_str() == Some(issue.id.as_str()));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    json!({
-        "id": issue.id,
-        "title": issue.title,
-        "state": issue.state().as_str(),
-        "work": work_of(issue, runtime).as_str(),
-        // What to do about it, keyed on the one derived state — a status
-        // with no next step is one the smallest model misreads (a starting
-        // environment as work in progress, a finished agent as a finished
-        // issue).
-        "next": work_of(issue, runtime).next_step(),
-        "started_by": issue.started_by,
-        "agent": issue.agent,
-        "model": issue.model,
-        "labels": issue.labels,
-        "age_seconds": (now - issue.updated).max(0),
-        "comments": issue.comments.len(),
-        "attachments": issue.attachments.len(),
-        "branches": issue.links.iter().map(|l| l.branch.clone()).collect::<Vec<String>>(),
-        "runtime": runtime.map(|row| json!({
-            "state": row["state"],
-            "review": row["review"],
-            "awaits_user": row["chat"]["awaits_user"],
-        })),
-    })
-}
-
-/// The issue with the runtime half joined on: `work`, the one derived
-/// state (`taste_core::work`), and `runtime`, the fleet row of the
-/// environment that is this issue in progress — null when there is none
-/// here. The join is by id, because the environment's id IS the issue's.
-fn issue_with_runtime(issue: &taste_git::Issue, fleet: &[Value]) -> Value {
-    let runtime = fleet
-        .iter()
-        .find(|row| row["environment"].as_str() == Some(issue.id.as_str()));
-    let mut json = issue_json(issue);
-    let work = work_of(issue, runtime);
-    json["work"] = Value::String(work.as_str().to_string());
-    json["next"] = Value::String(work.next_step().to_string());
-    json["runtime"] = runtime.cloned().unwrap_or(Value::Null);
-    json
-}
-
-/// `taste_core::work::work_state` over what the store and a fleet row say.
-/// The row's `state` is the supervisor's slug, its chat says whether "up"
-/// is stopped on a person, and `review` is the review lifecycle's word.
-fn work_of(issue: &taste_git::Issue, runtime: Option<&Value>) -> taste_core::work::WorkState {
-    use taste_core::work::{work_state, Outcome, Runtime};
-    let outcome = match issue.state() {
-        taste_git::IssueState::Completed => Outcome::Completed,
-        taste_git::IssueState::Declined => Outcome::Declined,
-        taste_git::IssueState::Queued | taste_git::IssueState::Started => Outcome::Open,
-    };
-    let (runtime, review) = match runtime {
-        None => (Runtime::Absent, taste_core::ReviewState::Working),
-        Some(row) => {
-            let waiting = row["pending_rebuild"].as_bool() == Some(true)
-                || row["chat"]["awaits_user"].as_bool() == Some(true);
-            let runtime = match row["state"].as_str().unwrap_or_default() {
-                "building" | "starting" => Runtime::Starting,
-                "running" => Runtime::Running { waiting },
-                "failed" => Runtime::Failed,
-                _ => Runtime::Off,
-            };
-            let review = row["review"]
-                .as_str()
-                .and_then(taste_core::ReviewState::parse)
-                .unwrap_or_default();
-            (runtime, review)
-        }
-    };
-    work_state(outcome, issue.started_by.is_some(), runtime, review)
-}
-
-/// What `issue_list`'s `state` accepts. The four states an issue is
-/// actually in, plus `open` — which is not a fifth state but the question
-/// "what is still work", and is the one an agent looking for something to
-/// do is really asking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StateFilter {
-    Exact(taste_git::IssueState),
-    Unresolved,
-}
-
-impl StateFilter {
-    fn admits(self, issue: &taste_git::Issue) -> bool {
-        match self {
-            StateFilter::Exact(state) => issue.state() == state,
-            StateFilter::Unresolved => !issue.resolution.is_resolved(),
-        }
-    }
-}
-
-fn parse_state_filter(text: &str) -> Result<StateFilter> {
-    Ok(match text {
-        "open" => StateFilter::Unresolved,
-        "queued" => StateFilter::Exact(taste_git::IssueState::Queued),
-        "started" | "active" => StateFilter::Exact(taste_git::IssueState::Started),
-        "completed" | "closed" | "done" => StateFilter::Exact(taste_git::IssueState::Completed),
-        "declined" => StateFilter::Exact(taste_git::IssueState::Declined),
-        other => anyhow::bail!(
-            "{other:?} is not a state — queued, active, completed or declined, or \
-             \"open\" for everything still to do"
-        ),
-    })
-}
-
-/// The `state` an `issue_update` may ASK for, which is not the same set it
-/// may read back: `active` is the claim, and is set by claiming.
-fn parse_resolution(text: &str) -> Result<taste_git::Resolution> {
-    if let Some(resolution) = taste_git::Resolution::parse(text) {
-        return Ok(resolution);
-    }
-    match text {
-        "started" | "active" | "queued" => anyhow::bail!(
-            "{text:?} is not something you set — an issue is started because an \
-             environment was made for it and queued because none has. issue_start is \
-             what moves them; destroying the environment hands the issue back."
-        ),
-        other => anyhow::bail!("{other:?} is not a state — open, completed or declined"),
-    }
-}
-
-/// What the coordinator does about an environment's branch in this
-/// review standing, in a sentence naming the tool. `merged` and `stalled`
-/// refine the state: a branch already merged wants the issue completed and
-/// the environment reclaimed, and a working one that sits idle with
-/// unpublished commits wants publishing, not judging.
-fn review_next(
-    review: taste_core::ReviewState,
-    merged: bool,
-    stalled: bool,
-    target: &str,
-) -> String {
-    use taste_core::ReviewState as R;
-    match review {
-        R::Merged => "Merged. Complete its issue (issue_update completed) if that is not \
-                      done, and reclaim the environment with the user's yes \
-                      (environment_destroy)."
-            .to_string(),
-        R::Rejected => "Rejected by the user. Reclaim the environment with their yes \
-                        (environment_destroy), or chat_send the agent what to change and \
-                        have it publish again."
-            .to_string(),
-        R::FlaggedForReview if merged => format!(
-            "Its branch is already merged into {target}. Complete the issue (issue_update \
-             completed); it is done."
-        ),
-        R::FlaggedForReview => format!(
-            "The agent says it is done; it is not done until merged. Read the branch \
-             against {target} without checking it out (git diff {target}...agents/<env>), \
-             have its agent run the tests in its own environment, then review_merge and \
-             issue_update completed. If it falls short, chat_send the fixes."
-        ),
-        R::Working if stalled => "Idle with unpublished commits: not done. chat_send this \
-                                  environment to publish with ready: true."
-            .to_string(),
-        R::Working => "Still working; not ready for review. Nothing to judge yet.".to_string(),
-    }
-}
-
 /// The first of `names` present in `args`, or null.
 ///
 /// One argument vocabulary, with the spellings a model reaches for
 /// accepted silently: the listed schema names the canonical one, and a
-/// call that says `id` for an issue, `file` for a path, or `max_hits` for a
+/// call that says `env` for an environment, `file` for a path, or `max_hits` for a
 /// limit gets the answer rather than a lesson. A refusal over spelling is a
 /// turn spent on nothing.
 fn arg<'a>(args: &'a Value, names: &[&str]) -> &'a Value {
@@ -6982,15 +5579,6 @@ fn phase_word(state: &SupervisorState) -> &'static str {
     }
 }
 
-fn issue_id_arg(args: &Value) -> Result<String> {
-    Ok(arg(args, &["issue", "id"])
-        .as_str()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .context("this tool needs an `issue`: an id from issue_list, like i-0001")?
-        .to_string())
-}
-
 /// The chat an orchestration tool names — which is an environment id,
 /// because that is how orchestrated chats are addressed (see
 /// [`taste_core::orchestration::ChatId`]).
@@ -7000,16 +5588,18 @@ fn issue_id_arg(args: &Value) -> Result<String> {
 /// particular conversation. Saying that beats guessing which of the
 /// user's tabs was meant.
 fn chat_arg(args: &Value) -> Result<EnvironmentId> {
-    let raw = arg(args, &["chat", "environment", "env", "issue", "id"])
+    let raw = arg(args, &["chat", "environment", "env", "id"])
         .as_str()
         .map(str::trim)
         .filter(|c| !c.is_empty())
-        .context("this tool needs a `chat`: the id issue_start returned, e.g. i-0003")?;
+        .context(
+            "this tool needs a `chat`: an environment id from environment_list, e.g. e-k3v9qa",
+        )?;
     // "primary" is a chat like any other now — the coordinator's own. One
     // chat per environment means the name picks out exactly one
     // conversation, where it once named every unbound chat at once.
     EnvironmentId::parse(raw)
-        .with_context(|| format!("{raw:?} is not a chat id; they look like i-0003"))
+        .with_context(|| format!("{raw:?} is not a chat id; they look like e-k3v9qa"))
 }
 
 /// A supervisor's state as one word, for an environment the fleet did not
@@ -7045,45 +5635,9 @@ fn environment_next(env: &str, entry: Option<&taste_git::EnvBranch>, target: &st
     }
 }
 
-/// Seconds since a commit time, floored at zero (a clock that disagrees
-/// with the repository must not produce a negative age).
-fn age_seconds(commit_time: i64) -> u64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(commit_time);
-    (now - commit_time).max(0) as u64
-}
-
 /// A successful publish, in the agent's terms: what moved, from where to
 /// where, and under what name the user will find it.
-/// Until `env`'s chat has no turn in flight, or `limit` passes: what a
-/// flag's stop waits for, so the agent's last words are out before its
-/// container goes. A chat the strip cannot answer for is taken as done.
-async fn turn_over(
-    chats: &taste_core::orchestration::OrchestrationProbe,
-    env: &EnvironmentId,
-    limit: std::time::Duration,
-) {
-    use taste_core::orchestration::{ChatState, OrchestrationReply, OrchestrationRequest};
-    let deadline = tokio::time::Instant::now() + limit;
-    loop {
-        let asked = chats.request(OrchestrationRequest::ChatStatus { chat: env.clone() });
-        let busy = match tokio::time::timeout(ORCHESTRATION_TIMEOUT, asked).await {
-            Ok(Ok(OrchestrationReply::Status(facts))) => matches!(
-                facts.state,
-                ChatState::Streaming | ChatState::AwaitingPermission
-            ),
-            _ => false,
-        };
-        if !busy || tokio::time::Instant::now() >= deadline {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-}
-
-fn publish_result(outcome: &PublishOutcome, env: &EnvironmentId, review: Option<String>) -> Value {
+fn publish_result(outcome: &PublishOutcome, env: &EnvironmentId) -> Value {
     let status = match outcome.status {
         PublishStatus::Created => "created",
         PublishStatus::FastForward => "fast-forward",
@@ -7091,20 +5645,13 @@ fn publish_result(outcome: &PublishOutcome, env: &EnvironmentId, review: Option<
         PublishStatus::Forced => "forced",
         PublishStatus::Diverged => "diverged",
     };
-    let note = match (&review, outcome.status) {
-        (Some(review), _) => review.clone(),
-        (None, PublishStatus::Unchanged) => {
-            "already published at this commit; nothing moved".to_string()
+    let note = match outcome.status {
+        PublishStatus::Unchanged => "already published at this commit; nothing moved",
+        PublishStatus::Forced => {
+            "replaced what you published before: your branch of record moved, and your \
+             environment is still running"
         }
-        (None, PublishStatus::Forced) => {
-            "a checkpoint that replaced what you published before: your branch of record \
-             moved, and your environment is still working"
-                .to_string()
-        }
-        (None, _) => "a checkpoint: your branch of record moved, and your environment is \
-                      still working. Publish again with ready: true when it is done and \
-                      you want the user to review it."
-            .to_string(),
+        _ => "your branch of record moved, and your environment is still running",
     };
     json!({
         "environment": env.as_str(),
@@ -7114,7 +5661,6 @@ fn publish_result(outcome: &PublishOutcome, env: &EnvironmentId, review: Option<
         "old": outcome.old.map(|o| o.to_string()),
         "new": outcome.new.to_string(),
         "updated": outcome.updated(),
-        "flagged_for_review": review.is_some(),
         "note": note,
     })
 }
@@ -7179,7 +5725,7 @@ fn overran(method: &str, tool: Option<&str>) -> String {
         );
     };
     let check = if tool == "publish" {
-        " Call review_list in a minute: your branch is there once it is published."
+        " Call environment_list in a minute: your branch of record is there once it is published."
     } else {
         ""
     };
@@ -7520,7 +6066,7 @@ mod tests {
     fn a_call_that_overran_is_told_not_to_be_repeated() {
         let said = super::overran("tools/call", Some("publish"));
         assert!(said.contains("do not call publish again"), "{said}");
-        assert!(said.contains("review_list"), "{said}");
+        assert!(said.contains("environment_list"), "{said}");
         let plain = super::overran("tools/list", None);
         assert!(plain.starts_with("tools/list did not finish"), "{plain}");
     }
@@ -7571,8 +6117,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "1ac6fb2b3e3ff63d20211d7d6cacd31cb66b2f7287d13da77ad7c50ff7447a8f";
-        const AT_REVISION: u32 = 29;
+            "34a65349b6837f7e60db1ff20f55d0eba41b650398ab69bb28f6b5149134feea";
+        const AT_REVISION: u32 = 30;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"
@@ -7920,8 +6466,8 @@ mod tests {
         wedged.abort();
     }
 
-    /// The coordinator starts an issue where it says (`issue_start`'s
-    /// `where`) and moves one between this machine and the cloud
+    /// The coordinator makes an environment where it says
+    /// (`environment_create`'s `where`) and moves one between this machine and the cloud
     /// (`environment_move`), and a clone's socket is served neither write.
     #[tokio::test]
     async fn the_coordinator_can_start_and_move_environments_in_the_cloud() {
@@ -7930,7 +6476,10 @@ mod tests {
         git2::Repository::init(root).unwrap();
         let (server, _workspace, _environments) = build_test_server(root);
         let tools = server.tool_list(&EnvironmentId::primary());
-        let start = tools.iter().find(|t| t["name"] == "issue_start").unwrap();
+        let start = tools
+            .iter()
+            .find(|t| t["name"] == "environment_create")
+            .unwrap();
         assert_eq!(
             start["inputSchema"]["properties"]["where"]["enum"],
             json!(["local", "cloud"])
@@ -8021,7 +6570,7 @@ mod tests {
             // ...and every one of them is recognisable AS ours, which is
             // what the chat pane asks before keeping a standing permission
             // answer about it. A new destructive tool that forgets to join
-            // `is_ide_tool`'s four named exceptions fails here rather than
+            // `is_ide_tool`'s three named exceptions fails here rather than
             // quietly becoming a tool no answer can ever settle.
             assert!(
                 crate::protocol::is_ide_tool(name),
@@ -8037,8 +6586,8 @@ mod tests {
                 .clone()
         };
 
-        // The tool that started this: a query against a git ref.
-        let listing = by_name("issue_list");
+        // A listing: a query against git refs and the fleet.
+        let listing = by_name("environment_list");
         assert_eq!(listing["annotations"]["readOnlyHint"], true);
         assert_eq!(listing["annotations"]["destructiveHint"], false);
         assert_eq!(listing["annotations"]["openWorldHint"], false);
@@ -8052,9 +6601,8 @@ mod tests {
             "ide_search",
             "ide_exec_output",
             "ide_app_log",
-            "issue_status",
             "chat_status",
-            "review_list",
+            "environment_list",
             "flatpak_status",
         ] {
             assert_eq!(
@@ -8064,9 +6612,14 @@ mod tests {
             );
         }
 
-        // Writes are honest about being writes, and not overstated: a
-        // filed issue is recoverable, so nothing here is destructive.
-        for write in ["issue_create", "issue_update", "issue_link", "chat_send"] {
+        // Writes are honest about being writes, and not overstated: each
+        // is recoverable, so nothing here is destructive.
+        for write in [
+            "chat_send",
+            "environment_create",
+            "review_merge",
+            "ide_edit_file",
+        ] {
             let annotations = by_name(write)["annotations"].clone();
             assert_eq!(annotations["readOnlyHint"], false, "{write} is a write");
             assert_eq!(
@@ -8078,8 +6631,8 @@ mod tests {
         // Nothing claims `_meta["anthropic/requiresUserInteraction"]`
         // now. `devcontainer_reload` did while a config's hooks ran on the
         // user's kernel; they run in the VM, and it asks nobody
-        // (2026-09-21). The two removals never claimed it, destructive as
-        // they are. The
+        // (2026-09-21). The removal never claimed it, destructive as it
+        // is. The
         // flag rides on the descriptor, so it is static and per-tool: it
         // cannot see `force`, cannot see what is at stake, and would put a
         // card in front of every reclaim of an environment the user has
@@ -8092,11 +6645,9 @@ mod tests {
         // tool whose prompt stops being read.
         for quiet in [
             "ide_exec",
-            "issue_create",
             "publish",
-            "issue_list",
+            "environment_list",
             "environment_destroy",
-            "issue_delete",
             "devcontainer_reload",
         ] {
             assert!(
@@ -8116,7 +6667,7 @@ mod tests {
             false
         );
         // And the ones that must always stop and ask.
-        for destructive in ["ide_exec", "environment_destroy", "issue_delete"] {
+        for destructive in ["ide_exec", "environment_destroy"] {
             let annotations = by_name(destructive)["annotations"].clone();
             assert_eq!(annotations["readOnlyHint"], false);
             assert_eq!(
@@ -8149,11 +6700,11 @@ mod tests {
             "ide_search",
             "environment",
             "ide_list_files",
-            "issue_list",
+            "environment_list",
             "ide_exec_output",
             // A write is recoverable and the user can see all of them, so
-            // the grain still holds: filing an issue is filing an issue.
-            "issue_create",
+            // the grain still holds: a prompt is a prompt.
+            "chat_send",
             // A rebuild runs in the VM and is reported; it asks nobody,
             // and a standing answer about it is at least allowed.
             "devcontainer_reload",
@@ -8162,11 +6713,10 @@ mod tests {
         }
         for asks_forever in [
             "ide_exec",
-            // The coordinator's own destructive pair (i-0022): ours, and
+            // The coordinator's own destructive tool (i-0022): ours, and
             // refused a standing yes for being destructive, not for being
             // unclassified.
             "environment_destroy",
-            "issue_delete",
             "a_tool_nobody_wrote",
         ] {
             assert!(!may_stand(asks_forever), "{asks_forever} must go on asking");
@@ -8178,15 +6728,14 @@ mod tests {
         // server's tools and a typo out of this project's policy.
         for ours in [
             "ide_search",
-            "issue_create",
+            "chat_send",
             "ide_exec",
             "devcontainer_reload",
             "environment_destroy",
-            "issue_delete",
         ] {
             assert!(crate::protocol::is_ide_tool(ours), "{ours} is ours");
         }
-        for theirs in ["Bash", "Read", "create_issue", ""] {
+        for theirs in ["Bash", "Read", "create_issue", "issue_create", ""] {
             assert!(!crate::protocol::is_ide_tool(theirs), "{theirs} is not");
         }
     }
@@ -8449,9 +6998,9 @@ mod tests {
         assert_eq!(again["status"], "unchanged");
         assert_eq!(again["updated"], false);
 
-        assert_eq!(
-            again["flagged_for_review"], false,
-            "a publish is a checkpoint, not a submission: {again}"
+        assert!(
+            again.get("flagged_for_review").is_none(),
+            "a publish moves a branch and flags nothing: {again}"
         );
 
         // There is one branch and one only, however many times it is
@@ -8543,7 +7092,8 @@ mod tests {
         assert_eq!(hub.read_ref("HEAD").unwrap(), Some(tip));
         assert_eq!(
             workspace.review.state(&env),
-            taste_core::ReviewState::Merged
+            taste_core::ReviewState::Working,
+            "a merge is a merge, not a review state"
         );
 
         // The user's checkout borrowed for the branch: not where it lands.
@@ -8566,32 +7116,25 @@ mod tests {
         );
     }
 
-    /// `ready: true` is refused, before anything moves, unless the branch
-    /// is a fast-forward of the user's checked-out branch — because that
-    /// is the only merge the review flow performs. A checkpoint is not
-    /// gated, and a rebased branch goes through and is flagged.
+    /// Publishing never stops the container or flags anything: a branch
+    /// behind the user's is published as it is, and a `ready` the tool no
+    /// longer takes changes nothing about that.
     #[tokio::test]
-    async fn publish_ready_is_refused_until_the_branch_is_a_fast_forward_of_the_target() {
+    async fn publish_never_stops_the_container() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
         let (server, workspace, environments) = build_test_server(root);
         let env = EnvironmentId::parse("worker").unwrap();
-        let clone_root = environments
-            .create(env.clone())
-            .unwrap()
-            .checkout()
-            .path()
-            .to_path_buf();
+        let supervisor = environments.create(env.clone()).unwrap();
+        let clone_root = supervisor.checkout().path().to_path_buf();
         commit_on_ref(
             &clone_root,
             "refs/heads/work",
             "agent.rs",
             "fn agent() {}\n",
         );
-        // The user moves on while the agent works — through the working
-        // tree, as a user does, since the checked-out branch refuses a
-        // bare ref write.
+        // The user moves on while the agent works, so the branch is behind.
         let hub = GitWorkspace::discover(root).unwrap();
         {
             let repo = git2::Repository::open(root).unwrap();
@@ -8604,111 +7147,50 @@ mod tests {
         std::fs::write(root.join("user.rs"), "fn user() {}\n").unwrap();
         hub.stage(Path::new("user.rs")).unwrap();
         hub.commit("user work").unwrap();
-        let moved = hub.read_ref("HEAD").unwrap().unwrap();
-        // The same target the server itself verifies against.
-        let target = hub.target_branch();
+        let state_before = supervisor_state_word(&supervisor.state());
 
         let socket = serve_on(&server, env.clone(), root.join("worker.sock")).await;
         let mut stream = UnixStream::connect(&socket).await.unwrap();
-
-        // Behind, and the clone has not even fetched: refused, and nothing
-        // moved — no branch of record, no flag.
-        let refused = call_tool(
-            &mut stream,
-            "publish",
-            json!({"branch": "work", "ready": true}),
-        )
-        .await;
-        let error = refused["error"].as_str().unwrap_or_default();
-        assert!(error.contains("fast-forward only"), "{refused}");
-        assert!(error.contains("update_from_main"), "{refused}");
-        assert!(
-            hub.read_ref("refs/heads/agents/worker").unwrap().is_none(),
-            "a refused ready publish publishes nothing"
-        );
-        assert!(!workspace.review.state(&env).flagged());
-
-        // Fetched, it is told how far behind it is.
-        call_tool(&mut stream, "update_from_main", json!({})).await;
-        let refused = call_tool(
-            &mut stream,
-            "publish",
-            json!({"branch": "work", "ready": true}),
-        )
-        .await;
-        let error = refused["error"].as_str().unwrap_or_default();
-        assert!(error.contains("1 commit behind"), "{refused}");
-        assert!(
-            error.contains(&format!("rebase origin/{target}")),
-            "{refused}"
-        );
-
-        // A checkpoint is not gated: mid-work is behind most of the time.
-        let checkpoint = call_tool(&mut stream, "publish", json!({"branch": "work"})).await;
-        assert_eq!(checkpoint["status"], "created", "{checkpoint}");
-        assert_eq!(checkpoint["flagged_for_review"], false);
-
-        // Rebased — the work redone on top of the target's tip — it is a
-        // fast-forward, and ready goes through. The rebase diverges from
-        // the checkpoint, which would ordinarily ask the user; it is the
-        // same change on the target's tip, which is exactly what the
-        // refusal asked for, so nobody is asked and no force is passed.
-        // (No confirming UI is installed: a prompt here would hang.)
-        reset_ref(&clone_root, "refs/heads/work", moved);
-        commit_on_ref(
-            &clone_root,
-            "refs/heads/work",
-            "agent.rs",
-            "fn agent() {}\n",
-        );
-        let landed = call_tool(
-            &mut stream,
-            "publish",
-            json!({"branch": "work", "ready": true}),
-        )
-        .await;
-        assert_eq!(landed["status"], "forced", "{landed}");
-        assert_eq!(landed["rebased_onto_target"], true, "{landed}");
-        assert_eq!(landed["flagged_for_review"], true, "{landed}");
-        assert!(workspace.review.state(&env).flagged());
-        // And what the user gets to merge is a fast-forward of their branch.
-        let facts = hub.mergedness("agents/worker", None, &target).unwrap();
-        assert_eq!((facts.ahead, facts.behind), (1, 0));
-        let merged = hub.fast_forward_branch("agents/worker").unwrap();
-        assert_eq!(merged.status, taste_git::MergeStatus::FastForward);
-
-        // Published ready again over the flag with the branch moved — the
-        // rework a coordinator sends it back for — it is news again, and
-        // the coordinator hears it as it heard the first (2026-10-25).
         let events = workspace.events.subscribe();
-        commit_on_ref(
-            &clone_root,
-            "refs/heads/work",
-            "agent.rs",
-            "fn agent() { 1 }\n",
-        );
-        let again = call_tool(
+        let published = call_tool(
             &mut stream,
             "publish",
             json!({"branch": "work", "ready": true}),
         )
         .await;
+        assert_eq!(published["status"], "created", "{published}");
+        assert!(published.get("flagged_for_review").is_none(), "{published}");
         assert!(
-            again["note"]
+            published["note"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("announced"),
-            "{again}"
+                .contains("still running"),
+            "{published}"
         );
-        let mut announced = false;
+        assert!(hub.read_ref("refs/heads/agents/worker").unwrap().is_some());
+        assert_eq!(
+            workspace.review.state(&env),
+            taste_core::ReviewState::Working
+        );
+        // Nothing is scheduled to stop it: a beat later it stands as it did.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(supervisor_state_word(&supervisor.state()), state_before);
         while let Ok(event) = events.try_recv() {
-            announced |= matches!(&event, Event::EnvironmentReviewChanged { env: e } if *e == env);
+            assert!(
+                !matches!(event, Event::EnvironmentReviewChanged { .. }),
+                "a publish announced a review"
+            );
         }
-        assert!(announced, "the new tip is announced");
+        let tools = server.tool_list(&env);
+        let publish = tools.iter().find(|t| t["name"] == "publish").unwrap();
+        assert!(
+            publish["inputSchema"]["properties"].get("ready").is_none(),
+            "{publish}"
+        );
     }
 
     /// An environment's own branch is its to rewrite: a rebase that also
-    /// changed the content lands, ready or a checkpoint, asking nobody, and
+    /// changed the content lands, asking nobody, and
     /// says how many commits it replaced (David, 2026-10-17: "Just let them
     /// work").
     #[tokio::test]
@@ -8716,7 +7198,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
-        let (server, workspace, environments) = build_test_server(root);
+        let (server, _workspace, environments) = build_test_server(root);
         let env = EnvironmentId::parse("worker").unwrap();
         let clone_root = environments
             .create(env.clone())
@@ -8750,7 +7232,7 @@ mod tests {
         let moved = hub.read_ref("HEAD").unwrap().unwrap();
         call_tool(&mut stream, "update_from_main", json!({})).await;
 
-        // Rebased with an edit on the way, and ready: it lands, flagged.
+        // Rebased with an edit on the way: it lands.
         reset_ref(&clone_root, "refs/heads/work", moved);
         let edited = commit_on_ref(
             &clone_root,
@@ -8758,12 +7240,7 @@ mod tests {
             "agent.rs",
             "fn agent() { changed() }\n",
         );
-        let landed = call_tool(
-            &mut stream,
-            "publish",
-            json!({"branch": "work", "ready": true}),
-        )
-        .await;
+        let landed = call_tool(&mut stream, "publish", json!({"branch": "work"})).await;
         assert_eq!(landed["status"], "forced", "{landed}");
         assert_eq!(landed["replaced_commits"], 1, "{landed}");
         assert_eq!(
@@ -8771,7 +7248,6 @@ mod tests {
             Some(edited),
             "the branch of record moved"
         );
-        assert!(workspace.review.state(&env).flagged());
 
         // A checkpoint that rewrites history lands the same way.
         reset_ref(&clone_root, "refs/heads/work", moved);
@@ -8787,327 +7263,6 @@ mod tests {
             hub.read_ref("refs/heads/agents/worker").unwrap(),
             Some(again),
         );
-    }
-
-    /// The issue queue is everyone's — the primary's agent files issues
-    /// too — and a claim is the socket, not a parameter. Two environments
-    /// racing for one issue is decided by the ref, and the loser is told
-    /// who won.
-    /// The issue tools are every socket's — filing, listing, updating,
-    /// linking — and starting is the orchestrator's alone, because an
-    /// environment is an issue in progress and making one is the write
-    /// that spawns an agent.
-    #[tokio::test]
-    async fn issues_are_filed_everywhere_and_started_only_by_the_orchestrator() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, workspace, environments) = build_test_server(root);
-        let worker = EnvironmentId::parse("worker").unwrap();
-        environments.create(worker.clone()).unwrap();
-
-        let primary_socket = serve_on(&server, EnvironmentId::primary(), root.join("p.sock")).await;
-        let worker_socket = serve_on(&server, worker.clone(), root.join("w.sock")).await;
-        let mut on_primary = UnixStream::connect(&primary_socket).await.unwrap();
-        let mut on_worker = UnixStream::connect(&worker_socket).await.unwrap();
-
-        let list = roundtrip(
-            &mut on_primary,
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
-        )
-        .await;
-        let names: Vec<&str> = list["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        for tool in ["issue_list", "issue_create", "issue_update", "issue_link"] {
-            assert!(names.contains(&tool), "{tool} missing from {names:?}");
-        }
-        assert!(!names.contains(&"publish"), "{names:?}");
-        assert!(
-            names.contains(&"issue_start"),
-            "starting is the coordinator's, and the primary is it: {names:?}"
-        );
-
-        let events = workspace.events.subscribe();
-        let filed = call_tool(
-            &mut on_primary,
-            "issue_create",
-            json!({"title": "The queue does not render", "body": "steps", "labels": ["ui"]}),
-        )
-        .await;
-        let id = filed["issue"]["id"].as_str().unwrap().to_string();
-        assert!(taste_git::is_issue_id(&id), "{filed}");
-        assert_eq!(filed["issue"]["reporter"], "primary");
-        assert_eq!(filed["issue"]["state"], "queued", "filed and not started");
-        assert!(
-            matches!(events.try_recv(), Ok(Event::GitStatusChanged)),
-            "a filed issue moves the queue the user is looking at"
-        );
-        // ...and says who filed it, which is what lets the IDE wake the
-        // coordinator about everyone else's filings and not its own.
-        match events.try_recv() {
-            Ok(Event::IssueFiled {
-                id: filed_id,
-                title,
-                by,
-            }) => {
-                assert_eq!(filed_id, id);
-                assert_eq!(title, "The queue does not render");
-                assert_eq!(by.as_ref().map(EnvironmentId::as_str), Some("primary"));
-            }
-            other => panic!("expected IssueFiled, got {other:?}"),
-        }
-
-        // An MCP client may refresh its catalog after a write. The primary
-        // socket has not changed identity, so that refresh must retain the
-        // same descriptors, including the coordinator's start action.
-        let refreshed = roundtrip(
-            &mut on_primary,
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-        )
-        .await;
-        let refreshed_names: Vec<&str> = refreshed["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(refreshed_names, names, "{refreshed}");
-        assert!(
-            refreshed_names.contains(&"issue_start"),
-            "filing an issue must not remove the coordinator's start action: {refreshed}"
-        );
-
-        let unstarted = call_tool(
-            &mut on_worker,
-            "issue_list",
-            json!({"started_by": "none", "detail": "full"}),
-        )
-        .await;
-        assert_eq!(unstarted["matched"], 1, "{unstarted}");
-        assert_eq!(unstarted["issues"][0]["body"], "steps");
-        assert_eq!(unstarted["issues"][0]["work"], "queued");
-        assert!(unstarted["issues"][0]["runtime"].is_null(), "{unstarted}");
-        // No window is attached in this test, so the fleet is unknown — and
-        // the queue is still readable, and says which half it is missing.
-        assert_eq!(unstarted["fleet_known"], false, "{unstarted}");
-        assert!(unstarted["yours"].is_null(), "{unstarted}");
-
-        // A worker cannot start one: that is the coordinator's write.
-        let refused = call_tool(&mut on_worker, "issue_start", json!({"issue": id})).await;
-        let error = refused["error"].as_str().unwrap_or_default();
-        assert!(error.contains("coordinator"), "{refused}");
-        let after = call_tool(&mut on_primary, "issue_list", json!({})).await;
-        assert_eq!(
-            after["issues"][0]["state"], "queued",
-            "nothing changed: {after}"
-        );
-    }
-    #[tokio::test]
-    async fn an_issue_closes_only_once_its_linked_work_is_merged() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, _workspace, environments) = build_test_server(root);
-        let worker = EnvironmentId::parse("worker").unwrap();
-        let clone_root = environments
-            .create(worker.clone())
-            .unwrap()
-            .checkout()
-            .path()
-            .to_path_buf();
-        commit_on_ref(
-            &clone_root,
-            "refs/heads/work",
-            "agent.rs",
-            "fn agent() {}\n",
-        );
-
-        let socket = serve_on(&server, worker.clone(), root.join("w.sock")).await;
-        let mut stream = UnixStream::connect(&socket).await.unwrap();
-
-        let filed = call_tool(&mut stream, "issue_create", json!({"title": "do the work"})).await;
-        let id = filed["issue"]["id"].as_str().unwrap().to_string();
-        // Started, as the store records it; starting is the orchestrator's
-        // write and this socket is a worker's.
-        GitWorkspace::discover(root)
-            .unwrap()
-            .issue_start(&id, "worker@test")
-            .unwrap();
-
-        // An unlinked issue could close right now — link it, and it cannot.
-        let published = call_tool(&mut stream, "publish", json!({"branch": "work"})).await;
-        let branch = published["branch"].as_str().unwrap().to_string();
-        let linked = call_tool(
-            &mut stream,
-            "issue_link",
-            json!({"id": id, "branch": branch}),
-        )
-        .await;
-        assert_eq!(linked["issue"]["links"][0], branch, "{linked}");
-
-        let refused = call_tool(
-            &mut stream,
-            "issue_update",
-            json!({"id": id, "state": "closed"}),
-        )
-        .await;
-        let error = refused["error"].as_str().unwrap_or_default();
-        assert!(error.contains(&branch), "{refused}");
-        assert!(error.contains("1 commit ahead"), "{refused}");
-        let still_open = call_tool(&mut stream, "issue_list", json!({"state": "open"})).await;
-        assert_eq!(still_open["matched"], 1, "a refused close changes nothing");
-
-        // A comment lands regardless — the running log is not gated.
-        let commented = call_tool(
-            &mut stream,
-            "issue_update",
-            json!({"id": id, "comment": "published, awaiting merge"}),
-        )
-        .await;
-        assert_eq!(commented["issue"]["comments"][0]["author"], "worker");
-        assert_eq!(commented["links"][0]["merged"], false);
-        assert_eq!(commented["links"][0]["ahead"], 1);
-
-        // The user merges it, and the same call goes through.
-        GitWorkspace::discover(root)
-            .unwrap()
-            .merge_branch(&branch)
-            .unwrap();
-        let closed = call_tool(
-            &mut stream,
-            "issue_update",
-            json!({"id": id, "state": "completed"}),
-        )
-        .await;
-        assert_eq!(closed["issue"]["state"], "completed", "{closed}");
-        assert_eq!(closed["links"][0]["merged"], true);
-
-        // Linking refuses a branch that was never published.
-        // A topic name is the dead generation, and refused as such.
-        let nested = call_tool(
-            &mut stream,
-            "issue_link",
-            json!({"id": id, "branch": "agents/worker/imaginary"}),
-        )
-        .await;
-        assert!(
-            nested["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("not an environment branch"),
-            "{nested}"
-        );
-        // ...and so is an environment that has never published.
-        let bad = call_tool(
-            &mut stream,
-            "issue_link",
-            json!({"id": id, "branch": "agents/nobody"}),
-        )
-        .await;
-        assert!(
-            bad["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("has not published yet"),
-            "{bad}"
-        );
-    }
-
-    /// An issue that produces no code has nothing to verify, and closes on
-    /// the caller's say-so — the gate is about unmerged work, not about
-    /// distrusting the agent's judgement.
-    #[tokio::test]
-    async fn an_unlinked_issue_closes_freely() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, _workspace, _environments) = build_test_server(root);
-        let socket = serve_on(&server, EnvironmentId::primary(), root.join("p.sock")).await;
-        let mut stream = UnixStream::connect(&socket).await.unwrap();
-
-        let filed = call_tool(
-            &mut stream,
-            "issue_create",
-            json!({"title": "decide the naming"}),
-        )
-        .await;
-        let id = filed["issue"]["id"].as_str().unwrap().to_string();
-        let closed = call_tool(
-            &mut stream,
-            "issue_update",
-            json!({"id": id, "state": "closed", "comment": "decided in chat"}),
-        )
-        .await;
-        // "closed" is what the two-state vocabulary wrote, and it meant
-        // completed — accepted, and answered in the words the queue speaks
-        // now.
-        assert_eq!(closed["issue"]["state"], "completed", "{closed}");
-        assert_eq!(closed["links"].as_array().unwrap().len(), 0);
-        let open = call_tool(&mut stream, "issue_list", json!({"state": "open"})).await;
-        assert_eq!(open["matched"], 0, "{open}");
-    }
-
-    /// Declining is the fourth state, and it goes through the same tool:
-    /// no merge evidence, because nothing was merged. `active` is not on
-    /// that surface at all — it is the claim, and the refusal says so
-    /// rather than silently doing nothing.
-    #[tokio::test]
-    async fn declining_is_ungated_and_active_is_not_something_a_tool_sets() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, _workspace, _environments) = build_test_server(root);
-        let socket = serve_on(&server, EnvironmentId::primary(), root.join("p.sock")).await;
-        let mut stream = UnixStream::connect(&socket).await.unwrap();
-
-        let filed = call_tool(
-            &mut stream,
-            "issue_create",
-            json!({"title": "gold plate it"}),
-        )
-        .await;
-        let id = filed["issue"]["id"].as_str().unwrap().to_string();
-        GitWorkspace::discover(root)
-            .unwrap()
-            .issue_start(&id, "someone@somewhere")
-            .unwrap();
-        let started = call_tool(&mut stream, "issue_list", json!({"state": "started"})).await;
-        assert_eq!(
-            started["matched"], 1,
-            "started is what an environment's issue is"
-        );
-
-        let declined = call_tool(
-            &mut stream,
-            "issue_update",
-            json!({"id": id, "state": "declined", "comment": "out of scope for the alpha"}),
-        )
-        .await;
-        assert_eq!(declined["issue"]["state"], "declined", "{declined}");
-        // The record survives, comment and all — that is what separates it
-        // from a delete.
-        let comments = declined["issue"]["comments"].as_array().unwrap();
-        assert!(
-            comments
-                .iter()
-                .any(|c| c["body"] == "out of scope for the alpha"),
-            "{declined}"
-        );
-        let still_open = call_tool(&mut stream, "issue_list", json!({"state": "open"})).await;
-        assert_eq!(still_open["matched"], 0, "declined is not still to do");
-
-        let refused = call_tool(
-            &mut stream,
-            "issue_update",
-            json!({"id": id, "state": "active"}),
-        )
-        .await;
-        let error = refused["error"].as_str().unwrap_or_default();
-        assert!(error.contains("issue_start"), "{refused}");
     }
 
     /// The primary environment IS the hub. Publishing to itself is
@@ -9422,17 +7577,6 @@ mod tests {
         assert_eq!(status["pending_config_changes"], false);
     }
 
-    /// The whole JSON-RPC response, for the tools whose result is not
-    /// JSON-as-text (an image content block).
-    async fn call_raw(stream: &mut UnixStream, name: &str, arguments: Value) -> Value {
-        roundtrip(
-            stream,
-            json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
-                   "params": {"name": name, "arguments": arguments}}),
-        )
-        .await
-    }
-
     async fn call_tool(stream: &mut UnixStream, name: &str, arguments: Value) -> Value {
         let response = roundtrip(
             stream,
@@ -9451,7 +7595,7 @@ mod tests {
     async fn the_hook_takes_a_waiting_message_and_nothing_otherwise() {
         let dir = tempfile::tempdir().unwrap();
         let (socket, workspace) = start_test_server(dir.path()).await;
-        let log = attach_fake_strip(&workspace, None);
+        let log = attach_fake_strip(&workspace);
         let mut stream = UnixStream::connect(&socket).await.unwrap();
         let listed = roundtrip(
             &mut stream,
@@ -10097,7 +8241,7 @@ mod tests {
 
     /// `devcontainer_reload` is the one tool that can bring a STOPPED
     /// environment back up, so it counts against the same cap
-    /// `issue_start` does — otherwise a restart walks straight past a
+    /// `environment_create` does — otherwise a restart walks straight past a
     /// bound that is only checked where environments are created (i-0013).
     /// And it counts only when it would actually take a slot: reloading an
     /// environment that already holds a container is the ordinary repair
@@ -10646,7 +8790,7 @@ mod tests {
         .unwrap();
 
         let (socket, workspace) = start_test_server(root).await;
-        let log = attach_fake_strip(&workspace, None);
+        let log = attach_fake_strip(&workspace);
         let mut stream = UnixStream::connect(&socket).await.unwrap();
 
         let found = call_tool(&mut stream, "ide_find", json!({"query": "needle"})).await;
@@ -10795,12 +8939,9 @@ mod tests {
     /// The real one is GTK and lives two crates up; what the server needs
     /// from it is a channel that answers, which is exactly what the probe
     /// seam is for. It records what it was asked, so a test can assert on
-    /// the *order* the tool did things in — which is where `issue_start`'s
-    /// correctness lives.
-    fn attach_fake_strip(
-        workspace: &taste_core::Workspace,
-        creates: Option<EnvironmentId>,
-    ) -> Arc<Mutex<Vec<String>>> {
+    /// the *order* the tool did things in — which is where
+    /// `environment_create`'s correctness lives.
+    fn attach_fake_strip(workspace: &taste_core::Workspace) -> Arc<Mutex<Vec<String>>> {
         use taste_core::orchestration::*;
         let requests = workspace.orchestration.requests();
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -10814,29 +8955,6 @@ mod tests {
                             {"environment": "primary", "name": "primary", "mode": "container"},
                             {"environment": "calm-2", "name": "calm-2", "mode": "safe"},
                         ]))
-                    }
-                    OrchestrationRequest::StartIssue {
-                        env, agent, model, ..
-                    } => {
-                        recorder
-                            .lock()
-                            .unwrap()
-                            .push(format!("start {env} agent={agent:?} model={model:?}"));
-                        // The environment is the issue's, so a strip that
-                        // creates answers with the id it was asked for.
-                        match &creates {
-                            Some(_) => OrchestrationReply::Created(CreatedChat {
-                                chat: env.clone(),
-                                agent: agent.clone().unwrap_or_else(|| "claude-code".into()),
-                                // Its container is not running, so — as in
-                                // the real strip — the model is a pending
-                                // choice rather than a confirmed one.
-                                model: None,
-                                model_pending: model.clone(),
-                                note: "Its container is NOT running".into(),
-                            }),
-                            None => OrchestrationReply::Error("no strip in this test".into()),
-                        }
                     }
                     OrchestrationRequest::CreateEnvironment {
                         env,
@@ -10854,19 +8972,6 @@ mod tests {
                         OrchestrationReply::Created(CreatedChat {
                             chat: env.clone(),
                             agent: agent.clone().unwrap_or_else(|| "claude-code".into()),
-                            model: None,
-                            model_pending: model.clone(),
-                            note: "Its container is NOT running".into(),
-                        })
-                    }
-                    OrchestrationRequest::FinishIssue { env, model, .. } => {
-                        recorder
-                            .lock()
-                            .unwrap()
-                            .push(format!("finish {env} model={model:?}"));
-                        OrchestrationReply::Created(CreatedChat {
-                            chat: env.clone(),
-                            agent: "claude-code".into(),
                             model: None,
                             model_pending: model.clone(),
                             note: "Its container is NOT running".into(),
@@ -10971,22 +9076,33 @@ mod tests {
             .collect()
     }
 
-    /// The six that act — four that make or move, two that remove. The
-    /// other orchestration tools are reads and every socket serves them
-    /// (`orchestration::read_tools`).
+    /// The six that act — make, prompt, reinstantiate, move, merge, and
+    /// destroy. The other orchestration tools are reads and every socket
+    /// serves them (`orchestration::read_tools`).
     const ORCHESTRATION_TOOLS: [&str; 6] = [
-        "issue_start",
         "environment_create",
-        "issue_reorder",
         "chat_send",
+        "environment_reinstantiate",
+        "environment_move",
+        "review_merge",
         "environment_destroy",
-        "issue_delete",
     ];
-    const ORCHESTRATION_READS: [&str; 4] = [
-        "chat_status",
-        "chat_transcript_tail",
+    const ORCHESTRATION_READS: [&str; 3] =
+        ["chat_status", "chat_transcript_tail", "environment_list"];
+
+    /// The tools that are gone (2026-12-02): on no socket at all, and a
+    /// call to one is refused as no tool of the caller's.
+    const REMOVED_TOOLS: [&str; 10] = [
+        "issue_list",
+        "issue_status",
+        "issue_create",
+        "issue_reorder",
+        "issue_update",
+        "issue_link",
+        "issue_attachment",
+        "issue_delete",
+        "issue_start",
         "review_list",
-        "environment_list",
     ];
 
     /// Presence, not refusal: the writes are listed on the coordinator's
@@ -11025,19 +9141,34 @@ mod tests {
         for tool in ORCHESTRATION_READS {
             assert!(names.iter().any(|n| n == tool), "{tool} missing: {names:?}");
         }
+        let primary_names = tool_names(&mut on_primary).await;
+        for tool in REMOVED_TOOLS {
+            assert!(
+                !names.iter().chain(primary_names.iter()).any(|n| n == tool),
+                "{tool} is still served"
+            );
+            let answer = call_tool(&mut on_primary, tool, json!({})).await;
+            assert!(
+                answer["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("is not a tool of this environment"),
+                "{tool}: {answer}"
+            );
+        }
     }
 
     /// What an agent is told at initialize: every socket carries the
-    /// backlog rule — file what the user asks for, in words they have
-    /// confirmed — and the reading rule, and the coordinator's carries
-    /// its brief besides.
+    /// environments rule — work where you are; another environment is a
+    /// separate container stack, made when the user asks — and the reading
+    /// rule, and the coordinator's carries its brief besides.
     ///
-    /// The two rules the brief spells out are pinned here because both
-    /// were missing until David had to state them by hand in a session
-    /// (2026-09-10), and an instruction nothing asserts is one an edit
-    /// can drop without anything going red.
+    /// The rules the brief spells out are pinned here because they were
+    /// stated by David by hand (2026-09-10, 2026-09-23, 2026-12-02), and an
+    /// instruction nothing asserts is one an edit can drop without anything
+    /// going red.
     #[tokio::test]
-    async fn the_instructions_carry_the_backlog_rule_and_the_coordinators_brief() {
+    async fn the_instructions_carry_the_environments_rule_and_the_coordinators_brief() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -11060,10 +9191,21 @@ mod tests {
 
         for socket in [&primary_socket, &worker_socket] {
             let text = instructions(socket).await;
-            assert!(text.contains("THE BACKLOG"), "{text}");
-            assert!(text.contains("issue_create"), "{text}");
-            assert!(text.contains("exact title and body"), "{text}");
-            assert!(text.contains("set of backlog items"), "{text}");
+            assert!(
+                text.contains("ENVIRONMENTS. You work in your own"),
+                "{text}"
+            );
+            assert!(text.contains("separate container stacks"), "{text}");
+            assert!(
+                text.contains("one is made only when the user asks for it"),
+                "{text}"
+            );
+            assert!(!text.contains("THE BACKLOG"), "{text}");
+            // No tool that is gone is named to any agent.
+            for gone in REMOVED_TOOLS {
+                assert!(!text.contains(gone), "{gone} is named: {text}");
+            }
+            assert!(!text.contains("ready: true"), "{text}");
             // Reading through the IDE is every agent's rule, not just the
             // coordinator's: the prohibition and both of its reasons.
             assert!(text.contains("NEVER THROUGH THE SHELL"), "{text}");
@@ -11083,26 +9225,44 @@ mod tests {
             coordinator.contains("YOU ARE THE COORDINATOR"),
             "{coordinator}"
         );
-        for tool in ["issue_reorder", "issue_start", "review_list"] {
+        for tool in [
+            "environment_create",
+            "environment_list",
+            "review_merge",
+            "environment_destroy",
+        ] {
             assert!(
                 coordinator.contains(tool),
                 "{tool} missing from the brief: {coordinator}"
             );
         }
-        // Rule 7 reads the diff through the IDE, and rule 1 does a change
-        // asked for in place, offering an issue only for bigger work
-        // (David, 2026-09-23: "it's okay to do work right in personal if I
-        // ask for it"). Neither is inferable from the tool names above.
+        // Another environment only on the user's word, offered when
+        // separate stacks would help (David, 2026-12-02); the diff read
+        // through the IDE; and a change asked for made in place (David,
+        // 2026-09-23: "it's okay to do work right in personal if I ask for
+        // it"). None is inferable from the tool names above.
+        assert!(
+            coordinator.contains("Start another environment only when the user asks for one."),
+            "{coordinator}"
+        );
+        assert!(
+            coordinator.contains("When fully separate container stacks would help"),
+            "{coordinator}"
+        );
+        assert!(
+            coordinator.contains("start it only if they agree"),
+            "{coordinator}"
+        );
+        assert!(
+            coordinator.contains("Otherwise do the work here, in the user's own environment."),
+            "{coordinator}"
+        );
         assert!(
             coordinator.contains("never a cat or a grep in a shell"),
             "{coordinator}"
         );
         assert!(
             coordinator.contains("A change they ask you to make, make here"),
-            "{coordinator}"
-        );
-        assert!(
-            coordinator.contains("offer to write it up as an issue"),
             "{coordinator}"
         );
         let worker = instructions(&worker_socket).await;
@@ -11120,11 +9280,11 @@ mod tests {
         let (server, workspace, environments) = build_test_server(root);
         let worker = EnvironmentId::parse("worker").unwrap();
         environments.create(worker.clone()).unwrap();
-        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("calm-2").unwrap()));
+        let log = attach_fake_strip(&workspace);
 
         let worker_socket = serve_on(&server, worker, root.join("w.sock")).await;
         let mut on_worker = UnixStream::connect(&worker_socket).await.unwrap();
-        let refused = call_tool(&mut on_worker, "issue_start", json!({"issue": "i-0001"})).await;
+        let refused = call_tool(&mut on_worker, "environment_create", json!({"name": "x"})).await;
         let error = refused["error"].as_str().unwrap();
         assert!(
             error.contains("the coordinator") && error.contains("worker"),
@@ -11134,105 +9294,6 @@ mod tests {
             log.lock().unwrap().is_empty(),
             "the refusal still reached the chat strip: {:?}",
             log.lock().unwrap()
-        );
-    }
-
-    /// `issue_reorder`'s schema declares `issue`; a call built against that
-    /// schema — never `id`, which the schema does not offer — must
-    /// actually move the issue and hand back the new order. Presence and
-    /// refusal checks elsewhere never make a call that could catch a
-    /// schema/handler name mismatch like this one; this is the round trip
-    /// that does.
-    #[tokio::test]
-    async fn issue_reorder_moves_the_issue_the_schema_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, _workspace, _environments) = build_test_server(root);
-
-        let socket = serve_on(&server, EnvironmentId::primary(), root.join("p.sock")).await;
-        let mut stream = UnixStream::connect(&socket).await.unwrap();
-
-        let first = call_tool(&mut stream, "issue_create", json!({"title": "first"})).await;
-        let first_id = first["issue"]["id"].as_str().unwrap().to_string();
-        let second = call_tool(&mut stream, "issue_create", json!({"title": "second"})).await;
-        let second_id = second["issue"]["id"].as_str().unwrap().to_string();
-
-        let reordered = call_tool(
-            &mut stream,
-            "issue_reorder",
-            json!({"issue": second_id, "position": 0}),
-        )
-        .await;
-        assert!(reordered["error"].is_null(), "{reordered}");
-        let order = reordered["order"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().to_string())
-            .collect::<Vec<_>>();
-        assert_eq!(order, vec![second_id, first_id]);
-    }
-
-    /// The cap's worth of environments, and every one of them spending the
-    /// machine: `issue_start` refuses, names the number and what to do, and
-    /// never reaches the chat strip. All three of the states that count are
-    /// represented, because a build and a start are as expensive as a
-    /// container that is already up — and if either stopped counting, six
-    /// starts fired in a row would all pass a cap none of them had come up
-    /// to spend yet.
-    #[tokio::test]
-    async fn issue_start_stops_at_the_cap_of_running_environments() {
-        use taste_devcontainer::SupervisorState;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, workspace, environments) = build_test_server(root);
-        let spending = |n: usize| match n % 3 {
-            0 => SupervisorState::Running {
-                container_id: format!("container-{n}"),
-            },
-            1 => SupervisorState::Starting,
-            _ => SupervisorState::Building,
-        };
-        for n in 0..environment::MAX_ORCHESTRATED_ENVIRONMENTS {
-            let id = EnvironmentId::parse(format!("env-{n}")).unwrap();
-            environments
-                .create(id)
-                .unwrap()
-                .set_state_for_tests(spending(n));
-        }
-        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
-
-        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
-        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
-        let filed = call_tool(&mut on_hub, "issue_create", json!({"title": "One more"})).await;
-        let issue = filed["issue"]["id"].as_str().unwrap().to_string();
-        let refused = call_tool(&mut on_hub, "issue_start", json!({"issue": issue})).await;
-        let error = refused["error"].as_str().unwrap();
-        assert!(
-            error.contains(&environment::MAX_ORCHESTRATED_ENVIRONMENTS.to_string()),
-            "the refusal must name the cap: {error}"
-        );
-        assert!(error.contains("destroy one"), "{error}");
-        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
-
-        // And the report agrees with the gate: the running count is the one
-        // held up against the cap, the total is beside it, and neither is
-        // read off the fleet rows the fake strip answers with.
-        let queue = call_tool(&mut on_hub, "issue_list", json!({})).await;
-        assert_eq!(queue["cap"], environment::MAX_ORCHESTRATED_ENVIRONMENTS);
-        assert_eq!(queue["yours"]["environment"], "primary");
-        assert_eq!(
-            queue["running"],
-            environment::MAX_ORCHESTRATED_ENVIRONMENTS,
-            "{queue}"
-        );
-        assert_eq!(
-            queue["environments"],
-            environment::MAX_ORCHESTRATED_ENVIRONMENTS,
-            "{queue}"
         );
     }
 
@@ -11246,7 +9307,7 @@ mod tests {
         let root = dir.path();
         init_repo(root);
         let (server, workspace, _environments) = build_test_server(root);
-        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
+        let log = attach_fake_strip(&workspace);
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
@@ -11307,10 +9368,6 @@ mod tests {
             "{:?}",
             log.lock().unwrap()
         );
-
-        // And nothing touched the issue queue.
-        let queue = call_tool(&mut on_hub, "issue_list", json!({"state": "all"})).await;
-        assert_eq!(queue["total"], 0, "{queue}");
     }
 
     /// A create with no name makes nothing, and says what a name is; a
@@ -11324,7 +9381,7 @@ mod tests {
         environments
             .create(EnvironmentId::parse("calm-2").unwrap())
             .unwrap();
-        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
+        let log = attach_fake_strip(&workspace);
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
@@ -11353,7 +9410,7 @@ mod tests {
         assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
     }
 
-    /// The running cap holds `environment_create` as it holds `issue_start`,
+    /// The running cap holds `environment_create`,
     /// naming the cap and the list it reads from, and nothing reaches the
     /// chat strip.
     #[tokio::test]
@@ -11372,7 +9429,7 @@ mod tests {
                     container_id: format!("container-{n}"),
                 });
         }
-        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
+        let log = attach_fake_strip(&workspace);
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
@@ -11406,7 +9463,7 @@ mod tests {
             supervisor.set_state_for_tests(SupervisorState::Stopped);
             supervisor.set_disk_for_tests(half);
         }
-        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
+        let log = attach_fake_strip(&workspace);
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
@@ -11435,7 +9492,7 @@ mod tests {
         let (server, workspace, environments) = build_test_server(root);
         let free = 3 * 1024 * 1024 * 1024;
         environments.set_free_disk_for_tests(Some(free));
-        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
+        let log = attach_fake_strip(&workspace);
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
@@ -11475,7 +9532,7 @@ mod tests {
             .create(EnvironmentId::parse("e-quiet1").unwrap())
             .unwrap()
             .set_state_for_tests(SupervisorState::Stopped);
-        let _log = attach_fake_strip(&workspace, None);
+        let _log = attach_fake_strip(&workspace);
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
@@ -11518,15 +9575,13 @@ mod tests {
         );
     }
 
-    /// The other half of the same rule, and the bug i-0013 was filed over:
-    /// the cap's worth of environments on disk with nothing running in them
-    /// — flagged for review and stopped, or failed, or never built — costs
-    /// clones and no slots, so a start goes through. It is also the dispatch
-    /// sequence, which is the whole tool: the environment is made, the issue
-    /// is claimed FOR it, and only then is the brief sent, so a failed clone
-    /// records nothing and an unrecorded start prompts nobody.
+    /// The other half of the running cap, and the bug i-0013 was filed
+    /// over: the cap's worth of environments on disk with nothing running in
+    /// them — stopped, or failed, or never built — costs clones and no
+    /// slots, so a new one is made. It is also the dispatch sequence: the
+    /// environment is made first and only then is its task sent.
     #[tokio::test]
-    async fn issue_start_is_free_when_the_environments_on_disk_are_stopped() {
+    async fn environment_create_is_free_when_the_environments_on_disk_are_stopped() {
         use taste_devcontainer::SupervisorState;
 
         let dir = tempfile::tempdir().unwrap();
@@ -11546,123 +9601,29 @@ mod tests {
             };
             environments.create(id).unwrap().set_state_for_tests(state);
         }
-        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
+        let log = attach_fake_strip(&workspace);
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
-        let filed = call_tool(&mut on_hub, "issue_create", json!({"title": "One more"})).await;
-        let issue = filed["issue"]["id"].as_str().unwrap().to_string();
-        let started = call_tool(&mut on_hub, "issue_start", json!({"issue": issue})).await;
-        assert!(started["error"].is_null(), "{started}");
-        assert_eq!(started["issue"], issue);
-        assert_eq!(
-            started["chat"], issue,
-            "the chat IS the issue's environment"
-        );
+        let made = call_tool(
+            &mut on_hub,
+            "environment_create",
+            json!({"name": "one more", "task": "Do the thing"}),
+        )
+        .await;
+        assert!(made["error"].is_null(), "{made}");
+        let env = made["env"].as_str().unwrap().to_string();
 
-        // In that order: the environment first, the brief second.
+        // In that order: the environment first, the task second.
         let asked = log.lock().unwrap().clone();
         let acts: Vec<&String> = asked.iter().filter(|line| *line != "fleet").collect();
-        assert!(acts[0].starts_with(&format!("start {issue} ")), "{acts:?}");
-        assert!(acts[1].starts_with(&format!("send {issue}: ")), "{acts:?}");
-        assert!(
-            acts[1].contains(&issue),
-            "the brief carries the issue: {acts:?}"
-        );
+        assert!(acts[0].starts_with(&format!("create {env} ")), "{acts:?}");
+        assert!(acts[1].starts_with(&format!("send {env}: ")), "{acts:?}");
+        assert!(acts[1].contains("Do the thing"), "{acts:?}");
 
-        // The issue records who started it, and the report shows six clones
-        // holding no slots.
-        let queue = call_tool(&mut on_hub, "issue_list", json!({})).await;
-        assert_eq!(queue["running"], 0, "{queue}");
-        assert_eq!(
-            queue["environments"],
-            environment::MAX_ORCHESTRATED_ENVIRONMENTS,
-            "{queue}"
-        );
-        assert!(
-            queue["issues"][0]["started_by"].is_string(),
-            "the start is recorded: {queue}"
-        );
-    }
-    /// The second ceiling, in the second unit an environment is spent in:
-    /// bytes. Every environment here is stopped, so the running cap has
-    /// nothing to say — this is exactly the workspace the count cannot
-    /// bound — and the clones between them are over the budget, so the start
-    /// refuses, names what is held against what, says what to do, and never
-    /// reaches the chat strip.
-    #[tokio::test]
-    async fn issue_start_stops_at_the_disk_budget_the_running_cap_cannot_see() {
-        use taste_devcontainer::SupervisorState;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, workspace, environments) = build_test_server(root);
-        // Two finished environments, put away, still holding their clones:
-        // no containers, no slots, and between them the whole budget.
-        let half = environment::MAX_ORCHESTRATED_DISK_BYTES / 2;
-        for (n, bytes) in [half, half].into_iter().enumerate() {
-            let supervisor = environments
-                .create(EnvironmentId::parse(format!("env-{n}")).unwrap())
-                .unwrap();
-            supervisor.set_state_for_tests(SupervisorState::Stopped);
-            supervisor.set_disk_for_tests(bytes);
-        }
-        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
-
-        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
-        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
-        let filed = call_tool(&mut on_hub, "issue_create", json!({"title": "One more"})).await;
-        let issue = filed["issue"]["id"].as_str().unwrap().to_string();
-        let refused = call_tool(&mut on_hub, "issue_start", json!({"issue": issue})).await;
-        let error = refused["error"].as_str().unwrap();
-        assert!(
-            error.contains(&environment::format_bytes(
-                environment::MAX_ORCHESTRATED_DISK_BYTES
-            )),
-            "the refusal must name the budget: {error}"
-        );
-        assert!(
-            error.contains(environment::DISK_BUDGET_SCOPE.as_str()),
-            "and what the budget is a budget of: {error}"
-        );
-        assert!(error.contains("destroy"), "{error}");
-        assert!(
-            error.contains("Stopping an environment does not help"),
-            "the way out of this one is not the way out of the other: {error}"
-        );
-        assert!(
-            log.lock().unwrap().is_empty(),
-            "nothing was cloned and nobody was prompted: {:?}",
-            log.lock().unwrap()
-        );
-
-        // And the report carries the number the gate enforced, beside the
-        // running count and the cap, so the ceiling an agent is held to is
-        // one it can read.
-        let queue = call_tool(&mut on_hub, "issue_list", json!({})).await;
-        assert_eq!(queue["running"], 0, "no slots are held: {queue}");
-        let disk = &queue["disk"];
-        assert_eq!(
-            disk["used_bytes"].as_u64().unwrap(),
-            environment::MAX_ORCHESTRATED_DISK_BYTES
-        );
-        assert_eq!(
-            disk["budget_bytes"].as_u64().unwrap(),
-            environment::MAX_ORCHESTRATED_DISK_BYTES
-        );
-        assert_eq!(
-            disk["remaining"],
-            environment::format_bytes(0),
-            "spent, and it says so in the unit the refusal used: {queue}"
-        );
-        assert_eq!(disk["scope"], environment::DISK_BUDGET_SCOPE.as_str());
-        assert_eq!(disk["measured_environments"], 2);
-        assert_eq!(disk["unmeasured_environments"], 0);
-        assert_eq!(
-            disk["note"], "",
-            "nothing is missing from this sum: {queue}"
-        );
+        // The listing shows the clones holding no slots.
+        let listing = call_tool(&mut on_hub, "environment_list", json!({})).await;
+        assert_eq!(listing["running"], 0, "{listing}");
     }
 
     /// The same budget at the other entry point, and the same narrowing the
@@ -11716,81 +9677,6 @@ mod tests {
         assert_eq!(allowed["started"], true, "{allowed}");
     }
 
-    /// The third ceiling, and the case that proves the budget cannot stand
-    /// in for it: the clones here are small and the budget is nowhere near
-    /// spent, while the disk they are written to has three gibibytes left.
-    /// What fills a disk like that is the `target/` directory the budget's
-    /// scope prunes away — the sum reads "plenty of room" and only the
-    /// floor notices.
-    #[tokio::test]
-    async fn issue_start_stops_at_the_free_disk_floor_the_budget_cannot_see() {
-        use taste_devcontainer::SupervisorState;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, workspace, environments) = build_test_server(root);
-        let clone = environments
-            .create(EnvironmentId::parse("env-0").unwrap())
-            .unwrap();
-        clone.set_state_for_tests(SupervisorState::Stopped);
-        clone.set_disk_for_tests(300 * 1024 * 1024);
-        let free = 3 * 1024 * 1024 * 1024;
-        environments.set_free_disk_for_tests(Some(free));
-        let log = attach_fake_strip(&workspace, Some(EnvironmentId::parse("any").unwrap()));
-
-        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
-        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
-        let filed = call_tool(&mut on_hub, "issue_create", json!({"title": "One more"})).await;
-        let issue = filed["issue"]["id"].as_str().unwrap().to_string();
-        let refused = call_tool(&mut on_hub, "issue_start", json!({"issue": &issue})).await;
-        let error = refused["error"].as_str().unwrap();
-        assert!(
-            error.contains(&environment::format_bytes(free)),
-            "the refusal must say what is free: {error}"
-        );
-        assert!(
-            error.contains(&environment::format_bytes(environment::MIN_FREE_DISK_BYTES)),
-            "and what the floor is: {error}"
-        );
-        assert!(
-            error.contains("Freeing space on this machine is the user's to do"),
-            "and what to do, which here is not destroying an environment: {error}"
-        );
-        assert!(
-            log.lock().unwrap().is_empty(),
-            "nothing was cloned and nobody was prompted: {:?}",
-            log.lock().unwrap()
-        );
-
-        // Readable before it is a surprise: the report carries the two
-        // numbers the refusal used, and says plainly that the budget is not
-        // what refused — the clones are well inside it.
-        let queue = call_tool(&mut on_hub, "issue_list", json!({})).await;
-        let disk = &queue["disk"];
-        assert_eq!(disk["free_bytes"].as_u64().unwrap(), free, "{queue}");
-        assert_eq!(
-            disk["floor_bytes"].as_u64().unwrap(),
-            environment::MIN_FREE_DISK_BYTES,
-            "{queue}"
-        );
-        assert_eq!(disk["below_floor"], true, "{queue}");
-        assert!(
-            disk["used_bytes"].as_u64().unwrap() < disk["budget_bytes"].as_u64().unwrap(),
-            "the budget is unspent and the start still refused: {queue}"
-        );
-        assert!(
-            disk["note"].as_str().unwrap().contains("under the floor"),
-            "{queue}"
-        );
-
-        // And with room on the disk the same start goes through, which is
-        // what makes this a floor rather than a wall.
-        environments.set_free_disk_for_tests(Some(environment::MIN_FREE_DISK_BYTES));
-        let started = call_tool(&mut on_hub, "issue_start", json!({"issue": &issue})).await;
-        assert!(started["error"].is_null(), "{started}");
-    }
-
     /// The floor at the other entry point, with the narrowing both disk
     /// gates share: a stopped environment asking for a container is asking
     /// the disk for room to build in, and is refused when there is none;
@@ -11838,236 +9724,6 @@ mod tests {
         assert_eq!(allowed["started"], true, "{allowed}");
     }
 
-    /// The runtime half rides on the issue: the fleet row whose id is the
-    /// issue's, and the one derived state read off it. A queued issue has
-    /// neither; a started one with no row here is stopped, not queued.
-    #[test]
-    fn an_issue_carries_its_environment_and_one_state() {
-        let now = 1_700_000_000;
-        let issue = |id: &str, started_by: Option<&str>| taste_git::Issue {
-            id: id.into(),
-            title: "t".into(),
-            resolution: taste_git::Resolution::Open,
-            reporter: "primary".into(),
-            started_by: started_by.map(str::to_string),
-            agent: None,
-            model: None,
-            created: now,
-            updated: now,
-            labels: Vec::new(),
-            links: Vec::new(),
-            body: String::new(),
-            comments: Vec::new(),
-            attachments: Vec::new(),
-        };
-        let fleet = vec![
-            json!({"environment": "primary", "state": "running", "review": "working"}),
-            json!({"environment": "i-0001", "state": "running", "review": "working",
-                   "chat": {"label": "Claude Code", "busy": false, "awaits_user": true}}),
-            json!({"environment": "i-0002", "state": "stopped", "review": "flagged-for-review"}),
-            json!({"environment": "i-0003", "state": "failed", "review": "working"}),
-        ];
-        let waiting = issue_with_runtime(&issue("i-0001", Some("d@host")), &fleet);
-        assert_eq!(waiting["work"], "waiting");
-        assert_eq!(waiting["runtime"]["environment"], "i-0001");
-        assert_eq!(
-            issue_with_runtime(&issue("i-0002", Some("d@host")), &fleet)["work"],
-            "review"
-        );
-        assert_eq!(
-            issue_with_runtime(&issue("i-0003", Some("d@host")), &fleet)["work"],
-            "failed"
-        );
-        let queued = issue_with_runtime(&issue("i-0004", None), &fleet);
-        assert_eq!(queued["work"], "queued");
-        assert!(queued["runtime"].is_null());
-        assert_eq!(
-            issue_with_runtime(&issue("i-0005", Some("d@elsewhere")), &fleet)["work"],
-            "stopped",
-            "started on another machine: not free to take, not running here"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_attachment_is_listed_on_the_issue_and_read_back_as_its_kind() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, _workspace, _environments) = build_test_server(root);
-        let git = taste_git::GitWorkspace::discover(root).unwrap();
-        let filed = git
-            .issue_create_with(
-                "Clipped",
-                "See 1.",
-                &[],
-                "primary",
-                &[
-                    taste_git::NewAttachment {
-                        name: "shot.png".into(),
-                        bytes: vec![0x89, b'P', b'N', b'G'],
-                    },
-                    taste_git::NewAttachment {
-                        name: "notes.txt".into(),
-                        bytes: b"plain".to_vec(),
-                    },
-                ],
-            )
-            .unwrap();
-        let primary = EnvironmentId::primary();
-        let socket = serve_on(&server, primary, root.join("p.sock")).await;
-        let mut stream = UnixStream::connect(&socket).await.unwrap();
-
-        // The compact row counts them; the full shape lists them.
-        let rows = call_tool(&mut stream, "issue_list", json!({})).await;
-        assert_eq!(rows["detail"], "compact", "{rows}");
-        assert_eq!(rows["issues"][0]["attachments"], 2, "{rows}");
-        assert!(rows["issues"][0].get("body").is_none(), "{rows}");
-        let listed = call_tool(&mut stream, "issue_list", json!({"detail": "full"})).await;
-        let attachments = &listed["issues"][0]["attachments"];
-        assert_eq!(attachments.as_array().unwrap().len(), 2, "{listed}");
-        assert_eq!(attachments[0]["path"], "attachments/0001-shot.png");
-        assert_eq!(attachments[0]["image"], true);
-        assert_eq!(attachments[1]["image"], false);
-
-        let image = call_raw(
-            &mut stream,
-            "issue_attachment",
-            json!({"issue": filed.id, "seq": 1}),
-        )
-        .await;
-        assert_eq!(image["result"]["content"][0]["type"], "image", "{image}");
-        assert_eq!(image["result"]["content"][0]["mimeType"], "image/png");
-        let text = call_raw(
-            &mut stream,
-            "issue_attachment",
-            json!({"issue": filed.id, "seq": 2}),
-        )
-        .await;
-        assert_eq!(text["result"]["content"][0]["type"], "text");
-        assert_eq!(text["result"]["content"][0]["text"], "plain");
-        let missing = call_tool(
-            &mut stream,
-            "issue_attachment",
-            json!({"issue": filed.id, "seq": 7}),
-        )
-        .await;
-        assert!(
-            missing["error"]
-                .as_str()
-                .unwrap()
-                .contains("no attachment 7"),
-            "{missing}"
-        );
-    }
-
-    #[tokio::test]
-    async fn review_list_is_one_row_per_environment() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        commit_on_ref(root, "refs/heads/agents/calm-2", "parser.rs", "fixed\n");
-        commit_on_ref(root, "refs/heads/agents/spry-3", "README.md", "docs\n");
-        // A leftover topic branch from the previous generation.
-        commit_on_ref(root, "refs/heads/agents/old-4/topic", "old.rs", "old\n");
-        let (server, workspace, _environments) = build_test_server(root);
-        let _log = attach_fake_strip(&workspace, None);
-
-        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
-        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
-
-        let all = call_tool(&mut on_hub, "review_list", json!({})).await;
-        assert_eq!(all["count"], 2, "{all:?}");
-        let rows = all["environments"].as_array().unwrap();
-        let seen: Vec<&str> = rows
-            .iter()
-            .map(|b| b["environment"].as_str().unwrap())
-            .collect();
-        assert!(seen.contains(&"calm-2"), "{all:?}");
-        assert!(seen.contains(&"spry-3"), "{all:?}");
-        assert!(
-            !seen.contains(&"old-4"),
-            "a topic branch belongs to no environment: {all:?}"
-        );
-        assert_eq!(
-            all["dead_generation_branches"][0], "agents/old-4/topic",
-            "...but it is reported rather than ignored: {all:?}"
-        );
-
-        let calm = rows
-            .iter()
-            .find(|b| b["environment"] == "calm-2")
-            .expect("calm-2");
-        assert_eq!(calm["branch"], "agents/calm-2");
-        assert_eq!(calm["review"], "working", "nobody has flagged it");
-        assert_eq!(calm["merge_target"], all["merge_target"]);
-        // Published work the user's branch has not taken yet.
-        assert_eq!(calm["merged"], false);
-        assert!(calm["ahead"].as_u64().unwrap() >= 1);
-
-        // Flag one, and the filtered view is just that one.
-        workspace
-            .review
-            .set(
-                &EnvironmentId::parse("calm-2").unwrap(),
-                taste_core::ReviewState::FlaggedForReview,
-            )
-            .unwrap();
-        let flagged = call_tool(&mut on_hub, "review_list", json!({"flagged_only": true})).await;
-        assert_eq!(flagged["count"], 1, "{flagged:?}");
-        assert_eq!(flagged["environments"][0]["environment"], "calm-2");
-        assert_eq!(
-            flagged["environments"][0]["review"], "flagged-for-review",
-            "{flagged:?}"
-        );
-    }
-
-    /// The gap i-0009 was filed over: an environment that finished and
-    /// committed but never once called `publish` has no branch in the
-    /// user's checkout and was never flagged, so before this fix neither
-    /// loop in `review_list` said anything about it at all — it was
-    /// invisible, not merely unflagged. The fleet's `stalled` fact is what
-    /// gives it a row.
-    #[tokio::test]
-    async fn review_list_surfaces_a_stalled_environment_that_never_published() {
-        use taste_core::orchestration::{OrchestrationReply, OrchestrationRequest};
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, workspace, _environments) = build_test_server(root);
-        let requests = workspace.orchestration.requests();
-        tokio::spawn(async move {
-            while let Ok((request, reply)) = requests.recv().await {
-                if let OrchestrationRequest::Fleet = request {
-                    let _ = reply
-                        .send(OrchestrationReply::Fleet(json!([
-                            {"environment": "quiet-9", "review": "working", "stalled": true},
-                        ])))
-                        .await;
-                }
-            }
-        });
-
-        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
-        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
-
-        let all = call_tool(&mut on_hub, "review_list", json!({})).await;
-        assert_eq!(all["count"], 1, "{all:?}");
-        let row = &all["environments"][0];
-        assert_eq!(row["environment"], "quiet-9");
-        assert_eq!(row["review"], "working");
-        assert_eq!(row["stalled"], true);
-        assert!(row["branch"].is_null(), "{row}");
-        assert!(row["note"].as_str().unwrap().contains("publish"), "{row}");
-
-        // flagged_only must not surface it: nobody has asked for review,
-        // and that distinction — asked for versus merely worth a look — is
-        // the whole reason this is a separate bucket rather than folded
-        // into the flagged one.
-        let flagged = call_tool(&mut on_hub, "review_list", json!({"flagged_only": true})).await;
-        assert_eq!(flagged["count"], 0, "{flagged:?}");
-    }
-
     /// Observation, shaped: a chat waiting on a human says so in a field
     /// AND in a note, because "awaiting-permission" is the one state an
     /// orchestrator must hand back to the user rather than wait out.
@@ -12077,7 +9733,7 @@ mod tests {
         let root = dir.path();
         init_repo(root);
         let (server, workspace, _environments) = build_test_server(root);
-        let log = attach_fake_strip(&workspace, None);
+        let log = attach_fake_strip(&workspace);
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
@@ -12124,7 +9780,7 @@ mod tests {
 
     /// The review flow, end to end: a worker publishes into the user's
     /// checkout, and the COORDINATOR — the primary's chat, whose checkout
-    /// IS the user's — sees the branch at once, in review_list and in its
+    /// IS the user's — sees the branch at once, in environment_list and in its
     /// own repository, with no pull. It integrates nothing itself: the
     /// primary has no clone to mediate, so publish and update_from_main
     /// are refused on its socket as they always were, and merging is the
@@ -12143,7 +9799,7 @@ mod tests {
             .checkout()
             .path()
             .to_path_buf();
-        let _strip = attach_fake_strip(&workspace, None);
+        let _strip = attach_fake_strip(&workspace);
 
         let primary_socket = serve_on(&server, EnvironmentId::primary(), root.join("p.sock")).await;
         let worker_socket = serve_on(&server, worker.clone(), root.join("w.sock")).await;
@@ -12155,14 +9811,18 @@ mod tests {
         let published = call_tool(&mut on_worker, "publish", json!({"branch": "work"})).await;
         assert_eq!(published["branch"], "agents/worker");
 
-        // 2. The coordinator sees it: one row in the review, and the ref
-        //    itself in the checkout it shares with the user.
-        let review = call_tool(&mut on_primary, "review_list", json!({})).await;
-        assert_eq!(review["count"], 1, "{review}");
-        assert_eq!(
-            review["environments"][0]["environment"], "worker",
-            "{review}"
-        );
+        // 2. The coordinator sees it: the worker's row with its branch of
+        //    record, and the ref itself in the checkout it shares with the
+        //    user.
+        let listing = call_tool(&mut on_primary, "environment_list", json!({})).await;
+        let row = listing["environments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["environment"] == "worker")
+            .cloned()
+            .unwrap_or_else(|| panic!("no worker row: {listing}"));
+        assert_eq!(row["branch_of_record"]["name"], "agents/worker", "{row}");
         let landed = GitWorkspace::discover(root)
             .unwrap()
             .read_ref("refs/heads/agents/worker")
@@ -12190,7 +9850,7 @@ mod tests {
         let root = dir.path();
         init_repo(root);
         let (server, workspace, _environments) = build_test_server(root);
-        let _log = attach_fake_strip(&workspace, None);
+        let _log = attach_fake_strip(&workspace);
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
@@ -12208,7 +9868,7 @@ mod tests {
         );
     }
 
-    // --- removal: issue_start's opposite, and issue_create's (i-0022) -----
+    // --- removal: environment_create's opposite (i-0022) -----------------
 
     /// The two environments no caller may name, whatever it passes.
     ///
@@ -12306,6 +9966,11 @@ mod tests {
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
+        // Recorded as merged: no shortcut. What is in the clone decides.
+        workspace
+            .review
+            .set(&worker, taste_core::ReviewState::Merged)
+            .unwrap();
 
         // 1. No force: refused, with the branch, the count, and the summary
         //    — the same facts the panel's dialog reads off the clone before
@@ -12363,10 +10028,10 @@ mod tests {
 
     /// The same environment, the same `force`, the user saying yes — and
     /// the whole removal: the clone off the disk, the environment out of
-    /// the registry, its claim handed back to the queue with a comment, and
-    /// exactly one `EnvironmentRemoved` for the app to forget on.
+    /// the registry, and exactly one `EnvironmentRemoved` for the app to
+    /// forget on.
     #[tokio::test]
-    async fn an_approved_destroy_removes_the_world_and_hands_its_issue_back() {
+    async fn an_approved_destroy_removes_the_world() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -12374,11 +10039,7 @@ mod tests {
 
         let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
         let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
-        let filed = call_tool(&mut on_hub, "issue_create", json!({"title": "the work"})).await;
-        let issue = filed["issue"]["id"].as_str().unwrap().to_string();
-        // The environment IS the issue's, id and all — which is what makes
-        // the hand-back on the way out findable at all.
-        let worker = EnvironmentId::parse(&issue).unwrap();
+        let worker = EnvironmentId::parse("e-k7m2qx").unwrap();
         let clone_root = environments
             .create(worker.clone())
             .unwrap()
@@ -12391,43 +10052,22 @@ mod tests {
             "agent.rs",
             "fn agent() {}\n",
         );
-        GitWorkspace::discover(root)
-            .unwrap()
-            .issue_start(&issue, worker.as_str())
-            .unwrap();
 
         let _seen = confirming_ui(&workspace, true);
         let events = workspace.events.subscribe();
         let destroyed = call_tool(
             &mut on_hub,
             "environment_destroy",
-            json!({"environment": &issue, "force": true}),
+            json!({"environment": worker.as_str(), "force": true}),
         )
         .await;
         assert!(destroyed["error"].is_null(), "{destroyed}");
         assert_eq!(destroyed["destroyed"], true, "{destroyed}");
         assert_eq!(destroyed["had_unsaved_work"], true, "{destroyed}");
         assert_eq!(destroyed["unpublished"][0]["branch"], "work", "{destroyed}");
-        assert_eq!(destroyed["released_claims"][0], issue, "{destroyed}");
+        assert!(destroyed.get("released_claims").is_none(), "{destroyed}");
         assert!(!clone_root.exists(), "the clone is off the disk");
         assert!(environments.get(&worker).is_none(), "and out of the fleet");
-
-        // The claim came off, so the issue is startable again and says why
-        // in its own log rather than looking like work in progress.
-        let queue = call_tool(
-            &mut on_hub,
-            "issue_list",
-            json!({"started_by": "none", "detail": "full"}),
-        )
-        .await;
-        assert_eq!(queue["matched"], 1, "{queue}");
-        assert!(
-            queue["issues"][0]["comments"][0]["body"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("destroyed"),
-            "{queue}"
-        );
 
         // One event, and one only. It is what every pane forgets on — the
         // chat strip, the editor's stowed tabs, the console's caches — and
@@ -12488,112 +10128,5 @@ mod tests {
         // ...and the budget rides back with the answer, because reclaiming
         // space is what this call is usually for.
         assert!(destroyed["disk"]["budget_bytes"].is_number(), "{destroyed}");
-    }
-
-    /// Two objects, two acts, in the order that cannot orphan a clone: an
-    /// issue whose environment still exists is refused, by name.
-    #[tokio::test]
-    async fn an_issue_with_an_environment_is_not_deletable_until_it_is_gone() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, workspace, environments) = build_test_server(root);
-
-        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
-        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
-        let filed = call_tool(&mut on_hub, "issue_create", json!({"title": "in flight"})).await;
-        let issue = filed["issue"]["id"].as_str().unwrap().to_string();
-        let env = EnvironmentId::parse(&issue).unwrap();
-        environments.create(env.clone()).unwrap();
-
-        let refused = call_tool(&mut on_hub, "issue_delete", json!({"id": &issue})).await;
-        let error = refused["error"].as_str().unwrap_or_default();
-        assert!(error.contains("still has an environment"), "{refused}");
-        assert!(error.contains("environment_destroy"), "{refused}");
-        assert!(error.contains("Nothing was deleted"), "{refused}");
-        let queue = call_tool(&mut on_hub, "issue_list", json!({})).await;
-        assert_eq!(queue["total"], 1, "{queue}");
-
-        // Destroy the world, and the issue becomes an ordinary unstarted
-        // one again — nothing claimed it, nothing was said about it — so
-        // deleting it needs no force and asks nobody.
-        let seen = confirming_ui(&workspace, false);
-        let destroyed = call_tool(
-            &mut on_hub,
-            "environment_destroy",
-            json!({"environment": &issue}),
-        )
-        .await;
-        assert!(destroyed["error"].is_null(), "{destroyed}");
-        let deleted = call_tool(&mut on_hub, "issue_delete", json!({"id": &issue})).await;
-        assert!(deleted["error"].is_null(), "{deleted}");
-        assert_eq!(deleted["deleted"], issue, "{deleted}");
-        let queue = call_tool(&mut on_hub, "issue_list", json!({})).await;
-        assert_eq!(queue["total"], 0, "the queue is empty again: {queue}");
-        assert!(seen.lock().unwrap().is_empty(), "nobody was asked");
-    }
-
-    /// Deleting is not how work gets closed. An issue that carries a record
-    /// — a decision, a log, a linked branch — is refused with what it
-    /// carries, pointed at `declined`, and taken to the user on `force`.
-    #[tokio::test]
-    async fn deleting_an_issue_that_carries_a_record_refuses_then_asks() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let (server, workspace, _environments) = build_test_server(root);
-
-        let hub_socket = serve_on(&server, EnvironmentId::primary(), root.join("h.sock")).await;
-        let mut on_hub = UnixStream::connect(&hub_socket).await.unwrap();
-        let filed = call_tool(
-            &mut on_hub,
-            "issue_create",
-            json!({"title": "the naming question"}),
-        )
-        .await;
-        let issue = filed["issue"]["id"].as_str().unwrap().to_string();
-        call_tool(
-            &mut on_hub,
-            "issue_update",
-            json!({"id": &issue, "state": "declined", "comment": "we kept the old name"}),
-        )
-        .await;
-
-        let refused = call_tool(&mut on_hub, "issue_delete", json!({"id": &issue})).await;
-        let error = refused["error"].as_str().unwrap_or_default();
-        assert!(error.contains("it is declined"), "{refused}");
-        assert!(error.contains("1 comment"), "{refused}");
-        assert!(
-            error.contains("declining is how a decision survives"),
-            "the refusal says what to do instead: {refused}"
-        );
-        let queue = call_tool(&mut on_hub, "issue_list", json!({})).await;
-        assert_eq!(queue["total"], 1, "nothing was deleted: {queue}");
-
-        // Force asks the user, and a no leaves the record where it is.
-        let seen = confirming_ui(&workspace, false);
-        let declined = call_tool(
-            &mut on_hub,
-            "issue_delete",
-            json!({"id": &issue, "force": true}),
-        )
-        .await;
-        assert!(
-            declined["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("user declined"),
-            "{declined}"
-        );
-        assert!(
-            seen.lock()
-                .unwrap()
-                .iter()
-                .any(|body| body.contains("we kept the old name") || body.contains("1 comment")),
-            "the user was shown what the issue carries: {:?}",
-            seen.lock().unwrap()
-        );
-        let queue = call_tool(&mut on_hub, "issue_list", json!({})).await;
-        assert_eq!(queue["total"], 1, "{queue}");
     }
 }

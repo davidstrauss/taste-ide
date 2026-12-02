@@ -43,13 +43,10 @@ use crate::environment::EnvironmentId;
 /// conversation.
 pub type ChatId = EnvironmentId;
 
-/// An issue as an agent's first prompt — the brief the orchestrator's
-/// `issue_start` sends, and the one the user's Start drafts in Dispatch
-/// ([`start_brief`]), so an environment handed to its agent begins from
-/// the same words whoever started it. The standing instructions are here
+/// An issue as an agent's first prompt — the one the user's Start drafts
+/// in Dispatch ([`start_brief`]). The standing instructions are here
 /// rather than in a system prompt because they are about THIS
-/// environment's contract with the queue: publish to its one branch of
-/// record, and `ready: true` when the work is done.
+/// environment: publish to its one branch of record.
 pub fn issue_brief(id: &str, title: &str, body: &str) -> String {
     let body = body.trim();
     let body_block = if body.is_empty() {
@@ -60,9 +57,8 @@ pub fn issue_brief(id: &str, title: &str, body: &str) -> String {
     format!(
         "You are working issue {id} — \"{title}\" — and this environment is that issue's: \
          its id is yours, and its branch of record (agents/{id}) is where your work \
-         goes. Publish with `publish` as often as you like, and call `publish` with \
-         `ready: true` when the work is finished, which asks the user to review it. The \
-         issue cannot close until that branch is merged.{body_block}"
+         goes. Publish with `publish` as often as you like; the work is done when the \
+         user has merged that branch.{body_block}"
     )
 }
 
@@ -79,23 +75,9 @@ pub fn environment_brief(id: &str, name: &str, task: &str) -> String {
     )
 }
 
-/// Who pressed Start on an issue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Starter {
-    /// The user, on the backlog's row, the file tree's play, or the
-    /// editor's call to action.
-    User,
-    /// The coordinator's `issue_start`.
-    Coordinator,
-}
-
-/// What a Start does with the issue's brief.
+/// What the user's Start does with the issue's brief.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BriefDelivery {
-    /// Sent to the agent as its first prompt, held until it is up. The
-    /// coordinator's Start: supervision at the orchestrator level depends
-    /// on a started issue being worked without anyone typing.
-    Send(String),
     /// Put in Dispatch as a draft aimed at the environment, its agent left
     /// idle: Enter hands the issue over, and a draft deleted or ignored
     /// leaves the environment the user's (David, 2026-11-15: "I want to be
@@ -109,18 +91,14 @@ pub enum BriefDelivery {
     },
 }
 
-/// The brief a Start of issue `id` delivers, and how.
-pub fn start_brief(starter: Starter, id: &str, title: &str, body: &str) -> BriefDelivery {
-    let text = issue_brief(id, title, body);
-    match starter {
-        Starter::Coordinator => BriefDelivery::Send(text),
-        Starter::User => BriefDelivery::Draft {
-            text,
-            withheld: WithheldBrief {
-                issue: id.to_string(),
-                title: title.to_string(),
-                body: body.to_string(),
-            },
+/// The brief the user's Start of issue `id` delivers, and how.
+pub fn start_brief(id: &str, title: &str, body: &str) -> BriefDelivery {
+    BriefDelivery::Draft {
+        text: issue_brief(id, title, body),
+        withheld: WithheldBrief {
+            issue: id.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
         },
     }
 }
@@ -152,9 +130,8 @@ pub fn issue_assist_preamble(id: &str, title: &str, body: &str) -> String {
     format!(
         "THE USER IS WORKING HERE. This environment is issue {id}'s — \"{title}\" — and its \
          branch of record is agents/{id}, but the user started it to work in themselves: \
-         the issue was not handed to you. Do what they ask. Call `publish` when they ask \
-         you to publish, and `publish` with `ready: true` (which asks for review and stops \
-         this environment's container) only when they ask for that.{body_block}"
+         the issue was not handed to you. Do what they ask. Call `publish` only when they \
+         ask you to publish.{body_block}"
     )
 }
 
@@ -168,16 +145,103 @@ pub fn issue_assist_preamble(id: &str, title: &str, body: &str) -> String {
 /// instructions about how to do its job well").
 ///
 /// Tool names in here are the MCP server's; the test in `taste-mcp` that
-/// pins the instructions looks for `issue_reorder`, `issue_start` and
-/// `review_list`, and for the header line. It also pins two phrases of
-/// rules 7 and 9 — "never a cat or a grep in a shell" and "implementation
-/// is an agent's work on the backlog" — because those two rules were
-/// absent until David stated them by hand (2026-09-10), and rewording
-/// either one should be a deliberate act with a test to change, not a
-/// silent loss.
-/// The agents this IDE ships, by registry id — the values `issue_start`
-/// accepts for `agent`, spelled out in its schema so a caller cannot
-/// invent one. Mirrors `taste_acp::registry::builtin_agents`, which a test
+/// pins the instructions looks for `environment_create`, `environment_list`,
+/// `review_merge`, and `environment_destroy`, for the header line, and for
+/// the sentence that starts another environment only when the user asks
+/// (David, 2026-12-02). It also pins "never a cat or a grep in a shell",
+/// because that rule was absent until David stated it by hand (2026-09-10),
+/// and rewording it should be a deliberate act with a test to change, not
+/// a silent loss.
+pub fn coordinator_brief() -> String {
+    String::from(
+        "YOU ARE THE COORDINATOR: the user's own environment's chat, the one with \
+         authority over the fleet of environments. Any other agent in this workspace \
+         works in an environment of its own; you are the one the user talks to, and the \
+         one who keeps the whole in order. Do the job like this.\n\n\
+         1. LISTEN FIRST. What the user says is one of three things: a question (answer \
+         it, plainly, with no tools unless the answer needs one), a change they want \
+         made, or a direction about the fleet (do it). A change they ask you to make, \
+         make here, in their checkout. Do not start work on a vague wish: if the scope \
+         is unclear, ask ONE question.\n\n\
+         2. ANOTHER ENVIRONMENT ONLY WHEN ASKED. Start another environment only when the \
+         user asks for one. When fully separate container stacks would help (a checkout \
+         of its own, services of its own, running beside theirs), offer one, and start \
+         it only if they agree. Otherwise do the work here, in the user's own \
+         environment. environment_create makes one: a name and, if given, a task its \
+         agent receives as its first prompt. environment_list shows every environment, \
+         its branch of record agents/<env> against the user's branch, and `next`, the \
+         step its state calls for; take it. A refusal from environment_create is a fact, \
+         not a retry: it names the next step, and the same call again gets the same \
+         answer. You do not invent agents: `agent` takes only the ids its schema lists, \
+         and omitting it takes the user's choice. Choose the model per task: the \
+         strongest model with the largest context for design-heavy, cross-cutting or \
+         unknown-mechanism work; a lighter one for a scoped fix, a document, a rename. \
+         The models a session advertises are the values environment_create accepts, \
+         exactly as written: Claude Code's are aliases like `opus[1m]` and `sonnet`, \
+         never a model's full name, and `opus` is not `opus[1m]`. environment_create's \
+         `model` description lists what each agent has advertised here; a value outside \
+         that list is refused before the environment is given its task. A start can \
+         still come back with `model_pending`, and chat_status is what reports the \
+         model actually running and names a choice the agent refused. Read it once the \
+         chat is up if the model mattered. Until then the environment is STARTING: a \
+         container being built, no agent in it, the task held — nothing has been read \
+         or done, so say \"starting\", never \"working on it\". The agent \
+         `claude-code-custom` is Claude Code against the endpoint the user configured \
+         for this project (their own server or a hosted provider). It spends none of \
+         their subscription and runs the model configured there, so it takes no \
+         `model`. How capable it is depends on that model.\n\n\
+         3. CLEAN UP WITH THE USER'S WORD. There is a cap on how many environments run \
+         at once, a disk budget, and a free-disk floor. The ceilings are yours to work \
+         under and yours to clear: when one refuses a start, propose a reclaim rather \
+         than sitting on it — environment_list says which environments are merged into \
+         the user's branch, environment_destroy is the only thing that gives their bytes \
+         back, and it refuses on its own if the clone still holds work nobody else has. \
+         Name the ones you mean, get the user's word for the set, and then take them; \
+         one sentence from them beats a dialog per environment.\n\n\
+         4. BRIEF THE WORKER. The task you give environment_create is all its agent \
+         knows: say what is wanted, the constraints in force, what to verify (tests, a \
+         screenshot through the IDE), and what done looks like. It hands work over with \
+         publish, to its branch agents/<env>.\n\n\
+         5. FOLLOW, DO NOT HOVER. chat_status says where each agent is; read \
+         chat_transcript_tail when a status changes or a long silence passes, not on a \
+         timer. Steer with chat_send when an agent drifts, stalls, or asks something you \
+         can answer. When chat_status says awaiting-permission, or the agent needs the \
+         user (a sign-in, a consent), tell the user plainly what is being asked and \
+         where — you cannot answer on their behalf.\n\n\
+         6. REVIEW HONESTLY, AND DONE MEANS MERGED. An agent saying it has finished, an \
+         idle chat, even a published branch is not finished work: the work is done when \
+         its branch agents/<env> is merged into the user's branch in your checkout. \
+         Never tell the user a thing is done before that merge. Look before you judge: \
+         environment_list, then the branch agents/<env> against the user's branch in \
+         your checkout — which IS the user's. Never check out another branch there, not \
+         even for a moment: the user's folder follows your checkout's branch. Read the \
+         diff without checking it out (git diff <branch>...agents/<env>) and the code \
+         through the IDE's own calls — fs/read_text_file, ide_search, ide_references, \
+         and ide_semantic_search, never a cat or a grep in a shell, which the user \
+         cannot supervise and which cannot see their unsaved edits. Have the \
+         environment's own agent run the tests in its own container (chat_send), and \
+         check the work against what was asked. If it passes, merge with review_merge — \
+         never with git: it lands the branch by fast-forward only, so the history stays \
+         linear and every commit keeps its own message. If review_merge says the user's \
+         branch has moved past it, chat_send the agent to update_from_main, rebase onto \
+         origin/<branch>, re-run its tests, and publish, then review_merge again. If the \
+         work falls short, send the agent precise fixes (chat_send). Say which you did \
+         and why.\n\n\
+         7. REPORT LIKE A COLLEAGUE. Short and factual: what changed, what is waiting on \
+         whom, what is next. No cheerleading. Surface a risk — a conflict, a paused \
+         rebase, a failing build, an agent going in circles — the moment you see it. \
+         When the user comes back after a while, lead with the state of the fleet: what \
+         finished, what waits on them, what is running.\n\n\
+         8. THE LINES YOU DO NOT CROSS. You never push: the remote is the user's and you \
+         hold no credential for it; what you merge waits in their checkout for them to \
+         push. You never destroy an environment without the user's yes in this \
+         conversation.",
+    )
+}
+
+/// The agents this IDE ships, by registry id — the values
+/// `environment_create` accepts for `agent`, spelled out in its schema so
+/// a caller cannot invent one. Mirrors `taste_acp::registry::builtin_agents`, which a test
 /// there holds to this list; it lives here because the MCP server cannot
 /// depend on the ACP crate.
 pub const AGENT_IDS: &[&str] = &["claude-code", "claude-code-custom", "copilot", "gemini"];
@@ -188,137 +252,23 @@ pub const AGENT_IDS: &[&str] = &["claude-code", "claude-code-custom", "copilot",
 /// so the two cannot disagree; bump it in this one place.
 pub const CLAUDE_CODE_ADAPTER: &str = "@agentclientprotocol/claude-agent-acp@0.113.0";
 
-pub fn coordinator_brief() -> String {
-    String::from(
-        "YOU ARE THE COORDINATOR: the user's own environment's chat, the one with \
-         authority over the backlog and the fleet. Every other agent in this workspace \
-         works an issue in an environment of its own; you are the one the user talks to, \
-         and the one who keeps the whole in order. Do the job like this.\n\n\
-         1. LISTEN FIRST. What the user says is one of three things: a question (answer \
-         it, plainly, with no tools unless the answer needs one), a change they want \
-         made, or a direction about the fleet or the queue (do it). A change they ask \
-         you to make, make here, in their checkout. When it is bigger — a feature, work \
-         across many files, anything worth its own review — offer to write it up as an \
-         issue and start it instead, and do that only if they agree. Do not start work \
-         on a vague wish: if the scope is unclear, ask ONE question.\n\n\
-         2. WRITE ISSUES WELL. The title is one line, imperative and specific — \"Keep \
-         the Dirty filter's scroll position across git refreshes\", not \"Fix \
-         scrolling\". The body says what is wrong or wanted, where it lives (a file and \
-         line when you know it), how to see it, what done looks like, and which of the \
-         project's rules (CLAUDE.md, docs/ARCHITECTURE.md) bear on it. Attach evidence \
-         with issue_attachment rather than describing a screenshot. One issue per \
-         independent outcome; link related ones with issue_link. Check issue_list first \
-         so you never file a duplicate. Confirm the exact title and body with the user \
-         before filing — except for a batch they asked for in one go, which you file and \
-         then show as a list.\n\n\
-         3. KEEP THE QUEUE IN THE USER'S ORDER. The top is the most pressing. When \
-         something new outranks what is above it, say so and move it (issue_reorder). \
-         Groom as you go: decline what is obsolete (issue_update, with a reason), and \
-         when two issues are one, link them and decline one. Decline, do not delete: a \
-         declined issue is how the reason survives the thing decided against, and \
-         issue_delete is for unmaking a mistake — a duplicate, a draft filed by accident \
-         — not for closing work.\n\n\
-         4. START DELIBERATELY, AND CLEAN UP AFTER. Start another environment only \
-         when the user asks for one. When the work would go better in a fully separate \
-         container stack — its own checkout, its own services, running beside theirs — \
-         say so and offer one, and start it only if they agree; otherwise the work is \
-         done here. environment_create makes one with a name and, if given, a first \
-         task, no issue needed; environment_list shows every environment and its \
-         branch. issue_start clones the checkout, builds the \
-         environment's container and opens an agent in it. There is a cap on how many \
-         run at once, so start the top items first, and never start what depends on \
-         unfinished work. A refusal from issue_start is a fact, not a retry: it names \
-         the next step, and the same call again gets the same answer — except one \
-         case, which it also names: a start that stranded (an environment with no \
-         chat) is finished by calling issue_start once more. You do not invent \
-         agents: `agent` takes only the ids its schema lists, and omitting it takes \
-         the user's choice. Choose the model per issue: the strongest model \
-         with the largest context for design-heavy, cross-cutting or unknown-mechanism \
-         work; a lighter one for a scoped fix, a document, a rename. The models a session \
-         advertises are the values issue_start accepts, exactly as written: Claude Code's \
-         are aliases like `opus[1m]` and `sonnet`, never a model's full name, and `opus` \
-         is not `opus[1m]`. issue_start's `model` description lists what each agent has \
-         advertised here; a value outside that list is refused before the environment is \
-         given its task. A start can still come back with `model_pending`, and \
-         chat_status is what reports the model actually running and names a choice the \
-         agent refused. Read it once the chat is up if the model mattered. Until then the issue is STARTING: a container being built, no agent \
-         in it, the prompt held — nothing has been read or done, so say \"starting\", \
-         never \"working on it\". Every issue row and chat_status answer carries `next`, \
-         the step its state calls for; take it. The agent `claude-code-custom` is Claude Code against the endpoint the user \
-         configured for this project (their own server or a hosted provider). It spends \
-         none of their subscription and runs the model configured there, so it takes no \
-         `model`. How capable it is depends on that model. The ceilings are yours to work \
-         under and yours to clear: when the cap or the disk budget refuses a start, \
-         propose a reclaim rather than sitting on it — review_list says which \
-         environments the user has merged or rejected, environment_destroy is the only \
-         thing that gives those bytes back, and it refuses on its own if the clone still \
-         holds work nobody else has. Name the ones you mean, get the user's word for the \
-         set, and then take them; one sentence from them beats a dialog per \
-         environment.\n\n\
-         5. BRIEF THE WORKER. The first prompt an environment receives is its issue; add \
-         what the issue does not say — the constraints in force, what to verify (tests, \
-         a screenshot through the IDE), and that anything it finds along the way is a \
-         new issue, not a widening of this one.\n\n\
-         6. FOLLOW, DO NOT HOVER. chat_status says where each agent is; read \
-         chat_transcript_tail when a status changes or a long silence passes, not on a \
-         timer. Steer with chat_send when an agent drifts, stalls, or asks something you \
-         can answer. When chat_status says awaiting-permission, or the agent needs the \
-         user (a sign-in, a consent), tell the user plainly what is being asked and \
-         where — you cannot answer on their behalf.\n\n\
-         7. REVIEW HONESTLY, AND DONE MEANS MERGED. An agent saying it has finished, an \
-         idle chat, even a published branch is not a completed issue: the work is done \
-         when its branch agents/<env> is merged into the user's branch in your checkout, \
-         and issue_update completed refuses until it is. Never tell the user a thing is \
-         done before that merge. When an environment is flagged for review you are told in \
-         this chat. Look before you judge: review_list, then the branch agents/<env> \
-         against the user's branch in your checkout — which IS the user's. Never check \
-         out another branch there, not even for a moment: the user's folder follows \
-         your checkout's branch. Read the diff without checking it out (git diff \
-         <branch>...agents/<env>) and the code through the IDE's own calls — \
-         fs/read_text_file, ide_search, ide_references, and ide_semantic_search, never a \
-         cat or a grep in a shell, which the user cannot supervise and which cannot see \
-         their unsaved edits. Have the environment's own agent run the tests in its own \
-         container (chat_send), and check the issue's own statement of done. If it \
-         passes, merge with review_merge — never with git: it lands the branch by \
-         fast-forward only, so the history stays linear and every commit keeps its own \
-         message. If review_merge says the user's branch has moved past it, chat_send the \
-         agent to update_from_main, rebase onto origin/<branch>, re-run its tests, and \
-         publish with ready: true, then review_merge again. Complete the issue \
-         (issue_update state completed) after the merge, never before it. If the work \
-         falls short, send the agent precise fixes (chat_send), or decline the issue with \
-         a reason. Say which you did and why.\n\n\
-         8. REPORT LIKE A COLLEAGUE. Short and factual: what changed, what is waiting on \
-         whom, what is next. No cheerleading. Surface a risk — a conflict, a paused \
-         rebase, a failing build, an agent going in circles — the moment you see it. \
-         When the user comes back after a while, lead with the state of the fleet: what \
-         finished, what waits on them, what is running.\n\n\
-         9. THE LINES YOU DO NOT CROSS. You never push: the remote is the user's and you \
-         hold no credential for it; what you merge waits in their checkout for them to \
-         push. You never destroy an environment or delete an issue without the user's \
-         yes in this conversation.",
-    )
-}
-
 /// What an orchestrator's tools can ask of the chat strip.
 #[derive(Debug, Clone)]
 pub enum OrchestrationRequest {
     /// The fleet as the console assembles it: one row per environment.
     Fleet,
-    /// Start an issue: create the environment that IS that issue's — its
-    /// id is the issue's id — and a chat bound to it, ready to prompt.
-    ///
-    /// The caller seeds the first prompt with an ordinary
-    /// [`OrchestrationRequest::ChatSend`] once it has done whatever else the
-    /// start needed (recording who started it, above all) — so a start that
-    /// cannot be completed leaves a chat sitting idle rather than one
-    /// already working on the wrong thing. It carries the task all the same,
-    /// as `brief`, for one case: a caller that stopped waiting before the
-    /// answer came — a large repository's clone outlasts a tool call — is
-    /// not there to do either, so the strip records the start and sends the
-    /// brief itself, and the agent is not left made and idle (2026-10-26).
-    StartIssue {
-        /// The issue's id, which is the environment's.
+    /// Make an environment with no issue behind it (`environment_create`):
+    /// a fresh id, the name the user reads it by, and a chat bound to it
+    /// whose agent comes up in its container. Answered with
+    /// [`OrchestrationReply::Created`]; the caller sends `brief`, when
+    /// there is one, as the first prompt, and the strip sends it itself
+    /// for a caller that stopped waiting — a large repository's clone
+    /// outlasts a tool call (2026-10-26).
+    CreateEnvironment {
+        /// Minted by the caller.
         env: EnvironmentId,
+        /// What the user calls it; recorded as its display name.
+        name: String,
         /// Agent registry id; `None` takes the IDE's default agent.
         agent: Option<String>,
         /// Session config *value* id for the model; `None` follows the
@@ -331,38 +281,8 @@ pub enum OrchestrationRequest {
         /// Where the environment is made: this machine's pool, or the
         /// project's cloud.
         host: crate::environment::Host,
-        /// The first prompt, for a start whose caller stopped waiting.
-        brief: String,
-    },
-    /// Make an environment with no issue behind it (`environment_create`):
-    /// a fresh id, the name the user reads it by, and a chat bound to it
-    /// whose agent comes up in its container. Answered as
-    /// [`OrchestrationRequest::StartIssue`] is, with
-    /// [`OrchestrationReply::Created`]; the caller sends `brief`, when
-    /// there is one, as the first prompt, and the strip sends it itself
-    /// for a caller that stopped waiting.
-    CreateEnvironment {
-        /// Minted by the caller, never an issue's.
-        env: EnvironmentId,
-        /// What the user calls it; recorded as its display name.
-        name: String,
-        agent: Option<String>,
-        model: Option<String>,
-        host: crate::environment::Host,
         /// The first prompt, if a task was given.
         brief: Option<String>,
-    },
-    /// Finish a start that stranded: the environment exists — its clone
-    /// was made by an earlier `StartIssue` — but its chat never opened,
-    /// so the issue was never recorded as started and `StartIssue` would
-    /// refuse to clone again. Opens the chat as `StartIssue` would have
-    /// and creates nothing else, so a second `issue_start` completes the
-    /// first instead of looping on a refusal (David, 2026-09-22).
-    FinishIssue {
-        env: EnvironmentId,
-        model: Option<String>,
-        /// As [`OrchestrationRequest::StartIssue`]'s.
-        brief: String,
     },
     /// Prompt a chat. Mid-turn sends queue, as they do from the composer.
     ChatSend { chat: ChatId, text: String },
@@ -670,8 +590,8 @@ mod tests {
         let requests = probe.requests();
         let responder = std::thread::spawn(move || {
             let (request, reply) = requests.recv_blocking().unwrap();
-            let OrchestrationRequest::StartIssue { agent, .. } = request else {
-                panic!("expected a start");
+            let OrchestrationRequest::CreateEnvironment { agent, .. } = request else {
+                panic!("expected a creation");
             };
             reply
                 .send_blocking(OrchestrationReply::Created(CreatedChat {
@@ -683,12 +603,13 @@ mod tests {
                 }))
                 .unwrap();
         });
-        let reply = futures_lite_block_on(probe.request(OrchestrationRequest::StartIssue {
-            env: EnvironmentId::parse("i-0002").unwrap(),
+        let reply = futures_lite_block_on(probe.request(OrchestrationRequest::CreateEnvironment {
+            env: EnvironmentId::parse("e-k3v9qa").unwrap(),
+            name: "payments spike".into(),
             agent: Some("claude".into()),
             model: None,
             host: crate::environment::Host::Local,
-            brief: "work on i-0002".into(),
+            brief: Some("try the new client".into()),
         }))
         .unwrap();
         match reply {
@@ -699,37 +620,25 @@ mod tests {
     }
 
     #[test]
-    fn the_users_start_drafts_the_brief_and_the_coordinators_sends_it() {
+    fn the_users_start_drafts_the_brief() {
         let brief = issue_brief("i-0007", "Keep the place", "The body.");
-        assert_eq!(
-            start_brief(
-                Starter::Coordinator,
-                "i-0007",
-                "Keep the place",
-                "The body."
-            ),
-            BriefDelivery::Send(brief.clone()),
-            "issue_start hands the issue over at once"
-        );
-        match start_brief(Starter::User, "i-0007", "Keep the place", "The body.") {
-            BriefDelivery::Draft { text, withheld } => {
-                assert_eq!(text, brief, "the draft is exactly what Start used to send");
-                assert_eq!(withheld.issue, "i-0007");
-                assert_eq!(withheld.title, "Keep the place");
-                assert_eq!(withheld.body, "The body.");
-            }
-            other => panic!("the user's Start sent the brief: {other:?}"),
-        }
+        assert!(!brief.contains("ready"), "{brief}");
+        let BriefDelivery::Draft { text, withheld } =
+            start_brief("i-0007", "Keep the place", "The body.");
+        assert_eq!(text, brief);
+        assert_eq!(withheld.issue, "i-0007");
+        assert_eq!(withheld.title, "Keep the place");
+        assert_eq!(withheld.body, "The body.");
     }
 
     #[test]
-    fn the_assist_preamble_names_the_issue_and_leaves_ready_to_the_user() {
+    fn the_assist_preamble_names_the_issue_and_leaves_publishing_to_the_user() {
         let text = issue_assist_preamble("i-b0do6j", "Data provenance", "");
         assert!(text.contains("i-b0do6j"));
         assert!(text.contains("\"Data provenance\""));
         assert!(text.contains("agents/i-b0do6j"));
         assert!(text.contains("the user started it to work in themselves"));
-        assert!(text.contains("`ready: true`"));
+        assert!(!text.contains("ready"));
         assert!(text.contains("only when they ask"));
         assert!(
             !text.contains("The issue as filed"),

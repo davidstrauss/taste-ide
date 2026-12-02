@@ -1207,9 +1207,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         // Start, on an issue: the environment that IS that issue's — a
         // clone under the issue's id — a chat in it with its agent idle and
         // the issue's brief drafted in Dispatch, the store told who started
-        // it, and the panes aimed there. The orchestrator's `issue_start`
-        // does the same through `orchestration.rs`, and sends the brief;
-        // this is the user's hand on the same lever.
+        // it, and the panes aimed there.
         let compose = compose.clone();
         let environments = environments.clone();
         let chats = chats.clone();
@@ -2663,7 +2661,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
 
     // --- the fleet, published --------------------------------------------
     // The fleet's rows as JSON, refreshed on every publish: what
-    // `issue_list` and `issue_status` answer with (see `orchestration.rs`).
+    // `environment_list` answers with (see `orchestration.rs`).
     let fleet_rows = std::rc::Rc::new(std::cell::RefCell::new(
         serde_json::Value::Array(Vec::new()),
     ));
@@ -2735,7 +2733,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             filetree_for_strip.set_fleet(rows);
             let snapshot = crate::fleet::snapshot(rows, &workspace_name, open_issues);
             service.publish(snapshot.clone());
-            // ...and the same rows, for the agents' issue_list. One
+            // ...and the same rows, for the agents' environment_list. One
             // assembly, four renderers now; the tools read what the user
             // reads rather than a fifth derivation of podman and git.
             *fleet_cache.borrow_mut() = serde_json::to_value(&snapshot.rows)
@@ -2815,7 +2813,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     {
         // The orchestrator's questions about other chats. The fleet
         // getter re-renders from the console's cached facts (no IO, no
-        // podman call) so `issue_list` answers with what is on screen
+        // podman call) so `environment_list` answers with what is on screen
         // rather than with whatever was last broadcast.
         let console = console.clone();
         let rows = fleet_rows.clone();
@@ -5429,25 +5427,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                             crate::coordinator::wake_for_review(&chats, &toast_overlay, &env);
                         }
                     }
-                    // A new item on the backlog wakes the coordinator to
-                    // triage it — move it, start it, link it, or leave it
-                    // and say why (David, 2026-09-08: "Wake up the
-                    // coodinator agent whenever a new item is added to the
-                    // backlog. It can decide what to do"). Not its own
-                    // filings: `wake_for_filed` drops those, because being
-                    // told about the issue it just wrote is a turn spent
-                    // to learn nothing, and a loop if it files another in
-                    // reply.
-                    Event::IssueFiled { id, title, by } => {
-                        tracing::info!("{id} was filed on the backlog");
-                        crate::coordinator::wake_for_filed(
-                            &chats,
-                            &toast_overlay,
-                            &id,
-                            &title,
-                            by.as_ref(),
-                        );
-                    }
+                    // Filed on the backlog: nothing wakes the coordinator
+                    // for it any more (David, 2026-12-02).
+                    Event::IssueFiled { .. } => {}
                     Event::AgentSessionUpdate { .. } => {}
                 }
             }
@@ -6734,28 +6716,17 @@ fn start_environment(
 
 /// What the user's Start does with the issue's brief: drafts it in Dispatch,
 /// aimed at `env`, and tells the chat it is withheld, so a session the user
-/// opens there instead knows where it is. The words are the ones the
-/// orchestrator's `issue_start` sends (`start_brief`), so a brief handed
-/// over from the draft begins the environment as an agent-started one
-/// begins.
+/// opens there instead knows where it is (`start_brief`).
 fn hand_to_user(
     pane: &Rc<crate::chat::ChatPane>,
     compose: &crate::compose::Compose,
     env: &taste_core::environment::EnvironmentId,
     issue: &crate::backlog::StartedIssue,
 ) {
-    use taste_core::orchestration::{start_brief, BriefDelivery, Starter};
-    match start_brief(Starter::User, &issue.id, &issue.title, &issue.body) {
-        BriefDelivery::Draft { text, withheld } => {
-            pane.withhold_brief(withheld);
-            compose.offer_handoff(env, &text);
-        }
-        BriefDelivery::Send(text) => {
-            if let Err(e) = pane.submit_prompt(text) {
-                tracing::warn!("the issue's first prompt was not taken: {e}");
-            }
-        }
-    }
+    use taste_core::orchestration::{start_brief, BriefDelivery};
+    let BriefDelivery::Draft { text, withheld } = start_brief(&issue.id, &issue.title, &issue.body);
+    pane.withhold_brief(withheld);
+    compose.offer_handoff(env, &text);
 }
 
 /// The editor's call to action for `env` while it is not running: stopped,
