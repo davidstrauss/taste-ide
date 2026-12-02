@@ -1297,6 +1297,19 @@ fn data_url(text: &str) -> String {
 /// (docs/spikes/vmspawn.md, finding 5). Installed at a new VM's first boot
 /// by its credentials ([`guest_vsock_policy_unit`]), so the golden base has
 /// it, and into a VM that predates them by the guest tuning.
+/// GRUB's local settings on Fedora CoreOS, which its `grub.cfg` sources
+/// (`if [ -f ${prefix}/user.cfg ]; then source ${prefix}/user.cfg`): no
+/// timeout and no menu. Nobody picks an entry in a VM, and GRUB drew its
+/// menu over the serial console with cursor moves, which the VM log could
+/// only show as the menu's text and box lines repeated (David, 2026-12-02:
+/// "Can we avoid this in the VM boot log?"); a second of the boot went to
+/// its countdown, too. Checked by hand on Fedora CoreOS 45: with this file
+/// in place the console starts at the kernel.
+pub const GUEST_GRUB_USER_CFG: (&str, &str) = (
+    "/boot/grub2/user.cfg",
+    "set timeout=0\nset timeout_style=hidden\n",
+);
+
 pub const GUEST_VSOCK_SSH_POLICY: (&str, &str) = (
     "taste_vsock_ssh",
     "(allow init_t self (vsock_socket (listen accept)))\n\
@@ -2878,6 +2891,16 @@ fn guest_tuning_script() -> String {
         "sysctl -q -p {} >/dev/null 2>&1 || true\n",
         GUEST_INOTIFY_SYSCTL.0
     ));
+    // GRUB boots straight through ([`GUEST_GRUB_USER_CFG`]), from the next
+    // boot. /boot is mounted read-only, so it is opened for the write and
+    // closed again, and only when the file is not already so.
+    script.push_str(&format!(
+        "if ! printf '%s' '{cfg}' | cmp -s - {path}; then \
+         mount -o remount,rw /boot && printf '%s' '{cfg}' > {path}.new && \
+         mv {path}.new {path}; mount -o remount,ro /boot; changed=1; fi\n",
+        cfg = GUEST_GRUB_USER_CFG.1,
+        path = GUEST_GRUB_USER_CFG.0,
+    ));
     // A reload keeps the sessions it has, this one included; a config
     // sshd would refuse is not reloaded into, so the old one stays.
     // Masked where it is not yet, and stopped with it.
@@ -4135,6 +4158,15 @@ mod tests {
             "nothing to grow is not a failure"
         );
         assert!(GUEST_GROW_SCRIPT.contains("xfs_growfs"));
+        // GRUB boots straight through, written only when it is not already
+        // so, with /boot opened for the write and closed again.
+        let (path, cfg) = GUEST_GRUB_USER_CFG;
+        assert_eq!(path, "/boot/grub2/user.cfg");
+        assert!(cfg.contains("set timeout=0") && cfg.contains("timeout_style=hidden"));
+        assert!(script.contains(&format!("cmp -s - {path}")));
+        let opened = script.find("mount -o remount,rw /boot").unwrap();
+        let closed = script.find("mount -o remount,ro /boot").unwrap();
+        assert!(opened < closed);
     }
 
     /// A guest not asked to be isolated carries no ruleset at all, rather

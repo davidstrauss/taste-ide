@@ -25,6 +25,52 @@
 const BOLD: &str = "\u{1b}[0;1;39m";
 const RESET: &str = "\u{1b}[0m";
 
+/// What the console shows before the kernel, left out of the VM log: the
+/// firmware's and the boot loader's output, which they draw as screens
+/// with cursor moves that the log, a list of lines, can only show as
+/// their text repeated (GRUB's menu was a page of it; David, 2026-12-02:
+/// "Can we avoid this in the VM boot log?"). The guest is told not to
+/// draw the menu at all (`provision::GUEST_GRUB_USER_CFG`); this is for
+/// what still comes before the kernel, and for a guest not yet told. One
+/// line says how many were left out, once the kernel starts. The raw
+/// console stays on disk, and a failed start's message quotes it whole.
+#[derive(Debug, Default)]
+pub struct BeforeKernel {
+    started: bool,
+    left_out: usize,
+}
+
+impl BeforeKernel {
+    /// One line off the console: none while the kernel has not started,
+    /// then the note and every line after.
+    pub fn push(&mut self, line: &str) -> Vec<String> {
+        if self.started {
+            return vec![line.to_string()];
+        }
+        if timestamp_len(line.trim_start()).is_none() {
+            self.left_out += 1;
+            return Vec::new();
+        }
+        self.started = true;
+        let mut out = Vec::new();
+        if self.left_out > 0 {
+            out.push(format!(
+                "[taste-ide] {} line{} of firmware and boot loader output before the kernel \
+                 left out",
+                self.left_out,
+                if self.left_out == 1 { "" } else { "s" }
+            ));
+        }
+        out.push(line.to_string());
+        out
+    }
+
+    /// The console started over: a new boot, whose firmware comes first again.
+    pub fn restart(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Folds a console's lines as they arrive; see the module docs.
 #[derive(Debug, Default)]
 pub struct ConsoleFold {
@@ -224,6 +270,44 @@ fn strip_sgr(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GRUB's screen and the firmware's lines are left out, said once in a
+    /// line of how many, and everything from the kernel's first line on is
+    /// kept, status lines included; a console that starts over starts the
+    /// count again.
+    #[test]
+    fn what_comes_before_the_kernel_is_left_out() {
+        let mut boot = BeforeKernel::default();
+        for line in [
+            "BdsDxe: loading Boot0001 \"UEFI Misc Device\"",
+            "      Press enter to boot the selected OS, `e' to edit the commands",
+            "*Fedora CoreOS 45.20261030.3.1 (ostree:0)",
+        ] {
+            assert!(boot.push(line).is_empty(), "{line}");
+        }
+        let kernel = "[    0.000000] Linux version 7.2.11-300.fc45.x86_64";
+        assert_eq!(
+            boot.push(kernel),
+            vec![
+                "[taste-ide] 3 lines of firmware and boot loader output before the kernel \
+                 left out"
+                    .to_string(),
+                kernel.to_string()
+            ]
+        );
+        let status = "[  OK  ] Reached target multi-user.target";
+        assert_eq!(boot.push(status), vec![status.to_string()]);
+
+        boot.restart();
+        assert!(boot.push("BdsDxe: loading Boot0001").is_empty());
+        assert_eq!(boot.push(kernel)[0].split(' ').nth(1), Some("1"));
+        let mut quiet = BeforeKernel::default();
+        assert_eq!(
+            quiet.push(kernel),
+            vec![kernel.to_string()],
+            "nothing to say"
+        );
+    }
 
     const OK: &str = "[\u{1b}[0;32m  OK  \u{1b}[0m] ";
 

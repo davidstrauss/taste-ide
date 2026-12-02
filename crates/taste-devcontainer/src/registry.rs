@@ -1114,6 +1114,7 @@ impl EnvironmentRegistry {
                 let mut seen = false;
                 // systemd's two lines per event made one (`crate::console`).
                 let mut fold = crate::console::ConsoleFold::default();
+                let mut boot = crate::console::BeforeKernel::default();
                 loop {
                     let read_path = path.clone();
                     let read =
@@ -1125,6 +1126,7 @@ impl EnvironmentRegistry {
                             seen = true;
                             if next < cursor {
                                 carry.clear();
+                                boot.restart();
                                 push_vm_log(
                                     &logs,
                                     &events,
@@ -1147,8 +1149,10 @@ impl EnvironmentRegistry {
                                 if line.trim().is_empty() {
                                     continue;
                                 }
-                                for line in fold.push(&line) {
-                                    push_vm_log(&logs, &events, &domain, line);
+                                for line in boot.push(&line) {
+                                    for line in fold.push(&line) {
+                                        push_vm_log(&logs, &events, &domain, line);
+                                    }
                                 }
                             }
                         }
