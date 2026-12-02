@@ -843,9 +843,9 @@ pub struct Supervisor {
     /// The ssh process forwarding a remote container's published ports to
     /// this host's loopback, while the container runs.
     tunnel: Mutex<Option<std::process::Child>>,
-    /// What the tunnel forwards — the VM, its ssh port, and the host ports —
+    /// What the tunnel forwards — the VM, its ssh address, and the host ports —
     /// so a state republished over an unchanged container leaves it alone.
-    tunnel_shape: Mutex<Option<(String, u16, Vec<u16>)>>,
+    tunnel_shape: Mutex<Option<(String, crate::keys::SshAddr, Vec<u16>)>>,
     /// The listeners on this host's loopback relaying the forwarded ports
     /// ([`relay_port`]): aborted with the tunnel.
     relays: Mutex<Vec<tokio::task::AbortHandle>>,
@@ -1644,7 +1644,7 @@ impl Supervisor {
         // state republished (the hosting probe's) is no reason to drop
         // every open connection and forward again, which it was at every
         // start.
-        let shape = (vm.domain.clone(), vm.ssh_port, forwards.clone());
+        let shape = (vm.domain.clone(), vm.ssh, forwards.clone());
         let alive = self
             .tunnel
             .lock()
@@ -1689,9 +1689,9 @@ impl Supervisor {
             .map(|host| (*host, self.forward_socket(*host)))
             .collect();
         let (program, args) = if relay.is_some() {
-            keys.ssh_relay_argv(vm.ssh_port, &sockets)
+            keys.ssh_relay_argv(vm.ssh, &sockets)
         } else {
-            keys.ssh_tunnel_argv(vm.ssh_port, &forwards)
+            keys.ssh_tunnel_argv(vm.ssh, &forwards)
         };
         match std::process::Command::new(program)
             .args(args)
@@ -5308,7 +5308,7 @@ impl Supervisor {
             .collect::<Vec<_>>()
             .join(" ");
         let keys = crate::keys::Keys::for_workspace(&self.env.workspace_root);
-        let (program, args) = keys.ssh_argv(vm.ssh_port, [line]);
+        let (program, args) = keys.ssh_argv(vm.ssh, [line]);
         let mut child = tokio::process::Command::new(program)
             .args(args)
             .stdin(if stdin.is_some() {

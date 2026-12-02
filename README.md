@@ -175,9 +175,10 @@ editors are a chat beside an editor, and are very good at that.
 ## Build and run
 
 The host is Bluefin or Silverblue with podman; the toolchain lives in this
-repository's devcontainer. Environments run in VMs, so the host also wants
-a user-session libvirt and qemu, which Bluefin DX ships and the standard
-images do not.
+repository's devcontainer. Environments run in VMs under systemd-vmspawn,
+which Silverblue 45's systemd 262 ships, so the host also wants qemu
+(`qemu-kvm`, with its `edk2-ovmf` firmware), which the standard images do
+not.
 
 ```sh
 git clone <this-repo> taste-ide && cd taste-ide
@@ -189,7 +190,7 @@ git clone <this-repo> taste-ide && cd taste-ide
 The bootstrap's devcontainer is the one container that runs on the host's
 own podman: this repository's toolchain building this repository. Every
 environment the running IDE opens, your own included, goes into a VM of
-the workspace's pool, which is why the host wants libvirt even for the
+the workspace's pool, which is why the host wants qemu even for the
 `--host` run. The first launch downloads the VM's guest image, about a
 gigabyte, once.
 

@@ -32,16 +32,15 @@
 //! out of a workspace's VM may not (`image::ensure_image_kept`). Its disk
 //! is in [`builder_dir`], not among the workspaces' disks, so no window's
 //! sweep of other workspaces' VMs takes it for one of theirs, while the
-//! memory it holds is still counted with every VM's
-//! (`LibvirtSession::list_all_installs`).
+//! memory it holds is still counted with every VM's: it runs as a VM unit
+//! like any other (`VmSession::running_memory`).
 //!
 //! # When it is made again
 //!
 //! For each release, once; and when [`REVISION`] moves, which is how a
 //! change to what goes into it, or to how it is generalised, gets a new
 //! one. A change to the guest's tuning alone does not need one: a VM is
-//! brought up to that at every bring-up (`LibvirtSession::
-//! tune_guest_shutdown`). The base image it was prepared from is pruned
+//! brought up to that at every bring-up (`VmSession::tune_guest`). The base image it was prepared from is pruned
 //! once no VM overlays it (`guest::prune_unused_bases`), so a new golden
 //! base is a new download. One that cannot be prepared leaves that VM on
 //! the base image as it ships, told the whole guest by its credentials
@@ -57,7 +56,7 @@ use taste_core::{GuestImageFetch, GuestImagePhase};
 use crate::guest::GuestImage;
 use crate::keys::Keys;
 use crate::provision::{
-    self, DomainSpec, DomainState, GuestBase, GuestBoot, GuestSpec, LibvirtSession, Vm,
+    self, GuestBase, GuestSpec, MachineRecord, SshAddr, Vm, VmSession, VmState,
 };
 
 /// What a golden base is made by. Raised when what goes into one, or how
@@ -69,7 +68,7 @@ use crate::provision::{
 /// first boot rather than from the tuning.
 pub const REVISION: u32 = 3;
 
-/// What a builder's domain is named under.
+/// What a builder VM is named under.
 pub const BUILDER_PREFIX: &str = "taste-golden-";
 
 /// The builder's memory: a `microdnf` transaction and a podman build, not
@@ -146,7 +145,7 @@ systemctl poweroff
 /// if this machine does not have it. One preparation at a time on this
 /// machine: a second caller waits for the first and finds it done.
 pub async fn ensure(
-    session: &LibvirtSession,
+    session: &VmSession,
     image: &GuestImage,
     source: &Path,
     report: Arc<dyn Fn(GuestImageFetch) + Send + Sync>,
@@ -192,7 +191,7 @@ pub async fn ensure(
 }
 
 async fn prepare(
-    session: &LibvirtSession,
+    session: &VmSession,
     image: &GuestImage,
     source: &Path,
     golden: &Path,
@@ -208,17 +207,17 @@ async fn prepare(
     );
     let vm = Vm {
         domain: domain.clone(),
-        ssh_port: provision::free_loopback_port()?,
+        ssh: SshAddr::Vsock(provision::mint_vsock_cid(&[])?),
         workspace_root: root.clone(),
-        state: DomainState::ShutOff,
+        state: VmState::ShutOff,
         cloud: None,
     };
     let disk = builder_disk(image);
     let outcome = build(session, image, source, golden, &keys, &vm, &disk).await;
-    // Whatever happened, the builder goes: its domain, its disk, its
-    // credentials, its connection, and its known_hosts line. Its console log
-    // is kept for a failure to be read from, and the next build replaces
-    // it.
+    // Whatever happened, the builder goes: its machine, its disk, its
+    // record, its credentials, its connection, and its known_hosts line.
+    // Its console log is kept for a failure to be read from, and the next
+    // build replaces it.
     if let Err(e) = discard(session, &vm, &disk, &keys).await {
         tracing::warn!("removing the golden base's builder {domain}: {e:#}");
     }
@@ -226,7 +225,7 @@ async fn prepare(
 }
 
 async fn build(
-    session: &LibvirtSession,
+    session: &VmSession,
     image: &GuestImage,
     source: &Path,
     golden: &Path,
@@ -274,25 +273,25 @@ async fn build(
         },
         GuestBase::AsShipped,
     )?;
-    let boot = GuestBoot::place(credentials, &vm.credentials_dir())?;
-    let xml = provision::domain_xml(&DomainSpec {
+    let credentials = provision::place_credentials(credentials, &vm.credentials_dir())?;
+    let SshAddr::Vsock(vsock_cid) = vm.ssh else {
+        bail!("a builder is reached over vsock");
+    };
+    MachineRecord {
         name: domain.clone(),
+        workspace_root: vm.workspace_root.clone(),
         vcpus: crate::sizing::Sizing::for_host().vcpus.min(BUILDER_VCPUS),
         memory_mib: BUILDER_MEMORY_MIB,
-        disk: disk.display().to_string(),
-        boot,
-        ssh_port: vm.ssh_port,
-        workspace_root: vm.workspace_root.display().to_string(),
-        serial_log: vm.serial_log_path().display().to_string(),
-    })?;
-    let xml_path = keys.dir().join(format!("{domain}.xml"));
-    std::fs::write(&xml_path, xml).with_context(|| format!("writing {}", xml_path.display()))?;
-    let defined = session
-        .virsh(&["define", &xml_path.display().to_string()])
-        .await;
-    let _ = std::fs::remove_file(&xml_path);
-    defined.context("defining the builder")?;
-    keys.record_host(vm.ssh_port)?;
+        vsock_cid,
+        release: image.release.clone(),
+        disk: disk.to_path_buf(),
+        credentials_dir: vm.credentials_dir(),
+        credentials,
+        serial_log: vm.serial_log_path(),
+    }
+    .write(&vm.record_path())
+    .context("recording the builder")?;
+    keys.record_host(vm.ssh)?;
     session.start(vm).await?;
     session.wait_ready(vm, provision::READY_TIMEOUT).await?;
 
@@ -316,8 +315,8 @@ async fn build(
     // container on a VM mounts it from (`crate::agentnode`), so a VM made
     // from the base has it before its first environment starts. Not having
     // it is not fatal: a VM fetches what it lacks at bring-up.
-    let (port, root) = (vm.ssh_port, vm.workspace_root.clone());
-    match tokio::task::spawn_blocking(move || crate::agentnode::ensure_in_vm(port, &root)).await {
+    let (ssh, root) = (vm.ssh, vm.workspace_root.clone());
+    match tokio::task::spawn_blocking(move || crate::agentnode::ensure_in_vm(ssh, &root)).await {
         Ok(Ok((build, None))) => session.say(domain, format!("the agent's runtime is {build}")),
         Ok(Ok((build, Some(said)))) => session.say(
             domain,
@@ -330,7 +329,7 @@ async fn build(
 
     generalise(keys, vm).await?;
     let deadline = Instant::now() + POWER_OFF_WAIT;
-    while session.state(vm).await? != DomainState::ShutOff {
+    while session.state(vm).await? != VmState::ShutOff {
         if Instant::now() > deadline {
             bail!(
                 "{domain} did not power off within {}s of being generalised",
@@ -372,7 +371,7 @@ async fn build(
 /// cuts the connection, so success is the line it prints first.
 async fn generalise(keys: &Keys, vm: &Vm) -> Result<()> {
     use tokio::io::AsyncWriteExt as _;
-    let (program, argv) = keys.ssh_argv(vm.ssh_port, ["sudo", "-n", "sh", "-s"]);
+    let (program, argv) = keys.ssh_argv(vm.ssh, ["sudo", "-n", "sh", "-s"]);
     let mut child = tokio::process::Command::new(&program)
         .args(&argv)
         .stdin(std::process::Stdio::piped())
@@ -393,21 +392,16 @@ async fn generalise(keys: &Keys, vm: &Vm) -> Result<()> {
     Ok(())
 }
 
-/// The builder removed: stopped, undefined, its disk and credentials deleted,
-/// its podman connection and `known_hosts` line forgotten.
-async fn discard(session: &LibvirtSession, vm: &Vm, disk: &Path, keys: &Keys) -> Result<()> {
-    if session
-        .state(vm)
-        .await
-        .is_ok_and(|s| s != DomainState::ShutOff)
-    {
-        let _ = session.virsh(&["destroy", &vm.domain]).await;
-    }
-    let _ = session.virsh(&["undefine", &vm.domain]).await;
-    match std::fs::remove_file(disk) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => tracing::warn!("removing {}: {e}", disk.display()),
+/// The builder removed: terminated, its disk, record, and credentials
+/// deleted, its podman forward and connection and `known_hosts` line gone.
+async fn discard(session: &VmSession, vm: &Vm, disk: &Path, keys: &Keys) -> Result<()> {
+    session.end(vm).await;
+    for path in [disk.to_path_buf(), vm.record_path()] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!("removing {}: {e}", path.display()),
+        }
     }
     let _ = std::fs::remove_dir_all(vm.credentials_dir());
     let podman = taste_core::podman::PodmanTarget::local(session.sandboxed);
@@ -417,31 +411,44 @@ async fn discard(session: &LibvirtSession, vm: &Vm, disk: &Path, keys: &Keys) ->
         .stdin(std::process::Stdio::null())
         .output()
         .await;
-    keys.forget_host(vm.ssh_port)
+    keys.forget_host(vm.ssh)
 }
 
 /// Builders a preparation cut off left behind — the IDE quit or crashed
-/// mid-way — stopped and undefined. Called under the preparation's lock,
-/// so none of them is another window's still at work.
-async fn sweep_builders(session: &LibvirtSession) {
-    let Ok(names) = session.virsh(&["list", "--all", "--name"]).await else {
+/// mid-way — ended and their records removed: this install's, since their
+/// records are in its builder dir. Called under the preparation's lock, so
+/// none of them is another window's still at work.
+async fn sweep_builders(session: &VmSession) {
+    let Ok(entries) = std::fs::read_dir(builder_dir()) else {
         return;
     };
-    for name in names
-        .lines()
-        .map(str::trim)
-        .filter(|n| n.starts_with(BUILDER_PREFIX))
-    {
-        let Ok(xml) = session.virsh(&["dumpxml", name]).await else {
-            continue;
-        };
-        // Only this install's: its disk is in this install's builder dir.
-        if !provision::disk_from_xml(&xml).is_some_and(|disk| disk.starts_with(builder_dir())) {
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(BUILDER_PREFIX) && n.ends_with(".machine.json"))
+        {
             continue;
         }
-        let _ = session.virsh(&["destroy", name]).await;
-        let _ = session.virsh(&["undefine", name]).await;
-        tracing::info!("removed {name}, a golden base's builder left from an earlier run");
+        let Ok(record) = MachineRecord::read(&path) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let vm = Vm {
+            domain: record.name.clone(),
+            ssh: SshAddr::Vsock(record.vsock_cid),
+            workspace_root: record.workspace_root.clone(),
+            state: VmState::ShutOff,
+            cloud: None,
+        };
+        session.end(&vm).await;
+        let _ = std::fs::remove_dir_all(&record.credentials_dir);
+        let _ = std::fs::remove_file(&path);
+        tracing::info!(
+            "removed {}, a golden base's builder left from an earlier run",
+            record.name
+        );
     }
 }
 
@@ -453,7 +460,7 @@ mod tests {
     /// prefix is `taste-` and sixteen hex digits.
     #[test]
     fn a_builder_is_named_apart_from_every_workspace() {
-        let workspace = provision::domain_prefix(Path::new("/home/u/Projects/ws"));
+        let workspace = provision::vm_prefix(Path::new("/home/u/Projects/ws"));
         assert!(!BUILDER_PREFIX.starts_with(&workspace));
         assert!(!workspace.starts_with(BUILDER_PREFIX));
         assert!(BUILDER_PREFIX.starts_with("taste-"));

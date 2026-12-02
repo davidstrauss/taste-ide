@@ -32,7 +32,7 @@ use taste_core::podman::host_argv;
 use taste_core::files::Files;
 
 use crate::keys::Keys;
-use crate::provision::{Vm, GUEST_USER};
+use crate::provision::{SshAddr, Vm, GUEST_USER};
 pub use taste_git::mirror::{Resolve, Side};
 
 /// The refspecs a checkout's peer tracks: the branches, the tags, and the
@@ -43,13 +43,17 @@ pub const PEER_REFSPECS: [&str; 3] = [
     "+refs/taste/*:refs/taste/*",
 ];
 
-/// The `ssh://` URL of a repository at `path` in `vm`.
+/// The URL of a repository at `path` in `vm`: over vsock, git's scp-like
+/// form, `core@vsock%CID:/path`, the host systemd's proxy is reached by
+/// (`Keys::git_ssh_command` gives git the proxy); through a cloud host's
+/// tunnel, `ssh://` with its port.
 pub fn guest_url(vm: &Vm, path: &Path) -> String {
-    format!(
-        "ssh://{GUEST_USER}@127.0.0.1:{}{}",
-        vm.ssh_port,
-        path.display()
-    )
+    match vm.ssh {
+        SshAddr::Vsock(_) => format!("{}:{}", vm.ssh.destination(), path.display()),
+        SshAddr::Loopback(port) => {
+            format!("ssh://{GUEST_USER}@127.0.0.1:{port}{}", path.display())
+        }
+    }
 }
 
 /// Push the peer's refs into the checkout at `path` in `vm`.
@@ -65,7 +69,7 @@ pub fn push_to_guest(
 
 /// [`push_to_guest`], handing each of git's progress lines to
 /// `progress` as it is printed — the seed of a fresh checkout is the
-/// whole repository over the VM's ssh forward, which is minutes of
+/// whole repository over the VM's ssh, which is minutes of
 /// silence without them (David, 2026-09-22: "It still seems to hang a
 /// long time without feedback on checking out the workspace").
 pub fn push_to_guest_with_progress(
@@ -85,7 +89,7 @@ pub fn push_to_guest_with_progress(
     }
     let mut args = vec!["push".to_string(), "--progress".into(), guest_url(vm, path)];
     args.extend(refspecs.iter().map(|s| s.to_string()));
-    git_streaming(peer, keys, &args, progress)
+    git_streaming(peer, keys, vm.ssh, &args, progress)
         .with_context(|| format!("pushing to {} in {}", path.display(), vm.domain))
 }
 
@@ -265,6 +269,7 @@ impl ProgressPace {
 fn git_streaming(
     peer: &Path,
     keys: &Keys,
+    to: SshAddr,
     args: &[String],
     progress: &mut dyn FnMut(&GitProgress),
 ) -> Result<()> {
@@ -274,7 +279,7 @@ fn git_streaming(
     let (program, argv) = host_argv(taste_core::podman::sandboxed(), "git", argv);
     let mut child = std::process::Command::new(&program)
         .args(&argv)
-        .env("GIT_SSH_COMMAND", keys.git_ssh_command())
+        .env("GIT_SSH_COMMAND", keys.git_ssh_command(to))
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .stdin(std::process::Stdio::null())
@@ -350,7 +355,7 @@ pub fn fetch_from_guest(
         guest_url(vm, path),
     ];
     args.extend(refspecs.iter().map(|s| s.to_string()));
-    fetch_within_floor(peer, keys, &args)
+    fetch_within_floor(peer, keys, vm.ssh, &args)
         .with_context(|| format!("fetching from {} in {}", path.display(), vm.domain))?;
     Ok(())
 }
@@ -376,7 +381,7 @@ pub fn fetch_from_guest_reporting(
         guest_url(vm, path),
     ];
     args.extend(refspecs.iter().map(|s| s.to_string()));
-    fetch_within_floor_reporting(peer, keys, &args, Some(progress))
+    fetch_within_floor_reporting(peer, keys, vm.ssh, &args, Some(progress))
         .with_context(|| format!("fetching from {} in {}", path.display(), vm.domain))?;
     Ok(())
 }
@@ -408,8 +413,8 @@ pub fn room_for(dir: &Path, bytes: u64, doing: &str) -> Option<String> {
 /// disk crosses it, its half-received pack removed after (review,
 /// 2026-09-23). Polled rather than capped: a pack's size is not known until
 /// it has arrived, and the floor is the quantity that actually matters.
-fn fetch_within_floor(peer: &Path, keys: &Keys, args: &[String]) -> Result<()> {
-    fetch_within_floor_reporting(peer, keys, args, None)
+fn fetch_within_floor(peer: &Path, keys: &Keys, to: SshAddr, args: &[String]) -> Result<()> {
+    fetch_within_floor_reporting(peer, keys, to, args, None)
 }
 
 /// [`fetch_within_floor`], handing each progress print to `progress`; the
@@ -417,6 +422,7 @@ fn fetch_within_floor(peer: &Path, keys: &Keys, args: &[String]) -> Result<()> {
 fn fetch_within_floor_reporting(
     peer: &Path,
     keys: &Keys,
+    to: SshAddr,
     args: &[String],
     progress: Option<FetchProgress>,
 ) -> Result<()> {
@@ -429,7 +435,7 @@ fn fetch_within_floor_reporting(
     let started = std::time::SystemTime::now();
     let mut child = std::process::Command::new(&program)
         .args(&argv)
-        .env("GIT_SSH_COMMAND", keys.git_ssh_command())
+        .env("GIT_SSH_COMMAND", keys.git_ssh_command(to))
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .stdin(std::process::Stdio::null())
@@ -695,7 +701,7 @@ pub fn share_personal(
     args.extend(
         taste_git::GitWorkspace::discover(folder).and_then(|git| upstream_share_refspec(&git)),
     );
-    git_streaming(folder, keys, &args, &mut |_| {})
+    git_streaming(folder, keys, vm.ssh, &args, &mut |_| {})
         .with_context(|| format!("giving {} Personal's branches", path.display()))?;
     let out = files.exec(
         path,
@@ -936,7 +942,7 @@ fn share_submodule(
     // A whole repository can cross here — the first time, every object it
     // has — so git's own progress is what the step says while it goes.
     let mut pace = ProgressPace::default();
-    git_streaming(&clone, keys, &args, &mut |p| {
+    git_streaming(&clone, keys, vm.ssh, &args, &mut |p| {
         if pace.due(p) {
             say(&format!(
                 "giving Personal the submodule {} ({index} of {count}): {}",
@@ -3217,9 +3223,9 @@ mod tests {
             let keys = Keys::at(pair.dir.join("keys")).with_ssh_for_tests(&ssh);
             let vm = Vm {
                 domain: "test".into(),
-                ssh_port: 22,
+                ssh: crate::provision::SshAddr::Loopback(22),
                 workspace_root: pair.dir.join("folder"),
-                state: crate::provision::DomainState::Running,
+                state: crate::provision::VmState::Running,
                 cloud: None,
             };
             Whole { pair, vm, keys }
@@ -4075,9 +4081,9 @@ mod tests {
         let keys = Keys::at(pair.dir.join("keys")).with_ssh_for_tests(&ssh);
         let vm = Vm {
             domain: "test".into(),
-            ssh_port: 22,
+            ssh: crate::provision::SshAddr::Loopback(22),
             workspace_root: pair.dir.join("folder"),
-            state: crate::provision::DomainState::Running,
+            state: crate::provision::VmState::Running,
             cloud: None,
         };
         let files = Files::Local;
@@ -4217,9 +4223,9 @@ mod tests {
         let keys = Keys::at(pair.dir.join("keys")).with_ssh_for_tests(&ssh);
         let vm = Vm {
             domain: "test".into(),
-            ssh_port: 22,
+            ssh: crate::provision::SshAddr::Loopback(22),
             workspace_root: pair.dir.join("folder"),
-            state: crate::provision::DomainState::Running,
+            state: crate::provision::VmState::Running,
             cloud: None,
         };
         let files = Files::Local;
@@ -4290,9 +4296,9 @@ mod tests {
         let keys = Keys::at(pair.dir.join("keys")).with_ssh_for_tests(&ssh);
         let vm = Vm {
             domain: "test".into(),
-            ssh_port: 22,
+            ssh: crate::provision::SshAddr::Loopback(22),
             workspace_root: pair.dir.join("folder"),
-            state: crate::provision::DomainState::Running,
+            state: crate::provision::VmState::Running,
             cloud: None,
         };
         let files = Files::Local;
@@ -4453,17 +4459,28 @@ mod tests {
         );
     }
 
+    /// A VM here is core at its vsock CID, in the scp-like form git and
+    /// systemd's proxy both take; a cloud host is core through its tunnel's
+    /// port. Either with the absolute path.
     #[test]
-    fn the_guest_url_names_core_the_forward_and_the_absolute_path() {
+    fn the_guest_url_names_core_the_address_and_the_absolute_path() {
         let vm = Vm {
             domain: "taste-a".into(),
-            ssh_port: 40022,
+            ssh: crate::provision::SshAddr::Vsock(40022),
             workspace_root: "/work/proj".into(),
-            state: crate::provision::DomainState::Running,
+            state: crate::provision::VmState::Running,
             cloud: None,
         };
         assert_eq!(
             guest_url(&vm, Path::new("/var/home/core/taste/799f/i-0001")),
+            "core@vsock%40022:/var/home/core/taste/799f/i-0001"
+        );
+        let tunnelled = Vm {
+            ssh: crate::provision::SshAddr::Loopback(40022),
+            ..vm
+        };
+        assert_eq!(
+            guest_url(&tunnelled, Path::new("/var/home/core/taste/799f/i-0001")),
             "ssh://core@127.0.0.1:40022/var/home/core/taste/799f/i-0001"
         );
     }

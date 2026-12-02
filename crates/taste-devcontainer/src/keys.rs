@@ -11,9 +11,11 @@
 //!   guest by its credentials. Generating it here rather than letting sshd mint one
 //!   on first boot means the IDE knows the key before the VM exists, so
 //!   `known_hosts` can be written ahead of the first connection and a VM
-//!   recreated at the same port is not a "REMOTE HOST IDENTIFICATION HAS
-//!   CHANGED" mystery. One host key per workspace serves every VM in its
-//!   pool; the `[127.0.0.1]:PORT` line is what tells them apart.
+//!   recreated at the same address is not a "REMOTE HOST IDENTIFICATION
+//!   HAS CHANGED" mystery. One host key per workspace serves every VM in
+//!   its pool; the line's name — `vsock%CID` for a VM on this machine,
+//!   `[127.0.0.1]:PORT` for a cloud host's tunnel — is what tells them
+//!   apart ([`SshAddr`]).
 //!
 //! They live in the workspace's own state directory, beside
 //! `anthropic.json` — the provisioner-credential slot docs/ENVIRONMENTS.md
@@ -28,6 +30,74 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+
+/// systemd's ssh client plugin, on the host: it connects to a vsock CID
+/// and passes the connection back to ssh (`ProxyUseFdpass`), so ssh is
+/// still end to end and no TCP port is open anywhere (systemd-ssh-proxy(1)).
+pub const SSH_PROXY: &str = "/usr/lib/systemd/systemd-ssh-proxy";
+
+/// Where the IDE's ssh reaches a VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SshAddr {
+    /// A VM on this machine, by the vsock CID it was pinned to: the guest's
+    /// systemd serves sshd on vsock port 22 (`sshd-vsock.socket`, from
+    /// `systemd-ssh-generator`), and [`SSH_PROXY`] reaches it.
+    Vsock(u32),
+    /// A cloud host, through its IAP tunnel's end on this machine's
+    /// loopback (`crate::cloud`).
+    Loopback(u16),
+}
+
+impl SshAddr {
+    /// The host ssh is given: `vsock%CID`, the spelling of
+    /// systemd-ssh-proxy's that scp, rsync, and git take as well as ssh,
+    /// or the loopback address.
+    pub fn host(self) -> String {
+        match self {
+            SshAddr::Vsock(cid) => format!("vsock%{cid}"),
+            SshAddr::Loopback(_) => "127.0.0.1".into(),
+        }
+    }
+
+    /// The name its host key is pinned under in `known_hosts`: what ssh
+    /// looks the host up as.
+    pub fn known_hosts_name(self) -> String {
+        match self {
+            SshAddr::Vsock(_) => self.host(),
+            SshAddr::Loopback(port) => format!("[127.0.0.1]:{port}"),
+        }
+    }
+
+    /// `core@<host>`.
+    pub fn destination(self) -> String {
+        format!("{}@{}", crate::provision::GUEST_USER, self.host())
+    }
+
+    /// The options that take ssh there: the proxy for vsock, the port for
+    /// loopback.
+    pub fn route(self) -> Vec<String> {
+        match self {
+            SshAddr::Vsock(_) => vec![
+                "-o".into(),
+                format!("ProxyCommand={SSH_PROXY} %h %p"),
+                "-o".into(),
+                "ProxyUseFdpass=yes".into(),
+                "-o".into(),
+                "CheckHostIP=no".into(),
+            ],
+            SshAddr::Loopback(port) => vec!["-p".into(), port.to_string()],
+        }
+    }
+}
+
+impl std::fmt::Display for SshAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SshAddr::Vsock(cid) => write!(f, "vsock CID {cid}"),
+            SshAddr::Loopback(port) => write!(f, "127.0.0.1:{port}"),
+        }
+    }
+}
 
 /// A guest's ssh host key, as the two files sshd wants.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,8 +116,8 @@ pub struct Keys {
     ssh: Option<String>,
 }
 
-/// How long an ssh to a VM waits, on every connection the IDE makes. The
-/// VM's port forward accepts the TCP connection even when the guest's
+/// How long an ssh to a VM waits, on every connection the IDE makes. A
+/// cloud host's tunnel accepts the TCP connection even when the guest's
 /// sshd cannot answer, so without a limit an ssh waited for its greeting
 /// for ever — holding the folder sync's lock, with every later sync
 /// queued silently behind it, and a window's close waiting on a sync that
@@ -117,7 +187,7 @@ impl Keys {
         })
     }
 
-    /// The `known_hosts` file naming every VM of this workspace by port.
+    /// The `known_hosts` file naming every VM of this workspace by address.
     pub fn known_hosts(&self) -> PathBuf {
         self.dir.join("known_hosts")
     }
@@ -172,15 +242,19 @@ impl Keys {
         Ok(())
     }
 
-    /// The `known_hosts` line for a VM at `port`.
-    fn known_hosts_line(&self, port: u16) -> Result<String> {
-        Ok(format!("[127.0.0.1]:{port} {}", self.host_key()?.public))
+    /// The `known_hosts` line for a VM at `addr`.
+    fn known_hosts_line(&self, addr: SshAddr) -> Result<String> {
+        Ok(format!(
+            "{} {}",
+            addr.known_hosts_name(),
+            self.host_key()?.public
+        ))
     }
 
-    /// Record that the VM at `port` presents this workspace's host key.
+    /// Record that the VM at `addr` presents this workspace's host key.
     /// Appending twice writes once.
-    pub fn record_host(&self, port: u16) -> Result<()> {
-        let line = self.known_hosts_line(port)?;
+    pub fn record_host(&self, addr: SshAddr) -> Result<()> {
+        let line = self.known_hosts_line(addr)?;
         let path = self.known_hosts();
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
         if existing.lines().any(|l| l == line) {
@@ -195,13 +269,13 @@ impl Keys {
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
     }
 
-    /// Forget the VM at `port` — its line goes, nothing else does.
-    pub fn forget_host(&self, port: u16) -> Result<()> {
+    /// Forget the VM at `addr` — its line goes, nothing else does.
+    pub fn forget_host(&self, addr: SshAddr) -> Result<()> {
         let path = self.known_hosts();
         let Ok(existing) = std::fs::read_to_string(&path) else {
             return Ok(());
         };
-        let prefix = format!("[127.0.0.1]:{port} ");
+        let prefix = format!("{} ", addr.known_hosts_name());
         let kept: Vec<&str> = existing
             .lines()
             .filter(|l| !l.starts_with(&prefix))
@@ -213,21 +287,21 @@ impl Keys {
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
     }
 
-    /// `ssh` to the VM at `port`, with this workspace's identity and
+    /// `ssh` to the VM at `addr`, with this workspace's identity and
     /// `known_hosts` and nothing of the user's: no agent, no default keys,
     /// no `~/.ssh/known_hosts`. The command to run over there follows.
-    pub fn ssh_argv<I, S>(&self, port: u16, remote: I) -> (String, Vec<String>)
+    pub fn ssh_argv<I, S>(&self, addr: SshAddr, remote: I) -> (String, Vec<String>)
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        taste_core::podman::host_argv(self.sandboxed, "ssh", self.ssh_args(port, remote))
+        taste_core::podman::host_argv(self.sandboxed, "ssh", self.ssh_args(addr, remote))
     }
 
     /// [`Self::ssh_argv`]'s arguments to `ssh`, for a script that already
     /// runs on the host — the deferred shutdown's sleeper — and so needs no
     /// way out of the sandbox.
-    pub fn ssh_args<I, S>(&self, port: u16, remote: I) -> Vec<String>
+    pub fn ssh_args<I, S>(&self, addr: SshAddr, remote: I) -> Vec<String>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -251,24 +325,23 @@ impl Keys {
             LIVENESS[1].into(),
             "-o".into(),
             LIVENESS[2].into(),
-            "-p".into(),
-            port.to_string(),
-            format!("{}@127.0.0.1", crate::provision::GUEST_USER),
         ];
+        args.extend(addr.route());
+        args.push(addr.destination());
         args.extend(remote.into_iter().map(Into::into));
         args
     }
 }
 
 impl Keys {
-    /// `ssh -N` to the VM at `port`, forwarding each of `forwards` from
+    /// `ssh -N` to the VM at `addr`, forwarding each of `forwards` from
     /// this host's loopback to the same number on the VM's — how a
     /// container's published port in the guest is reached from here. One
     /// process for all of a container's ports; `ExitOnForwardFailure` so a
     /// port taken on either side is a dead process rather than a silent
     /// gap. What a supervisor runs where it cannot relay the ports itself
     /// ([`Self::ssh_relay_argv`]).
-    pub fn ssh_tunnel_argv(&self, port: u16, forwards: &[u16]) -> (String, Vec<String>) {
+    pub fn ssh_tunnel_argv(&self, addr: SshAddr, forwards: &[u16]) -> (String, Vec<String>) {
         // Both loopbacks, since a port is reached as `localhost`
         // (`PortSpec::url`), which resolves to `::1` first on most hosts —
         // where a forward on 127.0.0.1 alone left `::1` to whatever else
@@ -282,7 +355,7 @@ impl Keys {
                 specs.push(format!("[::1]:{forward}:127.0.0.1:{forward}"));
             }
         }
-        self.tunnel_argv(port, &specs, &[])
+        self.tunnel_argv(addr, &specs, &[])
     }
 
     /// [`Self::ssh_tunnel_argv`], each port forwarded to a unix socket of
@@ -292,7 +365,7 @@ impl Keys {
     /// sockets are the user's alone, and a stale one is replaced.
     pub fn ssh_relay_argv(
         &self,
-        port: u16,
+        addr: SshAddr,
         sockets: &[(u16, std::path::PathBuf)],
     ) -> (String, Vec<String>) {
         let specs: Vec<String> = sockets
@@ -300,13 +373,37 @@ impl Keys {
             .map(|(forward, socket)| format!("{}:127.0.0.1:{forward}", socket.display()))
             .collect();
         self.tunnel_argv(
-            port,
+            addr,
             &specs,
             &["StreamLocalBindUnlink=yes", "StreamLocalBindMask=0177"],
         )
     }
 
-    fn tunnel_argv(&self, port: u16, specs: &[String], options: &[&str]) -> (String, Vec<String>) {
+    fn tunnel_argv(
+        &self,
+        addr: SshAddr,
+        specs: &[String],
+        options: &[&str],
+    ) -> (String, Vec<String>) {
+        let (program, mut argv) = taste_core::podman::host_argv(
+            self.sandboxed,
+            "ssh",
+            self.forward_args(addr, specs, options),
+        );
+        // From the sandbox, the tunnel is the host's process, and goes when
+        // `flatpak-spawn` does — which is when the sandbox does — rather
+        // than holding the ports after the IDE has gone.
+        if self.sandboxed {
+            argv.insert(0, "--watch-bus".into());
+        }
+        (program, argv)
+    }
+
+    /// `ssh -N`'s arguments forwarding `specs` (each `-L`'s) to the VM at
+    /// `addr`, with `options` besides — for a tunnel, and for the user
+    /// service that forwards a VM's podman socket
+    /// (`provision::podman_forward_argv`), which runs on the host already.
+    pub fn forward_args(&self, addr: SshAddr, specs: &[String], options: &[&str]) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "-N".into(),
             "-o".into(),
@@ -338,17 +435,9 @@ impl Keys {
             args.push("-L".into());
             args.push(spec.clone());
         }
-        args.push("-p".into());
-        args.push(port.to_string());
-        args.push(format!("{}@127.0.0.1", crate::provision::GUEST_USER));
-        let (program, mut argv) = taste_core::podman::host_argv(self.sandboxed, "ssh", args);
-        // From the sandbox, the tunnel is the host's process, and goes when
-        // `flatpak-spawn` does — which is when the sandbox does — rather
-        // than holding the ports after the IDE has gone.
-        if self.sandboxed {
-            argv.insert(0, "--watch-bus".into());
-        }
-        (program, argv)
+        args.extend(addr.route());
+        args.push(addr.destination());
+        args
     }
 
     /// Tunnels to this workspace's VMs that no living IDE owns: a tunnel's
@@ -407,9 +496,10 @@ impl Keys {
         reaped
     }
 
-    /// The `GIT_SSH_COMMAND` for a git talking to this workspace's VMs:
-    /// the same options as [`Self::ssh_argv`], without the host and port,
-    /// which git supplies from the URL. Shell-quoted, because git runs it
+    /// The `GIT_SSH_COMMAND` for a git talking to the VM at `to`: the same
+    /// options as [`Self::ssh_argv`], without the host and port, which git
+    /// supplies from the URL (`peer::guest_url`), and with the proxy a
+    /// vsock address is reached through. Shell-quoted, because git runs it
     /// through a shell.
     ///
     /// Git transfers share one connection per VM (OpenSSH multiplexing),
@@ -420,8 +510,12 @@ impl Keys {
     /// directory, which only the user can enter — never `/tmp`, where
     /// another account could plant one and take the IDE's git traffic.
     /// No runtime directory, no sharing.
-    pub fn git_ssh_command(&self) -> String {
+    pub fn git_ssh_command(&self, to: SshAddr) -> String {
         let quote = |s: String| format!("'{}'", s.replace('\'', "'\\''"));
+        let route = match to {
+            SshAddr::Vsock(_) => to.route().into_iter().map(quote).collect(),
+            SshAddr::Loopback(_) => Vec::new(),
+        };
         let mux = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute() && dir.is_dir())
@@ -465,6 +559,7 @@ impl Keys {
             LIVENESS[2].into(),
         ]
         .into_iter()
+        .chain(route)
         .chain(mux)
         .collect::<Vec<_>>()
         .join(" ")
@@ -480,13 +575,18 @@ fn private_dir(dir: &Path) -> Result<()> {
 
 /// Whether `argv` is a port tunnel with `key`: ssh, `ExitOnForwardFailure`,
 /// that key, and a forward — what [`Keys::ssh_tunnel_argv`] runs, and
-/// nothing a user's own ssh would be.
+/// nothing a user's own ssh would be. Not a VM's podman forward, which
+/// is the same shape run by the user's systemd rather than by an IDE, and
+/// lives as long as its VM does (`provision::podman_forward_argv`).
 fn is_tunnel_of(argv: &[String], key: &str) -> bool {
     argv.first()
         .is_some_and(|program| program == "ssh" || program.ends_with("/ssh"))
         && argv.iter().any(|arg| arg == "ExitOnForwardFailure=yes")
         && argv.iter().any(|arg| arg == key)
         && argv.iter().any(|arg| arg == "-L")
+        && !argv
+            .iter()
+            .any(|arg| arg.ends_with(&format!(":{}", crate::provision::GUEST_PODMAN_SOCKET)))
 }
 
 #[cfg(test)]
@@ -497,12 +597,23 @@ mod tests {
     fn a_tunnel_is_told_by_its_key_and_forward() {
         let keys = super::Keys::for_workspace(std::path::Path::new("/work/sb"));
         let key = keys.identity().display().to_string();
-        let (program, argv) = keys.ssh_tunnel_argv(36091, &[8000]);
+        let (program, argv) = keys.ssh_tunnel_argv(super::SshAddr::Vsock(4711), &[8000]);
         let mut full = vec![program];
         full.extend(argv);
         if full[0] == "ssh" {
             assert!(super::is_tunnel_of(&full, &key), "{full:?}");
         }
+        // A VM's podman forward is the same shape, and is no IDE's to reap.
+        let mut forward = vec!["ssh".to_string()];
+        forward.extend(keys.forward_args(
+            super::SshAddr::Vsock(4711),
+            &[format!(
+                "/run/user/1000/taste-ide/x.podman.sock:{}",
+                crate::provision::GUEST_PODMAN_SOCKET
+            )],
+            &["StreamLocalBindUnlink=yes"],
+        ));
+        assert!(!super::is_tunnel_of(&forward, &key), "{forward:?}");
         let other = super::Keys::for_workspace(std::path::Path::new("/work/other"));
         assert!(!super::is_tunnel_of(
             &full,
@@ -522,7 +633,7 @@ mod tests {
         let keys = super::Keys::for_workspace(std::path::Path::new("/work/sb"));
         let key = keys.identity().display().to_string();
         let socket = std::path::PathBuf::from("/run/user/1000/taste-x-primary-port-8000.sock");
-        let (program, argv) = keys.ssh_relay_argv(36091, &[(8000, socket)]);
+        let (program, argv) = keys.ssh_relay_argv(super::SshAddr::Vsock(4711), &[(8000, socket)]);
         let mut full = vec![program];
         full.extend(argv);
         let at = full.iter().position(|a| a == "-L").unwrap();
@@ -573,24 +684,28 @@ mod tests {
         assert!(keys.known_hosts().ends_with("guest/known_hosts"));
     }
 
-    /// One line per port, written once however often it is recorded, and
-    /// forgotten without touching the others.
+    /// One line per address, written once however often it is recorded,
+    /// and forgotten without touching the others: a VM here by its CID, a
+    /// cloud host by its tunnel's port.
     #[test]
-    fn known_hosts_is_one_line_per_port_and_idempotent() {
+    fn known_hosts_is_one_line_per_address_and_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let keys = keys_with_host_key(dir.path());
-        keys.record_host(40001).unwrap();
-        keys.record_host(40001).unwrap();
-        keys.record_host(40002).unwrap();
+        keys.record_host(SshAddr::Vsock(40001)).unwrap();
+        keys.record_host(SshAddr::Vsock(40001)).unwrap();
+        keys.record_host(SshAddr::Vsock(40002)).unwrap();
+        keys.record_host(SshAddr::Loopback(40001)).unwrap();
+        let text = std::fs::read_to_string(keys.known_hosts()).unwrap();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(text.contains("vsock%40001 ssh-ed25519 "), "{text}");
+        assert!(text.contains("[127.0.0.1]:40001 ssh-ed25519 "), "{text}");
+        keys.forget_host(SshAddr::Vsock(40001)).unwrap();
         let text = std::fs::read_to_string(keys.known_hosts()).unwrap();
         assert_eq!(text.lines().count(), 2, "{text}");
-        assert!(text.contains("[127.0.0.1]:40001 ssh-ed25519 "), "{text}");
-        keys.forget_host(40001).unwrap();
-        let text = std::fs::read_to_string(keys.known_hosts()).unwrap();
-        assert_eq!(text.lines().count(), 1, "{text}");
-        assert!(text.contains(":40002 "), "{text}");
-        // Forgetting a port that was never there is not an error.
-        keys.forget_host(1).unwrap();
+        assert!(text.contains("vsock%40002 "), "{text}");
+        assert!(text.contains("[127.0.0.1]:40001 "), "{text}");
+        // Forgetting an address that was never there is not an error.
+        keys.forget_host(SshAddr::Vsock(1)).unwrap();
     }
 
     /// Nothing of the user's: not their agent, not their default keys, not
@@ -599,7 +714,7 @@ mod tests {
     fn ssh_uses_only_the_workspaces_own_material() {
         let dir = tempfile::tempdir().unwrap();
         let keys = keys_with_host_key(dir.path());
-        let (program, args) = keys.ssh_argv(40001, ["git", "init", "/x"]);
+        let (program, args) = keys.ssh_argv(SshAddr::Vsock(40001), ["git", "init", "/x"]);
         assert_eq!(program, "ssh");
         let joined = args.join(" ");
         assert!(joined.contains("IdentitiesOnly=yes"), "{joined}");
@@ -612,13 +727,24 @@ mod tests {
             "{joined}"
         );
         assert!(joined.contains("StrictHostKeyChecking=yes"), "{joined}");
+        // Over vsock, through systemd's proxy, which hands ssh the
+        // connection: no port anywhere.
         assert!(
-            joined.ends_with("-p 40001 core@127.0.0.1 git init /x"),
+            joined.ends_with(&format!(
+                "-o ProxyCommand={SSH_PROXY} %h %p -o ProxyUseFdpass=yes -o CheckHostIP=no \
+                 core@vsock%40001 git init /x"
+            )),
             "{joined}"
+        );
+        // A cloud host's tunnel is a port on the loopback.
+        let (_, args) = keys.ssh_argv(SshAddr::Loopback(40001), ["true"]);
+        assert!(
+            args.join(" ").ends_with("-p 40001 core@127.0.0.1 true"),
+            "{args:?}"
         );
 
         // A tunnel is the same trust with forwards and no command.
-        let (program, args) = keys.ssh_tunnel_argv(40001, &[8000, 3000]);
+        let (program, args) = keys.ssh_tunnel_argv(SshAddr::Loopback(40001), &[8000, 3000]);
         assert_eq!(program, "ssh");
         let joined = args.join(" ");
         assert!(
@@ -641,8 +767,16 @@ mod tests {
         assert!(joined.ends_with("-p 40001 core@127.0.0.1"), "{joined}");
 
         // git gets the same trust, quoted for its shell, and no host or
-        // port — those come from the URL.
-        let command = keys.git_ssh_command();
+        // port — those come from the URL — and the proxy a vsock address
+        // is reached through.
+        let command = keys.git_ssh_command(SshAddr::Loopback(40001));
+        assert!(!command.contains("ProxyCommand"), "{command}");
+        let vsock = keys.git_ssh_command(SshAddr::Vsock(40001));
+        assert!(
+            vsock.contains(&format!("'ProxyCommand={SSH_PROXY} %h %p'")),
+            "{vsock}"
+        );
+        assert!(!vsock.contains("vsock%"), "{vsock}");
         assert!(command.starts_with("ssh -i '"), "{command}");
         assert!(command.contains("IdentitiesOnly=yes"), "{command}");
         assert!(command.contains("'UserKnownHostsFile="), "{command}");

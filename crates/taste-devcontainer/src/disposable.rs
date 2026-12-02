@@ -1,14 +1,12 @@
 //! **A VM's disk, marked as holding nothing this machine lacks.**
 //!
 //! A VM is left on disk when its window closes, so the next launch is a
-//! warm boot rather than a fresh one. Each of those disks is as large as
-//! its guest has grown it, though, and the capacity
-//! check counts what every one could still grow into — so a few projects
-//! opened once, weeks ago, are enough for a new one to be refused a VM
-//! (2026-10-11: 43.9 GiB free, 274.2 GiB claimed by five VMs, four of them
-//! idle since September). Deciding which of those disks can go needs
-//! knowing what is on them, and only the IDE that owned a VM knows that
-//! without booting it.
+//! warm boot rather than a fresh one. Each of those disks holds whatever
+//! its guest wrote, though — a few projects opened once, weeks ago, were
+//! enough for a new one to be refused a VM (2026-10-11: 43.9 GiB free, five
+//! VMs, four of them idle since September). Deciding which of those disks
+//! can go needs knowing what is on them, and only the IDE that owned a VM
+//! knows that without booting it.
 //!
 //! So the owning IDE says so, on disk, where every other IDE on this host
 //! can read it (David, 2026-10-11: "leave an indication on disk for other
@@ -28,18 +26,19 @@
 //!   derived, and an environment IS its refs plus its config
 //!   (ENVIRONMENTS → "Uncommitted work, backups, and artifacts").
 //! - **Withdrawn before the VM is used again**, by whichever IDE brings it
-//!   up (`LibvirtSession::bring_up`) — the one choke point every local VM
+//!   up (`VmSession::bring_up`) — the one choke point every local VM
 //!   passes on its way back into use.
-//! - **Honoured by any IDE short of disk** ([`clear_for_room`]): marked
-//!   VMs that are shut off and whose owner is not open go, least recently
-//!   used first, until the new VM fits. An unmarked disk is never touched; the refusal
-//!   names it instead, with what would mark it.
+//! - **Honoured by any IDE short of disk** ([`clear_for_room`],
+//!   [`clear_for_floor`]): marked VMs that are shut off and whose owner is
+//!   not open go, least recently used first, until a new VM fits or the
+//!   host is above its floor again. An unmarked disk is never touched; the
+//!   refusal names it instead, with what would mark it.
 //! - **Retired when idle** ([`retire_idle`]): at any IDE's launch, a VM
 //!   that may be cleared and has not run for [`IDLE_RETIREMENT`] goes
 //!   whether or not the room is wanted, so disks do not pile up on a host
 //!   that never runs short.
 //!
-//! The marker is `<domain>.disposable` beside the disk, and it names the
+//! The marker is `<name>.disposable` beside the disk, and it names the
 //! disk's inode, so a disk that was replaced under the same name does not
 //! inherit it.
 //!
@@ -48,11 +47,11 @@
 //! within the shutdown's grace — the common case — then found every job an
 //! agent had left running killed (2026-10-11: a mail restore, twice). So
 //! the close looks at the VM as it runs, marks it, and leaves beside the
-//! marker a re-check ([`recheck_script`]): the deferred shutdown's sleeper
-//! runs it just before it shuts the VM down, which is when stopping the
+//! marker a re-check ([`recheck_script`]): the deferred shutdown's timer
+//! runs it just before it powers the VM off, which is when stopping the
 //! containers costs nothing, and it looks again with them stopped and takes
 //! the marker back when anything moved since. A relaunch cancels the
-//! sleeper and finds the containers up; a shutdown still marks only a VM
+//! timer and finds the containers up; a shutdown still marks only a VM
 //! that was quiet.
 
 use std::path::{Path, PathBuf};
@@ -61,7 +60,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::Keys;
-use crate::provision::{disks_dir, DomainState, LibvirtSession, Vm};
+use crate::provision::{disks_dir, Vm, VmSession, VmState};
 
 /// How long the look at one VM may take at close. The close has its own
 /// budget, and a VM that does not answer in this is simply not marked.
@@ -265,7 +264,7 @@ pub fn recheck_script(vm: &Vm, digest: &str) -> String {
     let keys = Keys::for_workspace(&vm.workspace_root);
     let quote = |arg: &str| format!("'{}'", arg.replace('\'', "'\\''"));
     let ssh: Vec<String> = keys
-        .ssh_args(vm.ssh_port, ["sh", "-s"])
+        .ssh_args(vm.ssh, ["sh", "-s"])
         .iter()
         .map(|arg| quote(arg))
         .collect();
@@ -501,7 +500,7 @@ async fn look(vm: &Vm, stop_containers: bool) -> Result<(Report, Vec<u8>)> {
         stop_containers,
     );
     let keys = Keys::for_workspace(&vm.workspace_root);
-    let (program, argv) = keys.ssh_argv(vm.ssh_port, ["sh", "-s"]);
+    let (program, argv) = keys.ssh_argv(vm.ssh, ["sh", "-s"]);
     let mut child = tokio::process::Command::new(&program)
         .args(&argv)
         .stdin(std::process::Stdio::piped())
@@ -531,8 +530,8 @@ async fn look(vm: &Vm, stop_containers: bool) -> Result<(Report, Vec<u8>)> {
 /// shutdown ([`recheck_script`]). A VM that does not answer within [`MARK_TIMEOUT`] is left as it
 /// is — unmarked, since bringing it up withdrew any marker it had.
 pub async fn mark_workspace_vms(workspace_root: &Path) -> Vec<(String, Result<Verdict>)> {
-    let prefix = crate::provision::domain_prefix(workspace_root);
-    let vms = match LibvirtSession::new().list_all().await {
+    let prefix = crate::provision::vm_prefix(workspace_root);
+    let vms = match VmSession::new().list_all().await {
         Ok(vms) => vms,
         Err(e) => return vec![(String::new(), Err(e))],
     };
@@ -541,7 +540,7 @@ pub async fn mark_workspace_vms(workspace_root: &Path) -> Vec<(String, Result<Ve
     let mut looks = tokio::task::JoinSet::new();
     for vm in vms
         .into_iter()
-        .filter(|vm| vm.domain.starts_with(&prefix) && vm.state == DomainState::Running)
+        .filter(|vm| vm.domain.starts_with(&prefix) && vm.state == VmState::Running)
     {
         looks.spawn(async move {
             let verdict =
@@ -569,7 +568,7 @@ pub async fn mark_workspace_vms(workspace_root: &Path) -> Vec<(String, Result<Ve
 /// and not owned by an IDE that is open — which could bring it up at any
 /// moment, and would withdraw the marker as it did.
 fn may_clear(vm: &Vm) -> bool {
-    vm.state == DomainState::ShutOff
+    vm.state == VmState::ShutOff
         && is_marked(vm)
         && !(!vm.workspace_root.as_os_str().is_empty()
             && taste_core::instance::held_elsewhere(&vm.workspace_root))
@@ -600,28 +599,27 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
-/// The disk a new VM gets ([`crate::sizing::disk_for_new_vm`]), making
-/// room first when there is not enough: marked VMs that may go
+/// Room on the host for a new VM ([`crate::sizing::room_for_new_vm`]),
+/// made first when there is not enough: marked VMs that may go
 /// ([`may_clear`]) are removed, least recently used first ([`last_used`]),
-/// until the new one fits —
-/// and then the base images no disk is built on any more. Still short,
-/// the refusal names the VMs that were kept and what would mark them.
-/// `retiring` is the VM a move replaces, whose room is not counted.
-pub async fn clear_for_room(libvirt: &LibvirtSession, retiring: Option<&str>) -> Result<u64> {
+/// until the new one fits — and then the base images no disk is built on
+/// any more. Still short, the refusal names the VMs that were kept and
+/// what would mark them.
+pub async fn clear_for_room(session: &VmSession) -> Result<()> {
     let dir = disks_dir();
-    let first = match crate::sizing::disk_for_new_vm(&dir, retiring) {
-        Ok(gib) => return Ok(gib),
+    let first = match crate::sizing::room_for_new_vm(&dir) {
+        Ok(()) => return Ok(()),
         Err(e) => e,
     };
-    let mut vms = libvirt.list_all().await.unwrap_or_default();
+    let mut vms = session.list_all().await.unwrap_or_default();
     oldest_first(&mut vms, last_used);
     let mut cleared = false;
     for vm in vms.iter().filter(|vm| may_clear(vm)) {
         let size = allocated(vm);
-        match libvirt.destroy(vm).await {
+        match session.destroy(vm).await {
             Ok(()) => {
                 cleared = true;
-                libvirt.say(
+                session.say(
                     &vm.domain,
                     format!(
                         "removed to make room: {:.1} GiB, and nothing on it that this machine \
@@ -633,7 +631,7 @@ pub async fn clear_for_room(libvirt: &LibvirtSession, retiring: Option<&str>) ->
             }
             Err(e) => tracing::warn!("{}: could not be removed to make room: {e:#}", vm.domain),
         }
-        if crate::sizing::disk_for_new_vm(&dir, retiring).is_ok() {
+        if crate::sizing::room_for_new_vm(&dir).is_ok() {
             break;
         }
     }
@@ -646,10 +644,10 @@ pub async fn clear_for_room(libvirt: &LibvirtSession, retiring: Option<&str>) ->
             );
         }
     }
-    match crate::sizing::disk_for_new_vm(&dir, retiring) {
-        Ok(gib) => Ok(gib),
+    match crate::sizing::room_for_new_vm(&dir) {
+        Ok(()) => Ok(()),
         Err(still) => {
-            let kept = kept_summary(&libvirt.list_all().await.unwrap_or_default());
+            let kept = kept_summary(&session.list_all().await.unwrap_or_default());
             let error = if cleared { still } else { first };
             Err(match kept {
                 Some(kept) => anyhow::anyhow!("{error:#}; {kept}"),
@@ -659,45 +657,32 @@ pub async fn clear_for_room(libvirt: &LibvirtSession, retiring: Option<&str>) ->
     }
 }
 
-/// The size `vm`'s disk of `current` bytes, whose guest has `guest_free`
-/// bytes free, grows to ([`crate::sizing::grown_disk_gib`]), making room
-/// first when the host has none to give, as [`clear_for_room`] does for a
-/// new VM: marked VMs that may go ([`may_clear`]) — shut off, held by no
-/// open window — removed, least recently used first, until it can grow.
-/// Growth never did, so a running VM whose build filled its disk stayed
-/// short while marked VMs nobody was using held the room it needed
-/// (2026-11-13: a Rails project's image build ran out of space with 386
-/// GiB free on the host, every gibibyte of it held for the growth of
-/// fourteen other disks). `Err` says why it still cannot grow: the VMs
-/// that were kept, and what would mark them.
-pub async fn clear_for_growth(
-    libvirt: &LibvirtSession,
-    vm: &Vm,
-    current: u64,
-    guest_free: u64,
-) -> std::result::Result<u64, String> {
+/// The host above its floor again while `vm` runs ([`crate::sizing::
+/// host_short`]), as [`clear_for_room`] makes room for a new VM: marked VMs
+/// that may go ([`may_clear`]) — shut off, held by no open window — removed,
+/// least recently used first, until it is. Every VM's disk takes from the
+/// host as its guest writes, so a running VM whose build is filling the
+/// host is helped by the VMs nobody is using giving their room back
+/// (2026-11-13: a Rails project's image build ran out of space while
+/// fourteen other disks sat idle). `Err` says why the host is still short:
+/// the VMs that were kept, and what would mark them.
+pub async fn clear_for_floor(session: &VmSession, vm: &Vm) -> std::result::Result<(), String> {
     let dir = disks_dir();
-    let target = || {
-        let free = taste_core::environment::free_bytes(&dir)?;
-        let unclaimed = crate::sizing::unclaimed_bytes(&dir, None);
-        crate::sizing::grown_disk_gib(current, guest_free, free, unclaimed)
-    };
-    if let Some(gib) = target() {
-        return Ok(gib);
+    if !crate::sizing::host_short(&dir) {
+        return Ok(());
     }
-    let mut vms = libvirt.list_all().await.unwrap_or_default();
+    let mut vms = session.list_all().await.unwrap_or_default();
     oldest_first(&mut vms, last_used);
     let mut cleared = false;
-    let mut grown = None;
     for other in vms.iter().filter(|o| o.domain != vm.domain && may_clear(o)) {
         let size = allocated(other);
-        match libvirt.destroy(other).await {
+        match session.destroy(other).await {
             Ok(()) => {
                 cleared = true;
-                libvirt.say(
+                session.say(
                     &other.domain,
                     format!(
-                        "removed to make room for {}'s disk to grow: {:.1} GiB, and nothing on \
+                        "removed to make room for {}'s VM to write: {:.1} GiB, and nothing on \
                          it that this machine lacks — its window marked it so when it closed \
                          ({})",
                         folder_name(&vm.workspace_root),
@@ -708,18 +693,17 @@ pub async fn clear_for_growth(
             }
             Err(e) => tracing::warn!("{}: could not be removed to make room: {e:#}", other.domain),
         }
-        grown = target();
-        if grown.is_some() {
+        if !crate::sizing::host_short(&dir) {
             break;
         }
     }
     if cleared {
         crate::guest::prune_unused_bases();
     }
-    if let Some(gib) = grown.or_else(target) {
-        return Ok(gib);
+    if !crate::sizing::host_short(&dir) {
+        return Ok(());
     }
-    let others: Vec<Vm> = libvirt
+    let others: Vec<Vm> = session
         .list_all()
         .await
         .unwrap_or_default()
@@ -727,10 +711,8 @@ pub async fn clear_for_growth(
         .filter(|o| o.domain != vm.domain)
         .collect();
     Err(match kept_summary(&others) {
-        Some(kept) => format!("the room is held for other VMs' disks to grow into, {kept}"),
-        None => {
-            "no other VM's room can be given to it, and the host has no more to spare".to_string()
-        }
+        Some(kept) => format!("other VMs' disks hold room, {kept}"),
+        None => "no other VM's room can be given back".to_string(),
     })
 }
 
@@ -757,17 +739,17 @@ fn idle_past(
 /// no disk is built on any more. `opening` is the workspace this IDE is
 /// bringing up, whose VMs it may be about to boot, so none of them goes.
 /// The removed VMs, each with what it freed.
-pub async fn retire_idle(libvirt: &LibvirtSession, opening: &Path) -> Vec<(String, u64)> {
+pub async fn retire_idle(session: &VmSession, opening: &Path) -> Vec<(String, u64)> {
     let now = std::time::SystemTime::now();
     let mut retired = Vec::new();
-    for vm in libvirt.list_all().await.unwrap_or_default() {
+    for vm in session.list_all().await.unwrap_or_default() {
         if vm.workspace_root == opening || !may_clear(&vm) || !idle_past(&vm, now, last_used) {
             continue;
         }
         let size = allocated(&vm);
-        match libvirt.destroy(&vm).await {
+        match session.destroy(&vm).await {
             Ok(()) => {
-                libvirt.say(
+                session.say(
                     &vm.domain,
                     format!(
                         "removed after {} days unused: {:.1} GiB, and nothing on it that this \
@@ -833,9 +815,10 @@ impl Stray {
 /// was on the VM was in it. What each freed, by domain and folder. The
 /// rest are left, for [`Stray`]'s question, since only the user knows
 /// whether what is on them matters (David, 2026-11-13, of a notice that
-/// named a stray VM and a `virsh` command: "Not helpful").
+/// named a stray VM and the command that would remove it: "Not
+/// helpful").
 pub async fn clear_strays(
-    libvirt: &LibvirtSession,
+    session: &VmSession,
     strays: Vec<Vm>,
 ) -> (Vec<(String, std::path::PathBuf, u64)>, Vec<Stray>) {
     let mut cleared = Vec::new();
@@ -843,9 +826,9 @@ pub async fn clear_strays(
     for vm in strays {
         let bytes = allocated(&vm);
         if may_clear(&vm) {
-            match libvirt.destroy(&vm).await {
+            match session.destroy(&vm).await {
                 Ok(()) => {
-                    libvirt.say(
+                    session.say(
                         &vm.domain,
                         format!(
                             "removed: {} is no longer on this machine, and this VM held \
@@ -884,7 +867,7 @@ fn kept_summary(vms: &[Vm]) -> Option<String> {
     let mut groups: Vec<(String, usize, u64)> = Vec::new();
     for vm in vms
         .iter()
-        .filter(|vm| vm.state == DomainState::ShutOff && !is_marked(vm))
+        .filter(|vm| vm.state == VmState::ShutOff && !is_marked(vm))
     {
         let name = folder_name(&vm.workspace_root);
         let size = allocated(vm);
@@ -932,7 +915,7 @@ mod tests {
         let notice = stray.notice();
         assert!(notice.contains("/home/u/Projects/gone"), "{notice}");
         assert!(notice.contains("12.0 GiB"), "{notice}");
-        assert!(!notice.contains("virsh"), "{notice}");
+        assert!(!notice.contains("machinectl"), "{notice}");
         let (heading, body) = stray.question();
         assert_eq!(heading, "Remove the VM for gone?");
         assert!(body.contains("move it back and open it first"), "{body}");
@@ -943,9 +926,9 @@ mod tests {
     fn the_least_recently_used_vm_goes_first() {
         let vm = |domain: &str| Vm {
             domain: domain.into(),
-            ssh_port: 40001,
+            ssh: crate::provision::SshAddr::Loopback(40001),
             workspace_root: "/work/proj".into(),
-            state: DomainState::ShutOff,
+            state: VmState::ShutOff,
             cloud: None,
         };
         let day = |n: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(n * 86_400);
@@ -965,9 +948,9 @@ mod tests {
     fn a_vm_is_retired_only_past_its_idle_time() {
         let vm = Vm {
             domain: "taste-a".into(),
-            ssh_port: 40001,
+            ssh: crate::provision::SshAddr::Loopback(40001),
             workspace_root: "/work/proj".into(),
-            state: DomainState::ShutOff,
+            state: VmState::ShutOff,
             cloud: None,
         };
         let day = |n: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(n * 86_400);

@@ -541,8 +541,8 @@ devcontainer that will not start.
    dependency tree will be slower than on the VM's disk); no change
    notifications into the guest, so a watcher in the container misses the
    user's host-side edits and wants polling; and Personal can never move
-   to a cloud host. To spike first: whether session-mode libvirt takes an
-   externally launched virtiofsd (`<source socket=…/>`); keeping podman's
+   to a cloud host. To spike first: whether vmspawn's own virtiofs shares
+   (`--bind=`, served through virtiofsd) do what this wants; keeping podman's
    `:z` from relabelling host files (an `--xattrmap`, or a `context=`
    mount in the guest); and timings on the Drupal tree.
 9. **A read-only git proxy for the environments** — noted, not built

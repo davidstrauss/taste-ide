@@ -1215,7 +1215,7 @@ impl StartupPage {
             self.on_move(head, "bringing up the VM it moves to");
             for line in [
                 "[taste-ide] i-b72113: moving in from VM taste-ed69211e7a0eb5f1-77rb1w",
-                "[taste-ide] starting the domain",
+                "[taste-ide] starting under systemd-vmspawn as taste-vm-taste-ed69211e7a0eb5f1-k2v9pd.service: 14 vCPU, 10592 MiB",
                 "[  OK  ] Started sshd.service - OpenSSH server daemon.",
                 "[taste-ide] podman in the guest answers; the VM is ready",
             ] {
@@ -1232,10 +1232,10 @@ impl StartupPage {
         }
         self.begin();
         for line in [
-            "[taste-ide] the domain is already running",
-            "[taste-ide] waiting for the guest's sshd on 127.0.0.1:35551 (up to 240s)",
+            "[taste-ide] the VM is already running",
+            "[taste-ide] waiting for the guest's sshd over vsock CID 2271560481 (up to 240s)",
             "[  OK  ] Started sshd.service - OpenSSH server daemon.",
-            "[taste-ide] sshd answers; registering the podman connection and waiting for podman in the guest",
+            "[taste-ide] sshd answers; forwarding the guest's podman socket and waiting for podman in it",
             "[taste-ide] podman in the guest answers; the VM is ready",
         ] {
             self.on_vm_line(line);
@@ -1394,11 +1394,11 @@ impl StartupPage {
                     self.on_guest_image(&fetch(taste_core::GuestImagePhase::Ready, 0, 0));
                     self.on_state(
                         &DevcontainerStateEvent::Failed {
-                            message: "could not provision a VM for this workspace (defining \
-                                      the domain: virsh define: Failed to define domain from \
-                                      taste-799fd7acd369bf5c-wm6k0x.xml: unsupported \
-                                      configuration: Emulator '/usr/bin/qemu-system-x86_64' \
-                                      does not support virt type 'kvm')"
+                            message: "the VM taste-799fd7acd369bf5c-wm6k0x exists for this \
+                                      workspace but could not be brought up \
+                                      (taste-799fd7acd369bf5c-wm6k0x went down while coming up: \
+                                      qemu-kvm: failed to initialize kvm: No such file or \
+                                      directory)"
                                 .into(),
                         },
                         false,
@@ -1489,8 +1489,12 @@ const LOWERCASE_NAMES: &[&str] = &[
     "crun",
     "conmon",
     "qemu",
-    "libvirt",
+    "qemu-kvm",
     "systemd",
+    "systemd-vmspawn",
+    "systemd-run",
+    "systemctl",
+    "machinectl",
     "passt",
     "pasta",
     "npm",
@@ -1507,7 +1511,6 @@ const LOWERCASE_NAMES: &[&str] = &[
     "zincati",
     "ignition",
     "rpm-ostree",
-    "virsh",
     "qemu-img",
 ];
 
@@ -1573,8 +1576,12 @@ mod tests {
             "systemd: unit failed"
         );
         assert_eq!(
-            super::sentence_case("virsh define: Failed"),
-            "virsh define: Failed"
+            super::sentence_case("machinectl poweroff: Failed"),
+            "machinectl poweroff: Failed"
+        );
+        assert_eq!(
+            super::sentence_case("systemd-run: unit exists"),
+            "systemd-run: unit exists"
         );
         assert_eq!(super::sentence_case(""), "");
     }
@@ -1654,12 +1661,12 @@ mod tests {
             Some((3, 9, "RUN dnf install -y gcc"))
         );
         assert_eq!(
-            substep_words("waiting for the guest's sshd on 127.0.0.1:35551"),
-            "Waiting for the guest's sshd on 127.0.0.1:35551"
+            substep_words("waiting for the guest's sshd over vsock CID 2271560481"),
+            "Waiting for the guest's sshd over vsock CID 2271560481"
         );
         assert_eq!(
-            substep_words("sshd answers; registering the podman connection"),
-            "sshd answers; registering the podman connection"
+            substep_words("sshd answers; forwarding the guest's podman socket"),
+            "sshd answers; forwarding the guest's podman socket"
         );
         assert_eq!(
             substep_words("podman in the guest answers; the VM is ready"),

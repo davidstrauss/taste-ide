@@ -4,12 +4,13 @@
 //! downstream — lifecycle, builds, the environment channel, `ide_exec`,
 //! relocation — takes that connection and is otherwise unchanged
 //! (docs/ENVIRONMENTS.md → "VM provisioners"). This module is the first
-//! implementation, a **user-session libvirt** on the machine the IDE is
-//! running on: the two documents every provisioner has to produce whatever
-//! it provisions into — what the machine IS ([`domain_xml`]) and what the
-//! guest is told when it boots ([`guest_credentials`]) — and the lifecycle
-//! that turns them into a running guest with a registered connection
-//! ([`LibvirtSession`]).
+//! implementation, **systemd-vmspawn** on the machine the IDE is running
+//! on, rootless, each VM a user service of its own: the two things every
+//! provisioner has to produce whatever it provisions into — what the
+//! machine IS ([`MachineRecord`], and the command made of it,
+//! [`vmspawn_argv`]) and what the guest is told when it boots
+//! ([`guest_credentials`]) — and the lifecycle that turns them into a
+//! running guest with a registered connection ([`VmSession`]).
 //!
 //! # A pool per workspace, named with entropy
 //!
@@ -17,34 +18,70 @@
 //! need, placed by capacity, because a few small VMs are easier to obtain
 //! than one large one and some capacity does not scale linearly (David,
 //! 2026-09-20). What keeps them a pool rather than a crowd is the name:
-//! every domain is `taste-<workspace-key>-<slug>`, so [`domain_prefix`]
-//! enumerates a workspace's VMs from libvirt itself and nothing has to be
-//! remembered about them. The slug is six random characters from the same
-//! draw as environment ids — never a counter, which would promise an ordering and
-//! a reuse that nothing here keeps.
+//! every VM is `taste-<workspace-key>-<slug>`, so [`vm_prefix`] enumerates
+//! a workspace's VMs from the records beside their disks, and nothing else
+//! has to be remembered about them. The slug is six random characters from
+//! the same draw as environment ids — never a counter, which would promise
+//! an ordering and a reuse that nothing here keeps.
 //!
 //! One VM serves one workspace. That is clause 5 of the standard — other
 //! projects the user has open — and it is why the pool is per workspace
 //! rather than per user.
 //!
-//! # Through `virsh`, not a native binding
+//! # systemd's own tools, through their documented surfaces
 //!
-//! The same choice podman gets, for the same reasons. `virsh` is a
-//! documented public CLI, which is what this project's rules say to use;
-//! linking `libvirt` would be a native dependency for the Flatpak to carry
-//! into a sandbox that already reaches host tools through
-//! `flatpak-spawn --host`; and the shelling-out pattern is the one every
-//! other host command here already follows.
+//! A VM is a transient user service, `taste-vm-<name>.service`, running
+//! `systemd-vmspawn --user --keep-unit`: started by `systemd-run --user`,
+//! registered with the user's own `systemd-machined`, and stopped by
+//! `machinectl --user poweroff` (an ACPI power-down, through the QMP
+//! monitor vmspawn keeps for itself) or `terminate`. Being the user's
+//! service rather than the IDE's child, it outlives the window that
+//! started it, as the deferred shutdown wants; and being nobody's domain
+//! in a hypervisor other programs share, nothing else on the desktop can
+//! save it, pause it, or claim it — which is why it moved here: GNOME
+//! Boxes, quitting, saved every VM in the session hypervisor it shared
+//! with the IDE, the IDE's among them (docs/spikes/vmspawn.md). Every command runs on the
+//! host through `taste_core::podman::host_argv`, as podman does, so the
+//! Flatpak reaches them the same way; `systemd-run`, `systemctl`,
+//! `machinectl`, and `qemu-img` are documented CLIs, which is what this
+//! project's rules say to use, and nothing native is linked.
 //!
-//! # `qemu:///session`, never `qemu:///system`
+//! # Rootless, and no port into the guest
 //!
-//! Rootless throughout. The session connection needs no root anywhere,
-//! `/dev/kvm` is world-accessible on the hosts this targets, and the things
-//! the system connection would add — a NAT bridge, PCI passthrough,
-//! macvtap — are all things a VM full of untrusted project code should not
-//! have. What the session gives up is privileged networking, which is not a
-//! loss here: user-mode networking (passt) is what the IDE wants, and the
-//! one door through it is the inbound ssh forward the IDE itself asks for.
+//! `/dev/kvm` and `/dev/vhost-vsock` are the user's on the hosts this
+//! targets, and vmspawn's user-mode network keeps the guest's network
+//! stack inside qemu, off the host's bridges — the things a privileged
+//! hypervisor would add are things a VM full of untrusted project code
+//! should not have. The way in is ssh over **vsock**: the guest's systemd
+//! serves sshd on vsock port 22, and systemd's proxy hands ssh a
+//! connection to the CID the VM was pinned to ([`crate::keys::SshAddr`]),
+//! with the IDE's own key and its pinned host key. podman's remote
+//! connection takes no vsock address, so a second user service per VM
+//! forwards the guest's podman socket to one of the user's own over that
+//! same ssh ([`podman_forward_argv`]), and podman connects to `unix://`
+//! that. Nothing is forwarded into the guest over TCP, for anything.
+//!
+//! # The balloon, and what a VM holds
+//!
+//! vmspawn gives every guest a virtio balloon with **free page reporting**:
+//! never inflated, it is there for the guest to tell qemu which of its
+//! pages are free, so qemu drops them from its resident set. Without it a
+//! VM's RSS climbed to its configured memory and stayed there — a guest
+//! using 1.2 GiB held 6.3 GiB of the host's (2026-10-26) — because nothing
+//! the guest frees ever reached the host. Page cache is not free, so the
+//! guest also reclaims what of it has gone cold ([`GUEST_RECLAIM_SCRIPT`]);
+//! between the two a throwaway guest holding 2.6 GiB after a large read
+//! went to 764 MiB, under the 829 it booted at (2026-10-26). The configured
+//! memory stays the ceiling, and placement still counts it whole
+//! (`crate::sizing`): a guest can grow back into it at any moment.
+//!
+//! A VM's disk is the other way round: a qcow2 overlay as large as the
+//! host's own disk, sparse, so nothing is reserved up front and its file
+//! grows only as the guest writes (David, 2026-12-02: "Giving them large
+//! disks that auto-grow is fine. I just don't want it all reserved on my
+//! host machine up front"). The guest's root filesystem is grown to fill
+//! it at bring-up ([`GUEST_GROW_SCRIPT`]), and it is the host, not the
+//! guest, that runs short ([`VmSession::watch_disk`]).
 //!
 //! # Rootless podman in the guest, as `core`
 //!
@@ -53,7 +90,7 @@
 //! supervisor's `--userns=keep-id` mapping and everything else it does with
 //! a checkout's ownership are unchanged when the checkout is over there.
 //! Its credentials arrange it: `core` lingers, and the user `podman.socket`
-//! is enabled, which is the socket `podman --connection` over ssh talks to.
+//! is enabled, which is the socket the podman forward reaches.
 //!
 //! # The guest is never updated; it is replaced
 //!
@@ -70,58 +107,66 @@
 //!
 //! # One fact, one place
 //!
-//! The ssh port a VM listens on is in the domain XML, as the passt
-//! `<portForward>`, and it is read back from `virsh dumpxml` rather than
-//! kept in a second file that could disagree. The workspace a VM belongs to
-//! is in its `<metadata>`, for the same reason: a domain that libvirt has
-//! and the IDE has forgotten is still attributable.
+//! What a VM is — its workspace, its size, its vsock CID, its release, its
+//! credentials — is in `<name>.machine.json` beside its disk
+//! ([`MachineRecord`]) and nowhere else: the vmspawn command is made from
+//! it at every start, so a VM boots with what its record says now, and
+//! the pool is read back from these files. Whether it runs is the user
+//! manager's to say, from its unit.
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use taste_core::podman::{host_argv, PodmanTarget};
 
+pub use crate::keys::SshAddr;
 use crate::keys::{HostKey, Keys};
 use crate::sizing::Sizing;
-
-/// The libvirt connection this project provisions into.
-pub const SESSION_URI: &str = "qemu:///session";
 
 /// The guest's user: Fedora CoreOS's default, uid 1000, and the one that
 /// owns every checkout in the VM.
 pub const GUEST_USER: &str = "core";
 /// Where rootless podman's API socket is for that user, which is the far
-/// end of every `podman --connection` the IDE makes.
+/// end of every podman connection the IDE makes.
 pub const GUEST_PODMAN_SOCKET: &str = "/run/user/1000/podman/podman.sock";
-/// The XML namespace the IDE's own metadata rides under in a domain.
-pub const METADATA_NS: &str = "https://taste-ide.dev/xmlns/vm/1";
-/// Characters of entropy in a domain name's slug.
+/// Characters of entropy in a VM name's slug.
 pub const NAME_ENTROPY: usize = 6;
-/// How long a VM found "in shutdown" is given to finish stopping before
-/// the ladder gives up on it.
+/// How long a VM found shutting down is given to finish before the ladder
+/// gives up on it.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(90);
 
 /// How long a guest gets from `start` to a podman that answers over ssh.
-/// A first boot grows its root filesystem before sshd is up, and podman's
-/// user socket comes after login.
+/// A first boot without a golden base writes the whole guest before sshd
+/// is up, and podman's user socket comes after login.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(240);
 
+/// The systemd that proved this provisioner: 262's `systemd-vmspawn` runs
+/// rootless (`--user`), registers with the user's `systemd-machined`, and
+/// is powered off through it (docs/spikes/vmspawn.md). An older one is
+/// refused by [`VmSession::available`] rather than tried.
+pub const MIN_SYSTEMD: u32 = 262;
+
+/// The unit-file environment variable a VM's unit carries its record's
+/// path in ([`vmspawn_argv`]): how a running VM is attributed, by any
+/// install of the IDE, to the record that says what it is. Ours, set on
+/// our own unit; vmspawn does not read it.
+pub const RECORD_ENV: &str = "TASTE_VM_RECORD";
+
 /// `taste-<workspace-key>-` — what every VM of a workspace is named under.
-pub fn domain_prefix(workspace_root: &Path) -> String {
+pub fn vm_prefix(workspace_root: &Path) -> String {
     format!(
         "taste-{}-",
         taste_core::environment::workspace_key(workspace_root)
     )
 }
 
-/// A fresh domain name for a workspace: its prefix and [`NAME_ENTROPY`]
+/// A fresh VM name for a workspace: its prefix and [`NAME_ENTROPY`]
 /// random characters.
-pub fn mint_domain_name(workspace_root: &Path) -> Result<String> {
+pub fn mint_vm_name(workspace_root: &Path) -> Result<String> {
     Ok(format!(
         "{}{}",
-        domain_prefix(workspace_root),
+        vm_prefix(workspace_root),
         taste_git::random_slug(NAME_ENTROPY)?
     ))
 }
@@ -149,92 +194,61 @@ pub fn guest_checkout_path(
     guest_workspace_dir(workspace_root).join(env.as_str())
 }
 
-/// The size a VM's disk stays under until the VM first boots: a qcow2
-/// overlay as `qemu-img create` makes it is a few hundred KiB, and a first
-/// boot writes hundreds of MiB.
-const NEVER_BOOTED: u64 = 16 * 1024 * 1024;
-
-/// Where the VMs' disks live: `$XDG_DATA_HOME/taste-ide/guests/machines`,
-/// beside the base images they overlay. Data, not state: a disk is derived
-/// and disposable, the way every VM is.
-pub fn disks_dir() -> PathBuf {
-    crate::guest::images_dir().join("machines")
-}
-
-/// Everything a domain needs to be defined. Sizing is the caller's
-/// ([`crate::sizing`]): this module builds what it is told to build.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DomainSpec {
-    /// libvirt domain name; see [`mint_domain_name`].
+/// What a VM is, kept beside its disk as `<name>.machine.json`
+/// ([`Vm::record_path`]): everything its vmspawn command is made of
+/// ([`vmspawn_argv`]), and what the pool is read back from. Sizing is the
+/// caller's ([`crate::sizing`]): this module runs what it is told to run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MachineRecord {
+    /// The VM's name: its machine in `systemd-machined`, its units, its
+    /// hostname, and its podman connection ([`mint_vm_name`]).
     pub name: String,
+    /// The workspace it serves, so a VM the IDE has forgotten is still
+    /// attributable.
+    pub workspace_root: PathBuf,
     pub vcpus: u32,
     pub memory_mib: u64,
-    /// The qcow2 this boots — an overlay on the pinned guest image
-    /// (`crate::guest`), never the pinned file itself, which is a base
-    /// shared by every machine.
-    pub disk: String,
-    /// What the guest is told at boot, and how ([`GuestBoot`]).
-    pub boot: GuestBoot,
-    /// The loopback port on the host that passt forwards to the guest's
-    /// sshd. The one inbound door.
-    pub ssh_port: u16,
-    /// The workspace this VM serves, recorded in the domain's metadata.
-    pub workspace_root: String,
-    /// Where the guest's serial console is written. A guest that fails to
-    /// come up is read here rather than guessed at.
-    pub serial_log: String,
+    /// The vsock CID it was pinned to when it was made ([`mint_vsock_cid`]):
+    /// where its ssh reaches it, and what `known_hosts` names it by.
+    pub vsock_cid: u32,
+    /// The guest release its disk was made from: a VM keeps that release
+    /// for its whole life, and one behind the stream is flagged for its
+    /// environments to move.
+    pub release: String,
+    /// The qcow2 it boots — an overlay on the release's golden base or on
+    /// the pinned image (`crate::guest`), never the base itself, which
+    /// every machine shares.
+    pub disk: PathBuf,
+    /// Where its credentials are, a file each, `0600`
+    /// ([`place_credentials`]).
+    pub credentials_dir: PathBuf,
+    /// The credentials' names, which are what the guest is told them as.
+    pub credentials: Vec<String>,
+    /// Where its serial console is written, with vmspawn's own words: a
+    /// guest that fails to come up is read here rather than guessed at.
+    pub serial_log: PathBuf,
 }
 
-/// What a guest is told when it boots: systemd system credentials
-/// ([`guest_credentials`]), placed for libvirt by whether they are secret
-/// ([`GuestBoot::place`]).
-///
-/// libvirt has two ways in, and each is right for half of them. **SMBIOS
-/// type 11 OEM strings** take any credential name, which the drop-ins and
-/// extra units need — `fw_cfg` names are 55 bytes, 28 of them left after
-/// `opt/io.systemd.credentials/`, and `systemd.unit-dropin.multi-user.
-/// target~taste` is 43 — but libvirt has them only inline, so they go on
-/// qemu's command line, and a value there is readable by every user of
-/// this host in `/proc`. **`fw_cfg` files** are read from a file `0600`,
-/// so the one secret, the guest's private host key, goes there under a
-/// short name. Neither is Ignition, which no VM on this machine is given.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GuestBoot {
-    /// `(name, value)`, each an OEM string
-    /// `io.systemd.credential.binary:<name>=<base64 of value>`, which
-    /// systemd imports at boot with no unit of ours.
-    pub strings: Vec<(String, String)>,
-    /// `(name, file)`, each read as `opt/io.systemd.credentials/<name>`.
-    pub files: Vec<(String, String)>,
-}
+impl MachineRecord {
+    pub fn read(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))
+    }
 
-impl GuestBoot {
-    /// `credentials` placed: the secret ones written `0600` into `dir`, a
-    /// file each, and the rest kept as strings.
-    pub fn place(credentials: Vec<Credential>, dir: &Path) -> Result<Self> {
-        let mut boot = GuestBoot::default();
-        for credential in credentials {
-            if credential.secret {
-                let file = dir.join(&credential.name);
-                write_private(&file, &credential.value)?;
-                boot.files
-                    .push((credential.name, file.display().to_string()));
-            } else {
-                boot.strings.push((credential.name, credential.value));
-            }
-        }
-        Ok(boot)
+    /// Written whole or not at all: a part file, renamed into place.
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let part = path.with_extension("json.part");
+        std::fs::write(&part, serde_json::to_string_pretty(self)? + "\n")
+            .with_context(|| format!("writing {}", part.display()))?;
+        std::fs::rename(&part, path).with_context(|| format!("writing {}", path.display()))
     }
 }
 
-/// The longest credential name `fw_cfg` carries: its names are 55 bytes,
-/// and `opt/io.systemd.credentials/` takes 27 of them.
-const FW_CFG_CREDENTIAL_NAME_MAX: usize = 55 - "opt/io.systemd.credentials/".len();
-
 /// Whether `name` is one a credential can have: systemd's own rule (a file
 /// name, printable, no `:`) narrowed to what needs no quoting anywhere it
-/// travels — an XML attribute, an OEM string, a tmpfiles line — and kept
-/// to a length a person can read.
+/// travels — a file name, vmspawn's `--load-credential=ID:PATH`, a
+/// tmpfiles line — and kept to a length a person can read.
 pub fn credential_name_valid(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -244,166 +258,228 @@ pub fn credential_name_valid(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-~@".contains(&b))
 }
 
-/// The guest's balloon, there to give memory back rather than to take
-/// it: never inflated, it carries **free page reporting**, the guest
-/// telling qemu which of its pages are free so qemu drops them from its
-/// resident set. Without it a VM's RSS climbed to its configured memory
-/// and stayed there — a guest using 1.2 GiB held 6.3 GiB of the host's
-/// (2026-10-26) — because nothing the guest frees ever reached the host.
-/// Page cache is not free, so the guest also reclaims what of it has gone
-/// cold ([`GUEST_RECLAIM_SCRIPT`]); between the two a throwaway guest
-/// holding 2.6 GiB after a large read went to 764 MiB, under the 829 it
-/// booted at (2026-10-26). The configured memory stays the ceiling, and
-/// placement still counts it whole (`crate::sizing`): a guest can grow
-/// back into it at any moment. Written into a VM made before it at its
-/// next boot ([`LibvirtSession::start`]).
-pub const GUEST_BALLOON: &str = "<memballoon model='virtio' freePageReporting='on'/>";
+/// `credentials` written into `dir`, a file each and `0600` from the first
+/// byte, and their names back, for the record. vmspawn reads them by path
+/// and hands each to qemu as an SMBIOS type 11 string read from a file of
+/// its own, so no value — the private host key among them — is on any
+/// command line (docs/spikes/vmspawn.md, finding 2).
+pub fn place_credentials(credentials: Vec<Credential>, dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for credential in credentials {
+        if !credential_name_valid(&credential.name) {
+            bail!("{:?} cannot be a credential's name", credential.name);
+        }
+        write_private(&dir.join(&credential.name), &credential.value)?;
+        names.push(credential.name);
+    }
+    Ok(names)
+}
 
-/// The libvirt domain XML for a spec.
+/// The unit a VM runs as.
+pub fn vm_unit(name: &str) -> String {
+    format!("taste-vm-{name}.service")
+}
+
+/// The unit that forwards a VM's podman socket ([`podman_forward_argv`]).
+pub fn podman_unit(name: &str) -> String {
+    format!("taste-podman-{name}.service")
+}
+
+/// The deferred shutdown's units for a workspace, a timer and the service
+/// it starts, without their suffix ([`VmSession::shutdown_deferred`]).
+fn shutdown_unit(workspace_root: &Path) -> String {
+    format!(
+        "taste-shutdown-{}",
+        taste_core::environment::workspace_key(workspace_root)
+    )
+}
+
+/// Where a VM's podman socket is forwarded to on this host:
+/// `$XDG_RUNTIME_DIR/taste-ide/vm-<name>/podman.sock`, in a directory the
+/// forward's unit makes and removes with itself (`RuntimeDirectory=`),
+/// which only the user can enter. The path is the host's: the Flatpak's
+/// runtime directory is at the same place.
+pub fn podman_socket_path(name: &str) -> PathBuf {
+    runtime_dir()
+        .join(podman_runtime_dir(name))
+        .join("podman.sock")
+}
+
+/// [`podman_socket_path`]'s directory, relative to the runtime directory,
+/// as `RuntimeDirectory=` takes it.
+fn podman_runtime_dir(name: &str) -> String {
+    format!("taste-ide/vm-{name}")
+}
+
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        // SAFETY: getuid(2) cannot fail.
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })))
+}
+
+/// The `systemd-run` arguments that run `record` as a VM: a transient user
+/// service, [`vm_unit`], running `systemd-vmspawn --user --keep-unit` on
+/// the record's disk with the record's size, its pinned vsock CID, and its
+/// credentials. What each choice is for:
 ///
-/// Three things in here are load-bearing and easy to lose:
-///
-/// - **`<sysinfo>`** is how Fedora CoreOS is configured: systemd system
-///   credentials, as SMBIOS OEM strings and, for the secret, a `fw_cfg`
-///   file ([`GuestBoot`]). There is no cloud-init, no Ignition, and no
-///   image customisation step.
-/// - **`<interface type='user'>` with the passt backend** puts the network
-///   stack in a host process rather than in the guest.
-/// - **`<portForward>`** is the only way in: host loopback to the guest's
-///   port 22. It is inbound forwarding and says nothing about egress —
-///   see [`GuestSpec::deny_private_networks`] for where that lives.
-pub fn domain_xml(spec: &DomainSpec) -> Result<String> {
-    use base64::Engine as _;
-    if spec.name.is_empty() || spec.name.contains(|c: char| c.is_whitespace()) {
-        bail!(
-            "a domain name may not be empty or contain whitespace: {:?}",
-            spec.name
-        );
+/// - **`--collect`**, so a VM that stopped, however it stopped, leaves no
+///   unit to be cleared before the next start; the serial log keeps what
+///   it said.
+/// - **`--expand-environment=no`**, so a `$` in a path is a `$`.
+/// - **stdout to the serial log, truncated each start** — the console is
+///   read-only on the serial port, which is where Fedora CoreOS writes —
+///   and stderr with it, so vmspawn's own refusal is read in the same
+///   place as a guest's.
+/// - **`IOAccounting=yes`**, for the disk's sparkline ([`VmSession::vm_stats`]).
+/// - **[`RECORD_ENV`]**, the record's path, so a running VM is attributed
+///   to it by whichever install of the IDE asks ([`VmSession::running_memory`]).
+/// - **`--tpm=no`** — nothing in the guest seals anything — and
+///   **`--pass-ssh-key=no`**: vmspawn's own key comes with a drop-in that
+///   points sshd at that key alone, past the `authorized_keys.d` the IDE's
+///   key is written into (docs/spikes/vmspawn.md, finding 7).
+/// - **`--network-user-mode`**: the guest's network in qemu, off the
+///   host's bridges, with no inbound door.
+/// - **`--efi-nvram-state=off`**: the firmware's variables kept for the
+///   run alone, not in a file beside the disk that would outlive the VM.
+///   Fedora CoreOS boots from its disk's fallback loader, so every boot
+///   from the firmware's template is as its first was.
+pub fn vmspawn_argv(record: &MachineRecord, record_path: &Path) -> Result<Vec<String>> {
+    if record.name.is_empty()
+        || record
+            .name
+            .contains(|c: char| c.is_whitespace() || c == '/')
+    {
+        bail!("{:?} cannot be a VM's name", record.name);
     }
-    if spec.vcpus == 0 || spec.memory_mib == 0 {
-        bail!("a domain needs at least one vcpu and some memory");
+    if record.vcpus == 0 || record.memory_mib == 0 {
+        bail!("a VM needs at least one vCPU and some memory");
     }
-    if spec.ssh_port < 1024 {
-        bail!(
-            "the ssh forward must be an unprivileged port, not {}",
-            spec.ssh_port
-        );
+    if record.vsock_cid < 3 {
+        bail!("vsock CID {} is reserved", record.vsock_cid);
     }
-    for (name, _) in &spec.boot.strings {
+    for name in &record.credentials {
         if !credential_name_valid(name) {
             bail!("{name:?} cannot be a credential's name");
         }
     }
-    for (name, _) in &spec.boot.files {
-        if !credential_name_valid(name) || name.len() > FW_CFG_CREDENTIAL_NAME_MAX {
-            bail!("{name:?} cannot be a credential's name in fw_cfg");
+    let mut argv: Vec<String> = vec![
+        "--user".into(),
+        format!("--unit={}", vm_unit(&record.name)),
+        "--collect".into(),
+        "--expand-environment=no".into(),
+        format!(
+            "--description=taste-ide VM {} for {}",
+            record.name,
+            record.workspace_root.display()
+        ),
+        "-p".into(),
+        format!("StandardOutput=truncate:{}", record.serial_log.display()),
+        "-p".into(),
+        "StandardError=inherit".into(),
+        "-p".into(),
+        "IOAccounting=yes".into(),
+        "-p".into(),
+        format!("Environment=\"{RECORD_ENV}={}\"", record_path.display()),
+        "--".into(),
+        "systemd-vmspawn".into(),
+        "--user".into(),
+        "--keep-unit".into(),
+        format!("--machine={}", record.name),
+        format!("--image={}", record.disk.display()),
+        "--image-format=qcow2".into(),
+        format!("--ram={}M", record.memory_mib),
+        format!("--cpus={}", record.vcpus),
+        "--tpm=no".into(),
+        "--pass-ssh-key=no".into(),
+        "--network-user-mode".into(),
+        "--console=read-only".into(),
+        "--console-transport=serial".into(),
+        "--efi-nvram-state=off".into(),
+        format!("--vsock-cid={}", record.vsock_cid),
+    ];
+    for name in &record.credentials {
+        argv.push(format!(
+            "--load-credential={name}:{}",
+            record.credentials_dir.join(name).display()
+        ));
+    }
+    Ok(argv)
+}
+
+/// The `systemd-run` arguments for a VM's podman forward: a user service,
+/// [`podman_unit`], running `ssh -N` to the VM over vsock with the
+/// workspace's key, forwarding the guest's rootless podman socket to
+/// [`podman_socket_path`] — a socket only the user can open
+/// (`StreamLocalBindMask=0177`) in a directory the unit makes and removes
+/// with itself. podman's remote connection takes `ssh://` or `unix://`,
+/// not vsock (docs/spikes/vmspawn.md, finding 6), and this keeps ssh end to
+/// end. Bound to its VM's unit, so it stops when the VM does, and restarted
+/// whenever it drops while the VM runs.
+pub fn podman_forward_argv(keys: &Keys, name: &str, cid: u32) -> Vec<String> {
+    let spec = format!(
+        "{}:{GUEST_PODMAN_SOCKET}",
+        podman_socket_path(name).display()
+    );
+    let mut argv: Vec<String> = vec![
+        "--user".into(),
+        format!("--unit={}", podman_unit(name)),
+        "--collect".into(),
+        "--expand-environment=no".into(),
+        format!("--description=taste-ide podman socket of VM {name}"),
+        "-p".into(),
+        format!("BindsTo={}", vm_unit(name)),
+        "-p".into(),
+        format!("After={}", vm_unit(name)),
+        "-p".into(),
+        "Restart=always".into(),
+        "-p".into(),
+        "RestartSec=2".into(),
+        "-p".into(),
+        "StartLimitIntervalSec=0".into(),
+        "-p".into(),
+        format!("RuntimeDirectory={}", podman_runtime_dir(name)),
+        "-p".into(),
+        "RuntimeDirectoryMode=0700".into(),
+        "--".into(),
+        "ssh".into(),
+    ];
+    argv.extend(keys.forward_args(
+        SshAddr::Vsock(cid),
+        &[spec],
+        &["StreamLocalBindUnlink=yes", "StreamLocalBindMask=0177"],
+    ));
+    argv
+}
+
+/// A vsock CID for a new VM: drawn at random from the 32-bit space, past
+/// the reserved few and the low numbers other tools count up from, and
+/// none of `taken`. Pinned in its record for the VM's life, since its
+/// host key is known by it; a CID another program's VM holds is a start
+/// that fails at once, and says so in the serial log.
+pub fn mint_vsock_cid(taken: &[u32]) -> Result<u32> {
+    loop {
+        let mut bytes = [0u8; 4];
+        getrandom::fill(&mut bytes).context("drawing a vsock CID")?;
+        let cid = 0x0100_0000 + u32::from_le_bytes(bytes) % 0xF000_0000;
+        if !taken.contains(&cid) {
+            return Ok(cid);
         }
     }
-    let mut xml = String::new();
-    let name = escape(&spec.name);
-    let disk = escape(&spec.disk);
-    let workspace = escape(&spec.workspace_root);
-    let serial_log = escape(&spec.serial_log);
-    writeln!(xml, "<domain type='kvm'>")?;
-    writeln!(xml, "  <name>{name}</name>")?;
-    writeln!(xml, "  <title>taste-ide: {workspace}</title>")?;
-    // Whose VM this is, in the domain itself, so a VM libvirt has and the
-    // IDE has forgotten is still attributable to a workspace.
-    writeln!(xml, "  <metadata>")?;
-    writeln!(xml, "    <taste:vm xmlns:taste='{METADATA_NS}'>")?;
-    writeln!(xml, "      <taste:workspace>{workspace}</taste:workspace>")?;
-    writeln!(xml, "    </taste:vm>")?;
-    writeln!(xml, "  </metadata>")?;
-    writeln!(xml, "  <memory unit='MiB'>{}</memory>", spec.memory_mib)?;
-    // No ballooning down: qemu never returns page cache it has grown into,
-    // so the configured memory IS the commitment. Saying so here rather
-    // than discovering it as a ratchet later.
-    writeln!(
-        xml,
-        "  <currentMemory unit='MiB'>{}</currentMemory>",
-        spec.memory_mib
-    )?;
-    writeln!(xml, "  <vcpu placement='static'>{}</vcpu>", spec.vcpus)?;
-    writeln!(xml, "  <os>")?;
-    writeln!(
-        xml,
-        "    <type arch='{}' machine='q35'>hvm</type>",
-        std::env::consts::ARCH
-    )?;
-    writeln!(xml, "    <boot dev='hd'/>")?;
-    // The SMBIOS tables from the <sysinfo> below, which is what puts its
-    // OEM strings in front of the guest; libvirt passes none otherwise.
-    if !spec.boot.strings.is_empty() {
-        writeln!(xml, "    <smbios mode='sysinfo'/>")?;
-    }
-    writeln!(xml, "  </os>")?;
-    // What the guest is told: its credentials, each base64 so nothing in a
-    // value needs quoting in XML or on qemu's command line (whose OEM
-    // strings split at a comma). libvirt puts them all in one argument.
-    if !spec.boot.strings.is_empty() {
-        writeln!(xml, "  <sysinfo type='smbios'>")?;
-        writeln!(xml, "    <oemStrings>")?;
-        for (name, value) in &spec.boot.strings {
-            writeln!(
-                xml,
-                "      <entry>io.systemd.credential.binary:{name}={}</entry>",
-                base64::engine::general_purpose::STANDARD.encode(value)
-            )?;
-        }
-        writeln!(xml, "    </oemStrings>")?;
-        writeln!(xml, "  </sysinfo>")?;
-    }
-    if !spec.boot.files.is_empty() {
-        writeln!(xml, "  <sysinfo type='fwcfg'>")?;
-        for (name, file) in &spec.boot.files {
-            writeln!(
-                xml,
-                "    <entry name='opt/io.systemd.credentials/{name}' file='{}'/>",
-                escape(file)
-            )?;
-        }
-        writeln!(xml, "  </sysinfo>")?;
-    }
-    writeln!(xml, "  <features>")?;
-    writeln!(xml, "    <acpi/>")?;
-    writeln!(xml, "    <apic/>")?;
-    writeln!(xml, "  </features>")?;
-    // Host CPU passthrough, which is also what makes nested virtualisation
-    // available inside the guest — the per-build microVM tier wants it.
-    writeln!(xml, "  <cpu mode='host-passthrough' check='none'/>")?;
-    writeln!(xml, "  <devices>")?;
-    writeln!(xml, "    <disk type='file' device='disk'>")?;
-    writeln!(
-        xml,
-        "      <driver name='qemu' type='qcow2' discard='unmap'/>"
-    )?;
-    writeln!(xml, "      <source file='{disk}'/>")?;
-    writeln!(xml, "      <target dev='vda' bus='virtio'/>")?;
-    writeln!(xml, "    </disk>")?;
-    writeln!(xml, "    <interface type='user'>")?;
-    writeln!(xml, "      <backend type='passt'/>")?;
-    writeln!(xml, "      <model type='virtio'/>")?;
-    // The one inbound door: host loopback → guest sshd. Loopback only, so
-    // nothing else on the user's network can reach the VM.
-    writeln!(xml, "      <portForward proto='tcp' address='127.0.0.1'>")?;
-    writeln!(xml, "        <range start='{}' to='22'/>", spec.ssh_port)?;
-    writeln!(xml, "      </portForward>")?;
-    writeln!(xml, "    </interface>")?;
-    // The serial console to a file, so a guest that fails to come up can be
-    // read after the fact. Fedora CoreOS puts its console on ttyS0.
-    writeln!(xml, "    <serial type='file'>")?;
-    writeln!(xml, "      <source path='{serial_log}' append='off'/>")?;
-    writeln!(xml, "      <target port='0'/>")?;
-    writeln!(xml, "    </serial>")?;
-    writeln!(
-        xml,
-        "    <rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>"
-    )?;
-    writeln!(xml, "    {GUEST_BALLOON}")?;
-    writeln!(xml, "    {GUEST_VSOCK}")?;
-    writeln!(xml, "  </devices>")?;
-    writeln!(xml, "</domain>")?;
-    Ok(xml)
+}
+
+/// The size a VM's disk stays under until the VM first boots: a qcow2
+/// overlay as `qemu-img create` makes it is a few hundred KiB, and a first
+/// boot writes hundreds of MiB.
+const NEVER_BOOTED: u64 = 16 * 1024 * 1024;
+
+/// Where the VMs' disks and records live:
+/// `$XDG_DATA_HOME/taste-ide/guests/machines`, beside the base images they
+/// overlay. Data, not state: a disk is derived and disposable, the way
+/// every VM is.
+pub fn disks_dir() -> PathBuf {
+    crate::guest::images_dir().join("machines")
 }
 
 /// The networks a guest may not reach: RFC1918 and link-local.
@@ -429,18 +505,16 @@ pub struct GuestSpec {
     /// credential of the user's — that is the boundary this whole design
     /// defends.
     pub ssh_public_key: String,
-    /// The guest's hostname, which is the domain name.
+    /// The guest's hostname, which is the VM's name.
     pub hostname: String,
     /// Refuse traffic to the user's own network.
     ///
     /// **Enforced in the guest, and that limit is worth stating plainly.**
     /// The right place is the host, outside the VM, where a compromised
     /// guest cannot reach it — and there is no way to say it there:
-    /// libvirt's passt `<backend>` accepts `type`, `tap`, `vhost`,
-    /// `logFile`, `hostname` and `fqdn`, and nothing about egress (read off
-    /// libvirt 12.0.0's own schema, not assumed), passt has no CIDR filter,
-    /// and a host firewall rule would need root, which this design has
-    /// nowhere.
+    /// vmspawn's user-mode network is qemu's, which has no egress filter
+    /// vmspawn exposes, and a host firewall rule would need root, which
+    /// this design has nowhere.
     ///
     /// So it is nftables inside the guest. That stops the threat that
     /// actually exists — project code in a container reaching the LAN,
@@ -463,7 +537,7 @@ pub struct GuestSpec {
 
 /// The systemd drop-ins that make the guest stop in seconds rather than
 /// in minutes: written by a new VM's credentials, and by
-/// [`LibvirtSession::tune_guest_shutdown`] into one that predates them.
+/// [`VmSession::tune_guest`] into one that predates them.
 pub const GUEST_STOP_DROPINS: [(&str, &str); 3] = [
     (
         "/etc/systemd/system.conf.d/10-taste-stop.conf",
@@ -488,7 +562,7 @@ pub const GUEST_STOP_DROPINS: [(&str, &str); 3] = [
 /// into"). The VM is the environment's own machine, and a watch costs
 /// about a kilobyte of kernel memory, so a million of them is a gigabyte
 /// at the very worst. Written by a new VM's credentials, and by
-/// [`LibvirtSession::tune_guest_shutdown`] — and applied at once — into
+/// [`VmSession::tune_guest`] — and applied at once — into
 /// one that predates it.
 pub const GUEST_INOTIFY_SYSCTL: (&str, &str) = (
     "/etc/sysctl.d/90-taste-inotify.conf",
@@ -509,7 +583,7 @@ pub const GUEST_INOTIFY_SYSCTL: (&str, &str) = (
 /// key only the workspace holds, so neither limit guards anything here.
 /// Read before Fedora's own drop-ins (sshd takes the first value it sees).
 /// Written by a new VM's credentials, and into one that predates it at
-/// bring-up ([`LibvirtSession::tune_guest_shutdown`]), sshd reloaded.
+/// bring-up ([`VmSession::tune_guest`]), sshd reloaded.
 pub const GUEST_SSHD_CONF: (&str, &str) = (
     "/etc/ssh/sshd_config.d/10-taste-ide.conf",
     "# Written by taste-ide: the IDE on this VM's host is its only client.\n\
@@ -523,7 +597,7 @@ pub const GUEST_SSHD_CONF: (&str, &str) = (
 /// environment runs is what the killer takes first, and the IDE's own
 /// processes lower themselves out of its way (`taste_core::oom`). Written
 /// by a new VM's credentials, and into one that predates it at bring-up
-/// ([`LibvirtSession::tune_guest_shutdown`]), the service restarted then
+/// ([`VmSession::tune_guest`]), the service restarted then
 /// — before the IDE has anything attached to it — since it reads the
 /// score once, when it starts.
 pub const GUEST_PODMAN_OOM: (&str, &str) = (
@@ -531,22 +605,27 @@ pub const GUEST_PODMAN_OOM: (&str, &str) = (
     "[Service]\nOOMScoreAdjust=1000\n",
 );
 
-/// The guest's dead man's switch: a timer that powers the VM off once no
-/// ssh session has been established for a while. The IDE holds one for
-/// as long as it lives — the keeper's `podman exec` rides it — so the
-/// connection is the liveness signal, and a window that ended without
-/// running its close handler (a crash, a kill, a logout) still costs the
-/// host its VM's memory for minutes rather than for good (David,
-/// 2026-09-22: "How can we ensure the VMs shut down when closing the
-/// IDE"). Written by a new VM's credentials, and into one that predates it
-/// at bring-up ([`LibvirtSession::tune_guest_shutdown`]).
+/// The guest's dead man's switch: a timer that powers the VM off once the
+/// IDE has not used it for a while. The IDE holds a connection for as long
+/// as it lives — the keeper's `podman exec` — so that is the liveness
+/// signal, and a window that ended without running its close handler (a
+/// crash, a kill, a logout) still costs the host its VM's memory for
+/// minutes rather than for good (David, 2026-09-22: "How can we ensure the
+/// VMs shut down when closing the IDE"). On this machine podman's
+/// connections reach the guest through one ssh that lives as long as the
+/// VM (`podman_forward_argv`), so it is a client of podman's own socket
+/// that counts, not a session; on a cloud host, where podman runs over
+/// ssh, a session on port 22 is one. Written by a new VM's credentials, and into one that predates it
+/// at bring-up ([`VmSession::tune_guest`]).
 pub const GUEST_IDLE_OFF_SCRIPT_PATH: &str = "/usr/local/bin/taste-idle-off";
 pub const GUEST_IDLE_OFF_SCRIPT: &str = r#"#!/bin/sh
-# Power off when no ssh session has been established for a while: the IDE
-# that made this VM keeps one open for as long as it runs. Written by the
+# Power off when the IDE has not used this VM for a while: it keeps a
+# podman connection open for as long as it runs — a client of podman's
+# socket here, an ssh session on port 22 on a cloud host. Written by the
 # IDE (taste_devcontainer::provision); a change here is a change there.
 state=/run/taste-idle-since
-if ss -Htn state established '( sport = :22 )' | grep -q .; then
+if ss -Htn state established '( sport = :22 )' | grep -q . \
+   || ss -Hx state connected src /run/user/1000/podman/podman.sock | grep -q .; then
     rm -f "$state"
     exit 0
 fi
@@ -557,14 +636,14 @@ if [ ! -f "$state" ]; then
 fi
 since=$(cat "$state")
 if [ $((now - since)) -ge 300 ]; then
-    logger -t taste-idle-off "no ssh session for five minutes; powering off"
+    logger -t taste-idle-off "the IDE has not used this VM for five minutes; powering off"
     systemctl poweroff
 fi
 "#;
 pub const GUEST_IDLE_OFF_SERVICE: &str = "[Unit]\nDescription=Power off when the IDE has been gone a while\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/taste-idle-off\n";
 pub const GUEST_IDLE_OFF_TIMER: &str = "[Unit]\nDescription=Check every minute whether the IDE is still here\n\n[Timer]\nOnBootSec=5min\nOnUnitActiveSec=1min\n\n[Install]\nWantedBy=timers.target\n";
 
-/// The other half of [`GUEST_BALLOON`]: page cache the guest has not
+/// The other half of the balloon (the module's "The balloon"): page cache the guest has not
 /// touched lately, handed back. The balloon reports free pages, and cache
 /// is not free, so a guest that had read a gigabyte once held it in the
 /// host's memory for good. The kernel's own cold-page reclaimer,
@@ -588,7 +667,7 @@ pub const GUEST_IDLE_OFF_TIMER: &str = "[Unit]\nDescription=Check every minute w
 /// the cost of a scanner waking fifty times a second, and zram took 40 MiB
 /// net, half of what it compressed coming back within ninety seconds.
 /// Written by a new VM's credentials, and into one that predates it at
-/// bring-up ([`LibvirtSession::tune_guest_shutdown`]).
+/// bring-up ([`VmSession::tune_guest`]).
 pub const GUEST_RECLAIM_SCRIPT_PATH: &str = "/usr/local/bin/taste-reclaim";
 pub const GUEST_RECLAIM_SCRIPT: &str = r#"#!/bin/sh
 # Hand the host back the page cache this guest has not touched lately: the
@@ -611,8 +690,9 @@ pub const GUEST_RECLAIM_TIMER: &str = "[Unit]\nDescription=Hand the host back co
 /// blocks trimmed back to the host. Every config edit mints a
 /// `taste-img-<hash>` and nothing removed the one it replaced, so a VM's
 /// podman store kept every generation; and what the guest frees reaches
-/// the host only when it is trimmed — the disk passes discards through
-/// (`discard='unmap'`), but Fedora's own `fstrim.timer` is weekly, and a
+/// the host only when it is trimmed — vmspawn's disk passes discards
+/// through (`--discard-disk`, on by default), but Fedora's own
+/// `fstrim.timer` is weekly, and a
 /// VM that had written 53 GiB still held 51 of them (2026-10-26). The
 /// collecting is `build-aux/prune-images.sh`, the same file, run as
 /// `core` — one policy, by reachability, for the host's podman and a
@@ -643,7 +723,7 @@ pub const GUEST_MASKED_UNITS: [&str; 4] = [
 
 /// How long a closed window's VM keeps running before its shutdown is
 /// sent: a relaunch inside this cancels it and finds the VM up
-/// (`LibvirtSession::shutdown_deferred`, `cancel_deferred_shutdown`),
+/// (`VmSession::shutdown_deferred`, `cancel_deferred_shutdown`),
 /// where before it found the VM half-way down and waited for the whole
 /// shutdown and the boot after it.
 pub const CLOSE_SHUTDOWN_GRACE: Duration = Duration::from_secs(120);
@@ -834,8 +914,9 @@ pub enum GuestBase {
 }
 
 /// A systemd system credential: a name one of systemd's own units reads,
-/// and its value. A `secret` one is kept off every command line
-/// ([`GuestBoot`]).
+/// and its value. A `secret` one is the guest's private host key, which a
+/// cloud host is given by other means (`crate::cloud`); here every
+/// credential is a file `0600` ([`place_credentials`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credential {
     pub name: String,
@@ -854,9 +935,9 @@ impl Credential {
 }
 
 /// The credential the guest's private host key travels in: apart from the
-/// rest because it is the one secret, named short enough for `fw_cfg`, and
-/// in the `tmpfiles.` namespace `systemd-tmpfiles-setup.service` imports,
-/// so a `^` line in `tmpfiles.extra` writes it where sshd reads it.
+/// rest because it is the one secret, and in the `tmpfiles.` namespace
+/// `systemd-tmpfiles-setup.service` imports, so a `^` line in
+/// `tmpfiles.extra` writes it where sshd reads it.
 pub const GUEST_HOST_KEY_CREDENTIAL: &str = "tmpfiles.ssh-host-key";
 
 /// The IDE's own units in every guest, `(name, contents)`: the idle
@@ -977,14 +1058,14 @@ fn guest_files(spec: &GuestSpec) -> Vec<(String, u32, String)> {
 /// on a golden base only what makes it this VM ([`GuestBase`]).
 ///
 /// **The credentials are the interface, not the transport.** Here they
-/// travel through libvirt ([`GuestBoot`]); under systemd-vmspawn they are
-/// its `--load-credential`s (docs/spikes/vmspawn.md); and systemd's IMDS
+/// are systemd-vmspawn's `--load-credential`s ([`vmspawn_argv`]), which
+/// qemu hands the guest as SMBIOS strings read from files; and systemd's IMDS
 /// support (`systemd-imds-import.service`, systemd 261) imports a cloud
 /// instance's userdata `systemd.credentials` the same way. Who the VM is:
 ///
 /// - `system.hostname`: PID 1 sets the hostname from it at the earliest
-///   point. A transient name alone lost to DHCP a minute in, and DHCP
-///   through passt carries the host's own hostname, so the same name is
+///   point. A transient name alone lost to DHCP a minute in, and a
+///   user-mode network's DHCP may carry the host's own hostname, so the same name is
 ///   written to `/etc/hostname` below as well.
 /// - `tmpfiles.extra`: `systemd-tmpfiles-setup` writes `/etc/hostname`,
 ///   core's authorized key, and the public host key, and the private one
@@ -1150,23 +1231,21 @@ pub fn guest_credentials(spec: &GuestSpec, base: GuestBase) -> Result<Vec<Creden
 fn egress_ruleset(metadata_server: bool) -> String {
     let v4 = PRIVATE_NETWORKS.join(", ");
     let v6 = PRIVATE_NETWORKS_V6.join(", ");
-    // `ct state established,related accept` first, and it is load-bearing:
-    // passt gives the guest the host's own LAN address and sources every
-    // connection it forwards in — the IDE's ssh among them — from the
-    // LAN-side gateway. Without it the guest's replies to the IDE's own
-    // connection were rejected by the rule below, the TCP handshake
-    // completed on the host side and the SSH banner never came, and the
-    // first real boot sat at "defined" until the deadline (2026-09-21).
-    // What the rule then denies is exactly what it should: connections the
-    // guest INITIATES to the user's network — with one exception, DNS.
-    // passt maps the host's loopback resolver to the guest's LAN gateway
-    // address and intercepts what the guest sends there on port 53, so
-    // the guest's every lookup is a new connection to a 192.168 address
-    // that never actually reaches the LAN. Without the exception nothing
-    // in the guest resolved a name, and `podman pull` failed on the first
-    // real boot (2026-09-21, confirmed by inserting the rule live). What
-    // it lets through to a LAN host that is not the gateway is a DNS
-    // query, and no more.
+    // `ct state established,related accept` first: a reply to a
+    // connection made INTO the guest is never refused by the rules below.
+    // When the IDE's own ssh came in over TCP it arrived from the LAN-side
+    // gateway, and without this the first real boot sat at "defined" until
+    // the deadline (2026-09-21); the IDE's ssh comes over vsock now, which
+    // no IP rule sees, and a cloud host's through its tunnel, and the rule
+    // stays for whatever else is answered. What the rules deny is exactly
+    // what they should: connections the guest INITIATES to the user's
+    // network — and to this host's own loopback, which qemu's user-mode
+    // network puts at the guest's gateway, 10.0.2.2 — with one exception,
+    // DNS. A user-mode network answers the guest's lookups at an address of
+    // its own inside the ranges refused below (10.0.2.3 in qemu's), so
+    // without the exception nothing in the guest resolved a name, and
+    // `podman pull` failed on the first real boot (2026-09-21). What it
+    // lets through to anything else private is a DNS query, and no more.
     // A cloud guest leases its address from the metadata server and keeps
     // its clock by it; a lease that cannot be renewed is a guest that
     // drops off its network a day later.
@@ -1179,9 +1258,8 @@ fn egress_ruleset(metadata_server: bool) -> String {
         "#!/usr/sbin/nft -f\n\
          # Written by taste-ide. The internet is allowed; the machine this\n\
          # VM runs on, and everything else on its network, is not — except\n\
-         # in reply to a connection the machine opened to this VM, and for\n\
-         # DNS, which passt answers from the host's resolver at the gateway\n\
-         # address.\n\
+         # in reply to a connection made to this VM, and for DNS, which the\n\
+         # user-mode network answers from the host's resolver.\n\
          table inet taste_egress {{\n\
          \tchain output {{\n\
          \t\ttype filter hook output priority 0; policy accept;\n\
@@ -1211,34 +1289,6 @@ fn data_url(text: &str) -> String {
     format!("data:,{encoded}{trailing}")
 }
 
-/// XML text escaping. Small and explicit: a domain name or a path with an
-/// ampersand in it would otherwise produce XML libvirt rejects, and the
-/// failure would be a parse error about a file nobody wrote by hand.
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\'' => out.push_str("&apos;"),
-            '"' => out.push_str("&quot;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// A domain's XML with [`GUEST_BALLOON`] in place of the no-balloon a VM
-/// was made with before it, or `None` when there is nothing to swap —
-/// it has the balloon already, or a device the IDE did not write.
-/// The guest's vsock device, a CID chosen by libvirt: the guest's systemd
-/// serves ssh on it (`sshd-vsock.socket`, from `systemd-ssh-generator`),
-/// which is the way in once VMs run under systemd-vmspawn rather than
-/// libvirt (docs/spikes/vmspawn.md). Given to libvirt's domains first, so
-/// that door is proved in the VMs people use before the host side moves.
-pub const GUEST_VSOCK: &str = "<vsock model='virtio'><cid auto='yes'/></vsock>";
-
 /// What Fedora CoreOS 45's SELinux policy (`selinux-policy-44.6`, older
 /// than its systemd 262) refuses, silently, to systemd's vsock ssh: PID 1
 /// listening on and accepting from its vsock socket, and sshd's two
@@ -1254,128 +1304,36 @@ pub const GUEST_VSOCK_SSH_POLICY: (&str, &str) = (
      (allow sshd_session_t init_t (vsock_socket (getattr read write)))\n",
 );
 
-/// A domain's XML with [`GUEST_VSOCK`] added, for one made before it;
-/// `None` when it has a vsock device already.
-pub fn with_vsock(xml: &str) -> Option<String> {
-    if xml.contains("<vsock") {
-        return None;
-    }
-    let at = xml.rfind("</devices>")?;
-    Some(format!("{}  {GUEST_VSOCK}\n  {}", &xml[..at], &xml[at..]))
-}
-
-pub fn with_balloon(xml: &str) -> Option<String> {
-    const NONE: &str = "<memballoon model='none'/>";
-    xml.contains(NONE).then(|| xml.replace(NONE, GUEST_BALLOON))
-}
-
-/// The inverse, for what comes back out of `virsh dumpxml`.
-fn unescape(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&apos;", "'")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-}
-
-// --- reading a domain back -------------------------------------------------
-
-/// The ssh forward's host port, read off a domain's XML. The XML is the
-/// record; there is no second copy of the port anywhere.
-pub fn ssh_port_from_xml(xml: &str) -> Result<u16> {
-    let forward = xml
-        .find("<portForward")
-        .context("the domain has no <portForward>; it is not one the IDE made")?;
-    let range = xml[forward..]
-        .find("<range")
-        .map(|i| forward + i)
-        .context("the <portForward> has no <range>")?;
-    let start = attr(&xml[range..], "start").context("the <range> has no start")?;
-    start
-        .parse()
-        .with_context(|| format!("the ssh forward's port is not a number: {start:?}"))
-}
-
-/// The disk a domain boots, from its `<disk>`'s `<source file=…>`.
-pub fn disk_from_xml(xml: &str) -> Option<PathBuf> {
-    let disk = xml.find("<disk")?;
-    let source = disk + xml[disk..].find("<source")?;
-    attr(&xml[source..], "file").map(|file| PathBuf::from(unescape(file)))
-}
-
-/// Whether a domain is THIS install's: its disk is in this install's
-/// [`disks_dir`]. Every install of the IDE on a machine — the Flatpak, a
-/// build run from a checkout — talks to the one user-session libvirt, and
-/// the domains are named for the workspace's folder, so the name alone
-/// cannot say whose a VM is; its ssh key, its credentials, and its
-/// supervision lock are in the state of whichever install made it, and
-/// another's cannot reach it. The disk is in that install's data
-/// directory, and the domain records where (2026-10-06: the Flatpak, on
-/// its first launch on a folder, started a build's VM for it and waited on
-/// a key it did not have).
-pub fn made_here(xml: &str) -> bool {
-    disk_from_xml(xml).is_some_and(|disk| disk.starts_with(disks_dir()))
-}
-
-/// Which domains a listing covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Made {
-    /// This install's, the only ones it may start, stop, or adopt.
-    Here,
-    /// Every install's, for what the host's memory is committed to.
-    Anywhere,
-}
-
-/// The workspace a domain serves, from its metadata. `None` for a domain
-/// without one — which is a domain the IDE did not make.
-pub fn workspace_from_xml(xml: &str) -> Option<PathBuf> {
-    // Tolerant of the prefix libvirt hands back: it may keep `taste:` or
-    // rewrite it, and the element's local name is what matters.
-    let open = xml.find("workspace>")?;
-    let text_start = open + "workspace>".len();
-    let text_end = text_start + xml[text_start..].find("</")?;
-    let text = unescape(xml[text_start..text_end].trim());
-    (!text.is_empty()).then(|| PathBuf::from(text))
-}
-
-/// `name='value'` or `name="value"` in an XML fragment.
-fn attr<'a>(fragment: &'a str, name: &str) -> Option<&'a str> {
-    let key = format!("{name}=");
-    let at = fragment.find(&key)? + key.len();
-    let quote = fragment[at..].chars().next()?;
-    if quote != '\'' && quote != '"' {
-        return None;
-    }
-    let value_start = at + 1;
-    let value_end = value_start + fragment[value_start..].find(quote)?;
-    Some(&fragment[value_start..value_end])
-}
-
-/// What `virsh domstate` says.
+/// Whether a VM runs: on this machine its unit's state, in the cloud its
+/// instance's.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DomainState {
+pub enum VmState {
     Running,
     ShutOff,
-    /// paused, crashed, in shutdown, pmsuspended — states the IDE does not
-    /// bring a VM up from by itself.
+    /// Shutting down, or a state the IDE does not bring a VM up from by
+    /// itself.
     Other(String),
 }
 
-impl DomainState {
-    pub fn parse(text: &str) -> Self {
-        match text.trim() {
-            "running" => Self::Running,
-            "shut off" => Self::ShutOff,
+impl VmState {
+    /// A VM unit's `ActiveState`: up from the moment vmspawn starts, down
+    /// once it has gone — a unit that is not loaded at all is `inactive`,
+    /// which `--collect` makes every stopped VM's.
+    pub fn of_unit(active_state: &str) -> Self {
+        match active_state.trim() {
+            "active" | "activating" | "reloading" | "refreshing" => Self::Running,
+            "inactive" | "failed" | "" => Self::ShutOff,
+            "deactivating" => Self::Other("in shutdown".into()),
             other => Self::Other(other.to_string()),
         }
     }
 }
 
-/// What `virsh domstats` says about one VM, summed across its disks and
-/// interfaces. `cpu_time_ns` is guest CPU time since boot; the byte
-/// counts are cumulative; `rss_kib` is the resident set now.
+/// One VM's counters. `cpu_time_ns` is the CPU its unit has used since it
+/// started; the byte counts are cumulative; `rss_kib` is what the guest's
+/// memory holds of the host's now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DomainStats {
+pub struct VmStats {
     pub cpu_time_ns: u64,
     pub rss_kib: u64,
     pub read_bytes: u64,
@@ -1384,49 +1342,85 @@ pub struct DomainStats {
     pub sent_bytes: u64,
 }
 
-/// `virsh domstats` output — `key=value` lines under a `Domain:` header —
-/// as [`DomainStats`]. Keys this does not know are skipped, and a value
-/// that does not parse counts as zero; a missing interface (passt reports
-/// none) leaves the network at zero rather than failing the read.
-pub fn parse_domstats(text: &str) -> DomainStats {
-    let mut stats = DomainStats::default();
+/// `systemctl show`'s `key=value` lines for a VM's unit, into the CPU and
+/// disk counters. A counter systemd does not keep reads as the largest
+/// number there is, which counts as nothing here, as does one that does
+/// not parse.
+pub fn parse_unit_stats(text: &str) -> VmStats {
+    let mut stats = VmStats::default();
     for line in text.lines() {
-        let Some((key, value)) = line.trim().split_once('=') else {
+        let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let value: u64 = value.trim().parse().unwrap_or(0);
-        let parts: Vec<&str> = key.split('.').collect();
-        match parts.as_slice() {
-            ["cpu", "time"] => stats.cpu_time_ns = value,
-            ["balloon", "rss"] => stats.rss_kib = value,
-            ["block", _, "rd", "bytes"] => stats.read_bytes += value,
-            ["block", _, "wr", "bytes"] => stats.written_bytes += value,
-            ["net", _, "rx", "bytes"] => stats.received_bytes += value,
-            ["net", _, "tx", "bytes"] => stats.sent_bytes += value,
+        let value = value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v != u64::MAX)
+            .unwrap_or(0);
+        match key.trim() {
+            "CPUUsageNSec" => stats.cpu_time_ns = value,
+            "IOReadBytes" => stats.read_bytes = value,
+            "IOWriteBytes" => stats.written_bytes = value,
             _ => {}
         }
     }
     stats
 }
 
-/// One VM the IDE made: under libvirt on this host, or in the project's
-/// cloud ([`crate::cloud`]). Either is reached the same way — ssh on a
-/// loopback port, which for a cloud host is the IAP tunnel's end — so
-/// nothing above the pool has to know which.
+/// A cgroup's `memory.stat`'s `anon`, in KiB: the guest's memory as qemu
+/// holds it, without the host's page cache that qemu's disk writes pass
+/// through, which the unit's `MemoryCurrent` counts.
+pub fn anon_kib(memory_stat: &str) -> Option<u64> {
+    memory_stat.lines().find_map(|line| {
+        let (key, value) = line.split_once(' ')?;
+        (key == "anon").then(|| value.trim().parse::<u64>().ok().map(|b| b / 1024))?
+    })
+}
+
+/// The guest's `/proc/net/dev`, every interface but the loopback summed:
+/// bytes received and sent. User-mode networking keeps no counter on the
+/// host, so the guest's own are the network's.
+pub fn parse_net_dev(text: &str) -> (u64, u64) {
+    let mut totals = (0u64, 0u64);
+    for line in text.lines() {
+        let Some((name, counters)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim() == "lo" {
+            continue;
+        }
+        let fields: Vec<u64> = counters
+            .split_whitespace()
+            .map(|f| f.parse().unwrap_or(0))
+            .collect();
+        if fields.len() >= 9 {
+            totals.0 += fields[0];
+            totals.1 += fields[8];
+        }
+    }
+    totals
+}
+
+/// One VM the IDE made: on this machine under systemd-vmspawn, or in the
+/// project's cloud ([`crate::cloud`]). Either is reached by ssh with the
+/// workspace's key — over vsock here, through an IAP tunnel's loopback
+/// end there ([`SshAddr`]) — so nothing above the pool has to know which.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vm {
-    /// The libvirt domain or the GCE instance — and the podman
-    /// connection, one name for both.
+    /// The VM's name: its machine and units here, or its GCE instance —
+    /// and its podman connection, one name for all of them.
     pub domain: String,
-    pub ssh_port: u16,
+    /// Where its ssh reaches it.
+    pub ssh: SshAddr,
     pub workspace_root: PathBuf,
-    pub state: DomainState,
+    pub state: VmState,
     /// Where a cloud host is; `None` for a VM on this host.
     pub cloud: Option<crate::cloud::CloudPlace>,
 }
 
 impl Vm {
-    /// The podman connection this VM is reached through. It is the domain
+    /// The podman connection this VM is reached through. It is the VM's
     /// name: the substrate wants one word for a VM, and there is no reason
     /// to have two.
     pub fn connection(&self) -> &str {
@@ -1438,23 +1432,32 @@ impl Vm {
         self.cloud.is_some()
     }
 
-    /// The URI `podman system connection add` is given.
+    /// The URI `podman system connection add` is given: the forwarded
+    /// socket on this host for a VM here ([`podman_forward_argv`]), ssh
+    /// through the tunnel for a cloud host.
     pub fn podman_uri(&self) -> String {
-        format!(
-            "ssh://{GUEST_USER}@127.0.0.1:{}{GUEST_PODMAN_SOCKET}",
-            self.ssh_port
-        )
+        match self.ssh {
+            SshAddr::Vsock(_) => format!("unix://{}", podman_socket_path(&self.domain).display()),
+            SshAddr::Loopback(port) => {
+                format!("ssh://{GUEST_USER}@127.0.0.1:{port}{GUEST_PODMAN_SOCKET}")
+            }
+        }
     }
 
     pub fn disk_path(&self) -> PathBuf {
         disks_dir().join(format!("{}.qcow2", self.domain))
     }
 
-    /// Where the guest release this VM was built from is recorded, beside
-    /// its disk: a VM keeps that release for its whole life, and one
-    /// behind the stream is flagged for its environments to migrate.
-    pub fn release_path(&self) -> PathBuf {
-        disks_dir().join(format!("{}.release", self.domain))
+    /// Where its record is ([`MachineRecord`]): beside the workspaces'
+    /// disks, or, for a golden base's builder, beside its own
+    /// (`crate::golden::builder_dir`).
+    pub fn record_path(&self) -> PathBuf {
+        let dir = if self.domain.starts_with(crate::golden::BUILDER_PREFIX) {
+            crate::golden::builder_dir()
+        } else {
+            disks_dir()
+        };
+        dir.join(format!("{}.machine.json", self.domain))
     }
 
     fn guest_dir(&self) -> PathBuf {
@@ -1463,8 +1466,8 @@ impl Vm {
             .to_path_buf()
     }
 
-    /// Where a VM keeps the secret credentials it boots with
-    /// ([`GuestBoot::place`]), one file each, as `fw_cfg` reads them.
+    /// Where a VM keeps the credentials it boots with, a file each
+    /// ([`place_credentials`]).
     pub fn credentials_dir(&self) -> PathBuf {
         self.guest_dir()
             .join(format!("{}.credentials", self.domain))
@@ -1477,18 +1480,18 @@ impl Vm {
 
 /// What a VM costs, as configured and as measured.
 ///
-/// Two of these are configuration read back from libvirt and one is the
-/// disk's allocation on the host, and they are kept apart on purpose: the
-/// memory number is what the host must be able to *give* (the guest hands
-/// back what it frees, [`GUEST_BALLOON`], and can take it again at any
-/// moment), while the disk number is what the VM has *taken so far* of a
-/// sparse ceiling.
+/// Two of these are configuration read back from its record and one is
+/// the disk's allocation on the host, and they are kept apart on purpose:
+/// the memory number is what the host must be able to *give* (the guest
+/// hands back what it frees — the module's "The balloon" — and can take it
+/// again at any moment), while the disk number is what the VM has *taken
+/// so far* of a sparse ceiling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmFacts {
     pub running: bool,
     pub cpus: u64,
-    /// Configured memory. Per the spike this is also the host RSS ceiling,
-    /// which is why it is reported as a commitment.
+    /// Configured memory: also the host RSS ceiling, which is why it is
+    /// reported as a commitment.
     pub memory_mib: u64,
     pub disk_ceiling_gib: u64,
     /// Bytes the VM's disk actually occupies on the host. `None` when it
@@ -1518,74 +1521,60 @@ impl VmFacts {
         }
         parts.join(", ")
     }
+
+    /// A VM's facts from its record and what was measured of it.
+    pub fn of_record(
+        record: &MachineRecord,
+        running: bool,
+        disk_ceiling_gib: u64,
+        host_storage_bytes: Option<u64>,
+    ) -> Self {
+        VmFacts {
+            running,
+            cpus: u64::from(record.vcpus),
+            memory_mib: record.memory_mib,
+            disk_ceiling_gib,
+            host_storage_bytes,
+        }
+    }
 }
 
 fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
-/// `virsh dominfo`, parsed. The fields are libvirt's documented output,
-/// and a field that is missing falls back to the sizing that would have
-/// been asked for, so a VM that cannot be described is still a row and not
-/// a panic.
-pub fn facts_from_dominfo(
-    info: &str,
-    disk_ceiling_gib: u64,
-    host_storage_bytes: Option<u64>,
-) -> VmFacts {
-    let field = |name: &str| -> Option<String> {
-        info.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            (key.trim() == name).then(|| value.trim().to_string())
-        })
-    };
-    let number = |name: &str| -> Option<u64> {
-        field(name).and_then(|v| v.split_whitespace().next()?.parse().ok())
-    };
-    let sizing = Sizing::for_host();
-    VmFacts {
-        running: field("State").is_some_and(|s| s == "running"),
-        cpus: number("CPU(s)").unwrap_or(u64::from(sizing.vcpus)),
-        memory_mib: number("Max memory")
-            .map(|kib| kib / 1024)
-            .unwrap_or(sizing.memory_mib),
-        disk_ceiling_gib,
-        host_storage_bytes,
-    }
-}
-
 // --- the provisioner --------------------------------------------------------
 
-/// Where a provisioner's steps are told, by domain: the registry's VM
-/// log, which the Logs section's Virtual Machine row shows.
+/// Where a provisioner's steps are told, by VM: the registry's VM log,
+/// which the Logs section's Virtual Machine row shows.
 pub type StepSink = std::sync::Arc<dyn Fn(&str, String) + Send + Sync>;
 
-/// User-session libvirt on this host. The default provisioner, and the one
-/// with no credential: it is the user.
+/// systemd-vmspawn on this host, each VM a user service. The default
+/// provisioner, and the one with no credential: it is the user.
 #[derive(Clone)]
-pub struct LibvirtSession {
+pub struct VmSession {
     pub(crate) sandboxed: bool,
     /// The VM log, when the caller keeps one. Every step here is also a
     /// tracing line, so the IDE log has the story either way.
     sink: Option<StepSink>,
 }
 
-impl std::fmt::Debug for LibvirtSession {
+impl std::fmt::Debug for VmSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LibvirtSession")
+        f.debug_struct("VmSession")
             .field("sandboxed", &self.sandboxed)
             .field("sink", &self.sink.is_some())
             .finish()
     }
 }
 
-impl Default for LibvirtSession {
+impl Default for VmSession {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl LibvirtSession {
+impl VmSession {
     pub fn new() -> Self {
         Self {
             sandboxed: taste_core::podman::sandboxed(),
@@ -1612,36 +1601,15 @@ impl LibvirtSession {
 
     /// One phrase, for notes and the log.
     pub fn describe(&self) -> &'static str {
-        "local libvirt (qemu:///session)"
+        "systemd-vmspawn on this machine"
     }
 
-    /// The guest release `vm` was built from: its record beside the disk,
-    /// or — for a VM made before the record — the release its disk's
-    /// backing file is named for, as `qemu-img` reads it, recorded then.
+    /// The guest release `vm` was made from, from its record.
     pub async fn release_of(&self, vm: &Vm) -> Option<String> {
-        if let Ok(text) = std::fs::read_to_string(vm.release_path()) {
-            let release = text.trim();
-            if !release.is_empty() {
-                return Some(release.to_string());
-            }
-        }
-        let info = self
-            .run(
-                "qemu-img",
-                vec![
-                    "info".into(),
-                    "--force-share".into(),
-                    "--output=json".into(),
-                    vm.disk_path().display().to_string(),
-                ],
-            )
-            .await
-            .ok()?;
-        let info: serde_json::Value = serde_json::from_str(&info).ok()?;
-        let backing = info.get("backing-filename")?.as_str()?;
-        let release = release_from_base_name(backing)?;
-        let _ = std::fs::write(vm.release_path(), format!("{release}\n"));
-        Some(release)
+        MachineRecord::read(&vm.record_path())
+            .ok()
+            .map(|record| record.release)
+            .filter(|release| !release.is_empty())
     }
 
     pub(crate) async fn run(&self, program: &str, args: Vec<String>) -> Result<String> {
@@ -1662,152 +1630,270 @@ impl LibvirtSession {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    pub(crate) async fn virsh(&self, args: &[&str]) -> Result<String> {
-        let mut argv = vec!["-c".to_string(), SESSION_URI.to_string()];
+    /// `systemctl --user`, on the host.
+    pub(crate) async fn systemctl(&self, args: &[&str]) -> Result<String> {
+        let mut argv = vec!["--user".to_string()];
         argv.extend(args.iter().map(|s| s.to_string()));
-        self.run("virsh", argv).await
+        self.run("systemctl", argv).await
+    }
+
+    /// `machinectl --user`, on the host. A machine machined does not have
+    /// is not running, which for a power-off or a terminate is done.
+    async fn machinectl(&self, verb: &str, name: &str) -> Result<bool> {
+        match self
+            .run(
+                "machinectl",
+                vec!["--user".into(), verb.into(), name.into()],
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if format!("{e:#}").contains("NoSuchMachine") => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Can this host provision at all? Each refusal names what is missing,
-    /// because on a stock Silverblue or standard Bluefin the answer is no
-    /// and the user's way forward is to layer libvirt and qemu or to point
-    /// a cloud provisioner at an account (docs/ENVIRONMENTS.md → "Host
+    /// because on a host without these the user's way forward is a newer
+    /// systemd, the firmware's virtualization switched on, or a cloud
+    /// provisioner pointed at an account (docs/ENVIRONMENTS.md → "Host
     /// packaging, settled").
     pub async fn available(&self) -> Result<()> {
-        self.virsh(&["uri"])
+        let version = self
+            .run("systemd-vmspawn", vec!["--version".into()])
             .await
-            .context("libvirt's session daemon did not answer; is libvirt installed?")?;
-        // Asked of libvirt rather than of /dev/kvm, since libvirt is what
-        // will be refused, and it is the host's view either way — a
-        // sandboxed IDE may not see the device at all. Without this the
-        // first sign is `virsh define` failing after the guest image's
+            .context("systemd-vmspawn is not installed; the IDE's VMs run under it")?;
+        match systemd_version(&version) {
+            Some(found) if found >= MIN_SYSTEMD => {}
+            found => bail!(
+                "systemd-vmspawn is from systemd {}; the IDE's VMs need {MIN_SYSTEMD} or later, \
+                 whose vmspawn runs rootless (--user) and is powered off through the user's \
+                 systemd-machined",
+                found.map_or_else(|| "of an unknown version".to_string(), |v| v.to_string())
+            ),
+        }
+        // The user's own systemd and machined, which run the VMs and stop
+        // them: a desktop session has both, and a bare `ssh` login without
+        // lingering may have neither.
+        self.systemctl(&["show", "--property=Version"])
+            .await
+            .context("the user's systemd did not answer; the IDE's VMs run as its services")?;
+        self.run("machinectl", vec!["--user".into(), "list".into()])
+            .await
+            .context("the user's systemd-machined did not answer; it registers the IDE's VMs")?;
+        // Asked of the host rather than of this process, which in the
+        // Flatpak may not see the devices at all. Without this the first
+        // sign is a VM that dies at its start after the guest image's
         // gigabyte has been fetched for nothing.
-        self.virsh(&["domcapabilities", "--virttype", "kvm"])
+        self.run("test", vec!["-w".into(), "/dev/kvm".into()])
             .await
             .context(
                 "KVM is not available on this host: hardware virtualization (VT-x or \
                  AMD-V) is off in the firmware, or the kvm module is not loaded",
             )?;
+        self.run("test", vec!["-w".into(), "/dev/vhost-vsock".into()])
+            .await
+            .context(
+                "vsock is not available to this user (/dev/vhost-vsock); the IDE reaches its \
+                 VMs over it, and the vhost_vsock module gives it",
+            )?;
+        self.run("test", vec!["-x".into(), crate::keys::SSH_PROXY.into()])
+            .await
+            .with_context(|| {
+                format!(
+                    "{} is not installed; the IDE's ssh reaches its VMs through it",
+                    crate::keys::SSH_PROXY
+                )
+            })?;
+        // Where vmspawn looks for qemu: the emulator for this machine, or
+        // Fedora's `qemu-kvm`. Stock Silverblue carries vmspawn and not
+        // qemu.
+        self.run(
+            "sh",
+            vec![
+                "-c".into(),
+                "command -v qemu-system-$(uname -m) || command -v qemu-kvm || \
+                 test -x /usr/libexec/qemu-kvm"
+                    .into(),
+            ],
+        )
+        .await
+        .context("qemu is not installed (Fedora's qemu-kvm); systemd-vmspawn runs VMs with it")?;
         self.run("qemu-img", vec!["--version".into()])
             .await
             .context("qemu-img is not installed; the VM's disk needs it")?;
-        self.run("passt", vec!["--version".into()])
-            .await
-            .context("passt is not installed; the VM's network backend needs it")?;
         Ok(())
     }
 
-    /// Every VM whose name starts with `prefix`, sorted by name: this
-    /// install's, or every install's (see [`made_here`]).
-    async fn list_prefixed(&self, prefix: &str, made: Made) -> Result<Vec<Vm>> {
-        let names = self.virsh(&["list", "--all", "--name"]).await?;
-        let mut vms = Vec::new();
-        for name in names
-            .lines()
-            .map(str::trim)
-            .filter(|n| n.starts_with(prefix))
-        {
-            let xml = self.virsh(&["dumpxml", name]).await?;
-            if made == Made::Here && !made_here(&xml) {
-                continue;
-            }
-            let state = self.virsh(&["domstate", name]).await?;
-            vms.push(Vm {
-                domain: name.to_string(),
-                ssh_port: ssh_port_from_xml(&xml)
-                    .with_context(|| format!("reading {name}'s ssh forward"))?,
-                workspace_root: workspace_from_xml(&xml).unwrap_or_default(),
-                state: DomainState::parse(&state),
-                cloud: None,
-            });
-        }
-        vms.sort_by(|a, b| a.domain.cmp(&b.domain));
-        Ok(vms)
+    /// This install's records in `dir` whose names start with `prefix`,
+    /// sorted by name.
+    fn records(dir: &Path, prefix: &str) -> Vec<MachineRecord> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut records: Vec<MachineRecord> = entries
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(prefix) && n.ends_with(".machine.json"))
+            })
+            .filter_map(|e| MachineRecord::read(&e.path()).ok())
+            .collect();
+        records.sort_by(|a, b| a.name.cmp(&b.name));
+        records
     }
 
-    /// This workspace's pool, as libvirt has it: this install's VMs for it.
+    /// The `ActiveState` of every loaded VM unit, by VM name, and the
+    /// record each names ([`RECORD_ENV`]) — every install's.
+    async fn units(&self) -> Result<Vec<(String, VmState, Option<PathBuf>)>> {
+        let text = self
+            .systemctl(&[
+                "show",
+                "--property=Id,ActiveState,Environment",
+                "taste-vm-*.service",
+            ])
+            .await?;
+        Ok(parse_units(&text))
+    }
+
+    /// Every VM whose name starts with `prefix`, this install's, sorted by
+    /// name, each in the state its unit is in.
+    async fn list_prefixed(&self, prefix: &str) -> Result<Vec<Vm>> {
+        let units = self.units().await?;
+        Ok(Self::records(&disks_dir(), prefix)
+            .into_iter()
+            .map(|record| {
+                let state = units
+                    .iter()
+                    .find(|(name, _, _)| *name == record.name)
+                    .map_or(VmState::ShutOff, |(_, state, _)| state.clone());
+                Vm {
+                    ssh: SshAddr::Vsock(record.vsock_cid),
+                    domain: record.name,
+                    workspace_root: record.workspace_root,
+                    state,
+                    cloud: None,
+                }
+            })
+            .collect())
+    }
+
+    /// This workspace's pool, as its records have it: this install's VMs
+    /// for it.
     pub async fn list(&self, workspace_root: &Path) -> Result<Vec<Vm>> {
-        self.list_prefixed(&domain_prefix(workspace_root), Made::Here)
-            .await
+        self.list_prefixed(&vm_prefix(workspace_root)).await
     }
 
     /// Every VM this install made, for any workspace — the startup sweep's
     /// view, which stops and reports only what is its own.
     pub async fn list_all(&self) -> Result<Vec<Vm>> {
-        self.list_prefixed("taste-", Made::Here).await
+        self.list_prefixed("taste-").await
     }
 
-    /// Disks and release files in [`disks_dir`] of domains libvirt does not
-    /// have, an hour or more old: what a VM's making left when it was cut
-    /// off between its disk and its definition (2026-10-22's audit). Only a
-    /// disk too small to have been booted — under [`NEVER_BOOTED`] — is
-    /// removed: one that was is a VM undefined some other way, and may be
-    /// the only copy of what was in it. The hour keeps another IDE's making
-    /// of a VM, between the two, out of reach. What was removed.
-    pub async fn sweep_orphan_disks(&self) -> Result<Vec<PathBuf>> {
-        let names = self.virsh(&["list", "--all", "--name"]).await?;
-        let defined: std::collections::HashSet<&str> = names
-            .lines()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .collect();
-        let Ok(entries) = std::fs::read_dir(disks_dir()) else {
-            return Ok(Vec::new());
-        };
-        let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60);
+    /// The memory every running Taste VM on this host commits, by name,
+    /// whichever install made it — the memory is the host's either way —
+    /// read from the record its unit names. One whose record cannot be
+    /// read is `None`, for the caller to count as it would count one of
+    /// its own.
+    pub async fn running_memory(&self) -> Result<Vec<(String, Option<u64>)>> {
+        Ok(self
+            .units()
+            .await?
+            .into_iter()
+            .filter(|(_, state, _)| *state != VmState::ShutOff)
+            .map(|(name, _, record)| {
+                let memory = record
+                    .and_then(|path| MachineRecord::read(&path).ok())
+                    .map(|record| record.memory_mib);
+                (name, memory)
+            })
+            .collect())
+    }
+
+    /// What a VM's making or running left behind it, cleared, and what was
+    /// removed:
+    ///
+    /// - a disk in [`disks_dir`] with no record, an hour or more old and
+    ///   too small to have been booted (under [`NEVER_BOOTED`]): a making
+    ///   cut off between the disk and the record (2026-10-22's audit). One
+    ///   that was booted is a VM lost some other way, and may be the only
+    ///   copy of what was in it; the hour keeps another window's making,
+    ///   between the two, out of reach.
+    /// - a record with no disk, and its credentials: a VM that cannot boot.
+    /// - a running VM unit whose record is gone — nobody can attribute,
+    ///   reach, or stop it any other way — terminated, with its podman
+    ///   forward.
+    pub async fn sweep_orphans(&self) -> Result<Vec<PathBuf>> {
+        let dir = disks_dir();
         let mut removed = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let (domain, disk) = match name.strip_suffix(".qcow2") {
-                Some(domain) => (domain, true),
-                None => match name.strip_suffix(".release") {
-                    Some(domain) => (domain, false),
-                    None => continue,
-                },
-            };
-            if !domain.starts_with("taste-") || defined.contains(domain) {
+        let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with("taste-") {
+                    continue;
+                }
+                if let Some(vm) = name.strip_suffix(".qcow2") {
+                    if dir.join(format!("{vm}.machine.json")).exists() {
+                        continue;
+                    }
+                    let Ok(meta) = entry.metadata() else { continue };
+                    let recent = meta.modified().map_or(true, |at| at > settled);
+                    if recent || meta.len() >= NEVER_BOOTED {
+                        continue;
+                    }
+                    if std::fs::remove_file(&path).is_ok() {
+                        removed.push(path);
+                    }
+                } else if name.ends_with(".machine.json") {
+                    let Ok(record) = MachineRecord::read(&path) else {
+                        continue;
+                    };
+                    if record.disk.exists() {
+                        continue;
+                    }
+                    let _ = std::fs::remove_dir_all(&record.credentials_dir);
+                    if std::fs::remove_file(&path).is_ok() {
+                        removed.push(path);
+                    }
+                }
+            }
+        }
+        for (name, state, record) in self.units().await? {
+            if state == VmState::ShutOff || record.as_ref().is_some_and(|path| path.exists()) {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else { continue };
-            let recent = meta.modified().map_or(true, |at| at > settled);
-            if recent || (disk && meta.len() >= NEVER_BOOTED) {
-                continue;
+            self.say(&name, "running with no record of what it is; terminated");
+            if !self.machinectl("terminate", &name).await.unwrap_or(false) {
+                let _ = self.systemctl(&["stop", &vm_unit(&name)]).await;
             }
-            if std::fs::remove_file(&path).is_ok() {
-                removed.push(path);
-            }
+            let _ = self.systemctl(&["stop", &podman_unit(&name)]).await;
+            removed.push(PathBuf::from(vm_unit(&name)));
         }
         Ok(removed)
     }
 
-    /// Every Taste VM on this host, whichever install made it: the memory
-    /// they commit is the host's either way.
-    pub async fn list_all_installs(&self) -> Result<Vec<Vm>> {
-        self.list_prefixed("taste-", Made::Anywhere).await
-    }
-
-    /// Make a VM for a workspace: the disk, the credentials, the definition.
-    /// Defined and shut off; [`Self::start`] and [`Self::wait_ready`] bring
-    /// it up.
+    /// Make a VM for a workspace: the disk, the credentials, the record.
+    /// Made and shut off; [`Self::start`] and [`Self::wait_ready`] bring it
+    /// up.
     ///
     /// `report` hears the base image's phases and the download's progress,
     /// when this host has never had it — about a gigabyte, once.
-    /// `retiring` is the VM this one replaces, when a move makes it.
     pub async fn create(
         &self,
         workspace_root: &Path,
         sizing: &Sizing,
-        retiring: Option<&str>,
         report: std::sync::Arc<dyn Fn(taste_core::GuestImageFetch) + Send + Sync>,
     ) -> Result<Vm> {
-        // The base first: a first launch downloads it, and the room the
-        // new disk is judged against is what is left after it. A release's
-        // first VM prepares its golden base from it; one that cannot be
-        // prepared leaves this VM on the base image as Fedora ships it,
-        // told the whole guest by its credentials.
+        // The base first: a first launch downloads it, and the room a new
+        // VM is judged against is what is left after it. A release's first
+        // VM prepares its golden base from it; one that cannot be prepared
+        // leaves this VM on the base image as Fedora ships it, told the
+        // whole guest by its credentials.
         let image = crate::guest::image()?;
         let mut base = image.ensure_base(self.sandboxed, report.clone()).await?;
         if base != image.golden_path() {
@@ -1831,28 +1917,32 @@ impl LibvirtSession {
             }
         }
         let golden = base == image.golden_path();
-        // Made only when the host has room for its start beside what the
-        // other disks could still grow into, so the VMs together cannot
-        // take the desktop's disk under the floor — decided and the disk
-        // made under the host's disk budget lock, so no other window's
-        // growth or creation spends the same room meanwhile.
+        // Made only when the host has room for what a new VM writes in its
+        // first days past the floor the desktop keeps — decided, and the
+        // disk made, under the host's disk budget lock, so no other
+        // window's new VM spends the same room meanwhile.
         let _budget = disk_budget().await;
-        let sizing = &Sizing {
-            disk_gib: crate::disposable::clear_for_room(self, retiring).await?,
-            ..*sizing
-        };
+        crate::disposable::clear_for_room(self).await?;
+        let ceiling = crate::sizing::disk_ceiling_gib(&disks_dir());
 
         let keys = Keys::for_workspace(workspace_root);
         keys.ensure().await?;
 
-        let domain = mint_domain_name(workspace_root)?;
-        let ssh_port = free_loopback_port()?;
+        let domain = mint_vm_name(workspace_root)?;
+        let taken: Vec<u32> = Self::records(&disks_dir(), "taste-")
+            .into_iter()
+            .chain(Self::records(&crate::golden::builder_dir(), "taste-"))
+            .map(|record| record.vsock_cid)
+            .collect();
         let vm = Vm {
             domain: domain.clone(),
-            ssh_port,
+            ssh: SshAddr::Vsock(mint_vsock_cid(&taken)?),
             workspace_root: workspace_root.to_path_buf(),
-            state: DomainState::ShutOff,
+            state: VmState::ShutOff,
             cloud: None,
+        };
+        let SshAddr::Vsock(cid) = vm.ssh else {
+            unreachable!("a VM here is reached over vsock");
         };
 
         let guest = GuestSpec {
@@ -1867,63 +1957,59 @@ impl LibvirtSession {
         } else {
             GuestBase::AsShipped
         };
-        let boot = GuestBoot::place(guest_credentials(&guest, made_from)?, &vm.credentials_dir())?;
+        let credentials =
+            place_credentials(guest_credentials(&guest, made_from)?, &vm.credentials_dir())?;
 
         let disk = vm.disk_path();
         std::fs::create_dir_all(disks_dir())
             .with_context(|| format!("creating {}", disks_dir().display()))?;
-        self.run(
-            "qemu-img",
-            vec![
-                "create".into(),
-                "-q".into(),
-                "-f".into(),
-                "qcow2".into(),
-                "-b".into(),
-                base.display().to_string(),
-                "-F".into(),
-                "qcow2".into(),
-                disk.display().to_string(),
-                format!("{}G", sizing.disk_gib),
-            ],
-        )
-        .await
-        .context("creating the VM's disk")?;
-        std::fs::write(vm.release_path(), format!("{}\n", image.release))
-            .with_context(|| format!("writing {}", vm.release_path().display()))?;
-
-        let xml = domain_xml(&DomainSpec {
+        // Sparse, at the host's own size: qemu-img preallocates nothing
+        // unless asked, so the file is a few hundred KiB until the guest
+        // writes.
+        let made = self
+            .run(
+                "qemu-img",
+                vec![
+                    "create".into(),
+                    "-q".into(),
+                    "-f".into(),
+                    "qcow2".into(),
+                    "-b".into(),
+                    base.display().to_string(),
+                    "-F".into(),
+                    "qcow2".into(),
+                    disk.display().to_string(),
+                    format!("{ceiling}G"),
+                ],
+            )
+            .await
+            .context("creating the VM's disk");
+        let record = MachineRecord {
             name: domain.clone(),
+            workspace_root: workspace_root.to_path_buf(),
             vcpus: sizing.vcpus,
             memory_mib: sizing.memory_mib,
-            disk: disk.display().to_string(),
-            boot,
-            ssh_port,
-            workspace_root: workspace_root.display().to_string(),
-            serial_log: vm.serial_log_path().display().to_string(),
-        })?;
-        let xml_path = keys.dir().join(format!("{domain}.xml"));
-        std::fs::write(&xml_path, xml)
-            .with_context(|| format!("writing {}", xml_path.display()))?;
-        let defined = self
-            .virsh(&["define", &xml_path.display().to_string()])
-            .await
-            .context("defining the domain");
-        let _ = std::fs::remove_file(&xml_path);
-        if let Err(e) = defined {
+            vsock_cid: cid,
+            release: image.release.clone(),
+            disk: disk.clone(),
+            credentials_dir: vm.credentials_dir(),
+            credentials,
+            serial_log: vm.serial_log_path(),
+        };
+        if let Err(e) = made.and_then(|_| record.write(&vm.record_path())) {
             let _ = std::fs::remove_file(&disk);
             let _ = std::fs::remove_dir_all(vm.credentials_dir());
             return Err(e);
         }
-        keys.record_host(ssh_port)?;
+        keys.record_host(vm.ssh)?;
         self.say(
             &domain,
             format!(
-                "defined for {} — {} vCPU, {} MiB, a {} GiB disk on the {}, ssh forwarded on 127.0.0.1:{ssh_port}",
+                "made for {} — {} vCPU, {} MiB, a sparse disk of up to {ceiling} GiB on the {}, \
+                 ssh over vsock CID {cid}",
                 workspace_root.display(),
                 sizing.vcpus,
                 sizing.memory_mib,
-                sizing.disk_gib,
                 if golden {
                     "golden base"
                 } else {
@@ -1934,97 +2020,139 @@ impl LibvirtSession {
         Ok(vm)
     }
 
-    pub async fn state(&self, vm: &Vm) -> Result<DomainState> {
-        Ok(DomainState::parse(
-            &self.virsh(&["domstate", &vm.domain]).await?,
+    pub async fn state(&self, vm: &Vm) -> Result<VmState> {
+        Ok(VmState::of_unit(
+            &self
+                .systemctl(&[
+                    "show",
+                    "--property=ActiveState",
+                    "--value",
+                    &vm_unit(&vm.domain),
+                ])
+                .await?,
         ))
     }
 
+    /// Run `vm` as its user service, as its record says it is.
     pub async fn start(&self, vm: &Vm) -> Result<()> {
-        if let Err(e) = self.grow_vcpus(vm).await {
-            self.say(&vm.domain, format!("its vCPUs could not be raised: {e:#}"));
-        }
-        if let Err(e) = self.give_balloon(vm).await {
-            self.say(&vm.domain, format!("its balloon could not be added: {e:#}"));
-        }
-        if let Err(e) = self.give_vsock(vm).await {
-            self.say(
-                &vm.domain,
-                format!("its vsock device could not be added: {e:#}"),
-            );
-        }
-        self.say(&vm.domain, "starting the domain");
-        self.virsh(&["start", &vm.domain])
+        let path = vm.record_path();
+        let record = MachineRecord::read(&path)?;
+        let argv = vmspawn_argv(&record, &path)?;
+        self.say(
+            &vm.domain,
+            format!(
+                "starting under systemd-vmspawn as {}: {} vCPU, {} MiB",
+                vm_unit(&vm.domain),
+                record.vcpus,
+                record.memory_mib
+            ),
+        );
+        self.run("systemd-run", argv)
             .await
             .with_context(|| format!("starting {}", vm.domain))?;
         Ok(())
     }
 
-    /// Wait for the guest to be usable: sshd answering on the forward, the
-    /// podman connection registered, and podman in the guest answering
-    /// through it. A deadline missed comes back with the serial console's
-    /// last lines, which is where a guest that did not boot says why.
+    /// Raise a VM's vCPUs to what this host's sizing gives now, for the
+    /// boot it is about to have: a VM made when a VM was half the host
+    /// keeps that until it is told otherwise. Never lowered — a vCPU idle
+    /// costs nothing — and its memory stays what it was made with, which
+    /// is what placement counted.
+    fn raise_vcpus(&self, vm: &Vm) -> Result<()> {
+        let path = vm.record_path();
+        let mut record = MachineRecord::read(&path)?;
+        let want = Sizing::for_host().vcpus;
+        if record.vcpus >= want {
+            return Ok(());
+        }
+        self.say(
+            &vm.domain,
+            format!(
+                "raised its vCPUs from {} to {want} for this boot",
+                record.vcpus
+            ),
+        );
+        record.vcpus = want;
+        record.write(&path)
+    }
+
+    /// Whether `vm`'s sshd lets the IDE in: one `true`, over vsock.
+    async fn ssh_answers(&self, vm: &Vm) -> bool {
+        let keys = Keys::for_workspace(&vm.workspace_root);
+        let (program, argv) = keys.ssh_argv(vm.ssh, ["true"]);
+        let run = tokio::process::Command::new(&program)
+            .args(&argv)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        matches!(
+            tokio::time::timeout(Duration::from_secs(30), run).await,
+            Ok(Ok(status)) if status.success()
+        )
+    }
+
+    /// Wait for the guest to be usable: sshd answering over vsock, the
+    /// podman socket forwarded and its connection registered, and podman in
+    /// the guest answering through it. A deadline missed comes back with
+    /// the serial console's last lines, which is where a guest that did not
+    /// boot says why — and vmspawn, when it is vmspawn that refused.
     pub async fn wait_ready(&self, vm: &Vm, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         self.say(
             &vm.domain,
             format!(
-                "waiting for the guest's sshd on 127.0.0.1:{} (up to {}s)",
-                vm.ssh_port,
+                "waiting for the guest's sshd over {} (up to {}s)",
+                vm.ssh,
                 timeout.as_secs()
             ),
         );
         loop {
-            if tokio::net::TcpStream::connect(("127.0.0.1", vm.ssh_port))
-                .await
-                .is_ok()
-            {
+            if self.ssh_answers(vm).await {
                 break;
             }
             // A guest that is going down while we wait for it to come up —
-            // the last window's shutdown landing — is not going to answer;
-            // say so at once rather than at the deadline, and let the
-            // caller bring it back (`ensure_running`).
+            // the last window's shutdown landing, or vmspawn refusing to
+            // start it — is not going to answer; say so at once rather than
+            // at the deadline, and let the caller bring it back
+            // (`ensure_running`).
             if let Ok(state) = self.state(vm).await {
-                if state != DomainState::Running {
+                if state != VmState::Running {
                     self.say(
                         &vm.domain,
                         format!("the guest went down while we waited for sshd (it is {state:?})"),
                     );
-                    bail!("{} went down while coming up", vm.domain);
+                    bail!(
+                        "{} went down while coming up\n{}",
+                        vm.domain,
+                        serial_tail(&vm.serial_log_path(), 20)
+                    );
                 }
             }
             if Instant::now() > deadline {
                 bail!(
-                    "{} did not open ssh on 127.0.0.1:{} within {}s\n{}",
+                    "{} did not let ssh in over {} within {}s\n{}",
                     vm.domain,
-                    vm.ssh_port,
+                    vm.ssh,
                     timeout.as_secs(),
                     serial_tail(&vm.serial_log_path(), 20)
                 );
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        // The disk before podman: a guest whose disk filled cannot start
-        // podman at all (its socket hits systemd's trigger limit within a
-        // minute), so a growth that waited for podman to answer never came,
-        // and a full VM could not be brought up again (2026-11-15). Growing
-        // needs only ssh and the host.
-        if let Err(e) = self.grow_disk(vm).await {
-            self.say(&vm.domain, format!("its disk could not be grown: {e:#}"));
-        }
         self.say(
             &vm.domain,
-            "sshd answers; registering the podman connection and waiting for podman in the guest",
+            "sshd answers; forwarding the guest's podman socket and waiting for podman in it",
         );
+        self.forward_podman(vm).await?;
         self.register_connection(vm).await?;
         let target = PodmanTarget::connection(&vm.domain, self.sandboxed);
         loop {
             match crate::substrate::probe(&target).await {
                 Ok(()) => {
                     self.say(&vm.domain, "podman in the guest answers; the VM is ready");
-                    if let Err(e) = self.tune_guest_shutdown(vm).await {
-                        tracing::debug!("{}: guest stop timeouts not set: {e:#}", vm.domain);
+                    if let Err(e) = self.tune_guest(vm).await {
+                        tracing::debug!("{}: guest not tuned: {e:#}", vm.domain);
                     }
                     return Ok(());
                 }
@@ -2032,7 +2160,7 @@ impl LibvirtSession {
                     if self
                         .state(vm)
                         .await
-                        .is_ok_and(|state| state != DomainState::Running) =>
+                        .is_ok_and(|state| state != VmState::Running) =>
                 {
                     self.say(&vm.domain, "the guest went down while we waited for podman");
                     bail!("{} went down while coming up", vm.domain);
@@ -2049,8 +2177,29 @@ impl LibvirtSession {
         }
     }
 
-    /// `podman system connection add`, named for the domain, with the
-    /// workspace's identity. Replaces a stale one of the same name.
+    /// The guest's podman socket forwarded to this host
+    /// ([`podman_forward_argv`]), unless its forward runs already.
+    async fn forward_podman(&self, vm: &Vm) -> Result<()> {
+        let SshAddr::Vsock(cid) = vm.ssh else {
+            return Ok(());
+        };
+        let unit = podman_unit(&vm.domain);
+        let active = self
+            .systemctl(&["show", "--property=ActiveState", "--value", &unit])
+            .await
+            .unwrap_or_default();
+        if VmState::of_unit(&active) == VmState::Running {
+            return Ok(());
+        }
+        let keys = Keys::for_workspace(&vm.workspace_root);
+        self.run("systemd-run", podman_forward_argv(&keys, &vm.domain, cid))
+            .await
+            .context("forwarding the guest's podman socket")?;
+        Ok(())
+    }
+
+    /// `podman system connection add`, named for the VM. Replaces a stale
+    /// one of the same name.
     async fn register_connection(&self, vm: &Vm) -> Result<()> {
         register_connection(vm, self.sandboxed).await
     }
@@ -2060,13 +2209,12 @@ impl LibvirtSession {
         self.bring_up(vm).await?;
         if let Err(first) = self.wait_ready(vm, READY_TIMEOUT).await {
             // A window closed a moment before this one opened sent the VM
-            // an ACPI shutdown that landed after our `domstate` read
-            // "running": the guest went down while we waited for it
-            // (2026-09-21: a relaunch thirty seconds after a close, and a
-            // ladder that gave up). Once more from the top, then the
-            // failure is real.
+            // a power-off that landed after our state read "running": the
+            // guest went down while we waited for it (2026-09-21: a
+            // relaunch thirty seconds after a close, and a ladder that gave
+            // up). Once more from the top, then the failure is real.
             match self.state(vm).await? {
-                DomainState::Running => return Err(first),
+                VmState::Running => return Err(first),
                 _ => {
                     self.say(
                         &vm.domain,
@@ -2081,10 +2229,9 @@ impl LibvirtSession {
     }
 
     /// Start `vm` unless it is running. A VM still shutting down — the
-    /// previous window's ACPI signal in flight — is waited out first,
-    /// because "in shutdown" is a state a VM leaves on its own within
-    /// seconds, and a launch that met it used to give up on the whole
-    /// workspace.
+    /// previous window's power-off in flight — is waited out first,
+    /// because that is a state a VM leaves on its own within seconds, and
+    /// a launch that met it used to give up on the whole workspace.
     async fn bring_up(&self, vm: &Vm) -> Result<()> {
         // Whether it returns marked — down or still up — is read before
         // the marker goes.
@@ -2102,12 +2249,17 @@ impl LibvirtSession {
         let mut said_waiting = false;
         loop {
             match self.state(vm).await? {
-                DomainState::Running => {
-                    self.say(&vm.domain, "the domain is already running");
+                VmState::Running => {
+                    self.say(&vm.domain, "the VM is already running");
                     return Ok(());
                 }
-                DomainState::ShutOff => return self.start(vm).await,
-                DomainState::Other(state) if state == "in shutdown" => {
+                VmState::ShutOff => {
+                    if let Err(e) = self.raise_vcpus(vm) {
+                        self.say(&vm.domain, format!("its vCPUs could not be raised: {e:#}"));
+                    }
+                    return self.start(vm).await;
+                }
+                VmState::Other(state) if state == "in shutdown" => {
                     if !said_waiting {
                         said_waiting = true;
                         self.say(
@@ -2127,7 +2279,7 @@ impl LibvirtSession {
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                DomainState::Other(state) => bail!(
+                VmState::Other(state) => bail!(
                     "{} is {state}, which is not a state the IDE brings a VM up from",
                     vm.domain
                 ),
@@ -2135,136 +2287,159 @@ impl LibvirtSession {
         }
     }
 
-    /// The counters `virsh domstats` keeps for a running VM: CPU time,
-    /// resident memory, and bytes through its disks and its interfaces.
-    /// Cumulative where they are counters; the meter takes differences.
-    pub async fn domstats(&self, vm: &Vm) -> Result<DomainStats> {
-        let text = self
-            .virsh(&[
-                "domstats",
-                "--cpu-total",
-                "--balloon",
-                "--block",
-                "--interface",
-                &vm.domain,
+    /// A running VM's counters: CPU time and disk bytes from its unit's
+    /// cgroup, the guest's memory as qemu holds it from the cgroup's own
+    /// accounting ([`anon_kib`]), and the network from the guest
+    /// ([`parse_net_dev`]), since user-mode networking keeps no counter on
+    /// this side. Cumulative where they are counters; the meter takes
+    /// differences. A part that cannot be read is zero.
+    pub async fn vm_stats(&self, vm: &Vm) -> Result<VmStats> {
+        let shown = self
+            .systemctl(&[
+                "show",
+                "--property=CPUUsageNSec,IOReadBytes,IOWriteBytes,ControlGroup",
+                &vm_unit(&vm.domain),
             ])
             .await?;
-        Ok(parse_domstats(&text))
+        let mut stats = parse_unit_stats(&shown);
+        if let Some(group) = shown
+            .lines()
+            .find_map(|line| line.strip_prefix("ControlGroup="))
+            .filter(|group| group.starts_with('/'))
+        {
+            if let Ok(text) = self
+                .run("cat", vec![format!("/sys/fs/cgroup{group}/memory.stat")])
+                .await
+            {
+                stats.rss_kib = anon_kib(&text).unwrap_or(0);
+            }
+        }
+        let keys = Keys::for_workspace(&vm.workspace_root);
+        let (program, argv) = keys.ssh_argv(vm.ssh, ["cat", "/proc/net/dev"]);
+        if let Ok(Ok(output)) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new(&program)
+                .args(&argv)
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await
+        {
+            if output.status.success() {
+                (stats.received_bytes, stats.sent_bytes) =
+                    parse_net_dev(&String::from_utf8_lossy(&output.stdout));
+            }
+        }
+        Ok(stats)
     }
 
-    /// ACPI shutdown, **spawned and not waited for** — for the window's
-    /// close handler, which runs on the GTK thread and is followed at once
-    /// by the process's exit. `virsh shutdown` returns as soon as the
-    /// signal is sent; a detached child outlives this process, so the
-    /// guest gets its signal whether or not the IDE is still there to hear
-    /// the answer.
-    /// Send every VM of this workspace its ACPI shutdown after `grace`,
-    /// from a process that outlives this one — the window is closing —
-    /// and remember that process, so a relaunch inside the grace can
-    /// cancel it ([`Self::cancel_deferred_shutdown`]) and find the VMs up.
-    /// A VM's memory is committed while it runs, so they do stop; a
-    /// relaunch within two minutes, the common case while working on the
-    /// IDE itself, no longer costs a whole shutdown and a whole boot.
+    /// Power off every VM of this workspace after `grace`, from a transient
+    /// user timer that outlives this process — the window is closing — and
+    /// that a relaunch inside the grace stops ([`Self::cancel_deferred_shutdown`])
+    /// to find the VMs up. A VM's memory is committed while it runs, so
+    /// they do stop; a relaunch within two minutes, the common case while
+    /// working on the IDE itself, no longer costs a whole shutdown and a
+    /// whole boot.
     ///
-    /// The sleeper lists the workspace's domains itself when it fires,
-    /// rather than being handed a list at close: a VM the registry never
-    /// registered this session, or one made after the close began, is
-    /// stopped all the same (David, 2026-09-22). One sleeper per
-    /// workspace, and it writes its own pid, so the pid is the host
-    /// process's even when the IDE reached it through `flatpak-spawn`.
+    /// The service the timer starts lists the workspace's running VMs
+    /// itself when it fires, rather than being handed a list at close: a
+    /// VM the registry never registered this session, or one made after
+    /// the close began, is stopped all the same (David, 2026-09-22). One
+    /// timer per workspace, by its name. Blocking, briefly: the close runs
+    /// it off the GTK thread.
     pub fn shutdown_deferred(&self, workspace_root: &Path, grace: Duration) -> std::io::Result<()> {
-        // One sleeper per workspace by construction, not only by the
-        // caller's care: one already pending is cancelled first, because
-        // the pin names only the newest, and a relaunch's cancel cannot
-        // reach a sleeper the pin no longer names — it fires, and stops
-        // the VM under the window that cancelled "it" (2026-10-02).
+        // One timer per workspace by construction, not only by the
+        // caller's care: one already pending is stopped first, since its
+        // name is taken while it is (2026-10-02's sleeper that stopped the
+        // VM under the window that cancelled "it").
         self.cancel_deferred_shutdown(workspace_root);
-        let pin = deferred_shutdown_pin(workspace_root);
-        if let Some(dir) = pin.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // `setsid`, so the sleeper is in its own session and a terminal
-        // the IDE was launched from closing does not take it along.
         // Before each VM goes down, its disposable marker's re-check, when
         // the close left one (`disposable::recheck_script`): the look again
         // with the containers stopped, which only now costs nothing.
-        let script = format!(
-            "echo $$ > \"$2\"; sleep {}; for d in $(virsh -c {SESSION_URI} list --name); do \
-             case \"$d\" in \"$1\"*) r=\"$3/$d.recheck\"; [ -f \"$r\" ] && timeout 60 sh \"$r\"; \
-             virsh -c {SESSION_URI} shutdown \"$d\" >/dev/null 2>&1;; esac; \
-             done; rm -f \"$2\"",
-            grace.as_secs()
-        );
-        let prefix = domain_prefix(workspace_root);
-        let pin_text = pin.display().to_string();
+        let script = "for u in $(systemctl --user list-units --plain --no-legend --state=active \
+             \"taste-vm-$1*.service\" | cut -d' ' -f1); do m=${u#taste-vm-}; m=${m%.service}; \
+             r=\"$2/$m.recheck\"; [ -f \"$r\" ] && timeout 60 sh \"$r\"; \
+             machinectl --user poweroff \"$m\" >/dev/null 2>&1; done; true";
+        let unit = shutdown_unit(workspace_root);
+        let prefix = vm_prefix(workspace_root);
         let disks = disks_dir().display().to_string();
         let (program, args) = host_argv(
             self.sandboxed,
-            "setsid",
+            "systemd-run",
             [
-                "sh",
-                "-c",
-                &script,
-                "taste-shutdown",
-                &prefix,
-                &pin_text,
-                &disks,
+                "--user".to_string(),
+                format!("--unit={unit}"),
+                "--collect".into(),
+                "--expand-environment=no".into(),
+                format!("--on-active={}", grace.as_secs().max(1)),
+                "--timer-property=AccuracySec=1s".into(),
+                format!(
+                    "--description=taste-ide: power off {}'s VMs",
+                    workspace_root.display()
+                ),
+                "--".into(),
+                "sh".into(),
+                "-c".into(),
+                script.into(),
+                "taste-shutdown".into(),
+                prefix,
+                disks,
             ],
         );
-        std::process::Command::new(program)
+        let status = std::process::Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(|_| ())
+            .status()?;
+        if !status.success() {
+            return Err(std::io::Error::other(format!(
+                "systemd-run could not set the shutdown's timer ({status})"
+            )));
+        }
+        Ok(())
     }
 
     /// Cancel a shutdown [`Self::shutdown_deferred`] left pending for this
-    /// workspace, if one is: kill its sleeper and forget it. `true` when
-    /// one was pending.
+    /// workspace, if one is: its timer stopped so it never fires, and its
+    /// service with it — a re-check it is running
+    /// (`disposable::recheck_script`) stops containers, and must not go on
+    /// doing that under the window that cancelled it. `true` when one was
+    /// pending. Blocking, briefly.
     pub fn cancel_deferred_shutdown(&self, workspace_root: &Path) -> bool {
-        let pin = deferred_shutdown_pin(workspace_root);
-        let Ok(text) = std::fs::read_to_string(&pin) else {
-            return false;
+        let unit = shutdown_unit(workspace_root);
+        let (timer, service) = (format!("{unit}.timer"), format!("{unit}.service"));
+        let systemctl = |args: &[&str]| {
+            let mut argv = vec!["--user".to_string()];
+            argv.extend(args.iter().map(|s| s.to_string()));
+            let (program, args) = host_argv(self.sandboxed, "systemctl", argv);
+            std::process::Command::new(program)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                .unwrap_or_default()
         };
-        let _ = std::fs::remove_file(&pin);
-        let Ok(pid) = text.trim().parse::<u32>() else {
-            return false;
-        };
-        // Alive and ours: the sleeper is a `sh` we started, with the
-        // workspace's prefix among its arguments. A pid that has been
-        // reused by now belongs to something else, so check the command
-        // before the signal.
-        let prefix = domain_prefix(workspace_root);
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let ours = cmdline
-            .split(|b| *b == 0)
-            .any(|arg| arg == prefix.as_bytes())
-            && cmdline.windows(14).any(|w| w == b"taste-shutdown");
-        if !ours {
-            return false;
+        let states = systemctl(&["is-active", &timer, &service]);
+        let pending = states
+            .lines()
+            .any(|state| VmState::of_unit(state) == VmState::Running);
+        if pending {
+            systemctl(&["stop", &timer, &service]);
         }
-        // Its whole process group, which `setsid` made its own: a re-check
-        // it is running (`disposable::recheck_script`) stops containers,
-        // and must not go on doing that under the window that cancelled it.
-        let (program, args) = host_argv(self.sandboxed, "kill", ["--".into(), format!("-{pid}")]);
-        std::process::Command::new(program)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        pending
     }
 
-    /// Write the guest's stop timeouts ([`GUEST_STOP_DROPINS`]) into a
-    /// running VM that predates them, and reload systemd when anything
-    /// changed. Idempotent, and run at every bring-up.
-    pub async fn tune_guest_shutdown(&self, vm: &Vm) -> Result<()> {
+    /// Bring a running VM up to what a new VM's credentials write — the
+    /// stop timeouts, the idle power-off, sshd's limits, the cache
+    /// reclaim, the tidy, the masks, the vsock policy — and grow its root
+    /// filesystem to fill its disk ([`guest_tuning_script`]). Idempotent,
+    /// and run at every bring-up.
+    pub async fn tune_guest(&self, vm: &Vm) -> Result<()> {
         let script = guest_tuning_script();
         let keys = Keys::for_workspace(&vm.workspace_root);
-        let (program, argv) = keys.ssh_argv(vm.ssh_port, ["sudo", "-n", "sh", "-s"]);
+        let (program, argv) = keys.ssh_argv(vm.ssh, ["sudo", "-n", "sh", "-s"]);
         let mut child = tokio::process::Command::new(&program)
             .args(&argv)
             .stdin(std::process::Stdio::piped())
@@ -2280,271 +2455,135 @@ impl LibvirtSession {
         if !output.status.success() {
             bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
         }
-        if String::from_utf8_lossy(&output.stdout).contains("changed") {
+        let said = String::from_utf8_lossy(&output.stdout);
+        if said.lines().any(|line| line == "grown") {
+            self.say(
+                &vm.domain,
+                "its root filesystem grown to fill its disk, which takes from this host only \
+                 what the guest writes",
+            );
+        }
+        if said.lines().any(|line| line == "changed") {
             self.say(
                 &vm.domain,
                 "guest tuned: stop timeouts of 10s per unit and 15s for the user manager, a \
-                 power-off five minutes after the last ssh session, sshd's connection \
+                 power-off five minutes after the IDE's last use of it, sshd's connection \
                  limits sized for the IDE, what containers run first in the out-of-memory \
                  killer's way, cold page cache handed back and memory compacted every \
-                 minute, stale \
-                 images collected and the disk trimmed every six hours, zincati and \
-                 Fedora's countme, firmware, and RAID timers masked, and systemd's vsock \
-                 ssh let through SELinux",
+                 minute, stale images collected and the disk trimmed every six hours, \
+                 zincati and Fedora's countme, firmware, and RAID timers masked, and \
+                 systemd's vsock ssh let through SELinux",
             );
         }
         Ok(())
     }
 
-    /// Raise a shut-off VM's vCPUs to what this host's sizing gives now,
-    /// for the next boot: a VM made when a VM was half the host keeps
-    /// that until it is told otherwise. Never lowered — a vCPU idle costs
-    /// nothing — and a VM on a cloud host is sized there.
-    async fn grow_vcpus(&self, vm: &Vm) -> Result<()> {
+    /// Whether this host still has room for what its VMs write, checked at
+    /// every [`crate::sizing::DISK_CHECK_EVERY`] while `vm` runs. A VM's
+    /// disk is sparse and as large as the host's own, so nothing was
+    /// reserved for it and it never needs growing: it is the HOST that runs
+    /// short. When the room past the desktop's floor is under
+    /// [`crate::sizing::DISK_LOW_GIB`], marked VMs nobody is using go,
+    /// least recently used first (`disposable::clear_for_floor`), and what
+    /// is still short is said once, until there is room again — and is what
+    /// a build that ran out of space quotes ([`disk_short_reason`]). A VM
+    /// on a cloud host is its own host.
+    pub async fn watch_disk(&self, vm: &Vm) -> Result<()> {
         if vm.cloud.is_some() {
             return Ok(());
         }
-        let want = Sizing::for_host().vcpus;
-        let info = self.virsh(&["dominfo", &vm.domain]).await?;
-        let facts = facts_from_dominfo(&info, 0, None);
-        if facts.running || facts.cpus >= u64::from(want) {
-            return Ok(());
-        }
-        let count = want.to_string();
-        // The maximum first: the count cannot exceed it.
-        self.virsh(&["setvcpus", &vm.domain, &count, "--config", "--maximum"])
-            .await?;
-        self.virsh(&["setvcpus", &vm.domain, &count, "--config"])
-            .await?;
-        self.say(
-            &vm.domain,
-            format!(
-                "raised its vCPUs from {} to {want} for this boot",
-                facts.cpus
-            ),
-        );
-        Ok(())
-    }
-
-    /// Give a VM made before [`GUEST_BALLOON`] its balloon, for the next
-    /// boot: its XML read back, the `model='none'` it was made with
-    /// swapped for the balloon ([`with_balloon`]), and defined again. A VM
-    /// on a cloud host has no domain here.
-    async fn give_balloon(&self, vm: &Vm) -> Result<()> {
-        if vm.cloud.is_some() {
-            return Ok(());
-        }
-        let xml = self.virsh(&["dumpxml", "--inactive", &vm.domain]).await?;
-        let Some(xml) = with_balloon(&xml) else {
-            return Ok(());
-        };
-        let xml_path = Keys::for_workspace(&vm.workspace_root)
-            .dir()
-            .join(format!("{}.xml", vm.domain));
-        std::fs::write(&xml_path, xml)
-            .with_context(|| format!("writing {}", xml_path.display()))?;
-        let defined = self
-            .virsh(&["define", &xml_path.display().to_string()])
-            .await;
-        let _ = std::fs::remove_file(&xml_path);
-        defined?;
-        self.say(
-            &vm.domain,
-            "given the balloon that hands the host back what its guest frees, from this boot",
-        );
-        Ok(())
-    }
-
-    /// Give a VM made before [`GUEST_VSOCK`] its vsock device, for the next
-    /// boot, as [`Self::give_balloon`] gives its balloon.
-    async fn give_vsock(&self, vm: &Vm) -> Result<()> {
-        if vm.cloud.is_some() {
-            return Ok(());
-        }
-        let xml = self.virsh(&["dumpxml", "--inactive", &vm.domain]).await?;
-        let Some(xml) = with_vsock(&xml) else {
-            return Ok(());
-        };
-        let xml_path = Keys::for_workspace(&vm.workspace_root)
-            .dir()
-            .join(format!("{}.xml", vm.domain));
-        std::fs::write(&xml_path, xml)
-            .with_context(|| format!("writing {}", xml_path.display()))?;
-        let defined = self
-            .virsh(&["define", &xml_path.display().to_string()])
-            .await;
-        let _ = std::fs::remove_file(&xml_path);
-        defined?;
-        self.say(&vm.domain, "given a vsock device, from this boot");
-        Ok(())
-    }
-
-    /// Grow a running VM's disk by a step when its guest is short of space
-    /// and the host has the room ([`crate::sizing::grown_disk_gib`]) — the
-    /// qcow2 by libvirt, then the guest's root partition and filesystem. A
-    /// disk starts small and gets its room as it fills
-    /// (`crate::sizing`'s "Why a disk starts small"), so this runs at boot
-    /// and every [`crate::sizing::DISK_CHECK_EVERY`] while the VM runs:
-    /// a stat of the qcow2 first, and the guest asked only when that cannot
-    /// rule a shortage out. A guest short with no room to grow into is said
-    /// once, until it has room again. A VM on a cloud host is sized there.
-    pub async fn grow_disk(&self, vm: &Vm) -> Result<()> {
-        if vm.cloud.is_some() {
-            return Ok(());
-        }
-        let disk = vm.disk_path();
-        let Some(current) = crate::sizing::qcow2_virtual_size(&disk) else {
-            return Ok(());
-        };
-        let Some(allocated) = allocated_bytes(&disk) else {
-            return Ok(());
-        };
-        if !crate::sizing::may_be_short(current, allocated) {
-            return Ok(());
-        }
-        let guest_free = self.guest_free_bytes(vm).await?;
         let dir = disks_dir();
-        // Decided and set under the host's disk budget lock: two windows
-        // growing disks at once each counted the same room (review,
-        // 2026-10-20). Held to the resize, which is what moves a disk's
-        // claim; the guest's own growing of its filesystem comes after.
-        let budget = disk_budget().await;
-        let Some(free) = taste_core::environment::free_bytes(&dir) else {
+        if !crate::sizing::host_short(&dir) {
+            SHORT_TOLD.lock().unwrap().remove(&vm.domain);
             return Ok(());
+        }
+        let cleared = {
+            let _budget = disk_budget().await;
+            crate::disposable::clear_for_floor(self, vm).await
         };
-        let unclaimed = crate::sizing::unclaimed_bytes(&dir, None);
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let short = guest_free < crate::sizing::DISK_LOW_GIB * GIB;
-        let grown = if short {
-            crate::disposable::clear_for_growth(self, vm, current, guest_free).await
-        } else {
-            Err(String::new())
-        };
-        let target = match grown {
-            Ok(target) => target,
-            Err(why) => {
-                let mut told = SHORT_TOLD.lock().unwrap();
-                if !short {
-                    told.remove(&vm.domain);
-                } else if !told.contains_key(&vm.domain) {
-                    let said = format!(
-                        "its guest has {:.1} GiB free and its disk cannot grow: this host has \
-                         {:.1} GiB free, the VMs' disks could still grow into {:.1} GiB of it, \
-                         and {} GiB is kept free for the desktop; {why}",
-                        guest_free as f64 / GIB as f64,
-                        free as f64 / GIB as f64,
-                        unclaimed as f64 / GIB as f64,
-                        taste_core::environment::MIN_FREE_DISK_BYTES / GIB,
-                    );
-                    self.say(&vm.domain, said.clone());
-                    told.insert(vm.domain.clone(), said);
-                }
-                return Ok(());
+        match cleared {
+            Ok(()) => {
+                SHORT_TOLD.lock().unwrap().remove(&vm.domain);
             }
-        };
-        SHORT_TOLD.lock().unwrap().remove(&vm.domain);
-        self.say(
-            &vm.domain,
-            format!(
-                "growing its disk from {} GiB to {target} GiB: its guest had {:.1} GiB free",
-                current / GIB,
-                guest_free as f64 / GIB as f64
-            ),
-        );
-        self.virsh(&["blockresize", &vm.domain, "vda", &format!("{target}G")])
-            .await
-            .context("resizing the disk")?;
-        drop(budget);
-        let want = (target * 1024 * 1024 * 1024).to_string();
-        let keys = Keys::for_workspace(&vm.workspace_root);
-        let (program, argv) =
-            keys.ssh_argv(vm.ssh_port, ["sudo", "-n", "sh", "-s", "--", want.as_str()]);
-        let mut child = tokio::process::Command::new(&program)
-            .args(&argv)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .context("running sh in the guest")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            stdin.write_all(GUEST_GROW_SCRIPT.as_bytes()).await?;
-        }
-        let output = child.wait_with_output().await?;
-        if !output.status.success() {
-            bail!(
-                "growing the guest's filesystem: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        self.say(
-            &vm.domain,
-            format!("its disk is {target} GiB, and the guest's filesystem with it"),
-        );
-        let (program, argv) = keys.ssh_argv(vm.ssh_port, [GUEST_PODMAN_RESTART]);
-        let restarted = tokio::process::Command::new(&program)
-            .args(&argv)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await;
-        if let Err(e) = restarted.as_ref().map_err(|e| e.to_string()).and_then(|o| {
-            o.status
-                .success()
-                .then_some(())
-                .ok_or_else(|| String::from_utf8_lossy(&o.stderr).trim().to_string())
-        }) {
-            self.say(
-                &vm.domain,
-                format!("its podman socket could not be started again: {e}"),
-            );
+            Err(why) => {
+                if SHORT_TOLD.lock().unwrap().contains_key(&vm.domain) {
+                    return Ok(());
+                }
+                const GIB: u64 = 1024 * 1024 * 1024;
+                let free = taste_core::environment::free_bytes(&dir).unwrap_or(0);
+                let said = format!(
+                    "this host has {:.1} GiB free, and {} GiB of it is kept free for the \
+                     desktop; the VMs' disks take from it as their guests write, so free some \
+                     space — {why}",
+                    free as f64 / GIB as f64,
+                    taste_core::environment::MIN_FREE_DISK_BYTES / GIB,
+                );
+                self.say(&vm.domain, said.clone());
+                taste_core::app_log::push("warn", "substrate", &said);
+                SHORT_TOLD.lock().unwrap().insert(vm.domain.clone(), said);
+            }
         }
         Ok(())
     }
 
-    /// What the guest's root filesystem has free, in bytes — `/var`, which
-    /// is that filesystem and where everything a project writes lands.
-    async fn guest_free_bytes(&self, vm: &Vm) -> Result<u64> {
-        let keys = Keys::for_workspace(&vm.workspace_root);
-        let (program, argv) = keys.ssh_argv(vm.ssh_port, ["df", "-B1", "--output=avail", "/var"]);
-        let output = tokio::process::Command::new(&program)
-            .args(&argv)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await
-            .context("running df in the guest")?;
-        if !output.status.success() {
-            bail!(
-                "asking the guest how full its disk is: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| line.trim().parse::<u64>().ok())
-            .next_back()
-            .context("the guest's df said no size")
-    }
-
-    /// ACPI shutdown. The guest stops cleanly and keeps its disk; the next
-    /// `start` is a warm boot.
+    /// An ACPI power-off, through the user's machined. The guest stops
+    /// cleanly and keeps its disk; the next `start` is a warm boot. A VM
+    /// already down is stopped.
     pub async fn stop(&self, vm: &Vm) -> Result<()> {
-        self.say(&vm.domain, "asked the guest to shut down (ACPI)");
-        match self.virsh(&["shutdown", &vm.domain]).await {
-            Ok(_) => Ok(()),
-            Err(e) if format!("{e:#}").contains("not running") => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("shutting down {}", vm.domain)),
+        self.say(&vm.domain, "asked the guest to power off (ACPI)");
+        let asked = self
+            .machinectl("poweroff", &vm.domain)
+            .await
+            .with_context(|| format!("powering off {}", vm.domain))?;
+        // A unit up whose machine is not registered yet — vmspawn starting
+        // — is told by its manager instead.
+        if !asked && self.state(vm).await? != VmState::ShutOff {
+            self.systemctl(&["stop", "--no-block", &vm_unit(&vm.domain)])
+                .await?;
         }
+        Ok(())
     }
 
-    /// Shut `vm` down and wait until it is off: an ACPI shutdown, and a
-    /// hard stop when the guest has not gone in `grace`. For a VM whose
+    /// Ended now: the machine terminated, or its unit stopped where
+    /// machined does not have it, and waited for.
+    async fn terminate(&self, vm: &Vm) -> Result<()> {
+        if !self.machinectl("terminate", &vm.domain).await? {
+            self.systemctl(&["stop", &vm_unit(&vm.domain)]).await?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.state(vm).await? != VmState::ShutOff && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Ok(())
+    }
+
+    /// Ended, whatever it was doing, with its podman forward — for a VM
+    /// about to be removed. What could not be ended is logged: removal
+    /// goes on regardless.
+    pub(crate) async fn end(&self, vm: &Vm) {
+        if self
+            .state(vm)
+            .await
+            .is_ok_and(|state| state != VmState::ShutOff)
+        {
+            if let Err(e) = self.terminate(vm).await {
+                tracing::warn!("{}: could not be terminated: {e:#}", vm.domain);
+            }
+        }
+        // Bound to the VM's unit, so already gone; stopped all the same for
+        // a forward that outlived it some other way.
+        let _ = self.systemctl(&["stop", &podman_unit(&vm.domain)]).await;
+    }
+
+    /// Shut `vm` down and wait until it is off: an ACPI power-off, and a
+    /// terminate when the guest has not gone in `grace`. For a VM whose
     /// memory is wanted now — a move's old VM, its last environment's work
     /// already carried out of it (`Pool::place`).
     pub async fn power_off(&self, vm: &Vm, grace: Duration) -> Result<()> {
         self.stop(vm).await?;
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
-            if self.state(vm).await? == DomainState::ShutOff {
+            if self.state(vm).await? == VmState::ShutOff {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2552,29 +2591,28 @@ impl LibvirtSession {
         self.say(
             &vm.domain,
             format!(
-                "still up {}s after the shutdown; stopped hard",
+                "still up {}s after the power-off; terminated",
                 grace.as_secs()
             ),
         );
-        match self.virsh(&["destroy", &vm.domain]).await {
-            Ok(_) => Ok(()),
-            Err(e) if format!("{e:#}").contains("not running") => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("stopping {}", vm.domain)),
-        }
+        self.terminate(vm)
+            .await
+            .with_context(|| format!("terminating {}", vm.domain))
     }
 
-    /// Remove a VM entirely: the domain, its disk, its credentials, its
-    /// log, its connection, and its `known_hosts` line. The base image stays.
+    /// Remove a VM entirely: its machine, its disk, its record, its
+    /// credentials, its log, its podman forward and connection, and its
+    /// `known_hosts` line. The base image stays.
     pub async fn destroy(&self, vm: &Vm) -> Result<()> {
-        if self.state(vm).await? == DomainState::Running {
-            let _ = self.virsh(&["destroy", &vm.domain]).await;
+        if self.state(vm).await? != VmState::ShutOff {
+            self.terminate(vm)
+                .await
+                .with_context(|| format!("terminating {}", vm.domain))?;
         }
-        self.virsh(&["undefine", &vm.domain])
-            .await
-            .with_context(|| format!("undefining {}", vm.domain))?;
+        self.end(vm).await;
         for path in [
             vm.disk_path(),
-            vm.release_path(),
+            vm.record_path(),
             crate::disposable::marker_path(&vm.domain),
             crate::disposable::recheck_path(&vm.domain),
             vm.serial_log_path(),
@@ -2593,10 +2631,10 @@ impl LibvirtSession {
             .stdin(std::process::Stdio::null())
             .output()
             .await;
-        Keys::for_workspace(&vm.workspace_root).forget_host(vm.ssh_port)?;
+        Keys::for_workspace(&vm.workspace_root).forget_host(vm.ssh)?;
         self.say(
             &vm.domain,
-            "destroyed — the domain, its disk, its credentials, its console log, and its connection are gone",
+            "destroyed — the VM, its disk, its record, its credentials, its console log, and its connection are gone",
         );
         // The base it overlaid may have been the last of a release: gone
         // with it, rather than at whatever prunes next (David, 2026-12-02:
@@ -2618,48 +2656,74 @@ impl LibvirtSession {
 
     /// What the VM is configured as and what it has taken.
     pub async fn facts(&self, vm: &Vm) -> Result<VmFacts> {
-        let info = self.virsh(&["dominfo", &vm.domain]).await?;
-        let disk = vm.disk_path();
-        let ceiling = match self
-            .run(
-                "qemu-img",
-                vec![
-                    "info".into(),
-                    "--output=json".into(),
-                    disk.display().to_string(),
-                ],
-            )
-            .await
-        {
-            Ok(json) => serde_json::from_str::<serde_json::Value>(&json)
-                .ok()
-                .and_then(|v| v.get("virtual-size")?.as_u64())
-                .map(|bytes| bytes / (1024 * 1024 * 1024))
-                .unwrap_or(crate::sizing::DISK_START_GIB),
-            Err(_) => crate::sizing::DISK_START_GIB,
-        };
-        Ok(facts_from_dominfo(&info, ceiling, allocated_bytes(&disk)))
+        let record = MachineRecord::read(&vm.record_path())?;
+        let running = self.state(vm).await? == VmState::Running;
+        let ceiling = crate::sizing::qcow2_virtual_size(&record.disk).map_or_else(
+            || crate::sizing::disk_ceiling_gib(&disks_dir()),
+            |b| b >> 30,
+        );
+        Ok(VmFacts::of_record(
+            &record,
+            running,
+            ceiling,
+            allocated_bytes(&record.disk),
+        ))
     }
+}
+
+/// `systemctl show`'s blocks for the VM units, as `(name, state, record)`:
+/// the VM's name from the unit's, its state from `ActiveState`, and the
+/// record its [`RECORD_ENV`] names.
+fn parse_units(text: &str) -> Vec<(String, VmState, Option<PathBuf>)> {
+    let mut units = Vec::new();
+    for block in text.split("\n\n") {
+        let mut name = None;
+        let mut state = VmState::ShutOff;
+        let mut record = None;
+        for line in block.lines() {
+            if let Some(id) = line.strip_prefix("Id=") {
+                name = id
+                    .strip_prefix("taste-vm-")
+                    .and_then(|rest| rest.strip_suffix(".service"))
+                    .map(str::to_string);
+            } else if let Some(active) = line.strip_prefix("ActiveState=") {
+                state = VmState::of_unit(active);
+            } else if let Some(env) = line.strip_prefix("Environment=") {
+                let env = env.trim().trim_matches('"');
+                record = env
+                    .strip_prefix(&format!("{RECORD_ENV}="))
+                    .map(PathBuf::from);
+            }
+        }
+        if let Some(name) = name {
+            units.push((name, state, record));
+        }
+    }
+    units
+}
+
+/// `262` of `systemd 262 (262.1-1.fc45)`.
+fn systemd_version(text: &str) -> Option<u32> {
+    text.lines()
+        .next()?
+        .strip_prefix("systemd ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// What a command was asked to do, for its error: the first argument that
-/// is not an option, with `-c`'s URI skipped — `virsh define`, never
-/// `virsh -c`.
+/// is not an option, `systemctl show`, never `systemctl --user`.
 fn subcommand(args: &[String]) -> &str {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "-c" {
-            args.next();
-        } else if !arg.starts_with('-') {
-            return arg;
-        }
-    }
-    ""
+    args.iter()
+        .find(|arg| !arg.starts_with('-'))
+        .map_or("", String::as_str)
 }
 
-/// A tool's stderr as one line. libvirt says what failed on its first
-/// line and why on the next, and whatever reads the error — the startup
-/// page's step, a row's reason — keeps its first line only.
+/// A tool's stderr as one line. A tool says what failed on its first line
+/// and why on the next, and whatever reads the error — the startup page's
+/// step, a row's reason — keeps its first line only.
 fn one_line(stderr: &str) -> String {
     stderr
         .lines()
@@ -2669,12 +2733,13 @@ fn one_line(stderr: &str) -> String {
         .join(": ")
 }
 
-/// Held while a VM disk's size is decided and set — a new disk made, or one
-/// grown — by any window on this host: an advisory `flock` on a file beside
-/// the disks, which the kernel drops with the process however it ends.
-/// Every window's VMs share the one disk, and two deciding at once each
-/// counted the same room. `None` when the lock cannot be had at all, which
-/// is no reason to refuse the work.
+/// Held while room on the host's disk is decided and spent — a new VM's
+/// disk made, or marked VMs cleared for a short host — by any window on
+/// this host: an advisory `flock` on a file beside the disks, which the
+/// kernel drops with the process however it ends. Every window's VMs share
+/// the one disk, and two deciding at once each counted the same room.
+/// `None` when the lock cannot be had at all, which is no reason to refuse
+/// the work.
 struct DiskBudget {
     _file: std::fs::File,
 }
@@ -2700,13 +2765,13 @@ async fn disk_budget() -> Option<DiskBudget> {
     .flatten()
 }
 
-/// The VMs whose guest is short with no room to grow, already said so
-/// ([`LibvirtSession::grow_disk`]): said once, not at every check.
+/// The VMs on a host short of room, already said so
+/// ([`VmSession::watch_disk`]): said once, not at every check.
 static SHORT_TOLD: tracing_mutex::stdsync::Mutex<std::collections::BTreeMap<String, String>> =
     tracing_mutex::stdsync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Why `domain`'s disk could not grow when its guest last ran short, while
-/// it still is: what a build that ran out of space quotes, since "no space
+/// Why the host was short of room when `domain` was last checked, while it
+/// still is: what a build that ran out of space quotes, since "no space
 /// left on device" alone sends the reader to the project's Dockerfile.
 pub fn disk_short_reason(domain: &str) -> Option<String> {
     SHORT_TOLD.lock().unwrap().get(domain).cloned()
@@ -2720,62 +2785,46 @@ fn allocated_bytes(path: &Path) -> Option<u64> {
 }
 
 /// A loopback port nothing holds right now, chosen by the kernel and
-/// released at once. passt binds it when the VM starts; the gap is small
-/// and a collision fails loudly at `virsh start`.
+/// released at once: a cloud host's tunnel end (`crate::cloud`). The gap
+/// is small, and a collision fails loudly at the tunnel's start.
 pub(crate) fn free_loopback_port() -> Result<u16> {
     let listener =
         std::net::TcpListener::bind(("127.0.0.1", 0)).context("finding a free loopback port")?;
     Ok(listener.local_addr()?.port())
 }
 
-/// Where a deferred shutdown's sleeper pid is kept: beside the guest's
-/// keys, one per workspace.
-fn deferred_shutdown_pin(workspace_root: &Path) -> PathBuf {
-    Keys::for_workspace(workspace_root)
-        .dir()
-        .join("shutdown.pid")
-}
-
-/// The script [`LibvirtSession::grow_disk`] runs as root in the guest,
-/// `$1` the disk's new size in bytes: the root filesystem's partition grown
-/// to the end of its disk, once the guest sees the disk's new capacity, and
-/// the filesystem grown into it. Fedora CoreOS's root is XFS, grown live,
-/// through a mount of it that is writable: `/sysroot` is mounted read-only
-/// there, and growing through it failed ("Read-only file system") on the
-/// first VM this ran on, its partition grown and its filesystem not; `/var`
-/// is the same filesystem, writable (2026-10-12). `growpart` exits 1 when
-/// there is nothing to grow, which is not a failure: a resize the guest had
-/// already taken.
-const GUEST_GROW_SCRIPT: &str = r#"set -eu
-want="$1"
-src=$(findmnt -n -o SOURCE /sysroot)
+/// The part of [`guest_tuning_script`] that grows the guest's root
+/// filesystem to fill its disk, run as root: the root's partition grown to
+/// the end of the disk, then the filesystem into it. A VM's disk is made at
+/// the host's size over a base that is ten gibibytes ([`MachineRecord::disk`]),
+/// so its first bring-up grows it once, and every later one finds nothing to
+/// do — `growpart` exits 1 for that, which is not a failure. Fedora CoreOS's
+/// root is XFS, grown live, through a mount of it that is writable:
+/// `/sysroot` is mounted read-only there, and growing through it failed
+/// ("Read-only file system") on the first VM this ran on, its partition
+/// grown and its filesystem not; `/var` is the same filesystem, writable
+/// (2026-10-12). Says `grown` when it grew anything.
+pub const GUEST_GROW_SCRIPT: &str = r#"src=$(findmnt -n -o SOURCE /sysroot)
 name=$(basename "$src")
 disk=$(lsblk -no PKNAME "$src")
 part=$(cat "/sys/class/block/$name/partition")
-i=0
-while [ $(( $(cat "/sys/block/$disk/size") * 512 )) -lt "$want" ] && [ "$i" -lt 40 ]; do
-  sleep 0.25; i=$((i + 1))
-done
-growpart "/dev/$disk" "$part" >/dev/null 2>&1 || [ $? -eq 1 ]
-xfs_growfs "$(findmnt -rn -S "$src" -O rw -o TARGET | head -1)" >/dev/null
+before=$(df -B1 --output=size /var | tail -1)
+if growpart "/dev/$disk" "$part" >/dev/null 2>&1 || [ $? -eq 1 ]; then
+  xfs_growfs "$(findmnt -rn -S "$src" -O rw -o TARGET | head -1)" >/dev/null
+fi
+[ "$(df -B1 --output=size /var | tail -1)" = "$before" ] || echo grown
 "#;
 
-/// What [`LibvirtSession::grow_disk`] runs as the guest's user once the
-/// room is there: its podman socket started again. A disk that filled left
-/// podman unable to start, and the socket, activated by probes that got
-/// nothing, hit systemd's trigger limit and stayed down with the room back
-/// (2026-11-15). A socket already listening is left as it is.
-const GUEST_PODMAN_RESTART: &str =
-    "systemctl --user reset-failed podman.socket podman.service; systemctl --user start podman.socket";
-
-/// The script `tune_guest_shutdown` runs as root in the guest: every
-/// file a new VM's credentials write — the stop timeouts, the idle
+/// The script [`VmSession::tune_guest`] runs as root in the guest: the
+/// root filesystem grown to fill its disk ([`GUEST_GROW_SCRIPT`]), then
+/// every file a new VM's credentials write — the stop timeouts, the idle
 /// power-off, the cache reclaim, and the tidy, scripts and units — written
 /// where it differs, then systemd reloaded, the timers enabled, and the
 /// units a throwaway VM has no use for masked. Each file travels in a
 /// quoted heredoc, so its quotes and dollars reach the guest as written.
 fn guest_tuning_script() -> String {
-    let mut script = String::from(
+    let mut script = String::from(GUEST_GROW_SCRIPT);
+    script.push_str(
         "set -e\nchanged=0\nput() { if ! cmp -s \"$1\" \"$2\"; then mkdir -p \"$(dirname \"$2\")\"; \
          cp \"$1\" \"$2\"; chmod \"$3\" \"$2\"; changed=1; fi; rm -f \"$1\"; }\n",
     );
@@ -2896,12 +2945,13 @@ pub fn release_from_base_name(path: &str) -> Option<String> {
     Some(release.to_string())
 }
 
-/// `podman system connection add` for `vm`, named for its domain, with
-/// the workspace's identity, replacing a stale one of the same name: how
-/// a VM of either kind becomes a podman connection.
+/// `podman system connection add` for `vm`, named for it, replacing a
+/// stale one of the same name: how a VM of either kind becomes a podman
+/// connection — the forwarded socket for one here, ssh with the
+/// workspace's identity for a cloud host.
 pub(crate) async fn register_connection(vm: &Vm, sandboxed: bool) -> Result<()> {
     let keys = Keys::for_workspace(&vm.workspace_root);
-    // A domain made with a key this IDE does not hold answers every podman
+    // A VM made with a key this IDE does not hold answers every podman
     // call with a refused publickey, and the wait for podman then lasts its
     // whole timeout saying nothing (2026-10-06: the Flatpak, on its own
     // state, starting a VM a build had made). Said at once instead.
@@ -2915,6 +2965,12 @@ pub(crate) async fn register_connection(vm: &Vm, sandboxed: bool) -> Result<()> 
         );
     }
     let podman = PodmanTarget::local(sandboxed);
+    // A socket here is the user's own, and needs no key; ssh to a cloud
+    // host does.
+    let identity = match vm.ssh {
+        SshAddr::Vsock(_) => None,
+        SshAddr::Loopback(_) => Some(keys.identity()),
+    };
 
     // One already as it would be made is left alone. Replaced, it was gone
     // between the remove and the add, and a build started in that moment
@@ -2932,7 +2988,7 @@ pub(crate) async fn register_connection(vm: &Vm, sandboxed: bool) -> Result<()> 
             &listed.stdout,
             &vm.domain,
             &vm.podman_uri(),
-            &keys.identity(),
+            identity.as_deref(),
         ) {
             return Ok(());
         }
@@ -2944,15 +3000,14 @@ pub(crate) async fn register_connection(vm: &Vm, sandboxed: bool) -> Result<()> 
         .stdin(std::process::Stdio::null())
         .output()
         .await;
-    let (program, args) = podman.argv([
-        "system".to_string(),
-        "connection".into(),
-        "add".into(),
-        "--identity".into(),
-        keys.identity().display().to_string(),
-        vm.domain.clone(),
-        vm.podman_uri(),
-    ]);
+    let mut add = vec!["system".to_string(), "connection".into(), "add".into()];
+    if let Some(identity) = &identity {
+        add.push("--identity".into());
+        add.push(identity.display().to_string());
+    }
+    add.push(vm.domain.clone());
+    add.push(vm.podman_uri());
+    let (program, args) = podman.argv(add);
     let output = tokio::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -2970,9 +3025,9 @@ pub(crate) async fn register_connection(vm: &Vm, sandboxed: bool) -> Result<()> 
 }
 
 /// Whether `podman system connection list --format json` has `name` at
-/// `uri` with `identity` — the connection [`register_connection`] would
-/// make.
-fn connection_matches(listed: &[u8], name: &str, uri: &str, identity: &Path) -> bool {
+/// `uri` with `identity`, or with none — the connection
+/// [`register_connection`] would make.
+fn connection_matches(listed: &[u8], name: &str, uri: &str, identity: Option<&Path>) -> bool {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct Connection {
@@ -2983,21 +3038,27 @@ fn connection_matches(listed: &[u8], name: &str, uri: &str, identity: &Path) -> 
         identity: String,
     }
     serde_json::from_slice::<Vec<Connection>>(listed).is_ok_and(|connections| {
-        connections
-            .iter()
-            .any(|c| c.name == name && c.uri == uri && Path::new(&c.identity) == identity)
+        connections.iter().any(|c| {
+            c.name == name
+                && c.uri == uri
+                && match identity {
+                    Some(identity) => Path::new(&c.identity) == identity,
+                    None => c.identity.is_empty(),
+                }
+        })
     })
 }
 
 #[cfg(test)]
 mod tests {
     /// A connection already as it would be made is recognised; one at
-    /// another port, or with another key, is not.
+    /// another port, or with another key, is not — and a VM's forwarded
+    /// socket is one with no key at all.
     #[test]
     fn a_connection_already_right_is_recognised() {
-        let listed = br#"[{"Name":"taste-a-b","URI":"ssh://core@127.0.0.1:4000/run/user/1000/podman/podman.sock","Identity":"/k/id","Default":false,"ReadWrite":true}]"#;
+        let listed = br#"[{"Name":"taste-a-b","URI":"ssh://core@127.0.0.1:4000/run/user/1000/podman/podman.sock","Identity":"/k/id","Default":false,"ReadWrite":true},{"Name":"taste-a-v","URI":"unix:///run/user/1000/taste-ide/vm-taste-a-v/podman.sock","Identity":"","Default":false,"ReadWrite":true}]"#;
         let uri = "ssh://core@127.0.0.1:4000/run/user/1000/podman/podman.sock";
-        let key = std::path::Path::new("/k/id");
+        let key = Some(std::path::Path::new("/k/id"));
         assert!(super::connection_matches(listed, "taste-a-b", uri, key));
         assert!(!super::connection_matches(
             listed,
@@ -3009,9 +3070,13 @@ mod tests {
             listed,
             "taste-a-b",
             uri,
-            std::path::Path::new("/k/other")
+            Some(std::path::Path::new("/k/other"))
         ));
+        assert!(!super::connection_matches(listed, "taste-a-b", uri, None));
         assert!(!super::connection_matches(listed, "taste-a-c", uri, key));
+        let socket = "unix:///run/user/1000/taste-ide/vm-taste-a-v/podman.sock";
+        assert!(super::connection_matches(listed, "taste-a-v", socket, None));
+        assert!(!super::connection_matches(listed, "taste-a-v", socket, key));
         assert!(!super::connection_matches(
             b"not json",
             "taste-a-b",
@@ -3022,20 +3087,22 @@ mod tests {
 
     #[test]
     fn a_failed_command_says_what_and_why_on_one_line() {
-        let args: Vec<String> = ["-c", "qemu:///session", "define", "/x.xml"]
-            .map(String::from)
-            .into();
-        assert_eq!(super::subcommand(&args), "define");
-        // libvirt's own words, from a host with VT-x off in the firmware.
+        let args: Vec<String> = [
+            "--user",
+            "--unit=taste-vm-x.service",
+            "--",
+            "systemd-vmspawn",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(super::subcommand(&args), "systemd-vmspawn");
+        let args: Vec<String> = ["--user", "show", "--property=Id"].map(String::from).into();
+        assert_eq!(super::subcommand(&args), "show");
         assert_eq!(
-            super::one_line(
-                "error: Failed to define domain from /x.xml\n\
-                 error: unsupported configuration: Emulator '/usr/bin/qemu-system-x86_64' \
-                 does not support virt type 'kvm'\n\n"
-            ),
-            "Failed to define domain from /x.xml: unsupported configuration: Emulator \
-             '/usr/bin/qemu-system-x86_64' does not support virt type 'kvm'"
+            super::one_line("Failed to look up machine 'x': io.systemd.Machine.NoSuchMachine\n\n"),
+            "Failed to look up machine 'x': io.systemd.Machine.NoSuchMachine"
         );
+        assert_eq!(super::one_line("error: a\nerror: b\n"), "a: b");
     }
 
     #[test]
@@ -3213,7 +3280,14 @@ mod tests {
         }
         let tuning = super::guest_tuning_script();
         assert!(tuning.contains("taste-idle-off.timer"));
+        // The IDE's use is a session on port 22 on a cloud host, and a
+        // client of podman's socket here, where podman's connections all
+        // ride one ssh that lives as long as the VM.
         assert!(tuning.contains("sport = :22"));
+        assert!(super::GUEST_IDLE_OFF_SCRIPT.contains(&format!(
+            "ss -Hx state connected src {}",
+            super::GUEST_PODMAN_SOCKET
+        )));
         assert!(tuning.contains("enable --now taste-idle-off.timer"));
         for timer in ["taste-reclaim.timer", "taste-tidy.timer"] {
             assert!(tuning.contains(timer), "{timer} missing from the tuning");
@@ -3225,51 +3299,55 @@ mod tests {
 
     use super::*;
 
-    /// `domstats` as libvirt prints it, summed across two disks and an
-    /// interface; a value that is not a number counts as nothing.
+    /// A VM unit's counters as `systemctl show` prints them, the guest's
+    /// memory as the cgroup accounts it, and the guest's network; a counter
+    /// systemd does not keep, or one that is not a number, counts as
+    /// nothing.
     #[test]
-    fn domstats_are_read_off_virshs_key_value_lines() {
-        let text = "Domain: 'taste-a-x'\n  cpu.time=149020000000\n  balloon.rss=2344680\n  \
-                    block.count=2\n  block.0.rd.bytes=1000\n  block.0.wr.bytes=10\n  \
-                    block.1.rd.bytes=24\n  block.1.wr.bytes=6\n  net.0.rx.bytes=500\n  \
-                    net.0.tx.bytes=700\n  block.0.allocation=garbage\n";
+    fn a_vms_counters_are_read_off_its_unit_and_its_guest() {
+        let shown =
+            "CPUUsageNSec=149020000000\nIOReadBytes=1024\nIOWriteBytes=18446744073709551615\n\
+                     ControlGroup=/user.slice/x.service\nOther=garbage\n";
         assert_eq!(
-            parse_domstats(text),
-            DomainStats {
+            parse_unit_stats(shown),
+            VmStats {
                 cpu_time_ns: 149_020_000_000,
-                rss_kib: 2_344_680,
                 read_bytes: 1024,
-                written_bytes: 16,
-                received_bytes: 500,
-                sent_bytes: 700,
+                ..VmStats::default()
             }
         );
+        let stat = "anon 2400952320\nfile 8001536000\nkernel 4096\n";
+        assert_eq!(anon_kib(stat), Some(2_344_680));
+        assert_eq!(anon_kib("file 1\n"), None);
+        let dev = "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes\n\
+                   lo: 999 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0\n\
+                   enp2s0: 500 23 0 0 0 0 0 0 700 43 0 0 0 0 0 0\n\
+                   podman0: 10 1 0 0 0 0 0 0 20 1 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(dev), (510, 720));
     }
 
-    fn spec() -> DomainSpec {
-        DomainSpec {
+    fn record() -> MachineRecord {
+        MachineRecord {
             name: "taste-799fd7acd369bf5c-k7m2qx".into(),
+            workspace_root: "/home/dev/Projects/ws".into(),
             vcpus: 8,
             memory_mib: 10240,
+            vsock_cid: 2_271_560_481,
+            release: "45.20261030.3.1".into(),
             disk: "/home/dev/.local/share/taste-ide/guests/machines/ws.qcow2".into(),
-            boot: GuestBoot {
-                strings: vec![
-                    ("system.hostname".into(), "taste-sb".into()),
-                    (
-                        "tmpfiles.extra".into(),
-                        "f+ /etc/hostname 0644 root root - taste-sb\n".into(),
-                    ),
-                ],
-                files: vec![(
-                    "tmpfiles.ssh-host-key".into(),
-                    "/home/dev/.local/state/taste-ide/workspaces/ws/guest/ws.credentials/tmpfiles.ssh-host-key"
-                        .into(),
-                )],
-            },
-            ssh_port: 40022,
-            workspace_root: "/home/dev/Projects/ws".into(),
+            credentials_dir: "/home/dev/.local/state/taste-ide/workspaces/ws/guest/ws.credentials"
+                .into(),
+            credentials: vec![
+                "system.hostname".into(),
+                "tmpfiles.extra".into(),
+                GUEST_HOST_KEY_CREDENTIAL.into(),
+            ],
             serial_log: "/home/dev/.local/state/taste-ide/workspaces/ws/guest/ws.serial.log".into(),
         }
+    }
+
+    fn argv() -> Vec<String> {
+        vmspawn_argv(&record(), Path::new("/d/ws.machine.json")).unwrap()
     }
 
     fn guest() -> GuestSpec {
@@ -3282,176 +3360,231 @@ mod tests {
         }
     }
 
-    /// Prints the generated XML so real libvirt can validate it, which is
-    /// the only way to know this module is right — a hand-written
-    /// expectation only proves the writer and the test agree. The recipe:
-    ///
-    /// ```sh
-    /// cargo test -p taste-devcontainer --lib provision::tests::dump_xml \
-    ///   -- --nocapture | sed -n '/---XML-BEGIN---/,/---XML-END---/p' \
-    ///   | sed '1d;$d' > /tmp/domain.xml
-    /// virsh -c qemu:///session define /tmp/domain.xml   # then undefine
-    /// ```
-    ///
-    /// libvirt 12.0.0 accepts it and keeps the passt backend, the CPU
-    /// mode, the port forward, and the metadata through its own
-    /// normalisation, which is what their being load-bearing means in
-    /// practice. The credentials printed are a whole guest's, the largest
-    /// a VM is told: libvirt 12.6.0 keeps both tables, and `virsh
-    /// domxml-to-native qemu-argv` shows the OEM strings as `-smbios
-    /// type=11,value=io.systemd.credential.binary:…` and the secret as a
-    /// `-fw_cfg name=…,file=…` (2026-12-01).
+    /// The VM is a user service of its own running vmspawn rootless, on the
+    /// record's disk, with the record's size, its pinned CID, and each
+    /// credential loaded from its file — and the console on the serial port
+    /// where Fedora CoreOS writes, to the log.
     #[test]
-    fn dump_xml_for_validation() {
-        let told = GuestSpec {
-            deny_private_networks: true,
-            host_key: Some(HostKey {
-                private: "-----PRIVATE-----\n".into(),
-                public: "ssh-ed25519 HOSTKEY\n".into(),
-            }),
-            ..guest()
-        };
-        let mut boot = GuestBoot::default();
-        for credential in guest_credentials(&told, GuestBase::AsShipped).unwrap() {
-            if credential.secret {
-                let file = format!("/tmp/{}", credential.name);
-                boot.files.push((credential.name, file));
-            } else {
-                boot.strings.push((credential.name, credential.value));
-            }
+    fn a_vm_runs_as_a_user_service_of_vmspawn() {
+        let argv = argv();
+        let at = argv.iter().position(|a| a == "--").unwrap();
+        let (unit, vmspawn) = (&argv[..at], &argv[at + 1..]);
+        for want in [
+            "--user",
+            "--unit=taste-vm-taste-799fd7acd369bf5c-k7m2qx.service",
+            "--collect",
+            "--expand-environment=no",
+            "StandardOutput=truncate:/home/dev/.local/state/taste-ide/workspaces/ws/guest/ws.serial.log",
+            "IOAccounting=yes",
+            "Environment=\"TASTE_VM_RECORD=/d/ws.machine.json\"",
+        ] {
+            assert!(unit.iter().any(|a| a == want), "{want} missing from {unit:?}");
         }
-        println!("---XML-BEGIN---");
-        print!("{}", domain_xml(&DomainSpec { boot, ..spec() }).unwrap());
-        println!("---XML-END---");
-    }
-
-    /// The two things a CoreOS guest will not come up without.
-    #[test]
-    fn the_domain_carries_its_credentials_and_a_user_mode_network() {
-        let xml = domain_xml(&spec()).unwrap();
-        assert!(
-            xml.contains("<sysinfo type='smbios'>")
-                && xml.contains("<smbios mode='sysinfo'/>")
-                && xml.contains("io.systemd.credential.binary:tmpfiles.extra="),
-            "the credentials are delivered as SMBIOS strings:\n{xml}"
-        );
-        assert!(
-            xml.contains("<interface type='user'>") && xml.contains("<backend type='passt'/>"),
-            "the network stack belongs outside the guest:\n{xml}"
-        );
-        assert!(
-            xml.contains("host-passthrough"),
-            "nested virt wants it:\n{xml}"
-        );
-        assert!(
-            xml.contains("<memballoon model='virtio' freePageReporting='on'/>"),
-            "the balloon that hands freed memory back:\n{xml}"
-        );
-        assert!(xml.contains("<name>taste-799fd7acd369bf5c-k7m2qx</name>"));
-        assert!(xml.contains("<memory unit='MiB'>10240</memory>"));
-        assert!(xml.contains("<vcpu placement='static'>8</vcpu>"));
-    }
-
-    /// The one inbound door, on loopback, to sshd — and nothing else is
-    /// forwarded.
-    #[test]
-    fn the_only_forward_is_inbound_ssh_on_loopback() {
-        let xml = domain_xml(&spec()).unwrap();
-        assert_eq!(xml.matches("<portForward").count(), 1, "{xml}");
-        assert!(
-            xml.contains("<portForward proto='tcp' address='127.0.0.1'>"),
-            "loopback only:\n{xml}"
-        );
-        assert!(xml.contains("<range start='40022' to='22'/>"), "{xml}");
-        assert_eq!(ssh_port_from_xml(&xml).unwrap(), 40022);
-        // A privileged port would need root passt does not have.
-        let mut bad = spec();
-        bad.ssh_port = 22;
-        assert!(domain_xml(&bad).is_err());
-    }
-
-    /// The workspace rides in the domain and comes back out of it, with
-    /// the escaping a real path may need.
-    #[test]
-    fn the_domain_names_its_workspace_and_gives_it_back() {
-        let mut awkward = spec();
-        awkward.workspace_root = "/home/dev/a & b/<proj>".into();
-        let xml = domain_xml(&awkward).unwrap();
-        assert!(
-            xml.contains(&format!("xmlns:taste='{METADATA_NS}'")),
-            "{xml}"
-        );
+        assert_eq!(vmspawn[0], "systemd-vmspawn");
+        for want in [
+            "--user",
+            "--keep-unit",
+            "--machine=taste-799fd7acd369bf5c-k7m2qx",
+            "--image=/home/dev/.local/share/taste-ide/guests/machines/ws.qcow2",
+            "--image-format=qcow2",
+            "--ram=10240M",
+            "--cpus=8",
+            "--tpm=no",
+            "--pass-ssh-key=no",
+            "--network-user-mode",
+            "--console=read-only",
+            "--console-transport=serial",
+            "--efi-nvram-state=off",
+            "--vsock-cid=2271560481",
+            "--load-credential=tmpfiles.ssh-host-key:/home/dev/.local/state/taste-ide/workspaces/ws/guest/ws.credentials/tmpfiles.ssh-host-key",
+        ] {
+            assert!(vmspawn.iter().any(|a| a == want), "{want} missing from {vmspawn:?}");
+        }
         assert_eq!(
-            workspace_from_xml(&xml),
-            Some(PathBuf::from("/home/dev/a & b/<proj>"))
+            vmspawn
+                .iter()
+                .filter(|a| a.starts_with("--load-credential="))
+                .count(),
+            3
         );
-        assert!(xml.contains("<title>taste-ide: /home/dev/a &amp; b/&lt;proj&gt;</title>"));
-        // A domain the IDE did not make has neither.
-        assert_eq!(workspace_from_xml("<domain><name>x</name></domain>"), None);
-        assert!(ssh_port_from_xml("<domain><name>x</name></domain>").is_err());
+        // No value of a credential is on the command line: each is a file.
+        assert!(
+            !argv.iter().any(|a| a.starts_with("--set-credential")),
+            "{argv:?}"
+        );
     }
 
-    /// The LAN denial is NOT in the domain XML, and this test exists so
-    /// nobody puts it back. libvirt's passt backend has no egress
-    /// vocabulary — checked against its own schema, which allows `type`,
-    /// `tap`, `vhost`, `logFile`, `hostname` and `fqdn` and nothing else —
-    /// so XML that appeared to deny anything would be decoration.
+    /// Nothing is forwarded into the guest: no port, no host network. The
+    /// one door is ssh over vsock, which no argument here opens.
     #[test]
-    fn the_domain_xml_makes_no_claim_about_egress() {
-        let xml = domain_xml(&spec()).unwrap();
-        for private in ["10.0.0.0/8", "192.168.0.0/16", "fe80::/10"] {
+    fn nothing_is_forwarded_into_the_guest() {
+        let argv = argv();
+        for argument in &argv {
             assert!(
-                !xml.contains(private),
-                "the domain XML cannot enforce this and must not imply it:\n{xml}"
+                !argument.contains("hostfwd")
+                    && !argument.contains("--port")
+                    && !argument.contains("-p=tcp"),
+                "{argument}"
             );
         }
+        // And no claim about egress, which is the guest's to enforce
+        // (`GuestSpec::deny_private_networks`): an argument that appeared
+        // to deny anything would be decoration.
+        for private in ["10.0.0.0/8", "192.168.0.0/16", "fe80::/10"] {
+            assert!(!argv.join(" ").contains(private));
+        }
     }
 
+    /// The podman forward reaches the guest's rootless socket over vsock
+    /// with the workspace's key, onto a socket only the user can open in a
+    /// directory its unit makes, and lives and dies with its VM.
     #[test]
-    fn a_path_with_xml_in_it_does_not_break_the_document() {
-        let mut awkward = spec();
-        awkward.disk = "/home/dev/a & b/<disk>.qcow2".into();
-        let xml = domain_xml(&awkward).unwrap();
-        assert!(xml.contains("a &amp; b/&lt;disk&gt;.qcow2"), "{xml}");
-        assert!(!xml.contains("<disk>.qcow2"));
-    }
-
-    #[test]
-    fn a_domain_is_this_installs_when_its_disk_is_in_this_installs_data() {
-        let here = DomainSpec {
-            disk: disks_dir()
-                .join("taste-799fd7acd369bf5c-k7m2qx.qcow2")
-                .display()
-                .to_string(),
-            ..spec()
-        };
-        let xml = domain_xml(&here).unwrap();
+    fn podman_is_forwarded_to_a_socket_of_the_users_own() {
+        let keys = Keys::for_workspace(Path::new("/work/ws"));
+        let argv = podman_forward_argv(&keys, "taste-a-k7m2qx", 4711);
+        let joined = argv.join(" ");
+        for want in [
+            "--unit=taste-podman-taste-a-k7m2qx.service",
+            "BindsTo=taste-vm-taste-a-k7m2qx.service",
+            "After=taste-vm-taste-a-k7m2qx.service",
+            "Restart=always",
+            "RuntimeDirectory=taste-ide/vm-taste-a-k7m2qx",
+            "RuntimeDirectoryMode=0700",
+            "StreamLocalBindMask=0177",
+            "ExitOnForwardFailure=yes",
+            "core@vsock%4711",
+        ] {
+            assert!(joined.contains(want), "{want} missing from {joined}");
+        }
+        let at = argv.iter().position(|a| a == "-L").unwrap();
         assert_eq!(
-            disk_from_xml(&xml),
-            Some(disks_dir().join("taste-799fd7acd369bf5c-k7m2qx.qcow2"))
+            argv[at + 1],
+            format!(
+                "{}:{GUEST_PODMAN_SOCKET}",
+                podman_socket_path("taste-a-k7m2qx").display()
+            )
         );
-        assert!(made_here(&xml));
-        let elsewhere = DomainSpec {
-            disk:
-                "/home/dev/.var/app/net.davidstrauss.Taste/data/taste-ide/guests/machines/ws.qcow2"
-                    .into(),
-            ..spec()
+        assert!(podman_socket_path("taste-a-k7m2qx")
+            .ends_with("taste-ide/vm-taste-a-k7m2qx/podman.sock"));
+        // A unix socket's path has room for 107 bytes.
+        assert!(
+            podman_socket_path("taste-799fd7acd369bf5c-k7m2qx")
+                .as_os_str()
+                .len()
+                < 100
+        );
+    }
+
+    /// The record is the VM, and comes back as it was written, with the
+    /// awkward paths a real workspace may have.
+    #[test]
+    fn a_record_is_written_whole_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm.machine.json");
+        let awkward = MachineRecord {
+            workspace_root: "/home/dev/a & b/<proj> $x".into(),
+            ..record()
         };
-        assert!(!made_here(&domain_xml(&elsewhere).unwrap()));
-        assert!(!made_here("<domain><name>x</name></domain>"));
+        awkward.write(&path).unwrap();
+        assert_eq!(MachineRecord::read(&path).unwrap(), awkward);
+        assert!(!path.with_extension("json.part").exists());
+        assert!(MachineRecord::read(&dir.path().join("missing.json")).is_err());
     }
 
     #[test]
-    fn a_domain_needs_a_name_and_some_hardware() {
-        let mut bad = spec();
-        bad.name = String::new();
-        assert!(domain_xml(&bad).is_err());
-        let mut bad = spec();
-        bad.name = "two words".into();
-        assert!(domain_xml(&bad).is_err());
-        let mut bad = spec();
-        bad.vcpus = 0;
-        assert!(domain_xml(&bad).is_err());
+    fn a_vm_needs_a_name_some_hardware_and_a_cid() {
+        let path = Path::new("/d/x.machine.json");
+        let bad = MachineRecord {
+            name: String::new(),
+            ..record()
+        };
+        assert!(vmspawn_argv(&bad, path).is_err());
+        let bad = MachineRecord {
+            name: "two words".into(),
+            ..record()
+        };
+        assert!(vmspawn_argv(&bad, path).is_err());
+        let bad = MachineRecord {
+            vcpus: 0,
+            ..record()
+        };
+        assert!(vmspawn_argv(&bad, path).is_err());
+        let bad = MachineRecord {
+            vsock_cid: 2,
+            ..record()
+        };
+        assert!(vmspawn_argv(&bad, path).is_err(), "CID 2 is the host's");
+        let bad = MachineRecord {
+            credentials: vec!["a:b".into()],
+            ..record()
+        };
+        assert!(vmspawn_argv(&bad, path).is_err());
+    }
+
+    /// A CID is drawn clear of the reserved and the low numbers, and of
+    /// every one taken.
+    #[test]
+    fn a_vsock_cid_is_drawn_clear_of_those_taken() {
+        for _ in 0..200 {
+            let cid = mint_vsock_cid(&[]).unwrap();
+            assert!(cid >= 0x0100_0000, "{cid}");
+        }
+        let first = mint_vsock_cid(&[]).unwrap();
+        let taken = vec![first];
+        assert_ne!(mint_vsock_cid(&taken).unwrap(), first);
+    }
+
+    /// Every VM unit `systemctl show` lists, by name, with its state and
+    /// the record it names — quoted when the path has a space.
+    #[test]
+    fn the_units_say_which_vms_run_and_what_they_are() {
+        let shown = "Id=taste-vm-taste-a-x.service\nActiveState=active\n\
+                     Environment=\"TASTE_VM_RECORD=/d d/taste-a-x.machine.json\"\n\n\
+                     Id=taste-vm-taste-golden-y.service\nActiveState=deactivating\n\
+                     Environment=TASTE_VM_RECORD=/b/taste-golden-y.machine.json\n\n\
+                     Id=taste-vm-taste-b-z.service\nActiveState=inactive\nEnvironment=\n";
+        let units = parse_units(shown);
+        assert_eq!(
+            units,
+            vec![
+                (
+                    "taste-a-x".to_string(),
+                    VmState::Running,
+                    Some(PathBuf::from("/d d/taste-a-x.machine.json"))
+                ),
+                (
+                    "taste-golden-y".to_string(),
+                    VmState::Other("in shutdown".into()),
+                    Some(PathBuf::from("/b/taste-golden-y.machine.json"))
+                ),
+                ("taste-b-z".to_string(), VmState::ShutOff, None),
+            ]
+        );
+        assert_eq!(parse_units(""), vec![]);
+    }
+
+    #[test]
+    fn systemds_version_is_read_off_its_first_line() {
+        assert_eq!(
+            systemd_version("systemd 262 (262.1-1.fc45)\n+PAM +AUDIT\n"),
+            Some(262)
+        );
+        assert_eq!(systemd_version("vmspawn 1.0"), None);
+    }
+
+    /// The deferred shutdown is a timer of the user's, named for the
+    /// workspace, and its service powers off through machined: nothing of
+    /// it is a process of the IDE's.
+    #[test]
+    fn a_workspaces_shutdown_is_a_timer_named_for_it() {
+        let root = Path::new("/work/proj");
+        let unit = shutdown_unit(root);
+        assert!(unit.starts_with("taste-shutdown-"));
+        assert_ne!(unit, shutdown_unit(Path::new("/work/other")));
+        assert!(
+            !unit.starts_with("taste-vm-"),
+            "never taken for a VM's unit"
+        );
     }
 
     /// The guest says who may log in, what it is called, and that core
@@ -3509,7 +3642,7 @@ mod tests {
     }
 
     /// The guest's identity is decided before it boots, and its private
-    /// half is the one credential kept off qemu's command line.
+    /// half is the one secret.
     #[test]
     fn a_minted_host_key_is_installed_for_sshd() {
         let mut spec = guest();
@@ -3542,25 +3675,31 @@ mod tests {
             );
             assert!(!told["tmpfiles.extra"].value.contains("PRIVATE KEY"));
         }
-        // Placed, it is a file of its own, 0600, and every other credential
-        // is a string.
+        // Placed, every credential is a file of its own, 0600, which
+        // vmspawn reads by path — the secret's no different.
         let dir = tempfile::tempdir().unwrap();
-        let boot = GuestBoot::place(
+        let names = place_credentials(
             guest_credentials(&spec, GuestBase::Golden).unwrap(),
             dir.path(),
         )
         .unwrap();
-        assert_eq!(boot.files.len(), 1);
-        let file = std::path::Path::new(&boot.files[0].1);
+        assert_eq!(names.len(), 3);
         use std::os::unix::fs::PermissionsExt as _;
+        for name in &names {
+            assert_eq!(
+                std::fs::metadata(dir.path().join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "{name}"
+            );
+        }
         assert_eq!(
-            std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
-            0o600
+            std::fs::read_to_string(dir.path().join(GUEST_HOST_KEY_CREDENTIAL)).unwrap(),
+            spec.host_key.as_ref().unwrap().private
         );
-        assert!(boot
-            .strings
-            .iter()
-            .all(|(name, _)| name != GUEST_HOST_KEY_CREDENTIAL));
         // Without one, nothing is installed and sshd mints its own.
         let told = credentials(&guest(), GuestBase::AsShipped);
         assert!(!told["tmpfiles.extra"]
@@ -3639,68 +3778,6 @@ mod tests {
             );
         }
         assert!(GUEST_MASKED_UNITS.contains(&"zincati.service"));
-    }
-
-    /// The credentials go in as SMBIOS strings, base64 so nothing in them
-    /// needs quoting, and the secret as a fw_cfg file under systemd's
-    /// credential name.
-    #[test]
-    fn a_vm_boots_with_its_credentials_in_smbios_and_its_secret_in_fw_cfg() {
-        use base64::Engine as _;
-        let value = "line one, with a comma\n<and> 'quotes' & \"more\"\n";
-        let xml = domain_xml(&DomainSpec {
-            boot: GuestBoot {
-                strings: vec![("tmpfiles.extra".into(), value.into())],
-                files: vec![(
-                    "tmpfiles.ssh-host-key".into(),
-                    "/s/x.credentials/tmpfiles.ssh-host-key".into(),
-                )],
-            },
-            ..spec()
-        })
-        .unwrap();
-        assert!(
-            xml.contains(&format!(
-                "<entry>io.systemd.credential.binary:tmpfiles.extra={}</entry>",
-                base64::engine::general_purpose::STANDARD.encode(value)
-            )),
-            "{xml}"
-        );
-        assert!(xml.contains(
-            "<entry name='opt/io.systemd.credentials/tmpfiles.ssh-host-key' file='/s/x.credentials/tmpfiles.ssh-host-key'/>"
-        ), "{xml}");
-        assert!(!xml.contains("with a comma"), "{xml}");
-        // fw_cfg names are 55 bytes, and a name could otherwise inject.
-        for bad in ["", "a'/><x", &"n".repeat(29)] {
-            let spec = DomainSpec {
-                boot: GuestBoot {
-                    strings: vec![],
-                    files: vec![(bad.to_string(), "/f".into())],
-                },
-                ..spec()
-            };
-            assert!(domain_xml(&spec).is_err(), "{bad:?}");
-        }
-        for bad in ["", "a=b", "a:b", "a b", "</entry>"] {
-            let spec = DomainSpec {
-                boot: GuestBoot {
-                    strings: vec![(bad.to_string(), "v".into())],
-                    files: vec![],
-                },
-                ..spec()
-            };
-            assert!(domain_xml(&spec).is_err(), "{bad:?}");
-        }
-        // A VM told nothing has neither table.
-        let bare = domain_xml(&DomainSpec {
-            boot: GuestBoot::default(),
-            ..spec()
-        })
-        .unwrap();
-        assert!(
-            !bare.contains("<sysinfo") && !bare.contains("<smbios"),
-            "{bare}"
-        );
     }
 
     /// What a golden VM is given: its name, statically, the IDE's key for
@@ -3785,7 +3862,7 @@ mod tests {
     }
 
     /// Every name the guest is told under is one systemd takes and that
-    /// travels unquoted, the secret's short enough for fw_cfg.
+    /// travels unquoted, and each is a file vmspawn loads.
     #[test]
     fn every_credential_name_is_valid_where_it_travels() {
         let told = GuestSpec {
@@ -3806,56 +3883,40 @@ mod tests {
                     credential.name
                 );
                 assert!(seen.insert(&credential.name), "{} twice", credential.name);
-                if credential.secret {
-                    assert!(credential.name.len() <= FW_CFG_CREDENTIAL_NAME_MAX);
-                }
             }
             let dir = tempfile::tempdir().unwrap();
-            let boot = GuestBoot::place(list, dir.path()).unwrap();
-            assert!(domain_xml(&DomainSpec { boot, ..spec() }).is_ok());
+            let credentials = place_credentials(list, dir.path()).unwrap();
+            let placed = MachineRecord {
+                credentials,
+                credentials_dir: dir.path().to_path_buf(),
+                ..record()
+            };
+            assert!(vmspawn_argv(&placed, Path::new("/d/x.machine.json")).is_ok());
         }
         for bad in ["", ".hidden", "a:b", "a=b", "a/b", "a b", &"n".repeat(65)] {
             assert!(!credential_name_valid(bad), "{bad:?}");
         }
     }
 
-    /// libvirt hands qemu every OEM string in ONE argument (`-smbios
-    /// type=11,value=…,value=…`), and the kernel refuses an argument past
-    /// 128 KiB — qemu would not start. A whole guest's is about 27 KiB;
-    /// this fails well before it could matter.
-    #[test]
-    fn a_whole_guests_strings_fit_in_one_argument() {
-        use base64::Engine as _;
-        let told = GuestSpec {
-            deny_private_networks: true,
-            ..guest()
-        };
-        let argument: usize = guest_credentials(&told, GuestBase::AsShipped)
-            .unwrap()
-            .iter()
-            .filter(|c| !c.secret)
-            .map(|c| {
-                ",value=io.systemd.credential.binary:=".len()
-                    + c.name.len()
-                    + base64::engine::general_purpose::STANDARD
-                        .encode(&c.value)
-                        .len()
-            })
-            .sum();
-        assert!(argument < 64 * 1024, "{argument} bytes in one argument");
-    }
-
     /// No VM on this machine is configured through Ignition's fw_cfg file,
-    /// and neither the domain nor the code that writes one names it.
+    /// and neither its command nor the code that writes one names it.
     #[test]
     fn nothing_here_is_handed_an_ignition() {
         let ignition = concat!("opt/com.", "coreos/config");
         for base in [GuestBase::Golden, GuestBase::AsShipped] {
             let dir = tempfile::tempdir().unwrap();
-            let boot =
-                GuestBoot::place(guest_credentials(&guest(), base).unwrap(), dir.path()).unwrap();
-            let xml = domain_xml(&DomainSpec { boot, ..spec() }).unwrap();
-            assert!(!xml.contains("com.coreos"), "{xml}");
+            let credentials =
+                place_credentials(guest_credentials(&guest(), base).unwrap(), dir.path()).unwrap();
+            let argv = vmspawn_argv(
+                &MachineRecord {
+                    credentials,
+                    ..record()
+                },
+                Path::new("/d/x.machine.json"),
+            )
+            .unwrap();
+            assert!(!argv.join(" ").contains("com.coreos"), "{argv:?}");
+            assert!(!argv.join(" ").contains("fw_cfg"), "{argv:?}");
         }
         for (file, source) in [
             ("provision.rs", include_str!("provision.rs")),
@@ -4047,32 +4108,11 @@ mod tests {
         }
     }
 
-    /// A VM made before the balloon gets it in place of the no-balloon it
-    /// was made with, and one that has it is left alone.
+    /// The guest tuning lets systemd's vsock ssh through SELinux only where
+    /// the module is missing, and the module is exactly what a session
+    /// needs; and it grows the root filesystem first, idempotently.
     #[test]
-    fn an_older_domain_is_given_the_balloon() {
-        let old = "<devices>\n    <memballoon model='none'/>\n  </devices>";
-        let new = with_balloon(old).expect("swapped");
-        assert!(new.contains(GUEST_BALLOON), "{new}");
-        assert!(!new.contains("model='none'"), "{new}");
-        assert_eq!(with_balloon(&new), None);
-        assert_eq!(with_balloon(&domain_xml(&spec()).unwrap()), None);
-    }
-
-    /// A new domain has the vsock device, a VM made before it gets it once
-    /// and inside its devices, and the guest tuning lets systemd's vsock
-    /// ssh through SELinux only where the module is missing.
-    #[test]
-    fn a_guest_gets_its_vsock_ssh() {
-        let new = domain_xml(&spec()).unwrap();
-        assert!(new.contains(GUEST_VSOCK), "{new}");
-        assert_eq!(with_vsock(&new), None);
-        let old = "<domain>\n  <devices>\n    <rng/>\n  </devices>\n</domain>";
-        let given = with_vsock(old).expect("added");
-        let device = given.find(GUEST_VSOCK).unwrap();
-        assert!(device < given.find("</devices>").unwrap(), "{given}");
-        assert_eq!(with_vsock(&given), None);
-
+    fn a_guest_gets_its_vsock_ssh_and_its_whole_disk() {
         let script = guest_tuning_script();
         let (name, cil) = GUEST_VSOCK_SSH_POLICY;
         assert!(
@@ -4088,6 +4128,13 @@ mod tests {
             assert!(cil.lines().any(|line| line == rule), "{rule}");
         }
         assert_eq!(cil.lines().count(), 3, "exactly what a session needs");
+        assert!(script.starts_with(GUEST_GROW_SCRIPT), "{script}");
+        assert!(GUEST_GROW_SCRIPT.contains("growpart"));
+        assert!(
+            GUEST_GROW_SCRIPT.contains("[ $? -eq 1 ]"),
+            "nothing to grow is not a failure"
+        );
+        assert!(GUEST_GROW_SCRIPT.contains("xfs_growfs"));
     }
 
     /// A guest not asked to be isolated carries no ruleset at all, rather
@@ -4125,39 +4172,32 @@ mod tests {
     /// Names are the prefix and six characters of entropy — never a
     /// counter — and two draws differ.
     #[test]
-    fn domain_names_carry_the_workspace_and_entropy_not_a_counter() {
+    fn vm_names_carry_the_workspace_and_entropy_not_a_counter() {
         let root = Path::new("/work/proj");
-        let prefix = domain_prefix(root);
+        let prefix = vm_prefix(root);
         assert!(prefix.starts_with("taste-"));
         assert!(prefix.ends_with('-'));
-        let a = mint_domain_name(root).unwrap();
-        let b = mint_domain_name(root).unwrap();
+        let a = mint_vm_name(root).unwrap();
+        let b = mint_vm_name(root).unwrap();
         assert!(a.starts_with(&prefix) && b.starts_with(&prefix));
         assert_eq!(a.len(), prefix.len() + NAME_ENTROPY);
         assert!(a[prefix.len()..]
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
         assert_ne!(a, b);
-        // A domain name is also a valid hostname and a valid podman
+        // A VM's name is also a valid hostname, unit name, and podman
         // connection name: no whitespace, no dots to confuse a resolver.
         assert!(!a.contains(|c: char| c.is_whitespace() || c == '.'));
     }
 
-    /// `virsh dominfo` as libvirt prints it, into the row's numbers.
+    /// A VM's facts are its record's size and what was measured of it.
     #[test]
-    fn dominfo_is_read_as_libvirt_prints_it() {
-        let info = "Id:             3\n\
-                    Name:           taste-799f-k7m2qx\n\
-                    UUID:           8f4e6e18-ab9e-42a4-bbf7-112d2d83f4a4\n\
-                    OS Type:        hvm\n\
-                    State:          running\n\
-                    CPU(s):         12\n\
-                    CPU time:       55.3s\n\
-                    Max memory:     10485760 KiB\n\
-                    Used memory:    10485760 KiB\n\
-                    Persistent:     yes\n\
-                    Autostart:      disable\n";
-        let facts = facts_from_dominfo(info, 64, Some(3 * 1024 * 1024 * 1024));
+    fn facts_are_the_record_and_the_measure() {
+        let made = MachineRecord {
+            vcpus: 12,
+            ..record()
+        };
+        let facts = VmFacts::of_record(&made, true, 64, Some(3 * 1024 * 1024 * 1024));
         assert!(facts.running);
         assert_eq!(facts.cpus, 12);
         assert_eq!(facts.memory_mib, 10240);
@@ -4168,7 +4208,7 @@ mod tests {
         );
         assert!(summary.contains("10.0 GiB committed"), "{summary}");
         assert!(summary.contains("3.0 GiB on disk of 64 GiB"), "{summary}");
-        let stopped = facts_from_dominfo(&info.replace("running", "shut off"), 64, None);
+        let stopped = VmFacts::of_record(&made, false, 64, None);
         assert!(!stopped.running);
         assert!(stopped.summary().contains("unmeasured"));
     }
@@ -4190,36 +4230,66 @@ mod tests {
     }
 
     #[test]
-    fn domain_states_are_the_two_the_ide_acts_on_and_the_rest() {
-        assert_eq!(DomainState::parse("running\n"), DomainState::Running);
-        assert_eq!(DomainState::parse("shut off"), DomainState::ShutOff);
+    fn unit_states_are_the_two_the_ide_acts_on_and_the_rest() {
+        assert_eq!(VmState::of_unit("active\n"), VmState::Running);
+        assert_eq!(VmState::of_unit("activating"), VmState::Running);
+        assert_eq!(VmState::of_unit("inactive"), VmState::ShutOff);
+        assert_eq!(VmState::of_unit("failed"), VmState::ShutOff);
         assert_eq!(
-            DomainState::parse("paused"),
-            DomainState::Other("paused".into())
+            VmState::of_unit("deactivating"),
+            VmState::Other("in shutdown".into())
+        );
+        assert_eq!(
+            VmState::of_unit("maintenance"),
+            VmState::Other("maintenance".into())
         );
     }
 
-    /// The connection is the domain, and the URI names the rootless
-    /// socket of the guest's user through the ssh forward.
+    /// The connection is the VM's name, and the URI the socket its forward
+    /// keeps here; a cloud host's is ssh through its tunnel, as core, to the
+    /// guest's rootless socket. Its record is beside its disk, a builder's
+    /// beside the builder's.
     #[test]
     fn a_vm_is_reached_as_core_through_its_forward() {
         let vm = Vm {
             domain: "taste-799f-k7m2qx".into(),
-            ssh_port: 40022,
+            ssh: SshAddr::Vsock(40022),
             workspace_root: "/work/proj".into(),
-            state: DomainState::ShutOff,
+            state: VmState::ShutOff,
             cloud: None,
         };
         assert_eq!(vm.connection(), "taste-799f-k7m2qx");
         assert_eq!(
             vm.podman_uri(),
+            format!(
+                "unix://{}",
+                podman_socket_path("taste-799f-k7m2qx").display()
+            )
+        );
+        let tunnelled = Vm {
+            ssh: SshAddr::Loopback(40022),
+            ..vm.clone()
+        };
+        assert_eq!(
+            tunnelled.podman_uri(),
             "ssh://core@127.0.0.1:40022/run/user/1000/podman/podman.sock"
         );
         assert!(vm
             .disk_path()
             .ends_with("guests/machines/taste-799f-k7m2qx.qcow2"));
+        assert_eq!(
+            vm.record_path(),
+            disks_dir().join("taste-799f-k7m2qx.machine.json")
+        );
         assert!(vm
             .credentials_dir()
             .ends_with("guest/taste-799f-k7m2qx.credentials"));
+        let builder = Vm {
+            domain: format!("{}abc123", crate::golden::BUILDER_PREFIX),
+            ..vm
+        };
+        assert!(builder
+            .record_path()
+            .starts_with(crate::golden::builder_dir()));
     }
 }

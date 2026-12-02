@@ -52,18 +52,19 @@
 //!    adopted rather than provisioned, and the seam a remote provisioner
 //!    will terminate at;
 //! 2. otherwise a VM from this workspace's pool (`crate::pool`) — one
-//!    libvirt has for it, or a new one when it has none and the host has
-//!    room. **Provisioning is automatic**: a host with a user-session
-//!    libvirt gets a VM per workspace without being asked, because
-//!    configuring nothing is choosing the default provisioner;
+//!    this machine has for it, or a new one when it has none and the host
+//!    has room. **Provisioning is automatic**: a host whose systemd runs
+//!    VMs rootless (`systemd-vmspawn --user`) gets a VM per workspace
+//!    without being asked, because configuring nothing is choosing the
+//!    default provisioner;
 //! 3. otherwise **nothing**, and the environments say so.
 //!
 //! # Loud when chosen and lost; a log line when nothing could be asked
 //!
 //! A VM that exists for this workspace and will not come up, or a
 //! connection the user named that does not answer, is a note — toast and
-//! app log — because the user did not get what they chose. A host with no
-//! libvirt at all is a log line and the same refusal: nothing was chosen,
+//! app log — because the user did not get what they chose. A host that
+//! cannot run a VM at all is a log line and the same refusal: nothing was chosen,
 //! so there is nothing to shout about, but there is also nothing to run
 //! on, and every environment's row says which provisioner is missing.
 //! [`Descent`] is that distinction, made explicit and testable.
@@ -110,7 +111,7 @@ impl Provider {
     /// One phrase, for the environment facts and the log.
     pub fn describe(&self) -> String {
         match self {
-            Provider::Vm { domain } => format!("VM {domain} (local libvirt, KVM)"),
+            Provider::Vm { domain } => format!("VM {domain} (systemd-vmspawn, KVM)"),
             Provider::Remote { connection } => {
                 format!("remote podman over connection {connection}")
             }
@@ -138,8 +139,8 @@ pub struct Substrate {
     /// substrate costs without asking the hypervisor again on a UI thread.
     vm: Option<VmFacts>,
     /// The VM itself, when the provider is one: what placing a checkout
-    /// there needs — its ssh port, its workspace — without asking libvirt
-    /// again.
+    /// there needs — its ssh address, its workspace — without asking the
+    /// provisioner again.
     vm_info: Option<Vm>,
     /// The ladder has not run yet, and will: a start that finds this waits
     /// rather than refusing ([`Self::is_pending`]).
@@ -158,7 +159,7 @@ pub const CONNECTION_OVERRIDE_ENV: &str = "TASTE_PODMAN_CONNECTION";
 /// connection they named that does not answer, a VM that exists for this
 /// workspace and will not come up, a VM that could not be made, a host
 /// with no room for one: chosen, and lost — loud. A hypervisor that could
-/// not be asked at all — libvirt not installed — is a log line: nothing
+/// not be asked at all — no systemd-vmspawn that runs rootless — is a log line: nothing
 /// was chosen. Either way the ladder ends on [`Provider::None`] now, and
 /// the environments carry the refusal to their rows; what the note decides
 /// is whether the WINDOW is interrupted about it.
@@ -180,8 +181,8 @@ pub enum Descent {
         committed_mib: u64,
         host_mib: u64,
     },
-    /// A hypervisor could not be asked about guests at all: libvirt is
-    /// absent, or the binary is not there. Nothing was chosen, because
+    /// A hypervisor could not be asked about guests at all: systemd-vmspawn
+    /// is absent or too old, or KVM is off. Nothing was chosen, because
     /// nothing could be — so this is a log line and not a toast, and the
     /// environments' rows carry the reason.
     QueryFailed { what: &'static str, error: String },
@@ -210,7 +211,7 @@ impl Descent {
                 committed_mib,
                 host_mib,
             } => Some(format!(
-                "local libvirt is at capacity: {running} VM{} already committing \
+                "this machine is at capacity: {running} VM{} already committing \
                  {:.1} of {:.1} GiB; this workspace's environments cannot start until \
                  one is stopped",
                 if *running == 1 { "" } else { "s" },
@@ -228,8 +229,9 @@ impl Descent {
         match self {
             Self::QueryFailed { what, error } => Some(format!(
                 "{what} could not be asked about guests ({error}); no VM was selected, \
-                 and this workspace's environments cannot start without one — install \
-                 a user-session libvirt, or point the IDE at a provisioner"
+                 and this workspace's environments cannot start without one — the IDE's \
+                 VMs need systemd {} or later and KVM, or point the IDE at a provisioner",
+                crate::provision::MIN_SYSTEMD
             )),
             Self::NothingChosen => None,
             // The loud ones are logged from their note, at warn.
@@ -426,11 +428,11 @@ impl Substrate {
             Ok((vm, facts)) => return Arc::new(Self::vm(&vm, facts, local.sandboxed())),
             // A probe run: nothing asked, nothing said, nothing run.
             Err(PoolError::Skipped) => quiet.push(Descent::NothingChosen),
-            // libvirt is not installed, or its session daemon will not
-            // start: nothing was chosen. The IDE's own devcontainer and
-            // every host without virtualisation take this branch.
+            // systemd-vmspawn is not there or too old, or KVM is off:
+            // nothing was chosen. The IDE's own devcontainer and every host
+            // without virtualisation take this branch.
             Err(PoolError::Unavailable(e)) => quiet.push(Descent::QueryFailed {
-                what: "libvirt",
+                what: "systemd-vmspawn",
                 error: format!("{e:#}"),
             }),
             Err(PoolError::AtCapacity {
@@ -740,13 +742,13 @@ mod tests {
         // Never chosen — a log line, not a toast, and still a reason the
         // environments can give.
         let absent = Descent::QueryFailed {
-            what: "libvirt",
-            error: "running virsh: No such file or directory (os error 2)".into(),
+            what: "systemd-vmspawn",
+            error: "running systemd-vmspawn: No such file or directory (os error 2)".into(),
         };
         assert_eq!(absent.note(), None, "nothing was chosen; nothing to shout");
         let logged = absent.log_line().expect("still worth recording");
         assert!(logged.contains("no VM was selected"), "{logged}");
-        assert!(logged.contains("libvirt"), "{logged}");
+        assert!(logged.contains("systemd-vmspawn"), "{logged}");
         assert_eq!(absent.reason(), Some(logged));
 
         assert_eq!(Descent::NothingChosen.note(), None);
@@ -766,7 +768,7 @@ mod tests {
             false,
             &[
                 Descent::QueryFailed {
-                    what: "libvirt",
+                    what: "systemd-vmspawn",
                     error: "absent".into(),
                 },
                 Descent::NothingChosen,
@@ -776,9 +778,9 @@ mod tests {
         assert_eq!(quiet.provider(), &Provider::None);
         assert_eq!(quiet.note(), None);
         let log = quiet.log().expect("recorded");
-        assert!(log.contains("libvirt"), "{log}");
+        assert!(log.contains("systemd-vmspawn"), "{log}");
         assert!(!quiet.can_host(&local_checkout));
-        assert!(quiet.refusal(&local_checkout).contains("libvirt"));
+        assert!(quiet.refusal(&local_checkout).contains("systemd-vmspawn"));
         assert!(quiet.resource().is_none());
         // Nothing reaches the host through it: the target is a connection
         // podman does not have.
@@ -858,14 +860,14 @@ mod tests {
 
     /// A VM's row carries what the VM costs the host, because no
     /// per-environment number can: the VM's memory is committed by the VM,
-    /// not by the environments inside it. The connection is the domain.
+    /// not by the environments inside it. The connection is the VM's name.
     #[test]
     fn a_provisioned_vm_shows_up_as_its_own_resource_row() {
         let vm = Vm {
             domain: "taste-799f-k7m2qx".into(),
-            ssh_port: 40022,
+            ssh: crate::provision::SshAddr::Loopback(40022),
             workspace_root: "/work/proj".into(),
-            state: crate::provision::DomainState::Running,
+            state: crate::provision::VmState::Running,
             cloud: None,
         };
         let substrate = Substrate::vm(
@@ -892,7 +894,10 @@ mod tests {
         assert_eq!(row.name, "taste-799f-k7m2qx");
         assert!(row.status.contains("10.0 GiB"), "{}", row.status);
         assert!(row.status.contains("12 vCPU"), "{}", row.status);
-        assert_eq!(substrate.vm_details().map(|v| v.ssh_port), Some(40022));
+        assert_eq!(
+            substrate.vm_details().map(|v| v.ssh),
+            Some(crate::provision::SshAddr::Loopback(40022))
+        );
     }
 
     /// A VM hosts only checkouts that are in it. A checkout on this host
@@ -904,9 +909,9 @@ mod tests {
         use taste_core::environment::Checkout;
         let vm = Vm {
             domain: "taste-a".into(),
-            ssh_port: 40022,
+            ssh: crate::provision::SshAddr::Loopback(40022),
             workspace_root: "/work/proj".into(),
-            state: crate::provision::DomainState::Running,
+            state: crate::provision::VmState::Running,
             cloud: None,
         };
         let on_vm = Substrate::vm(

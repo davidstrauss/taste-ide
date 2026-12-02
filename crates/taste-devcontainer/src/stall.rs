@@ -62,7 +62,7 @@ done | sort -u
 /// Run the check in `vm`, and say which containers' scopes it let go.
 /// Blocking: an ssh round trip and the check's own two seconds.
 pub fn unstick(keys: &Keys, vm: &Vm) -> Result<Vec<String>> {
-    let (program, argv) = keys.ssh_argv(vm.ssh_port, ["sh", "-s"]);
+    let (program, argv) = keys.ssh_argv(vm.ssh, ["sh", "-s"]);
     let mut child = std::process::Command::new(&program)
         .args(&argv)
         .stdin(std::process::Stdio::piped())

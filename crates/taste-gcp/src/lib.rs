@@ -10,7 +10,7 @@
 //! and closes. The second is the
 //! substrate's cloud provisioner (ENVIRONMENTS → "Phase 3 — cloud
 //! provisioners"), which places environments in GCP the way the local
-//! pool places them under libvirt. So the layering is:
+//! pool places them on this machine. So the layering is:
 //!
 //! - [`resources`]: what a workspace's networks, rules, disks, and
 //!   instances look like as Compute API request bodies, built from typed

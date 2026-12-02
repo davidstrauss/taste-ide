@@ -25,7 +25,7 @@ podman run --rm --userns=keep-id:uid=1000,gid=1000 \
 container the IDE runs is in a VM that takes this machine's memory as a
 commitment (a VM's memory is committed, not shared — qemu's RSS climbs to
 the ceiling under a build, and the guest hands back what it frees, and
-cache gone cold, only after: `provision::GUEST_BALLOON`), and this devcontainer, the one you build in, is
+cache gone cold, only after: `provision`'s "The balloon"), and this devcontainer, the one you build in, is
 rootless podman on this machine's kernel. So a build that goes wrong
 still takes the machine down: two concurrent `cargo build`s power-cycled
 this host twice. **Never start a workspace-wide build while another
@@ -34,10 +34,12 @@ container's memory limit (`--memory=16g --memory-swap=16g` on a bare
 `podman run`), and prefer `cargo check` and per-crate tests until the
 final gate.
 
-**Where the IDE's own containers run, as of 2026-10-03.** In a Fedora
-CoreOS VM the IDE provisions per workspace through user-session libvirt
+**Where the IDE's own containers run, as of 2026-12-02.** In a Fedora
+CoreOS VM the IDE provisions per workspace under systemd-vmspawn, each VM
+a transient service of the user's own systemd (`taste-vm-<name>`),
+reached by ssh over vsock and its podman through a forwarded socket
 (`taste_devcontainer::provision`, `pool`, `sizing`; a pool per workspace,
-environments placed across it by capacity) — or, when an environment is
+environments placed across it by capacity; docs/spikes/vmspawn.md) — or, when an environment is
 started with the cloud Start (or `environment_create`'s `where: "cloud"`), on a
 host of the same pool in the project's GCP, reached through an IAP tunnel
 (`taste_devcontainer::cloud`; ENVIRONMENTS → "Cloud hosts, as built";

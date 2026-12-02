@@ -76,8 +76,9 @@ pub fn sandboxed() -> bool {
 
 /// A **host** command, wrapped for the sandbox when there is one.
 ///
-/// podman is not the only program the IDE runs on the host: `virsh`,
-/// `qemu-img`, `xz`, `ssh`, and `ssh-keygen` all live there too, and every
+/// podman is not the only program the IDE runs on the host: `systemd-run`,
+/// `systemctl`, `machinectl`, `qemu-img`, `xz`, `ssh`, and `ssh-keygen` all
+/// live there too, and every
 /// one of them has to be reached the same way podman is — through
 /// `flatpak-spawn --host` from inside the sandbox, directly otherwise.
 /// One wrapper, so the sandbox fact is decided in one place; the podman
@@ -265,15 +266,15 @@ mod tests {
     #[test]
     fn a_host_program_is_wrapped_exactly_as_podman_is() {
         assert_eq!(
-            host_argv(false, "virsh", ["-c", "qemu:///session", "list"]),
+            host_argv(false, "machinectl", ["--user", "list"]),
             (
-                "virsh".to_string(),
-                vec!["-c".to_string(), "qemu:///session".into(), "list".into()]
+                "machinectl".to_string(),
+                vec!["--user".to_string(), "list".into()]
             )
         );
-        let (program, args) = host_argv(true, "virsh", ["list"]);
+        let (program, args) = host_argv(true, "machinectl", ["list"]);
         assert_eq!(program, "flatpak-spawn");
-        assert_eq!(args, vec!["--host", "virsh", "list"]);
+        assert_eq!(args, vec!["--host", "machinectl", "list"]);
         // ...and podman's own local form is that rule with nothing added.
         let (p, a) = PodmanTarget::local(true).argv(["ps"]);
         assert_eq!((p, a), host_argv(true, "podman", ["ps"]));

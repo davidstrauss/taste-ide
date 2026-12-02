@@ -1,19 +1,20 @@
 //! The pool's cloud hosts: VMs of the workspace's pool made in the
-//! project's Google Cloud instead of under libvirt (ENVIRONMENTS → "VM
+//! project's Google Cloud instead of on this machine (ENVIRONMENTS → "VM
 //! provisioners", "Phase 3 — cloud provisioners"; David, 2026-10-03: "I
 //! want you to now complete the work to provision environments on cloud
 //! VM(s)").
 //!
 //! **Nothing below the substrate learns a new word.** A cloud host boots
-//! the same Fedora CoreOS release as the local pool, from the same
-//! Ignition ([`crate::provision::ignition`]) with the same keys, so it
-//! holds environments exactly as a local VM does; and it is reached the
-//! same way — ssh on a loopback port, which here is the far end of an
-//! IAP tunnel (`taste_gcp::gcloud::Gcloud::tunnel`) the IDE keeps open
-//! while it uses the host. The [`Vm`] it hands the pool is therefore an
-//! ordinary one, `127.0.0.1:<port>`, with [`CloudPlace`] saying where it
-//! really is; the keys, `known_hosts`, the podman connection, the git
-//! URLs, and the files service work unchanged.
+//! the same Fedora CoreOS release as the local pool, told what a local
+//! VM's credentials tell it ([`crate::provision::cloud_ignition`]) with the
+//! same keys, so it holds environments exactly as a local VM does; and it
+//! is reached the same way — ssh with the workspace's key, here on a
+//! loopback port that is the far end of an IAP tunnel
+//! (`taste_gcp::gcloud::Gcloud::tunnel`) the IDE keeps open while it uses
+//! the host. The [`Vm`] it hands the pool is therefore an ordinary one,
+//! [`SshAddr::Loopback`], with [`CloudPlace`] saying where it really is;
+//! the keys, `known_hosts`, the podman connection, the git URLs, and the
+//! files service work unchanged.
 //!
 //! **What is kept, and where.** Each host is recorded in
 //! `cloud-hosts.json` in the workspace's IDE state: its instance, zone,
@@ -41,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use taste_core::PodmanTarget;
 
 use crate::keys::Keys;
-use crate::provision::{DomainState, GuestSpec, Vm, VmFacts};
+use crate::provision::{GuestSpec, SshAddr, Vm, VmFacts, VmState};
 
 /// Where a cloud host is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,12 +122,12 @@ fn record_cache() -> &'static Mutex<HashMap<PathBuf, Vec<HostRecord>>> {
 }
 
 /// The last state seen for each host, so listing the pool asks nobody.
-fn known_states() -> &'static Mutex<HashMap<String, DomainState>> {
-    static KNOWN: OnceLock<Mutex<HashMap<String, DomainState>>> = OnceLock::new();
+fn known_states() -> &'static Mutex<HashMap<String, VmState>> {
+    static KNOWN: OnceLock<Mutex<HashMap<String, VmState>>> = OnceLock::new();
     KNOWN.get_or_init(Default::default)
 }
 
-fn remember(name: &str, state: DomainState) {
+fn remember(name: &str, state: VmState) {
     known_states()
         .lock()
         .unwrap()
@@ -135,11 +136,11 @@ fn remember(name: &str, state: DomainState) {
 
 /// GCE's instance status as the pool's states: only `RUNNING` is running,
 /// and a stopped instance is shut off.
-fn state_of(status: Option<&str>) -> DomainState {
+fn state_of(status: Option<&str>) -> VmState {
     match status {
-        Some("RUNNING") => DomainState::Running,
-        Some("TERMINATED") | Some("STOPPED") | None => DomainState::ShutOff,
-        Some(other) => DomainState::Other(other.to_ascii_lowercase()),
+        Some("RUNNING") => VmState::Running,
+        Some("TERMINATED") | Some("STOPPED") | None => VmState::ShutOff,
+        Some(other) => VmState::Other(other.to_ascii_lowercase()),
     }
 }
 
@@ -149,7 +150,7 @@ pub struct CloudSession {
     workspace_root: PathBuf,
     sandboxed: bool,
     /// The VM log, as the local provisioner keeps one
-    /// (`LibvirtSession::with_sink`).
+    /// (`VmSession::with_sink`).
     sink: Option<crate::provision::StepSink>,
 }
 
@@ -256,14 +257,14 @@ impl CloudSession {
     fn vm_of(&self, record: &HostRecord) -> Vm {
         Vm {
             domain: record.name.clone(),
-            ssh_port: record.ssh_port,
+            ssh: SshAddr::Loopback(record.ssh_port),
             workspace_root: self.workspace_root.clone(),
             state: known_states()
                 .lock()
                 .unwrap()
                 .get(&record.name)
                 .cloned()
-                .unwrap_or(DomainState::ShutOff),
+                .unwrap_or(VmState::ShutOff),
             cloud: Some(CloudPlace {
                 project: record.project.clone(),
                 zone: record.zone.clone(),
@@ -290,7 +291,7 @@ impl CloudSession {
     pub fn facts(&self, vm: &Vm) -> Result<VmFacts> {
         let record = self.record(&vm.domain)?;
         Ok(VmFacts {
-            running: vm.state == DomainState::Running,
+            running: vm.state == VmState::Running,
             cpus: u64::from(record.cpus),
             memory_mib: record.memory_mib,
             disk_ceiling_gib: taste_gcp::hosts::HOST_DISK_GIB,
@@ -353,8 +354,8 @@ impl CloudSession {
         let mut records = self.records();
         records.push(record.clone());
         self.store(&records)?;
-        keys.record_host(ssh_port)?;
-        remember(&name, DomainState::Running);
+        keys.record_host(SshAddr::Loopback(ssh_port))?;
+        remember(&name, VmState::Running);
         report(&format!(
             "{name} made on {machine} in {}: {cpus} vCPU, {memory_mib} MiB, reached through \
              IAP on 127.0.0.1:{ssh_port}",
@@ -364,7 +365,7 @@ impl CloudSession {
     }
 
     /// The host's state, asked of GCP.
-    pub async fn state(&self, vm: &Vm) -> Result<DomainState> {
+    pub async fn state(&self, vm: &Vm) -> Result<VmState> {
         let place = vm
             .cloud
             .as_ref()
@@ -416,7 +417,7 @@ impl CloudSession {
                 taste_gcp::hosts::start(&gcp, &loc, &vm.domain).await?;
             }
         }
-        remember(&vm.domain, DomainState::Running);
+        remember(&vm.domain, VmState::Running);
         self.wait_ready(vm, &place, report).await?;
         let mut facts = self.facts(vm)?;
         facts.running = true;
@@ -438,9 +439,12 @@ impl CloudSession {
                 .join(format!("cloud-tunnel-{}.log", vm.domain)),
         )
         .context("opening the tunnel's log")?;
-        let mut command =
-            self.gcloud(&place.project)
-                .tunnel(&vm.domain, &place.zone, 22, vm.ssh_port);
+        let SshAddr::Loopback(port) = vm.ssh else {
+            bail!("{} is not reached through a tunnel", vm.domain);
+        };
+        let mut command = self
+            .gcloud(&place.project)
+            .tunnel(&vm.domain, &place.zone, 22, port);
         command
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::from(log));
@@ -460,7 +464,7 @@ impl CloudSession {
 
     /// Wait for ssh through the tunnel, register the podman connection,
     /// and wait for podman in the guest — the cloud half of
-    /// `LibvirtSession::wait_ready`. The tunnel accepts a connection before
+    /// `VmSession::wait_ready`. The tunnel accepts a connection before
     /// the host does, so the test is an ssh round trip, not a connect.
     async fn wait_ready(
         &self,
@@ -471,12 +475,12 @@ impl CloudSession {
         let deadline = Instant::now() + READY_TIMEOUT;
         let keys = Keys::for_workspace(&self.workspace_root);
         report(&format!(
-            "waiting for {}'s sshd through IAP on 127.0.0.1:{}",
-            vm.domain, vm.ssh_port
+            "waiting for {}'s sshd through IAP on {}",
+            vm.domain, vm.ssh
         ));
         loop {
             self.ensure_tunnel(vm, place)?;
-            let (program, args) = keys.ssh_argv(vm.ssh_port, ["true"]);
+            let (program, args) = keys.ssh_argv(vm.ssh, ["true"]);
             let reached = tokio::time::timeout(
                 Duration::from_secs(30),
                 tokio::process::Command::new(program)
@@ -533,7 +537,7 @@ impl CloudSession {
             .as_ref()
             .with_context(|| format!("{} is not a cloud host", vm.domain))?;
         taste_gcp::hosts::stop(&self.gcp(&place.project), &Self::location(vm)?, &vm.domain).await?;
-        remember(&vm.domain, DomainState::ShutOff);
+        remember(&vm.domain, VmState::ShutOff);
         Ok(())
     }
 
@@ -587,13 +591,10 @@ mod tests {
 
     #[test]
     fn only_running_is_running_and_a_stopped_host_is_shut_off() {
-        assert_eq!(state_of(Some("RUNNING")), DomainState::Running);
-        assert_eq!(state_of(Some("TERMINATED")), DomainState::ShutOff);
-        assert_eq!(state_of(None), DomainState::ShutOff);
-        assert_eq!(
-            state_of(Some("STAGING")),
-            DomainState::Other("staging".into())
-        );
+        assert_eq!(state_of(Some("RUNNING")), VmState::Running);
+        assert_eq!(state_of(Some("TERMINATED")), VmState::ShutOff);
+        assert_eq!(state_of(None), VmState::ShutOff);
+        assert_eq!(state_of(Some("STAGING")), VmState::Other("staging".into()));
     }
 
     #[test]
@@ -621,7 +622,7 @@ mod tests {
         };
         let vm = session.vm_of(&record);
         assert!(vm.is_cloud());
-        assert_eq!(vm.ssh_port, 42022);
+        assert_eq!(vm.ssh, SshAddr::Loopback(42022));
         assert_eq!(
             vm.podman_uri(),
             "ssh://core@127.0.0.1:42022/run/user/1000/podman/podman.sock"

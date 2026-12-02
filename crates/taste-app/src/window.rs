@@ -1102,7 +1102,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             // Refresh is the one gesture that means "ask everything again".
             let environments = environments_for_refresh.clone();
             // A ladder that never resolved — a VM caught mid-shutdown by a
-            // relaunch, libvirt asleep — is the other thing Refresh brings
+            // relaunch, the user's systemd slow to answer — is the other thing Refresh brings
             // back: the whole reconcile again, which is idempotent.
             if !environments.substrate().is_resolved() && !environments.substrate().is_pending() {
                 let environments = environments.clone();
@@ -5604,10 +5604,10 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                     // them is lost to a warm boot next launch — after a
                     // grace, which a relaunch inside it cancels
                     // (`shutdown_deferred`), so closing and reopening does
-                    // not cost a shutdown and a boot. One sleeper for the
-                    // workspace, detached, which lists its VMs itself when
-                    // it fires.
-                    let vms = taste_devcontainer::LibvirtSession::new()
+                    // not cost a shutdown and a boot. One timer of the
+                    // user's for the workspace, which lists its VMs itself
+                    // when it fires.
+                    let vms = taste_devcontainer::VmSession::new()
                         .shutdown_deferred(
                             &root,
                             taste_devcontainer::provision::CLOSE_SHUTDOWN_GRACE,

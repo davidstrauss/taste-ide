@@ -868,7 +868,7 @@ pub fn ensure_container(
     // guest yet to make it.
     let keys = crate::keys::Keys::for_workspace(workspace_root);
     let (program, args) = keys.ssh_argv(
-        vm.ssh_port,
+        vm.ssh,
         [
             "mkdir".to_string(),
             "-p".into(),

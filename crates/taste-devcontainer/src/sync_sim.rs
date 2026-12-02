@@ -40,7 +40,7 @@ use taste_core::files::Files;
 
 use crate::keys::Keys;
 use crate::peer::{sync_primary_peer_with, PeerSync, Resolve, Side};
-use crate::provision::{DomainState, Vm};
+use crate::provision::{Vm, VmState};
 
 /// splitmix64: small, fast, and the same sequence from the same seed on
 /// every machine, which is what replaying a seed needs.
@@ -157,9 +157,9 @@ impl World {
         let keys = Keys::at(root.path().join("keys")).with_ssh_for_tests(&ssh);
         let vm = Vm {
             domain: "sim".into(),
-            ssh_port: 22,
+            ssh: crate::provision::SshAddr::Loopback(22),
             workspace_root: root.path().join("folder"),
-            state: DomainState::Running,
+            state: VmState::Running,
             cloud: None,
         };
         let world = World {

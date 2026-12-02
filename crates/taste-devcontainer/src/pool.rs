@@ -6,9 +6,10 @@
 //! each VM has left, because a few smaller VMs are easier to obtain than
 //! one large one (David, 2026-09-20). The pool is what the ladder asks for a VM, what the window
 //! stops when it closes, and what the startup sweep reconciles against
-//! libvirt. It holds nothing: every question is answered by enumerating
-//! the provisioner by the workspace's name prefix (`provision::domain_prefix`),
-//! so there is no list to keep in step with the hypervisor's.
+//! the VMs' records. It holds nothing: every question is answered by
+//! enumerating the provisioner by the workspace's name prefix
+//! (`provision::vm_prefix`), so there is no list to keep in step with the
+//! provisioner's.
 //!
 //! # Auto-provisioned, and what stops it
 //!
@@ -24,8 +25,9 @@
 //!   for a screenshot would be a gigabyte of disk and a minute of boot for
 //!   a frame nobody watches.
 //!
-//! A host without libvirt is neither: nothing was chosen there, so the
-//! ladder records it and moves on (`substrate::Descent`).
+//! A host that cannot run the IDE's VMs — no systemd-vmspawn new enough,
+//! no KVM — is neither: nothing was chosen there, so the ladder records it
+//! and moves on (`substrate::Descent`).
 
 use std::path::{Path, PathBuf};
 
@@ -33,7 +35,7 @@ use anyhow::Result;
 
 use crate::cloud::CloudSession;
 use crate::config::Grant;
-use crate::provision::{DomainState, LibvirtSession, Vm, VmFacts};
+use crate::provision::{Vm, VmFacts, VmSession, VmState};
 use crate::sizing::{self, Sizing};
 
 /// Why the pool could not supply a VM. The ladder turns each into the
@@ -42,8 +44,8 @@ use crate::sizing::{self, Sizing};
 pub enum PoolError {
     /// A probe run. Nothing was chosen, nothing is said.
     Skipped,
-    /// The provisioner cannot be used on this host at all — libvirt absent,
-    /// its daemon not answering. Nothing was chosen; a log line.
+    /// The provisioner cannot be used on this host at all — systemd-vmspawn
+    /// absent or too old, KVM off. Nothing was chosen; a log line.
     Unavailable(anyhow::Error),
     /// The host has no room for another VM. Chosen, and refused: loud.
     AtCapacity {
@@ -110,11 +112,11 @@ pub fn best_fit(
 /// wait.
 const POWER_OFF_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// One workspace's VMs: the ones under libvirt on this host, and its
-/// cloud hosts ([`crate::cloud`]).
+/// One workspace's VMs: the ones under systemd-vmspawn on this host, and
+/// its cloud hosts ([`crate::cloud`]).
 #[derive(Debug, Clone)]
 pub struct Pool {
-    libvirt: LibvirtSession,
+    session: VmSession,
     cloud: CloudSession,
     workspace_root: PathBuf,
 }
@@ -122,22 +124,23 @@ pub struct Pool {
 impl Pool {
     pub fn new(workspace_root: &Path) -> Self {
         Self {
-            libvirt: LibvirtSession::new(),
+            session: VmSession::new(),
             cloud: CloudSession::new(workspace_root),
             workspace_root: workspace_root.to_path_buf(),
         }
     }
 
     /// The same pool, its provisioners telling each step to `sink`
-    /// (`LibvirtSession::with_sink`).
+    /// (`VmSession::with_sink`).
     pub fn with_sink(mut self, sink: crate::provision::StepSink) -> Self {
-        self.libvirt = self.libvirt.with_sink(sink.clone());
+        self.session = self.session.with_sink(sink.clone());
         self.cloud = self.cloud.with_sink(sink);
         self
     }
 
-    pub fn libvirt(&self) -> &LibvirtSession {
-        &self.libvirt
+    /// The provisioner of the VMs on this host.
+    pub fn session(&self) -> &VmSession {
+        &self.session
     }
 
     pub fn cloud(&self) -> &CloudSession {
@@ -146,13 +149,13 @@ impl Pool {
 
     /// Every VM of the workspace, local and cloud. [`Self::vms`] is the
     /// local ones alone, which is what the host's own bookkeeping — its
-    /// memory, its stale and unowned domains, the window's stop — is
+    /// memory, its stale and unowned VMs, the window's stop — is
     /// about.
     pub async fn all_vms(&self) -> Result<Vec<Vm>> {
         let mut vms = match self.vms().await {
             Ok(vms) => vms,
-            // No libvirt on this host is not no pool: its cloud hosts are
-            // still its.
+            // No VMs possible on this host is not no pool: its cloud hosts
+            // are still its.
             Err(_) if !self.cloud.list().is_empty() => Vec::new(),
             Err(e) => return Err(e),
         };
@@ -166,11 +169,11 @@ impl Pool {
     }
 
     /// A VM's state, from whichever provisioner made it.
-    pub async fn state(&self, vm: &Vm) -> Result<DomainState> {
+    pub async fn state(&self, vm: &Vm) -> Result<VmState> {
         if vm.is_cloud() {
             self.cloud.state(vm).await
         } else {
-            self.libvirt.state(vm).await
+            self.session.state(vm).await
         }
     }
 
@@ -179,7 +182,7 @@ impl Pool {
         if vm.is_cloud() {
             self.cloud.facts(vm)
         } else {
-            self.libvirt.facts(vm).await
+            self.session.facts(vm).await
         }
     }
 
@@ -188,16 +191,16 @@ impl Pool {
         if vm.is_cloud() {
             self.cloud.release_of(vm)
         } else {
-            self.libvirt.release_of(vm).await
+            self.session.release_of(vm).await
         }
     }
 
-    /// Stop a VM: an ACPI shutdown here, an instance stop in the cloud.
+    /// Stop a VM: an ACPI power-off here, an instance stop in the cloud.
     pub async fn stop(&self, vm: &Vm) -> Result<()> {
         if vm.is_cloud() {
             self.cloud.stop(vm).await
         } else {
-            self.libvirt.stop(vm).await
+            self.session.stop(vm).await
         }
     }
 
@@ -206,7 +209,7 @@ impl Pool {
         if vm.is_cloud() {
             self.cloud.destroy(vm).await
         } else {
-            self.libvirt.destroy(vm).await
+            self.session.destroy(vm).await
         }
     }
 
@@ -219,7 +222,7 @@ impl Pool {
                 .ensure_running(vm, &move |line: &str| cloud.say(&host, line))
                 .await
         } else {
-            self.libvirt.ensure_running(vm).await
+            self.session.ensure_running(vm).await
         }
     }
 
@@ -259,13 +262,13 @@ impl Pool {
     /// it starts, since it is a gigabyte and happens once per machine.
     pub fn will_download(&self) -> bool {
         Self::provisioning_allowed()
-            && virsh_is_installed()
+            && vmspawn_is_installed()
             && crate::guest::image().is_ok_and(|image| !image.base_is_present())
     }
 
-    /// The workspace's VMs, as libvirt has them.
+    /// The workspace's VMs on this host, as their records have them.
     pub async fn vms(&self) -> Result<Vec<Vm>> {
-        self.libvirt.list(&self.workspace_root).await
+        self.session.list(&self.workspace_root).await
     }
 
     /// A running VM for this workspace: the one the primary's checkout is
@@ -279,7 +282,7 @@ impl Pool {
         if !Self::provisioning_allowed() {
             return Err(PoolError::Skipped);
         }
-        self.libvirt
+        self.session
             .available()
             .await
             .map_err(PoolError::Unavailable)?;
@@ -294,7 +297,7 @@ impl Pool {
             None => self.make_one(report).await?,
         };
         let facts = self
-            .libvirt
+            .session
             .ensure_running(&vm)
             .await
             .map_err(|error| PoolError::Failed {
@@ -315,8 +318,8 @@ impl Pool {
     ) -> std::result::Result<Vm, PoolError> {
         let sizing = Sizing::for_host();
         self.check_room(&sizing).await?;
-        self.libvirt
-            .create(&self.workspace_root, &sizing, None, report)
+        self.session
+            .create(&self.workspace_root, &sizing, report)
             .await
             .map_err(|error| PoolError::Failed {
                 domain: None,
@@ -335,8 +338,8 @@ impl Pool {
     /// workspace has several (David, 2026-09-20: "some aspects of capacity
     /// don't scale linearly"). Brought up, with its facts, like
     /// [`Self::ensure_one`]. `retiring` is a VM a move is leaving, and
-    /// removes once it is done: a new VM's disk is not refused for the
-    /// room that one's could still grow into.
+    /// removes once it is done, and may be shut down to make room for the
+    /// new one's memory ([`Self::free_retiring`]).
     pub async fn place(
         &self,
         demand: Grant,
@@ -351,7 +354,7 @@ impl Pool {
         if host == taste_core::environment::Host::Cloud {
             return self.place_in_cloud(demand, occupancy).await;
         }
-        self.libvirt
+        self.session
             .available()
             .await
             .map_err(PoolError::Unavailable)?;
@@ -367,7 +370,7 @@ impl Pool {
                 }
             }
             let facts = self
-                .libvirt
+                .session
                 .facts(&vm)
                 .await
                 .map_err(|error| PoolError::Failed {
@@ -404,8 +407,8 @@ impl Pool {
                     self.free_retiring(retiring, short).await?;
                     self.check_room(&sizing).await?;
                 }
-                self.libvirt
-                    .create(&self.workspace_root, &sizing, retiring, report)
+                self.session
+                    .create(&self.workspace_root, &sizing, report)
                     .await
                     .map_err(|error| PoolError::Failed {
                         domain: None,
@@ -414,7 +417,7 @@ impl Pool {
             }
         };
         let facts = self
-            .libvirt
+            .session
             .ensure_running(&vm)
             .await
             .map_err(|error| PoolError::Failed {
@@ -532,15 +535,15 @@ impl Pool {
         let Some(old) = vms.iter().find(|vm| vm.domain == domain) else {
             return Err(short);
         };
-        if self.libvirt.state(old).await.ok() != Some(DomainState::Running) {
+        if self.session.state(old).await.ok() != Some(VmState::Running) {
             return Err(short);
         }
-        self.libvirt.say(
+        self.session.say(
             domain,
             "shutting down to make room for the VM replacing it; its environment's work is \
              carried out already",
         );
-        self.libvirt
+        self.session
             .power_off(old, POWER_OFF_GRACE)
             .await
             .map_err(|error| PoolError::Failed {
@@ -556,31 +559,17 @@ impl Pool {
         let Some(vm) = vms.iter().find(|vm| vm.domain == domain) else {
             return Ok(());
         };
-        if self.libvirt.state(vm).await? == DomainState::Running {
+        if self.session.state(vm).await? == VmState::Running {
             return Ok(());
         }
-        self.libvirt.ensure_running(vm).await.map(|_| ())
+        self.session.ensure_running(vm).await.map(|_| ())
     }
 
     async fn check_room(&self, sizing: &Sizing) -> std::result::Result<(), PoolError> {
-        let host_mib = sizing::host_memory_mib().unwrap_or(u64::MAX);
-        let all = self
-            .libvirt
-            .list_all_installs()
+        let (running, committed_mib, host_mib) = self
+            .committed(sizing)
             .await
             .map_err(PoolError::Unavailable)?;
-        let mut running = 0usize;
-        let mut committed_mib = 0u64;
-        for vm in all.iter().filter(|vm| vm.state == DomainState::Running) {
-            running += 1;
-            committed_mib += match self.libvirt.facts(vm).await {
-                Ok(facts) => facts.memory_mib,
-                // A VM whose size cannot be read is assumed to be one of
-                // ours: refusing on a number we could not read is wrong,
-                // but so is admitting one we could not count.
-                Err(_) => sizing.memory_mib,
-            };
-        }
         if sizing::room_for(committed_mib, sizing.memory_mib, host_mib) {
             Ok(())
         } else {
@@ -592,29 +581,30 @@ impl Pool {
         }
     }
 
+    /// How many VMs run on this host — every workspace's and every
+    /// install's, since the memory is the host's — what they commit, and
+    /// what the host has. A VM whose size cannot be read is counted as one
+    /// of `sizing`'s: refusing on a number we could not read is wrong, but
+    /// so is admitting one we could not count.
+    async fn committed(&self, sizing: &Sizing) -> Result<(usize, u64, u64)> {
+        let host_mib = sizing::host_memory_mib().unwrap_or(u64::MAX);
+        let running = self.session.running_memory().await?;
+        let committed_mib = running
+            .iter()
+            .map(|(_, memory)| memory.unwrap_or(sizing.memory_mib))
+            .sum();
+        Ok((running.len(), committed_mib, host_mib))
+    }
+
     /// The host's memory as the room check counts it: what the running
     /// VMs — every workspace's — commit, what the host has, and what one
     /// more VM would take.
     pub async fn memory_room(&self) -> Result<MemoryRoom> {
         let sizing = Sizing::for_host();
-        let host_mib = sizing::host_memory_mib().unwrap_or(0);
-        let mut committed_mib = 0u64;
-        for vm in self
-            .libvirt
-            .list_all_installs()
-            .await?
-            .iter()
-            .filter(|vm| vm.state == DomainState::Running)
-        {
-            committed_mib += self
-                .libvirt
-                .facts(vm)
-                .await
-                .map_or(sizing.memory_mib, |facts| facts.memory_mib);
-        }
+        let (_, committed_mib, _) = self.committed(&sizing).await?;
         Ok(MemoryRoom {
             committed_mib,
-            host_mib,
+            host_mib: sizing::host_memory_mib().unwrap_or(0),
             vm_mib: sizing.memory_mib,
         })
     }
@@ -624,8 +614,8 @@ impl Pool {
         self.check_room(&Sizing::for_host()).await
     }
 
-    /// Running Taste VMs that no IDE owns: the domain wears another
-    /// workspace's prefix, and either its XML names no folder or nobody
+    /// Running Taste VMs that no IDE owns: the VM wears another
+    /// workspace's prefix, and either its record names no folder or nobody
     /// holds that folder's supervision lock. A launch stops these outright
     /// (David, 2026-09-22: "simply stop any local Taste IDE VMs that lack
     /// an active owning IDE"). Each would stop on its own within minutes —
@@ -633,13 +623,13 @@ impl Pool {
     /// wants its room now, and a VM nobody is using is a commitment of the
     /// host's memory for nothing.
     pub async fn unowned_vms(&self) -> Result<Vec<Vm>> {
-        let mine = crate::provision::domain_prefix(&self.workspace_root);
+        let mine = crate::provision::vm_prefix(&self.workspace_root);
         Ok(self
-            .libvirt
+            .session
             .list_all()
             .await?
             .into_iter()
-            .filter(|vm| vm.state == DomainState::Running)
+            .filter(|vm| vm.state == VmState::Running)
             .filter(|vm| !vm.domain.starts_with(&mine))
             .filter(|vm| {
                 vm.workspace_root.as_os_str().is_empty()
@@ -648,12 +638,12 @@ impl Pool {
             .collect())
     }
 
-    /// ACPI shutdown for every VM of the pool that is running.
+    /// An ACPI power-off for every VM of the pool that is running.
     pub async fn stop_all(&self) -> Result<usize> {
         let mut stopped = 0;
         for vm in self.vms().await? {
-            if vm.state == DomainState::Running {
-                self.libvirt.stop(&vm).await?;
+            if vm.state == VmState::Running {
+                self.session.stop(&vm).await?;
                 stopped += 1;
             }
         }
@@ -661,12 +651,12 @@ impl Pool {
     }
 
     /// VMs the IDE made for workspaces that are no longer on this machine —
-    /// the folder they name is gone. Reported, never removed: a VM's disk
-    /// may hold work, and the removal is one `virsh undefine` the user can
-    /// read first.
+    /// the folder they name is gone. Reported, never removed here: a VM's
+    /// disk may hold work (`disposable::clear_strays` removes only what is
+    /// marked, and asks about the rest).
     pub async fn stale(&self) -> Result<Vec<Vm>> {
         Ok(self
-            .libvirt
+            .session
             .list_all()
             .await?
             .into_iter()
@@ -675,19 +665,21 @@ impl Pool {
     }
 }
 
-/// Is `virsh` on the host at all? A `PATH` walk, which is what the shell
-/// would do; through the sandbox it asks the host's `PATH` by running it.
-fn virsh_is_installed() -> bool {
+/// Is `systemd-vmspawn` on the host at all? A `PATH` walk, which is what
+/// the shell would do; through the sandbox it asks the host's `PATH` by
+/// running it.
+fn vmspawn_is_installed() -> bool {
     if taste_core::podman::sandboxed() {
         return std::process::Command::new("flatpak-spawn")
-            .args(["--host", "sh", "-c", "command -v virsh"])
+            .args(["--host", "sh", "-c", "command -v systemd-vmspawn"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
     }
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("virsh").is_file()))
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| dir.join("systemd-vmspawn").is_file())
+    })
 }
 
 #[cfg(test)]
@@ -721,9 +713,9 @@ mod tests {
     fn placement_is_the_fullest_vm_the_grant_fits_in() {
         let vm = |domain: &str| Vm {
             domain: domain.into(),
-            ssh_port: 40001,
+            ssh: crate::provision::SshAddr::Loopback(40001),
             workspace_root: "/work/proj".into(),
-            state: DomainState::Running,
+            state: VmState::Running,
             cloud: None,
         };
         let facts = VmFacts {
@@ -771,9 +763,9 @@ mod tests {
     fn staleness_is_a_missing_folder_not_a_missing_label() {
         let gone = Vm {
             domain: "taste-a-1".into(),
-            ssh_port: 40001,
+            ssh: crate::provision::SshAddr::Loopback(40001),
             workspace_root: "/definitely/not/here/proj".into(),
-            state: DomainState::ShutOff,
+            state: VmState::ShutOff,
             cloud: None,
         };
         let unlabelled = Vm {

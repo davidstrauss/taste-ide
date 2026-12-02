@@ -352,7 +352,7 @@ type CounterKey = (String, u16, bool);
 /// One VM's meter: the last raw reading, for the differences, and the
 /// series so far.
 struct VmMeter {
-    last: Option<(std::time::Instant, crate::provision::DomainStats)>,
+    last: Option<(std::time::Instant, crate::provision::VmStats)>,
     usage: VmUsage,
 }
 
@@ -417,7 +417,7 @@ pub struct EnvironmentRegistry {
     /// Whether the environments on disk have been read back yet
     /// ([`Self::restored`]).
     restored: AtomicBool,
-    /// Per VM, what `virsh domstats` has said every five seconds
+    /// Per VM, what its counters have said every five seconds
     /// (`start_vm_meter`), as the Resources view's sparklines read it.
     vm_meters: Mutex<BTreeMap<String, VmMeter>>,
     vm_meter_started: AtomicBool,
@@ -778,7 +778,7 @@ impl EnvironmentRegistry {
         // The facts, once it is down: `running` is what the row's buttons
         // read. A guest takes a few seconds to stop; wait for it, bounded.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while pool.state(&vm).await? == crate::provision::DomainState::Running
+        while pool.state(&vm).await? == crate::provision::VmState::Running
             && std::time::Instant::now() < deadline
         {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -855,7 +855,7 @@ impl EnvironmentRegistry {
 
     /// Remove a VM of the pool for good: the Resources row's Delete
     /// (David, 2026-09-21: "give me deletion for the VM, too"). The
-    /// containers in it stop, the domain and its disk go, and `reconcile`
+    /// containers in it stop, the VM and its disk go, and `reconcile`
     /// places what lived in it across the pool's other VMs — making a new
     /// one only when the primary, or an orphan, has no room anywhere else,
     /// since the primary always lives somewhere.
@@ -911,7 +911,7 @@ impl EnvironmentRegistry {
     }
 
     /// The teardown Rebuild and Delete share: every environment in the VM
-    /// is settled (`settle_environments_in`), the domain and its disk go,
+    /// is settled (`settle_environments_in`), the VM and its disk go,
     /// its keeper and substrate are forgotten, and the primary's pin is
     /// cleared when it named this VM, so the ladder picks afresh and the
     /// placement pins the new one. Returns the pool, for whatever the
@@ -1085,12 +1085,12 @@ impl EnvironmentRegistry {
         story_domain(None, resolved, pinned, &told)
     }
 
-    /// Follow each VM's serial console into its story, once per domain:
-    /// the guest's own account of its boot — kernel, Ignition, systemd,
-    /// sshd — read from the file libvirt writes it to, a second at a time,
-    /// off the main thread (David, 2026-09-21: "a Logs entry for the
+    /// Follow each VM's serial console into its story, once per VM: the
+    /// guest's own account of its boot — kernel, systemd, sshd — and
+    /// vmspawn's, read from the file its unit writes them to, a second at a
+    /// time, off the main thread (David, 2026-09-21: "a Logs entry for the
     /// setup/boot activity for the VM"). A console file that is rewritten
-    /// (libvirt truncates it on every start) is read from its top again,
+    /// (truncated on every start, `provision::vmspawn_argv`) is read from its top again,
     /// with a line saying so; one that disappears (the VM was destroyed)
     /// ends the follower.
     fn follow_vm_consoles(&self, vms: &[Vm]) {
@@ -1191,7 +1191,7 @@ impl EnvironmentRegistry {
         );
         let mut stopped = Vec::new();
         for vm in &unowned {
-            match pool.libvirt().stop(vm).await {
+            match pool.session().stop(vm).await {
                 Ok(()) => stopped.push(vm.clone()),
                 Err(e) => tracing::warn!("stopping unowned VM {}: {e:#}", vm.domain),
             }
@@ -1214,10 +1214,10 @@ impl EnvironmentRegistry {
             for vm in &stopped {
                 while std::time::Instant::now() < deadline
                     && pool
-                        .libvirt()
+                        .session()
                         .state(vm)
                         .await
-                        .is_ok_and(|state| state == crate::provision::DomainState::Running)
+                        .is_ok_and(|state| state == crate::provision::VmState::Running)
                 {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
@@ -1289,7 +1289,7 @@ impl EnvironmentRegistry {
                 format!("Booted in {}: {size}", duration_words(took))
             };
             match (
-                pool.libvirt().release_of(&vm).await,
+                pool.session().release_of(&vm).await,
                 pool.outdated(&vm, &image).await,
             ) {
                 (Some(release), Some(_)) if release == image.release => {
@@ -1314,16 +1314,16 @@ impl EnvironmentRegistry {
     }
 
     /// Every VM of the pool as a Resources row, whether or not the ladder
-    /// has resolved onto it. The row exists from the moment the domain
+    /// has resolved onto it. The row exists from the moment the VM
     /// does, so a VM that is still booting is on the list while the banner
     /// says it is (David, 2026-09-21: "I should already see the VM in
     /// resources at this stage"). A VM the registry has brought up says
     /// what it costs, in `VmFacts::summary`'s words; one it has not says
-    /// where libvirt has it. The words matter: the console reads the
+    /// what state its unit is in. The words matter: the console reads the
     /// row's state from them (`stopped`, `shut off`) because a render on
-    /// the main thread cannot ask libvirt.
+    /// the main thread cannot ask the user's systemd.
     pub async fn pool_resources(&self) -> Vec<crate::supervisor::ResourceInfo> {
-        use crate::provision::DomainState;
+        use crate::provision::VmState;
         use crate::supervisor::{ResourceInfo, ResourceKind};
         let pool = self.pool();
         let Ok(vms) = pool.all_vms().await else {
@@ -1341,17 +1341,17 @@ impl EnvironmentRegistry {
                     .substrate_of_vm(&vm.domain)
                     .and_then(|substrate| substrate.vm_facts().cloned())
                     // The facts are the registry's memory of the VM; when
-                    // libvirt disagrees about whether it runs, libvirt is
+                    // its unit disagrees about whether it runs, the unit is
                     // right and the memory is stale.
-                    .filter(|facts| facts.running == (vm.state == DomainState::Running));
+                    .filter(|facts| facts.running == (vm.state == VmState::Running));
                 let status = match (brought_up, &vm.state) {
                     (Some(facts), _) => facts.summary(),
-                    (None, DomainState::ShutOff) if vm.is_cloud() => {
+                    (None, VmState::ShutOff) if vm.is_cloud() => {
                         "stopped — starts with the next environment started in it".into()
                     }
-                    (None, DomainState::Running) => "booting — not answering yet".into(),
-                    (None, DomainState::ShutOff) => "shut off".into(),
-                    (None, DomainState::Other(state)) => state.clone(),
+                    (None, VmState::Running) => "booting — not answering yet".into(),
+                    (None, VmState::ShutOff) => "shut off".into(),
+                    (None, VmState::Other(state)) => state.clone(),
                 };
                 let status = format!("{}{status}", place.unwrap_or_default());
                 ResourceInfo {
@@ -1555,7 +1555,7 @@ impl EnvironmentRegistry {
     /// workspace does not keep walking its own disk.
     /// Read every running VM's counters on the sparkline's cadence and keep
     /// five minutes of each (`VmUsage`; David, 2026-09-21: "The VM section
-    /// should have graphs for resource usage"). One `virsh domstats` per
+    /// should have graphs for resource usage"). One `VmSession::vm_stats` per
     /// VM per five seconds, on the runtime; the first reading of a VM is
     /// the baseline for the differences and draws nothing.
     pub fn start_vm_meter(self: &Arc<Self>) {
@@ -1576,9 +1576,9 @@ impl EnvironmentRegistry {
                 }
             });
         }
-        // A running VM's disk grows as its guest fills it
-        // (`LibvirtSession::grow_disk`), on a clock of its own: a disk
-        // starts with little slack, and a build can write it in minutes.
+        // The host's room, watched while its VMs write to it
+        // (`VmSession::watch_disk`), on a clock of its own: a build can
+        // write gigabytes in a minute.
         {
             let weak = Arc::downgrade(self);
             tokio::spawn(async move {
@@ -1587,7 +1587,7 @@ impl EnvironmentRegistry {
                     let Some(registry) = weak.upgrade() else {
                         break;
                     };
-                    registry.grow_disks().await;
+                    registry.watch_disks().await;
                 }
             });
         }
@@ -1608,7 +1608,7 @@ impl EnvironmentRegistry {
         }
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let libvirt = crate::provision::LibvirtSession::new();
+            let session = crate::provision::VmSession::new();
             loop {
                 tokio::time::sleep(taste_core::activity::BUCKET).await;
                 let Some(registry) = weak.upgrade() else {
@@ -1622,11 +1622,11 @@ impl EnvironmentRegistry {
                     else {
                         continue;
                     };
-                    // A cloud host's counters are GCP's, not libvirt's.
+                    // A cloud host's counters are GCP's, not this host's.
                     if vm.is_cloud() {
                         continue;
                     }
-                    let Ok(stats) = libvirt.domstats(vm).await else {
+                    let Ok(stats) = session.vm_stats(vm).await else {
                         continue;
                     };
                     let now = std::time::Instant::now();
@@ -2393,7 +2393,7 @@ impl EnvironmentRegistry {
     /// log. Blocking.
     fn deploy_agent_node(&self, vm: &Vm) {
         let deploying = std::time::Instant::now();
-        match crate::agentnode::ensure_in_vm(vm.ssh_port, &self.workspace_root) {
+        match crate::agentnode::ensure_in_vm(vm.ssh, &self.workspace_root) {
             Ok((build, said)) => self.note_vm(
                 &vm.domain,
                 format!(
@@ -2774,7 +2774,7 @@ impl EnvironmentRegistry {
     /// clone behind as its peer.
     ///
     /// The checkout is made by git's own transport: an empty repository in
-    /// the guest, the peer's refs pushed into it over the VM's ssh forward
+    /// the guest, the peer's refs pushed into it over the VM's ssh
     /// (`receive.denyCurrentBranch=updateInstead` makes the push check the
     /// branch out), then the peer stripped to refs and objects. Blocking,
     /// on the caller's thread — this runs from `create`, off the GTK
@@ -3404,7 +3404,7 @@ impl EnvironmentRegistry {
         if let Ok(vms) = pool.vms().await {
             was_running = vms
                 .iter()
-                .any(|vm| vm.state == crate::provision::DomainState::Running);
+                .any(|vm| vm.state == crate::provision::VmState::Running);
             self.follow_vm_consoles(&vms);
         }
         let bringing_up = std::time::Instant::now();
@@ -3501,11 +3501,11 @@ impl EnvironmentRegistry {
         )
         .await;
         // VMs whose workspaces have left this machine. Asked only where a
-        // VM could have been made, so a host without libvirt is not asked
-        // anything.
+        // VM could have been made, so a host that cannot run one is not
+        // asked anything.
         if substrate.vm_details().is_some() || crate::pool::Pool::provisioning_allowed() {
             if let Ok(stale) = pool.stale().await {
-                let (cleared, kept) = crate::disposable::clear_strays(pool.libvirt(), stale).await;
+                let (cleared, kept) = crate::disposable::clear_strays(pool.session(), stale).await;
                 for (domain, folder, bytes) in cleared {
                     taste_core::app_log::push(
                         "info",
@@ -3520,12 +3520,12 @@ impl EnvironmentRegistry {
                 }
                 swept.stray_vms = kept;
             }
-            match pool.libvirt().sweep_orphan_disks().await {
+            match pool.session().sweep_orphans().await {
                 Ok(removed) if !removed.is_empty() => taste_core::app_log::push(
                     "info",
                     "substrate",
                     &format!(
-                        "removed {} file(s) of VMs that were never made: {}",
+                        "cleared {} leftover(s) of VMs that were never made or were lost: {}",
                         removed.len(),
                         removed
                             .iter()
@@ -3535,12 +3535,12 @@ impl EnvironmentRegistry {
                     ),
                 ),
                 Ok(_) => {}
-                Err(e) => tracing::debug!("sweeping orphan VM disks: {e:#}"),
+                Err(e) => tracing::debug!("sweeping VMs' leftovers: {e:#}"),
             }
             // What is no longer wanted, though nothing is short of room yet:
             // VMs long unused, and downloads whose base is unpacked.
             let retired =
-                crate::disposable::retire_idle(pool.libvirt(), &self.workspace_root).await;
+                crate::disposable::retire_idle(pool.session(), &self.workspace_root).await;
             let dropped = tokio::task::spawn_blocking(crate::guest::drop_unpacked_downloads)
                 .await
                 .unwrap_or(0);
@@ -3725,7 +3725,7 @@ impl EnvironmentRegistry {
         // anew from its peer and its last snapshot (docs/ENVIRONMENTS.md →
         // "Uncommitted work, backups, and artifacts"). Moving is restore.
         if substrate.vm_details().is_some() {
-            // Gone means libvirt no longer has it. A VM it has that did not
+            // Gone means its record is gone. A VM that has one but did not
             // come up — a boot that failed, a host short of memory — still
             // holds the checkout and the agent's home: placed anew from the
             // last snapshot, both were left behind in it (2026-10-22's
@@ -3966,8 +3966,8 @@ impl EnvironmentRegistry {
     }
 
     /// Remove the VM `domain`, made for a folder no longer on this machine,
-    /// on the user's word: the domain, its disk, and the rest of it
-    /// (`LibvirtSession::destroy`). Refused when its folder has come back
+    /// on the user's word: the VM, its disk, and the rest of it
+    /// (`VmSession::destroy`). Refused when its folder has come back
     /// since the notice — it is that folder's VM again.
     pub async fn remove_stray_vm(&self, domain: &str) -> Result<()> {
         let pool = self.pool();
@@ -3975,7 +3975,7 @@ impl EnvironmentRegistry {
         let Some(vm) = stale.into_iter().find(|vm| vm.domain == domain) else {
             bail!("{domain} is no longer a VM of a folder that is gone; it was left as it is");
         };
-        pool.libvirt().destroy(&vm).await?;
+        pool.session().destroy(&vm).await?;
         crate::guest::prune_unused_bases();
         taste_core::app_log::push(
             "info",
@@ -4511,7 +4511,7 @@ impl EnvironmentRegistry {
         {
             return;
         }
-        let libvirt = pool.libvirt().clone();
+        let session = pool.session().clone();
         let sandboxed = self.substrate().target().sandboxed();
         let image = image.clone();
         let report = self.fetch_ahead_reporter(None);
@@ -4521,7 +4521,7 @@ impl EnvironmentRegistry {
                 if source == image.golden_path() {
                     return Ok(source);
                 }
-                crate::golden::ensure(&libvirt, &image, &source, report).await
+                crate::golden::ensure(&session, &image, &source, report).await
             }
             .await;
             match prepared {
@@ -5178,10 +5178,10 @@ impl EnvironmentRegistry {
         Ok(note)
     }
 
-    /// Grow the disk of each of this workspace's running VMs whose guest is
-    /// short of space, as far as the host has room
-    /// (`LibvirtSession::grow_disk`).
-    pub async fn grow_disks(self: &Arc<Self>) {
+    /// Watch the host's room for each of this workspace's running VMs,
+    /// clearing marked VMs when it is short and saying so when that is not
+    /// enough (`VmSession::watch_disk`).
+    pub async fn watch_disks(self: &Arc<Self>) {
         let pool = self.pool();
         for domain in self.vm_domains() {
             let Some(vm) = self
@@ -5191,13 +5191,12 @@ impl EnvironmentRegistry {
                 continue;
             };
             if vm.is_cloud()
-                || pool.libvirt().state(&vm).await.ok()
-                    != Some(crate::provision::DomainState::Running)
+                || pool.session().state(&vm).await.ok() != Some(crate::provision::VmState::Running)
             {
                 continue;
             }
-            if let Err(e) = pool.libvirt().grow_disk(&vm).await {
-                tracing::debug!("{domain}: its disk was not grown: {e:#}");
+            if let Err(e) = pool.session().watch_disk(&vm).await {
+                tracing::debug!("{domain}: the host's room was not checked: {e:#}");
             }
         }
     }
@@ -5216,8 +5215,7 @@ impl EnvironmentRegistry {
                 continue;
             };
             if vm.is_cloud()
-                || pool.libvirt().state(&vm).await.ok()
-                    != Some(crate::provision::DomainState::Running)
+                || pool.session().state(&vm).await.ok() != Some(crate::provision::VmState::Running)
             {
                 continue;
             }
@@ -5621,12 +5619,9 @@ impl EnvironmentRegistry {
 
         self.move_step(env, supervisor, moving, "bringing up the VM it moves to");
         // The old VM goes once nothing of this workspace is left in it
-        // (`finish_move`), so when this environment is the last there, the
-        // room its disk could still grow into is not held against the VM
-        // replacing it (2026-10-19: a move refused for its own VM's 55 GiB).
-        // A one-time admission: should the move fail after the new VM is
-        // made, both stay, and the next growth of either counts both disks
-        // again (`grown_disk_gib`), so nothing grows into the excluded room.
+        // (`finish_move`), so when this environment is the last there, it
+        // may be shut down to make room for the memory of the VM replacing
+        // it (`Pool::free_retiring`), and brought back if the move fails.
         let last_in_old = !self
             .list()
             .iter()
@@ -5800,7 +5795,7 @@ impl EnvironmentRegistry {
 /// `core.fsync=committed` — objects, packs, and refs flushed as they are
 /// written — in its `batch` method, one flush per operation rather than
 /// per file. A VM's disk passes the guest's flushes through to the host
-/// (libvirt's default writeback cache), so what git flushes holds; what
+/// (qemu's default writeback cache), so what git flushes holds; what
 /// it did not, by git's defaults, was its loose objects and its refs
 /// (2026-10-22's audit). A git older than 2.36 ignores both; a failure
 /// here is said and is no reason to stop.
@@ -6979,9 +6974,9 @@ mod tests {
         let registry = fixture.registry();
         let vm = crate::provision::Vm {
             domain: "taste-799f-k7m2qx".into(),
-            ssh_port: 40022,
+            ssh: crate::provision::SshAddr::Loopback(40022),
             workspace_root: fixture.workspace.path().to_path_buf(),
-            state: crate::provision::DomainState::Running,
+            state: crate::provision::VmState::Running,
             cloud: None,
         };
         let facts = crate::provision::VmFacts {
@@ -7004,7 +6999,7 @@ mod tests {
         let (_, args) = primary.exec().podman_target().argv(["ps"]);
         assert_eq!(args[0], "-c");
         // A new environment of a workspace with a VM is placed IN a VM of
-        // the pool — which this test has none of (no runtime, no libvirt),
+        // the pool — which this test has none of (no runtime, no VMs),
         // so creation fails at placement, saying so, and leaves no
         // half-made environment behind for a retry to trip on.
         let refused = match registry.create(env("review")) {

@@ -1,9 +1,9 @@
-//! The provisioner, against real libvirt.
+//! The provisioner, against the real systemd-vmspawn.
 //!
 //! Separately gated from every other live test in this repo, and
-//! deliberately so: these need **KVM** and a user-session libvirt, which the
-//! devcontainer the rest of the suite builds in does not have, and they
-//! download a gigabyte and boot a VM. `--ignored` alone is the wrong gate —
+//! deliberately so: these need **KVM**, vsock, and the user's own systemd
+//! and machined, which the devcontainer the rest of the suite builds in
+//! does not have, and they download a gigabyte and boot a VM. `--ignored` alone is the wrong gate —
 //! it is the gate for "needs podman", and podman is everywhere these tests
 //! are not.
 //!
@@ -15,11 +15,12 @@
 //! **This is the first real boot, and it is run by a person.** It fetches
 //! the pinned Fedora CoreOS image if this host has never had it (about a
 //! gigabyte), creates a VM sized for this host, boots it, and proves the
-//! three things the whole design rests on: the guest is a different kernel
-//! from the host, podman in the guest answers over the registered
-//! connection, and a container in the guest cannot reach the user's own
-//! network. Then it takes the VM down again and checks that nothing is
-//! left — the connection, the disk, the domain.
+//! things the whole design rests on: the VM is a service of the user's
+//! that outlives what started it, the guest is a different kernel from the
+//! host, podman in the guest answers over the registered connection, and a
+//! container in the guest cannot reach the user's own network or this
+//! host's loopback. Then it takes the VM down again and checks that nothing
+//! is left — the connection, the disk, the record, the units, the socket.
 //!
 //! What it does not clean up is the base image, which is the point of
 //! having one: the next VM on this host boots without a download.
@@ -31,7 +32,7 @@ use std::sync::Arc;
 
 use taste_core::environment::EnvironmentId;
 use taste_core::{EventBus, ExecContext};
-use taste_devcontainer::provision::{self, DomainState, LibvirtSession, Vm};
+use taste_devcontainer::provision::{self, Vm, VmSession, VmState};
 use taste_devcontainer::sizing::Sizing;
 use taste_devcontainer::{DevcontainerConfig, EnvironmentRegistry, Substrate, SupervisorState};
 
@@ -44,7 +45,7 @@ macro_rules! require_provision_tests {
         if !enabled() {
             eprintln!(
                 "SKIP: set TASTE_PROVISION_TESTS=1 to run the provisioner tests \
-                 (they need /dev/kvm, a user-session libvirt, and boot a VM)"
+                 (they need /dev/kvm, systemd-vmspawn --user, and boot a VM)"
             );
             return;
         }
@@ -54,7 +55,7 @@ macro_rules! require_provision_tests {
 /// Takes the VM down however the test ends, so a failed assertion does not
 /// leave a guest running and a gigabyte of disk behind.
 struct Cleanup {
-    libvirt: LibvirtSession,
+    session: VmSession,
     vm: Option<Vm>,
 }
 
@@ -82,21 +83,21 @@ impl Drop for Cleanup {
                     Err(e) => eprintln!("no serial console for {}: {e}", vm.domain),
                 }
             }
-            // TASTE_PROVISION_KEEP=1 leaves the VM defined and running for
-            // a person to inspect: `virsh -c qemu:///session console`, or
-            // ssh with the workspace's key. Destroy it by hand afterwards.
+            // TASTE_PROVISION_KEEP=1 leaves the VM running for a person to
+            // inspect: its serial log, `machinectl --user status`, or ssh
+            // with the workspace's key. Destroy it by hand afterwards.
             if std::env::var("TASTE_PROVISION_KEEP").is_ok_and(|v| v == "1") {
                 eprintln!(
-                    "TASTE_PROVISION_KEEP=1: leaving {} (ssh 127.0.0.1:{}) for inspection",
-                    vm.domain, vm.ssh_port
+                    "TASTE_PROVISION_KEEP=1: leaving {} (ssh over {}) for inspection",
+                    vm.domain, vm.ssh
                 );
                 return;
             }
-            let libvirt = self.libvirt.clone();
+            let session = self.session.clone();
             let handle = std::thread::spawn(move || {
                 let runtime = tokio::runtime::Runtime::new().unwrap();
                 runtime.block_on(async {
-                    if let Err(e) = libvirt.destroy(&vm).await {
+                    if let Err(e) = session.destroy(&vm).await {
                         eprintln!("cleanup: destroying {}: {e:#}", vm.domain);
                     }
                 });
@@ -104,6 +105,15 @@ impl Drop for Cleanup {
             let _ = handle.join();
         }
     }
+}
+
+/// A host command's output, which this test runs on the host itself.
+fn host(argv: &[&str]) -> String {
+    let output = std::process::Command::new(argv[0])
+        .args(&argv[1..])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 async fn podman_in(vm: &Vm, args: &[&str]) -> Result<String, String> {
@@ -123,12 +133,12 @@ async fn podman_in(vm: &Vm, args: &[&str]) -> Result<String, String> {
 
 /// The whole lifecycle, once, against the machine this runs on.
 #[tokio::test]
-#[ignore = "live: needs TASTE_PROVISION_TESTS=1 (KVM, libvirt, network, boots a VM)"]
+#[ignore = "live: needs TASTE_PROVISION_TESTS=1 (KVM, systemd-vmspawn, network, boots a VM)"]
 async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
     require_provision_tests!();
 
-    let libvirt = LibvirtSession::new();
-    libvirt
+    let session = VmSession::new();
+    session
         .available()
         .await
         .expect("this host must be able to provision");
@@ -158,19 +168,20 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
             .unwrap();
     }
-    assert!(libvirt.list(root).await.unwrap().is_empty());
+    assert!(session.list(root).await.unwrap().is_empty());
 
     let sizing = Sizing::for_host();
     eprintln!(
-        "creating a VM: {} vCPU, {} MiB, {} GiB disk",
-        sizing.vcpus, sizing.memory_mib, sizing.disk_gib
+        "creating a VM: {} vCPU, {} MiB, a sparse disk of up to {} GiB",
+        sizing.vcpus,
+        sizing.memory_mib,
+        taste_devcontainer::sizing::disk_ceiling_gib(&provision::disks_dir())
     );
     let started = std::time::Instant::now();
-    let vm = libvirt
+    let vm = session
         .create(
             root,
             &sizing,
-            None,
             Arc::new(|fetch: taste_core::GuestImageFetch| {
                 if fetch.total > 0 && fetch.done % (64 * 1024 * 1024) < 1024 * 1024 {
                     eprintln!(
@@ -185,19 +196,29 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         .await
         .expect("create");
     let mut cleanup = Cleanup {
-        libvirt: libvirt.clone(),
+        session: session.clone(),
         vm: Some(vm.clone()),
     };
-    eprintln!("defined {} in {:.1?}", vm.domain, started.elapsed());
-    assert!(vm.domain.starts_with(&provision::domain_prefix(root)));
-    assert_eq!(vm.state, DomainState::ShutOff);
+    eprintln!("made {} in {:.1?}", vm.domain, started.elapsed());
+    assert!(vm.domain.starts_with(&provision::vm_prefix(root)));
+    assert_eq!(vm.state, VmState::ShutOff);
 
-    // The pool sees it, with the port and the workspace read back from
-    // libvirt rather than remembered.
-    let listed = libvirt.list(root).await.unwrap();
+    // The pool sees it, with the address and the workspace read back from
+    // its record rather than remembered.
+    let listed = session.list(root).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].domain, vm.domain);
-    assert_eq!(listed[0].ssh_port, vm.ssh_port);
+    assert_eq!(listed[0].ssh, vm.ssh);
+    // Sparse: as large as the host's disk, and nothing of it reserved.
+    let disk = std::fs::metadata(vm.disk_path()).unwrap();
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert!(
+            disk.blocks() * 512 < 64 * 1024 * 1024,
+            "a new disk takes {} bytes of the host's",
+            disk.blocks() * 512
+        );
+    }
     assert_eq!(
         listed[0].workspace_root.canonicalize().unwrap(),
         root.canonicalize().unwrap()
@@ -205,12 +226,85 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
 
     // Up, with a connection that answers.
     let booted = std::time::Instant::now();
-    let facts = libvirt.ensure_running(&vm).await.expect("boot");
+    let facts = session.ensure_running(&vm).await.expect("boot");
     eprintln!("ready in {:.1?}: {}", booted.elapsed(), facts.summary());
     assert!(facts.running);
     assert_eq!(facts.cpus, u64::from(sizing.vcpus));
     assert_eq!(facts.memory_mib, sizing.memory_mib);
     assert!(facts.host_storage_bytes.is_none_or(|b| b > 0));
+
+    // A service of the user's own, not a child of this process: it outlives
+    // whatever started it, as a closed window's VM must for its deferred
+    // shutdown.
+    let unit = provision::vm_unit(&vm.domain);
+    let shown = host(&[
+        "systemctl",
+        "--user",
+        "show",
+        "--property=ActiveState,MainPID,ControlGroup",
+        &unit,
+    ]);
+    eprintln!("{unit}: {}", shown.replace('\n', " "));
+    assert!(shown.contains("ActiveState=active"), "{shown}");
+    assert!(
+        shown.contains("/user@"),
+        "under the user's manager: {shown}"
+    );
+    let main_pid: u32 = shown
+        .lines()
+        .find_map(|l| l.strip_prefix("MainPID="))
+        .and_then(|pid| pid.parse().ok())
+        .expect("the unit has a main process");
+    let mut ancestor = main_pid;
+    while ancestor > 1 {
+        assert_ne!(
+            ancestor,
+            std::process::id(),
+            "the VM is this process's child"
+        );
+        ancestor = std::fs::read_to_string(format!("/proc/{ancestor}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')?
+                    .1
+                    .split_whitespace()
+                    .nth(1)?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(1);
+    }
+    assert!(host(&["machinectl", "--user", "list"]).contains(&vm.domain));
+
+    // The guest was brought up to date as it came up: its root grown to
+    // fill its disk, and its dead man's switch the one that knows the
+    // podman forward is no sign of life.
+    let keys = taste_devcontainer::keys::Keys::for_workspace(root);
+    let in_guest = |remote: &[&str]| {
+        let (program, argv) = keys.ssh_argv(vm.ssh, remote.iter().copied());
+        let output = std::process::Command::new(program)
+            .args(argv)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let root_size: u64 = in_guest(&["df", "-B1", "--output=size", "/var"])
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .next_back()
+        .expect("the guest says how large its root is");
+    eprintln!("guest root: {} GiB", root_size >> 30);
+    assert!(
+        (root_size >> 30) + 4 >= facts.disk_ceiling_gib,
+        "the guest's root is {} GiB of a {} GiB disk",
+        root_size >> 30,
+        facts.disk_ceiling_gib
+    );
+    assert!(
+        in_guest(&["cat", provision::GUEST_IDLE_OFF_SCRIPT_PATH]).contains("podman.sock"),
+        "the guest's idle power-off is not the current one"
+    );
 
     // The guest is a different kernel from the host. That difference IS
     // the isolation the whole design exists to buy.
@@ -281,6 +375,29 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         !lan.contains("exit=0"),
         "a container in the guest reached the user's network: {lan}"
     );
+    // ...nor this host's own loopback, which a user-mode network puts at
+    // the guest's gateway: a listener here, refused there.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let loopback = podman_in(
+        &vm,
+        &[
+            "run",
+            "--rm",
+            "registry.fedoraproject.org/fedora-minimal:44",
+            "bash",
+            "-c",
+            &format!("timeout 5 bash -c 'echo > /dev/tcp/10.0.2.2/{port}' 2>&1; echo exit=$?"),
+        ],
+    )
+    .await
+    .expect("the probe runs");
+    eprintln!("host loopback probe: {loopback}");
+    assert!(
+        !loopback.contains("exit=0"),
+        "a container in the guest reached this host's loopback: {loopback}"
+    );
+    drop(listener);
 
     // The keeper: the baseline image built in the guest, its container
     // up with the workspace directory mounted, and a file written and read
@@ -567,11 +684,11 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
     let row = substrate.resource().expect("a VM is worth a row");
     eprintln!("resources row: {} — {}", row.name, row.status);
 
-    // Down: a clean shutdown, then gone.
-    libvirt.stop(&vm).await.expect("shutdown");
+    // Down: a clean power-off, then gone.
+    session.stop(&vm).await.expect("shutdown");
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        if libvirt.state(&vm).await.unwrap() == DomainState::ShutOff {
+        if session.state(&vm).await.unwrap() == VmState::ShutOff {
             break;
         }
         assert!(
@@ -580,13 +697,25 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    libvirt.destroy(&vm).await.expect("destroy");
+    session.destroy(&vm).await.expect("destroy");
     cleanup.vm = None;
     assert!(
-        libvirt.list(root).await.unwrap().is_empty(),
-        "the domain is gone"
+        session.list(root).await.unwrap().is_empty(),
+        "the VM is gone"
     );
     assert!(!vm.disk_path().exists(), "the disk is gone");
+    assert!(!vm.record_path().exists(), "the record is gone");
+    for unit in [
+        provision::vm_unit(&vm.domain),
+        provision::podman_unit(&vm.domain),
+    ] {
+        let shown = host(&["systemctl", "--user", "show", "--property=LoadState", &unit]);
+        assert!(shown.contains("LoadState=not-found"), "{unit}: {shown}");
+    }
+    assert!(
+        !provision::podman_socket_path(&vm.domain).exists(),
+        "the podman socket is gone"
+    );
     assert!(!vm.credentials_dir().exists(), "the credentials are gone");
     let connections = tokio::process::Command::new("podman")
         .args(["system", "connection", "list", "--format", "{{.Name}}"])

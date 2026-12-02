@@ -137,7 +137,37 @@ What was not checked: the vmgenid/clock behaviour after a host suspend.
    `machine.json` built and tested as values, the podman forward as its
    own user service, and `keys.ssh_argv` aimed at `vsock/CID`. Run on the
    host through `taste_core::podman::host_argv`, as `virsh` is now, so the
-   Flatpak path is unchanged.
+   Flatpak path is unchanged. **Done (2026-12-02), as part B, and libvirt
+   with it (step 5).** `provision::VmSession` is that session:
+   `vmspawn_argv` and `MachineRecord` (`<name>.machine.json` beside the
+   disk) are the values; a VM is `taste-vm-<name>.service`, its podman
+   forward `taste-podman-<name>.service`, bound to it, onto
+   `$XDG_RUNTIME_DIR/taste-ide/vm-<name>/podman.sock` (`RuntimeDirectory=`,
+   so it goes with the unit); `keys::SshAddr` is `vsock%CID` for a VM here
+   and the tunnel's port for a cloud host, through ssh, git (scp-like
+   `core@vsock%CID:/path`, since git decodes a `%` in an `ssh://` URL), the
+   tunnels, and `known_hosts`. Powered off and terminated through
+   `machinectl --user`, which documents both for vmspawn's VMs, rather
+   than vmspawn's control socket, whose path its man page does not give.
+   The deferred shutdown is a transient user timer (`systemd-run --user
+   --on-active=`), stopped to cancel. The counters are the unit's
+   (`CPUUsageNSec`, `IOReadBytes`, `IOWriteBytes`, with `IOAccounting=yes`),
+   memory the cgroup's `anon` rather than `MemoryCurrent`, which counts the
+   host page cache qemu's writes pass through, and the network the
+   guest's `/proc/net/dev`. Disks are made at the host filesystem's size,
+   sparse, and the guest's root grown to fill it in the tuning; the host's
+   room is watched in growth's place. Running it found four more things:
+   vmspawn keeps the firmware's variables in `<disk>.efinvramstate` unless
+   told `--efi-nvram-state=off`, which a Fedora CoreOS guest does not need;
+   `systemd-run` expands `$` in a command unless given
+   `--expand-environment=no`; the guest's dead man's switch counted ssh
+   sessions on TCP port 22, and the podman forward is one ssh that lives as
+   long as the VM, so it counts clients of podman's socket instead
+   (`ss -x`), which the keeper's exec is; and qemu's user-mode network puts
+   this host's loopback at the guest's gateway, 10.0.2.2, inside the
+   10.0.0.0/8 the egress ruleset already refuses — the live test now
+   probes it. The live test passed on the first run: ready in 36 s from
+   the golden base, and nothing left after.
 3. **The golden base without Ignition.** The builder boots stock CoreOS
    with what `provision::ignition` says turned into credentials, as
    finding 7 did by hand. **Done, ahead of step 2, under libvirt
@@ -173,17 +203,24 @@ What was not checked: the vmgenid/clock behaviour after a host suspend.
    (`made_here`) has its disk adopted — its XML read into `machine.json`,
    any managed save discarded, the domain undefined, the disk kept — and
    boots under vmspawn. A cold boot: containers start again, checkouts are
-   on the disk.
+   on the disk. **Not needed:** every libvirt VM of the IDE's on the one
+   host it ran on was deleted before part B, so it replaced libvirt
+   outright.
 5. **libvirt out.** The libvirt code, `30-libvirt-ssh-proxy.conf`'s
    reason for being, and the docs that commit to user-session libvirt
    (CLAUDE.md, ENVIRONMENTS → Phase 2 and the substrate tables) go.
    A host whose systemd has no `vmspawn --user` or no
    `io.systemd.MachineInstance` refuses with the reason, as a host with
-   no VM support does now; 262 is what this was proved on.
+   no VM support does now; 262 is what this was proved on. **Done with
+   step 2:** `VmSession::available` refuses a vmspawn older than 262
+   (`provision::MIN_SYSTEMD`), and a host without the user's systemd and
+   machined answering, KVM, vsock, systemd's ssh proxy, qemu, or
+   `qemu-img`, each by name. The libvirt packages themselves are the
+   host's business.
 
 Disks, settled by David on 2026-12-02: large and auto-growing, but not
 reserved on the host up front ("Giving them large disks that auto-grow is
 fine. I just don't want it all reserved on my host machine up front") —
 so a qcow2 with a large virtual size, sparse, its file growing as the
-guest writes. Open, for the doing: where network counters come from if
-the guest's are not enough.
+guest writes. Network counters come from the guest, over the same ssh
+the port counters take; they have been enough.

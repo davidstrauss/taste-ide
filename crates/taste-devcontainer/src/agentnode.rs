@@ -250,12 +250,15 @@ fn service_image() -> Result<String> {
     Ok(taste_core::environment::env_image_tag(&hash))
 }
 
-/// Make sure the VM at `ssh_port` has the pinned node and Task in
+/// Make sure the VM at `ssh` has the pinned node and Task in
 /// [`guest_dir`], fetching them the first time. Blocking; the node build's
 /// directory name back, and what the fetch said on its way — Task,
 /// Compose, or the adapter not arriving, which the node's deploy goes on
 /// without.
-pub fn ensure_in_vm(ssh_port: u16, workspace_root: &Path) -> Result<(String, Option<String>)> {
+pub fn ensure_in_vm(
+    ssh: crate::keys::SshAddr,
+    workspace_root: &Path,
+) -> Result<(String, Option<String>)> {
     let keys = crate::keys::Keys::for_workspace(workspace_root);
     let dir = guest_dir().display().to_string();
     let adapter = taste_core::orchestration::CLAUDE_CODE_ADAPTER;
@@ -288,7 +291,7 @@ pub fn ensure_in_vm(ssh_port: u16, workspace_root: &Path) -> Result<(String, Opt
         }
     }
     let (program, args) = keys.ssh_argv(
-        ssh_port,
+        ssh,
         [
             "sh".to_string(),
             "-s".into(),

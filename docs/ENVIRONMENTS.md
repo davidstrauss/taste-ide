@@ -2369,20 +2369,21 @@ writes, and each of these is a way those bytes reach this disk:
 
 - **A VM's own disk.** A qcow2 is sparse and grows on the host as the
   guest writes, up to its virtual size, so that size is the agent's to
-  reach. A new VM's starts at 12 GiB, and is refused when free space, less
-  the floor, less what the VMs already made could still grow into, does not
-  cover that (`sizing::disk_for_new_vm`, which reads each disk's virtual
-  size from its qcow2 header). It grows by 8 GiB whenever its guest has
-  under 6 GiB free, into the same room, with no size of its own to stop
-  at (`sizing::grown_disk_gib`, checked at boot and every fifteen
-  seconds; a 64 GiB cap stood there until 2026-11-15, when it stopped a
-  Rust project's `target/` with 352 GiB free on the host).
-  What the VMs might want together is overcommitted; what their ceilings
-  hold is not (David, 2026-10-19: "size these smaller but leverage the
-  upsizing mechanism more readily"). The VMs together can then never
-  take the disk under the floor — unless something else on the machine
-  eats the reserve, which is the case a running watchdog would cover and
-  nothing yet does.
+  reach — and it is the host filesystem's own size, so nothing is reserved
+  for it up front and nothing the IDE set stops a build (David,
+  2026-12-02: "Giving them large disks that auto-grow is fine. I just
+  don't want it all reserved on my host machine up front"; a 64 GiB cap
+  once stopped a Rust project's `target/` with 352 GiB free on the host,
+  2026-11-15). What that gives up is the old promise that the ceilings
+  together fit, so the host's room is watched instead: a new VM is
+  refused when free space, less the floor, does not cover the 12 GiB one
+  writes in its first days (`sizing::room_for_new_vm`), and while VMs run
+  the host is looked at every fifteen seconds — under 6 GiB past the
+  floor, marked VMs nobody is using are cleared and what is still short
+  is said, once, and quoted by any build that runs out of room
+  (`VmSession::watch_disk`). That is a watchdog, not a wall: a guest
+  writing faster than fifteen seconds can still take the host under the
+  floor, which a ceiling per disk used to prevent and nothing now does.
 - **The fetch into the folder's repository.** A pack's size is not known
   until it has arrived, so the fetch is refused under the floor and stopped
   when the disk crosses it, its half-received pack removed
@@ -2858,7 +2859,8 @@ numbers and the `krun` disqualification). Both were rungs below VM
 isolation, and there is no rung below VM isolation once it runs (David,
 2026-09-17). What a `podman machine` withheld — a network backend the IDE
 controls, sizing it can change, a definition it can read back — is what
-user-session libvirt gives, so the machine had nothing left to be for.
+provisioning directly gives (user-session libvirt then, systemd-vmspawn
+since 2026-12-02), so the machine had nothing left to be for.
 The host's own podman survives in one place: `Substrate::host_for_tests`,
 for the suites that exercise the container lifecycle without a
 hypervisor, and the ladder never resolves to it.
@@ -2869,10 +2871,10 @@ hypervisor, and the ladder never resolves to it.
    registered yourself with `podman system connection add`, adopted
    rather than provisioned, and the seam a remote provisioner terminates
    at);
-2. otherwise a VM from this workspace's **pool** — one libvirt has for it,
-   brought up, or a new one made when it has none and the host has room.
-   Provisioning is automatic: configuring nothing is choosing the default
-   provisioner, user-session libvirt;
+2. otherwise a VM from this workspace's **pool** — one this machine has
+   for it, brought up, or a new one made when it has none and the host has
+   room. Provisioning is automatic: configuring nothing is choosing the
+   default provisioner, systemd-vmspawn on this machine;
 3. otherwise **nothing**. The environments do not start, and each says
    which provisioner is missing or failed and why.
 
@@ -2880,16 +2882,22 @@ There is no substrate setting, no sizing knob, and no per-project
 substrate. VM sizing is IDE-decided and derived from the host
 (`taste_devcontainer::sizing`): vCPUs are every thread of the host's but
 two, which are the desktop's, memory a third of host RAM clamped to 4–16 GiB, the disk a sparse
-overlay on the shared base image that starts at 12 GiB and grows as it fills, and a VM is refused when the disk has
-under 20 GiB free or when the running VMs plus this one would take the
-host past its reserve (`sizing::room_for`). Memory is creation-time: a VM
+overlay on the shared base image as large as the host's own filesystem,
+which reserves nothing and takes only what the guest writes
+(`sizing::disk_ceiling_gib`; David, 2026-12-02: "I just don't want it all
+reserved on my host machine up front"), and a VM is refused when the disk
+has under 22 GiB free or when the running VMs plus this one would take
+the host past its reserve (`sizing::room_for`). Memory is creation-time: a VM
 is never given more of the one commitment, because a VM is never updated
 — it is replaced, and its environments restored into the replacement (see
-"Uncommitted work, backups, and artifacts"). The other two grow in place
-when the host can give more: the disk by a step when its guest is short
-of space and the host has room (`sizing::grown_disk_gib`), and the vCPUs before a boot when the sizing
-gives more than the VM has (`LibvirtSession::grow_vcpus`), since a vCPU
-idle costs the host nothing.
+"Uncommitted work, backups, and artifacts"). The vCPUs are raised before
+a boot when the sizing gives more than the VM has (`VmSession::start`
+reads them from its record, `raise_vcpus`), since a vCPU idle costs the
+host nothing. The disk never needs growing: the guest's filesystem fills
+its whole size at bring-up, and it is the HOST whose room is watched,
+every fifteen seconds while VMs run — under 6 GiB past the floor, VMs
+marked as holding nothing the machine lacks are cleared, and what is
+still short is said (`VmSession::watch_disk`).
 
 **Never degrade silently — and there is nothing to degrade to.** A VM
 that exists for this workspace and will not come up, a connection the
@@ -2897,8 +2905,9 @@ user named that does not answer, a VM that could not be made, a host with
 no room: each is a note — toast and app log — because the user did not
 get what they chose, and each leaves the workspace's substrate at `None`,
 so every environment refuses to start with that reason on its row
-(`Supervisor::reload` → `SupervisorState::Failed`). A host with no libvirt
-at all is a log line and the same refusal: nothing was chosen, so nothing
+(`Supervisor::reload` → `SupervisorState::Failed`). A host that cannot run
+a VM at all — no systemd-vmspawn of 262 or later, no KVM, no vsock, no
+qemu — is a log line and the same refusal: nothing was chosen, so nothing
 is shouted, but nothing runs either. The rows say what is missing, and
 "Host packaging, settled" below says how to supply it.
 
@@ -2907,8 +2916,8 @@ is shouted, but nothing runs either. The rows say what is missing, and
 - **A workspace has a pool of VMs, not one VM**, named
   `taste-<workspace-key>-<six characters>` — entropy, not a counter
   (David, 2026-09-20: "I don't want to deal with a counter") — and
-  enumerated from libvirt by that prefix, so there is no list to keep in
-  step with the hypervisor's. Environments are placed across the pool by
+  enumerated from the records beside their disks by that prefix, so there
+  is no list to keep in step with the provisioner's. Environments are placed across the pool by
   **fit** (`Pool::place`): each environment has a **grant**
   (`config::Grant`) — its devcontainer.json's `hostRequirements` (`cpus`,
   `memory`), or 4 GiB when it says nothing (David, 2026-09-21: "a fine
@@ -2973,8 +2982,9 @@ is shouted, but nothing runs either. The rows say what is missing, and
   1.2 GiB held 6.3 GiB). So the guest has a balloon that is never
   inflated and carries free page reporting, and a timer in it hands the
   host back the page cache gone cold and then compacts the guest's memory,
-  since the balloon reports only whole 2 MiB blocks
-  (`provision::GUEST_BALLOON`, `GUEST_RECLAIM_SCRIPT`): a throwaway guest
+  since the balloon reports only whole 2 MiB blocks (systemd-vmspawn
+  gives every guest that balloon; `provision`'s "The balloon",
+  `GUEST_RECLAIM_SCRIPT`): a throwaway guest
   holding 2.6 GiB after a large read went to 764 MiB, and a compaction
   gave back another 292 MiB a fragmented guest had stranded. KSM and zram
   were measured beside it and left out: 50 MiB across three agents for a
@@ -2983,13 +2993,13 @@ is shouted, but nothing runs either. The rows say what is missing, and
   counts the configured memory whole. Each VM
   appears as its own row in the environment Resources view —
   *"taste-799f-k7m2qx — running, 12 vCPU, 10.0 GiB committed, 4.3 GiB on
-  disk of 64 GiB"* — because no per-environment number can explain memory
+  disk of 928 GiB"* — because no per-environment number can explain memory
   the VM took and disk a sparse qcow2 will not give back.
 - **A launch stops the VMs nobody owns.** Before this workspace asks the
   host for room, every running Taste VM of another workspace whose window
-  is gone — the domain wears another prefix, and its XML names no folder
+  is gone — the VM wears another prefix, and its record names no folder
   or nobody holds that folder's supervision lock, probed without claiming
-  it — gets its ACPI shutdown, said once in a toast naming the projects;
+  it — gets its ACPI power-off, said once in a toast naming the projects;
   when the host was at capacity, the bring-up waits for them to be down
   first (David, 2026-09-22: "simply stop any local Taste IDE VMs that
   lack an active owning IDE"). Each would have stopped on its own within
@@ -2997,17 +3007,18 @@ is shouted, but nothing runs either. The rows say what is missing, and
   host's memory committed for nothing.
 - **A VM is the install's that made it.** The Flatpak and a build run
   from a checkout keep their own state — the Flatpak under
-  `~/.var/app/net.davidstrauss.Taste/`, as Flatpak apps do — and talk to
-  the one user-session libvirt, where a domain's name says which folder
-  it serves but not which install made it. Its ssh key, credentials, and
-  supervision lock are in the maker's state, out of the other's reach, so
-  each install takes for its pool, sweeps, and reports only the domains
-  whose disk is in its own `guests/machines` (`provision::made_here`),
-  and the other's VMs for the same folder are left alone; the room check
-  still counts every install's, since the memory is the host's (2026-10-06:
-  the Flatpak's first launch on a folder started a build's VM for it and
-  waited on a key it did not have). A domain whose key is missing anyway
-  is refused when its connection is registered, with the reason.
+  `~/.var/app/net.davidstrauss.Taste/`, as Flatpak apps do — and both run
+  their VMs as the one user's services, where a VM's name says which
+  folder it serves but not which install made it. Its ssh key,
+  credentials, and supervision lock are in the maker's state, out of the
+  other's reach, so each install takes for its pool, sweeps, and reports
+  only the VMs whose record is in its own `guests/machines`, and the
+  other's VMs for the same folder are left alone; the room check still
+  counts every install's, by the record each running VM's unit names,
+  since the memory is the host's (2026-10-06: the Flatpak's first launch on
+  a folder started a build's VM for it and waited on a key it did not
+  have). A VM whose key is missing anyway is refused when its connection
+  is registered, with the reason.
 - **VMs are cattle, and they are never updated.** The guest does not
   self-update (Zincati is off) and the IDE never reshapes one. The answer
   to a VM that is wrong, old, or gone is a fresh one from the stream's
@@ -3023,17 +3034,21 @@ is shouted, but nothing runs either. The rows say what is missing, and
   an environment believes in still exists and reports the environment
   *down* rather than phantom-running.
 - **The VMs stop with the window — two minutes after it, and on their
-  own when the window never says so.** The window leaves one sleeper
-  behind per workspace that, after a grace (`CLOSE_SHUTDOWN_GRACE`),
-  lists the workspace's domains and sends each its ACPI shutdown — the
-  list is taken when it fires, so a VM the registry never registered is
-  stopped too — and a relaunch inside the grace kills the sleeper and
-  finds the VMs up; before, a relaunch met a VM half-way down and paid
+  own when the window never says so.** The window leaves one transient
+  timer of the user's behind per workspace (`systemd-run --user
+  --on-active=`, `VmSession::shutdown_deferred`) whose service, after a
+  grace (`CLOSE_SHUTDOWN_GRACE`), lists the workspace's running VM units
+  and powers each off through `machinectl --user` — the list is taken
+  when it fires, so a VM the registry never registered is stopped too —
+  and a relaunch inside the grace stops the timer and finds the VMs up; before, a relaunch met a VM half-way down and paid
   for the whole shutdown and the boot after it (David, 2026-09-22: "A
   ton of time gets wasted waiting on this"). The guest carries a dead
-  man's switch as well: a timer that powers it off once no ssh session
-  has been established for five minutes, the IDE holding one for as long
-  as it lives, so a crash, a kill, or a logout that ran no close handler
+  man's switch as well: a timer that powers it off once the IDE has not
+  used it for five minutes — no client on podman's socket here, where
+  every podman connection rides the one forward that lives as long as
+  the VM, and no ssh session on port 22 on a cloud host — the IDE holding
+  one for as long as it lives (the keeper's exec), so a crash, a kill, or
+  a logout that ran no close handler
   still ends in a stopped VM ("How can we ensure the VMs shut down when
   closing the IDE"). The guest stops in seconds: its credentials set systemd's
   stop timeouts to ten seconds per unit and fifteen for the user manager;
@@ -3054,17 +3069,21 @@ is shouted, but nothing runs either. The rows say what is missing, and
   is made only when the primary, or an orphan, has room nowhere else.
   The row also graphs
   the VM's CPU, memory, disk, and network over the last five minutes,
-  each behind a glyph naming the resource, from one `virsh domstats`
-  every five seconds. The row is there from the moment the domain is —
+  each behind a glyph naming the resource, every five seconds: CPU and
+  disk from its unit's cgroup, memory from the cgroup's anonymous memory
+  (the guest's, without the host page cache its disk writes pass
+  through), and the network from the guest's own counters, which a
+  user-mode network keeps nowhere else (`VmSession::vm_stats`). The row
+  is there from the moment the VM is —
   a VM still booting is listed as booting while the banner says the
   workspace's VM is coming up — and every VM of the pool is listed, the
   environment's own first with its containers under it. The Logs
   section's **Virtual Machine** row is the VM's story: the provisioner's
-  steps as the IDE takes them (define, start, wait for sshd and podman,
+  steps as the IDE takes them (make, start, wait for sshd and podman,
   stop, destroy), the registry's (placement, the files service, a stop
   or a rebuild by request), and the guest's own serial console followed
-  from the file libvirt writes it to — the boot, kernel to sshd, as it
-  happens. Rebuild and Delete snapshot every environment in the VM
+  from the file its unit writes it to, vmspawn's own words with it — the
+  boot, kernel to sshd, as it happens. Rebuild and Delete snapshot every environment in the VM
   first, synced to its peer, and say in that story when a snapshot
   failed and the peer's last one restores the environment instead.
 - **What the guest is**: Fedora CoreOS, pinned by release and digest
@@ -3080,10 +3099,9 @@ is shouted, but nothing runs either. The rows say what is missing, and
 
 - **A disk left behind says whether it may go** (2026-10-11,
   `taste_devcontainer::disposable`). A VM stays on disk when its window
-  closes, so the next launch is a warm boot — and the capacity check
-  counts what every disk could still grow into, so a few projects opened
-  once were enough for a new one to be refused a VM (43.9 GiB free,
-  274.2 GiB claimed by five VMs, four idle for weeks). Only the IDE that
+  closes, so the next launch is a warm boot — and each holds what its
+  guest wrote, so a few projects opened once were enough for a new one to
+  be refused a VM (43.9 GiB free, five VMs, four idle for weeks). Only the IDE that
   owned a VM knows what is on it without booting it, so it says so, on
   disk, for every other IDE on the host (David: "leave an indication on
   disk for other IDE instances to know if the VM that was owned has no
@@ -3100,14 +3118,14 @@ is shouted, but nothing runs either. The rows say what is missing, and
   `<domain>.recheck` beside that. The look once stopped every container
   first, so nothing could write after it, and a relaunch inside the
   shutdown's grace found the jobs an agent had left running killed (a
-  mail restore, twice). Now the deferred shutdown's sleeper runs the
+  mail restore, twice). Now the deferred shutdown's service runs the
   re-check just before it shuts the VM down: the same look, with the
   containers stopped then, when that costs nothing, and the marker taken
   back unless the report is byte for byte the one the close saw. A
-  relaunch cancels the sleeper's whole process group, re-check included,
+  relaunch stops the shutdown's timer and its service, re-check included,
   and finds the containers up. Ignored files, volumes, and images are not counted: they are derived,
   and an environment is its refs plus its config. The marker is withdrawn
-  before the VM is used again, in `LibvirtSession::bring_up`, the one
+  before the VM is used again, in `VmSession::bring_up`, the one
   path every local VM takes back into use. An IDE whose new VM does not
   fit clears marked VMs that are shut off and whose owner is not open,
   least recently used first (by the disk's modification time, which a
@@ -3123,11 +3141,10 @@ is shouted, but nothing runs either. The rows say what is missing, and
   removes a guest image's download once its base image is verified,
   since a damaged base is fetched again rather than unpacked from a kept
   copy (`guest::drop_unpacked_downloads`).
-  A running VM's disk that is short and has no room to grow makes room
-  the same way (`disposable::clear_for_growth`): growth once only asked,
-  so a Rails project's image build filled a 12 GiB disk with 386 GiB
-  free on the host, every gibibyte of it held for fourteen other disks
-  to grow into (2026-11-13). Still short, it says which unmarked VMs
+  A host that runs short while VMs write to it makes room the same way
+  (`disposable::clear_for_floor`, from `VmSession::watch_disk`): a Rails
+  project's image build once ran out of space while fourteen idle disks
+  held the room (2026-11-13). Still short, it says which unmarked VMs
   hold the room, and a build that ran out of space says that first
   rather than leaving the Dockerfile's last step looking at fault.
   A VM whose folder is gone (`Pool::stale`) is decided by the same
@@ -3138,8 +3155,8 @@ is shouted, but nothing runs either. The rows say what is missing, and
   work found nowhere else, so each is a notice of its own — the folder,
   the space, and that it may hold work — with Remove…, which asks first,
   says what goes, and removes only a VM whose folder is still gone. Those
-  were once one line naming the domains and a `virsh undefine` to type
-  (David, 2026-11-13: "Not helpful").
+  were once one line naming the VMs and a command to type (David,
+  2026-11-13: "Not helpful").
 
 ### What did not change, and why that is the result
 
@@ -3207,7 +3224,7 @@ lives where its containers run and the host keeps a peer (see "The
 topology" and "The plan"). What `TASTE_PODMAN_CONNECTION` still assumes
 is the old shape, a host whose podman sees this machine's files, because
 an adopted connection has no provisioner to place a checkout through; it
-is the seam a remote libvirt or cloud provisioner terminates at, and until
+is the seam a remote or cloud provisioner terminates at, and until
 one exists a connection to a host that does not share this machine's
 files fails at the bind, loudly.
 
@@ -3762,7 +3779,7 @@ they do not run.
 - **The semantic indexer** reads project files through the files service
   and runs the embedding model host-side, in its own helper process.
 - **WebKitGTK renders whatever a project's dev server serves** on the
-  port tab's browser face, reached through an ssh forward of the VM's
+  port tab's browser face, reached through an ssh tunnel to the VM's
   loopback. The widest surface here, and the one the spike doc names.
 - **The host's `ssh` and `podman` clients talk to the guest's sshd and
   podman**: their replies are guest-controlled bytes parsed on the host.
@@ -3883,8 +3900,8 @@ new word.
 
 | Provisioner | Makes VMs | Credential |
 | --- | --- | --- |
-| Local `qemu:///session` | yes — **the default** | none; it is the user |
-| Remote libvirt (`qemu+ssh://host/session`) | yes | ssh key |
+| Local systemd-vmspawn, a user service per VM | yes — **the default** | none; it is the user |
+| A remote machine's systemd-vmspawn, over ssh | yes | ssh key |
 | GCP | yes — shipped 2026-10-03 (`taste_devcontainer::cloud`, below) | the project's own gcloud sign-in, acting as its keyless service account |
 | AWS / Azure | yes | the project's cloud credential |
 | An ssh host already running podman | **no — adopted** | ssh key |
@@ -3958,29 +3975,38 @@ environment, migrate it."
 
 This retired `Provider::Machine` (gone since 2026-09-21). `podman machine`
 exists to hide VM creation, and it needs qemu on the host exactly as
-libvirt does, so once the IDE provisioned directly there was nothing left
-for it to buy.
+direct provisioning does, so once the IDE provisioned directly there was
+nothing left for it to buy.
 
 **A pool per workspace, not a VM per workspace** (David, 2026-09-20). A
 workspace needs at least one VM from its provisioners, and its environments
 are placed across as many as capacity calls for — a few smaller VMs are
 easier to obtain than one large one, and some capacity does not scale
 linearly. Clause 5 still decides the outer boundary: a VM serves one
-workspace only. Every domain is named `taste-<workspace-key>-<slug>`, the
+workspace only. Every VM is named `taste-<workspace-key>-<slug>`, the
 slug being six random characters from the same draw as environment ids and never
-a counter, so the pool is enumerated from libvirt by prefix and nothing has
-to be remembered about it. The ssh port a VM listens on is in its domain
-XML as the passt `<portForward>`, and the workspace it serves is in its
-`<metadata>`; both are read back with `virsh dumpxml`, never kept in a
-second file that could disagree.
+a counter, so the pool is enumerated by prefix and nothing has to be
+remembered about it. What a VM is — the workspace it serves, its size, the
+vsock CID it was pinned to, its release, its credentials — is in
+`<name>.machine.json` beside its disk (`provision::MachineRecord`), from
+which its vmspawn command is made at every start, never in a second file
+that could disagree; whether it runs is its unit's to say.
 
 **The guest, concretely** (`taste_devcontainer::provision`). Fedora CoreOS
 from the pinned image (`guest`), as a sparse qcow2 overlay on a base image
 decompressed once per host and checked against the release's own
 uncompressed digest. Sized by `sizing`: every host thread but two,
-a third of its memory clamped to 4–16 GiB, a disk that starts at 12 GiB
-and grows as it fills to at most 64, and no VM created with under 20 GiB
-free. Podman in the guest is **rootless, as
+a third of its memory clamped to 4–16 GiB, a sparse disk as large as the
+host's filesystem that reserves nothing, and no VM created with under 22
+GiB free. It runs as a transient user service, `taste-vm-<name>`, of
+`systemd-vmspawn --user --keep-unit` (`provision::vmspawn_argv`): KVM,
+`-cpu max`, a free-page-reporting balloon, user-mode networking, no TPM,
+the console on the serial port and to a file, registered with the user's
+`systemd-machined` and powered off through it (`machinectl --user
+poweroff`). Being the user's service, it outlives the window that started
+it, and no other program on the desktop can save or pause it — which is
+why it left session libvirt, after GNOME Boxes, quitting, saved every VM
+there (2026-12-01, docs/spikes/vmspawn.md). Podman in the guest is **rootless, as
 `core`** — the shape the spike measured and `podman machine` uses — so the
 supervisor's `--userns=keep-id` mapping is unchanged when a checkout is
 over there; its credentials make `core` linger and enable its user
@@ -3988,11 +4014,17 @@ over there; its credentials make `core` linger and enable its user
 identity (`keys`, under the workspace's state directory beside
 `anthropic.json`), and installs a per-workspace **host key** through
 its credentials so the guest's identity is known before it boots and survives
-recreation. The one inbound door is that ssh forward, on the host's
-loopback; the podman connection is registered against it as
-`ssh://core@127.0.0.1:<port>/run/user/1000/podman/podman.sock`, named for
-the domain. The serial console goes to a file, so a guest that does not
-come up is read rather than guessed at.
+recreation. The way in is **ssh over vsock**: the guest's systemd serves
+sshd on vsock port 22, and `systemd-ssh-proxy` hands ssh a connection to
+the VM's pinned CID (`keys::SshAddr`, `vsock%CID`, which git and rsync
+take too), with `known_hosts` keyed by that name. No TCP port is
+forwarded into the guest at all. podman's remote connection takes no
+vsock address, so a second user service per VM, `taste-podman-<name>`,
+bound to the VM's, forwards the guest's rootless podman socket over that
+ssh to `$XDG_RUNTIME_DIR/taste-ide/vm-<name>/podman.sock`, a socket only
+the user can open, and the connection is registered as `unix://` that,
+named for the VM. The serial console goes to a file, so a guest that does
+not come up is read rather than guessed at.
 
 **A release's VMs boot its golden base** (2026-10-26,
 `taste_devcontainer::golden`; docs/spikes/golden-base.md). The first VM
@@ -4013,10 +4045,10 @@ local VM whose golden base could not be prepared, are told everything
 the disk for the boots after with a preset that keeps them enabled
 through each golden VM's first boot, and what must hold on the boot that writes
 it — the masks, the timers, the egress ruleset, the vsock policy — as
-`systemd.extra-unit.*` and `systemd.unit-dropin.*`. libvirt passes them
-as SMBIOS OEM strings, which take any name, and the private host key,
-the one secret, as a `fw_cfg` file, never a value on qemu's command line,
-which every user of the host can read. Credentials are also what
+`systemd.extra-unit.*` and `systemd.unit-dropin.*`. Each is a file `0600`
+that vmspawn loads (`--load-credential`) and hands qemu as an SMBIOS type
+11 string read from a file, so no value, the private host key among them,
+is on a command line every user of the host can read. Credentials are also what
 systemd's IMDS import fills from a cloud instance's userdata, so a cloud
 host whose guest has it could take the same ones; until then a cloud
 host boots Fedora CoreOS with Ignition (`provision::cloud_ignition`),
@@ -4055,8 +4087,8 @@ document and records the release it names (`guest::refresh_from_stream`);
 that record is what a new VM is built from, checked against the digests
 the stream states, and the release compiled into the IDE is only the
 fallback for a machine that has never reached the stream. Each VM records
-the release it was built from beside its disk (`LibvirtSession::
-release_of`, which reads an older VM's off its disk's backing file). A VM
+the release it was built from in its record beside its disk
+(`VmSession::release_of`). A VM
 behind the stream takes no new environments, and the ones in it move: an
 environment gets the newer guest the way it gets a new laptop or a new
 provisioner — a fresh snapshot, its container stopped, its agent's home
@@ -4188,8 +4220,8 @@ machine with no base image at all downloads one on a metered connection,
 because nothing else can boot, and its notice says so.
 
 **Staleness is per kind, and must be said before it is needed.** A cloud
-credential expires or is revoked and its quota moves; a remote libvirt
-host is simply off; any of them can stop offering the guest image a
+credential expires or is revoked and its quota moves; a remote machine
+is simply off; any of them can stop offering the guest image a
 release resolves to, or the nested virtualisation that per-build microVMs
 want. A provisioner that has gone stale says so on the fleet, not when an
 environment fails to start.
@@ -4226,12 +4258,12 @@ What a user sees, before and since 2026-09-21:
 
 | Situation | Before | Since |
 | --- | --- | --- |
-| No VM configured | containers on the host, silently | does not arise; user-session libvirt is the default provisioner |
+| No VM configured | containers on the host, silently | does not arise; systemd-vmspawn on this machine is the default provisioner |
 | Configured provisioner will not start | fell back to the host with a note | **the environment refuses to start, naming the provisioner and the reason** (`SupervisorState::Failed`, the row's light, a toast) |
-| No local virtualisation on this host | fell back to the host | environments refuse to start, and the log says to install libvirt or point the IDE at a provisioner; a remote or cloud provisioner runs them elsewhere once one exists |
+| No local virtualisation on this host | fell back to the host | environments refuse to start, and the log says what the host lacks (systemd-vmspawn of 262 or later, KVM, vsock, qemu) or to point the IDE at a provisioner; a remote or cloud provisioner runs them elsewhere once one exists |
 
 The third row is the one that matters for packaging: a host without
-libvirt does not run environments with weaker isolation, it runs them
+local virtualisation does not run environments with weaker isolation, it runs them
 somewhere else or not at all. Local virtualisation is one way to obtain a
 VM rather than a precondition for using the IDE, which is what keeps the
 packaging question below from deciding anyone's security posture.
@@ -4656,8 +4688,9 @@ over the same files and a private label (`Z`) locked it out of them.
 **What of this exists, as of 2026-09-21.** All of Phases 0 to 2 below,
 and the flip: the files service and the keeper; `Checkout` and the peer,
 threaded through every host-path reader so the compiler named each one;
-the provisioner lifecycle (`LibvirtSession`: create, start, wait for
-podman over the registered connection, stop, destroy, facts), the
+the provisioner lifecycle (`VmSession` since 2026-12-02, user-session
+libvirt before it: create, start, wait for podman over the registered
+connection, stop, destroy, facts), the
 workspace's pool (`Pool`) with placement by capacity, and
 auto-provisioning at reconcile; agent environments and the primary alike
 placed in the VM, snapshotted there on the chat's cadence, their peers
@@ -4697,25 +4730,36 @@ not committed, and the file surfaces gated on `Checkout::Local` versus
 `Checkout::Remote` so the compiler enumerated what could not work rather
 than leaving it to be discovered.
 
-**Phase 2 — the provisioner, user-session libvirt first.**
-`qemu:///session` is the default: rootless, no root anywhere, and it
-gives the IDE what `podman machine` withholds — a network backend it
-controls, sizing it can change, and a definition it can read back.
-Provisioning terminates where the substrate already expects it, at a
-registered podman connection, arriving as `Provider::Vm`.
+**Phase 2 — the provisioner on this machine: systemd-vmspawn.** Shipped
+first on user-session libvirt (`qemu:///session`), and moved on
+2026-12-02 to systemd's own tools after GNOME Boxes, quitting, saved
+every VM in that shared session, the IDE's among them (David: "let's move
+VM management to systemd's own VM spawning/management tools";
+docs/spikes/vmspawn.md). Each VM is a transient service of the user's
+own systemd running `systemd-vmspawn --user`, registered with the
+user's `systemd-machined`: rootless, no root anywhere, nobody else's to
+save or pause, and it gives the IDE what `podman machine` withholds — a
+network it controls, sizing it can change at every start, and a record
+it can read back (`<name>.machine.json`). The guest is told who it is by
+systemd credentials, reached by ssh over vsock with no TCP port open, and
+its podman through a socket forwarded over that ssh. Provisioning
+terminates where the substrate already expects it, at a registered
+podman connection, arriving as `Provider::Vm`.
 
 **Egress policy cannot live where it should, and this is the correction of
 a claim made here before it was checked.** The right place is the host,
 outside the guest, because a stack inside the guest is one a compromised
-guest can switch off. There is no way to say it: libvirt's passt
-`<backend>` element accepts `type`, `tap`, `vhost`, `logFile`, `hostname`
-and `fqdn` and nothing about egress — read off libvirt 12.0.0's own
-`domaincommon.rng`, not assumed — passt itself has no CIDR filter, and a
-host firewall rule would need root, which this design has nowhere.
+guest can switch off. There is no way to say it: vmspawn's user-mode
+network is qemu's, with no egress filter vmspawn exposes (libvirt's passt
+backend, before it, had none either — read off libvirt 12.0.0's own
+`domaincommon.rng`, not assumed), and a host firewall rule would need
+root, which this design has nowhere.
 
-So it is **nftables inside the guest**, delivered by Ignition
-(`taste_devcontainer::provision`): internet allowed, RFC1918 and
-link-local rejected on output, which covers every container in the guest.
+So it is **nftables inside the guest**, delivered by its systemd
+credentials (`taste_devcontainer::provision`): internet allowed, RFC1918
+and link-local rejected on output — 10.0.0.0/8 among them, which is also
+where qemu's user-mode network puts this host's own loopback, at the
+guest's gateway — which covers every container in the guest.
 What that stops is the threat that exists — project code in a container
 reaching the user's router, NAS or printer, since containers get no
 `NET_ADMIN` and a repo-supplied config asking for it is refused. What it
@@ -4732,23 +4776,25 @@ GLM-5.3 route built first; AWS and Azure remain.
 **Phase 4 — close what none of it closes.** WebKit on a remote dev
 server's page is the widest residual and the one most worth bounding.
 
-**Host packaging, settled.** `qemu:///session` needs libvirt and qemu,
-and stock Silverblue and standard Bluefin ship neither — verified against
-the base image, which carries `podman` and `passt` and no virtualisation
-at all. Only Bluefin DX has them.
+**Host packaging, settled.** The IDE's VMs need systemd-vmspawn of
+systemd 262 or later, which `systemd-container` carries and stock
+Silverblue 45 ships (checked against its base image, 2026-12-02), and
+qemu with its UEFI firmware (`qemu-kvm`, `edk2-ovmf`), which it does not;
+`/dev/kvm` and `/dev/vhost-vsock` the user can open; and `qemu-img`.
+`VmSession::available` asks for each and names what is missing.
 
 The IDE therefore **requires a VM provisioner, local or remote** (David,
 2026-09-18: "it's okay to require a local or remote VM provider. Assume we
 have libvirt on the user session for now. A user who lacks that can either
 install it (relaxing 'nothing is installed on the host') or connect to a
-cloud API to obtain VMs"). The default assumption is a user-session
-libvirt on the host; a user without one has two ways forward and neither
-is a weaker sandbox:
+cloud API to obtain VMs"). The default assumption is now systemd-vmspawn
+and qemu on the host; a user without them has two ways forward and
+neither is a weaker sandbox:
 
-- **Layer libvirt and qemu**, or run Bluefin DX, which ships them. This is
-  the case that amends "nothing is installed on the host", and it is now
-  amended rather than defended — the promise was about toolchains, and it
-  cost isolation to keep for virtualisation.
+- **Layer qemu**, or run an image that ships it. This is the case that
+  amends "nothing is installed on the host", and it is now amended rather
+  than defended — the promise was about toolchains, and it cost isolation
+  to keep for virtualisation.
 - **Point a cloud provisioner at an account** and run environments there.
   No host virtualisation at all, and the same VM boundary.
 

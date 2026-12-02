@@ -124,7 +124,7 @@ pub fn parse_counters(json: &str) -> Result<Vec<Counter>> {
 pub fn nft_in_guest(keys: &Keys, vm: &Vm, args: &[&str], script: Option<&str>) -> Result<String> {
     let mut remote: Vec<String> = vec!["sudo".into(), "-n".into(), "nft".into()];
     remote.extend(args.iter().map(|a| a.to_string()));
-    let (program, argv) = keys.ssh_argv(vm.ssh_port, remote);
+    let (program, argv) = keys.ssh_argv(vm.ssh, remote);
     let mut command = std::process::Command::new(&program);
     command
         .args(&argv)

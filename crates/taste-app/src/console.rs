@@ -2529,7 +2529,7 @@ impl Console {
             // (David, 2026-09-21: "start/stop/rebuild buttons on the VM
             // resource, too").
             if resource.kind == ResourceKind::Substrate {
-                // From the row's own words, not from libvirt: this is the
+                // From the row's own words, not from the VM's unit: this is the
                 // main thread, and the words are ours
                 // (`VmFacts::summary`, `EnvironmentRegistry::pool_resources`).
                 let running = !(resource.status.starts_with("stopped")

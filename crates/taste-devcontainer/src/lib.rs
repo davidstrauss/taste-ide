@@ -51,7 +51,7 @@ pub use hash::{build_hash, config_hash};
 pub use keeper::Keeper;
 pub use pool::{Pool, PoolError};
 pub use ports::PortTraffic;
-pub use provision::{DomainState, LibvirtSession, Vm, VmFacts};
+pub use provision::{Vm, VmFacts, VmSession, VmState};
 pub use reconcile::SweepReport;
 pub use registry::VmUsage;
 pub use registry::{DestroyReport, DiskBudget, EnvironmentRegistry, FreeDisk, ReconcileReport};

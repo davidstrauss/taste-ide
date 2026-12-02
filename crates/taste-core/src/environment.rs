@@ -667,7 +667,7 @@ impl Host {
 /// For a checkout on this host the two are the same directory. For a
 /// checkout in a VM (docs/ENVIRONMENTS.md → "The topology: remote by
 /// default"), they are not: the VM has the files and the host has the
-/// history, related by fetch and push over the VM's ssh forward, and
+/// history, related by fetch and push over the VM's ssh, and
 /// nothing on the host can open the files directly.
 ///
 /// The type is the enumeration. A caller that needs a path to *compose* —
