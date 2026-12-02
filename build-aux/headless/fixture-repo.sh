@@ -47,6 +47,11 @@ git -C "$ROOT" archive HEAD | tar -x -C "$FIXTURE"
 
 cd "$FIXTURE"
 git init -q -b main
+# The same made-up identity, as the repository's own author: a project
+# that names none wears the author banner (`author_bar.rs`), which no docs
+# frame is about, and every frame shot from this fixture wore it.
+git config user.name "Taste Screenshots"
+git config user.email fixture@taste.invalid
 # An identity for the fixture's one commit. Not the user's: these commits
 # never leave /tmp, and borrowing a name for them would put it in a git log
 # nobody asked for.
