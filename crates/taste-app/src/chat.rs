@@ -1417,7 +1417,12 @@ pub struct ChatPane {
     /// rather than per chunk: a streaming answer is hundreds of chunks and
     /// the GTK thread does no filesystem IO. A turn lost to a kill -9 is an
     /// acceptable loss for a nicety that expires in a week anyway.
-    archive_buffer: RefCell<Vec<serde_json::Value>>,
+    archive_buffer: RefCell<Vec<taste_core::chatarchive::Entry>>,
+    /// The highest number the agent host gave an update this chat recorded,
+    /// with its agent process: read once from the stash, kept as updates
+    /// are recorded, and what a respawn that finds its agent still running
+    /// under the host asks to be replayed from (`taste_acp::Restore::have`).
+    recorded_seq: RefCell<Option<taste_core::chatarchive::Numbered>>,
     /// Drawing a conversation from a record rather than living it: what is
     /// drawn now is already recorded, and is not recorded again.
     drawing_history: Cell<bool>,
@@ -1438,7 +1443,7 @@ pub struct ChatPane {
     /// A `session/load`'s replay as it arrives, to rewrite the stash with:
     /// complete where the live stash was not, so the next reconnect can
     /// resume without one.
-    replay_record: RefCell<Vec<serde_json::Value>>,
+    replay_record: RefCell<Vec<taste_core::chatarchive::Entry>>,
     /// Latched on AuthRequired; cleared by a completed turn. While set,
     /// Ready must NOT close the options shade over the sign-in buttons.
     needs_auth: Cell<bool>,
@@ -2597,6 +2602,10 @@ impl CustomForm {
 /// The key of the note a refused agent launch writes, which the launch
 /// that succeeds rewrites in place.
 const LAUNCH_NOTE: &str = "launch";
+
+/// The name a chat's agent runs under in its container's agent host: one
+/// chat per environment, so one name.
+const HOSTED_AGENT: &str = "chat";
 
 /// "Get a token"'s tooltip while it can run.
 const GET_TOKEN_TOOLTIP: &str = "Runs the agent's own sign-in (claude setup-token) in a console \
@@ -4098,6 +4107,7 @@ impl ChatPane {
             stash_replayed: Cell::new(false),
             snapshotting: Rc::new(Cell::new(false)),
             archive_buffer: RefCell::new(Vec::new()),
+            recorded_seq: RefCell::new(None),
             drawing_history: Cell::new(false),
             from_record: Cell::new(false),
             holding: RefCell::new(None),
@@ -4604,10 +4614,17 @@ impl ChatPane {
             let weak = Rc::downgrade(&pane);
             glib::spawn_future_local(async move {
                 let read = crate::runtime::runtime()
-                    .spawn_blocking(move || archive.marked_session(&env))
+                    .spawn_blocking(move || {
+                        (archive.marked_session(&env), archive.recorded_seq(&env))
+                    })
                     .await;
-                if let (Some(pane), Ok(Some(session))) = (weak.upgrade(), read) {
-                    pane.stash_session.borrow_mut().get_or_insert(session);
+                if let (Some(pane), Ok((session, seq))) = (weak.upgrade(), read) {
+                    if let Some(session) = session {
+                        pane.stash_session.borrow_mut().get_or_insert(session);
+                    }
+                    if let Some(seq) = seq {
+                        pane.recorded_seq.borrow_mut().get_or_insert(seq);
+                    }
                 }
             });
         }
@@ -5716,6 +5733,13 @@ impl ChatPane {
             // The channel's `task` wrapper, first: the agent's runs of a task
             // are shown in the Tasks section.
             task_wrapper: Some(paths.task_wrapper),
+            // Run by the container's agent host, which outlives this IDE:
+            // the agent works on through a dropped attachment, and a chat
+            // that comes back attaches to it (docs/spikes/agent-continuity.md).
+            host: Some(taste_acp::HostAgent {
+                link: supervisor.host_link(),
+                name: HOSTED_AGENT.into(),
+            }),
         })
     }
 
@@ -8501,6 +8525,12 @@ impl ChatPane {
     /// obsolete (switching agents, escorted fresh session); a plain
     /// disconnect keeps the controls visible and merely disables them.
     fn reset_session(&self, clear_controls: bool) {
+        // An end on purpose: an agent its container's host runs is stopped,
+        // since dropping the client alone leaves it working (a respawn
+        // that wanted it to go on would attach to it instead of ending it).
+        if let Some(client) = self.client.borrow().as_ref() {
+            client.stop();
+        }
         // Every ending of a session passes through here; saying so (with a
         // backtrace at debug) is how a respawn loop is read from the log.
         tracing::debug!(
@@ -9892,9 +9922,13 @@ impl ChatPane {
         self.replay_record.borrow_mut().clear();
         // Resumed without a replay only when this machine holds the whole
         // of that session to draw instead; otherwise the agent replays it.
+        // ...and attached to, rather than started again, when its agent is
+        // still running under its container's host: asked for what lies
+        // above the last update this chat recorded.
         let restore = resume.clone().map(|session| taste_acp::Restore {
             history_here: self.stash_session.borrow().as_deref() == Some(session.as_str()),
             session,
+            have: self.recorded_seq.borrow().clone(),
         });
         let agents = builtin_agents();
         let index = (self.agent_picker.selected() as usize).min(agents.len() - 1);
@@ -10080,6 +10114,8 @@ impl ChatPane {
                 // loaded one's replay is all of it, and becomes the record;
                 // a resumed one's history is the record, drawn from it.
                 let replay = std::mem::take(&mut *self.replay_record.borrow_mut());
+                let replay_values: Vec<serde_json::Value> =
+                    replay.iter().map(|entry| entry.update.clone()).collect();
                 if !restored {
                     // ...including the fresh session a failed restore falls
                     // back to, which held the old fill until now.
@@ -10095,8 +10131,8 @@ impl ChatPane {
                     // it, rather than a blank while the record is read.
                     self.clear_on_replay.set(false);
                     if replayed {
-                        self.replace_record(&session_id, replay.clone());
-                        self.restore_history(replay);
+                        self.replace_record(&session_id, replay);
+                        self.restore_history(replay_values);
                     } else {
                         self.draw_kept_history(&session_id);
                     }
@@ -10161,18 +10197,39 @@ impl ChatPane {
                     self.after_ready();
                 }
             }
-            SessionEvent::Update(update) => {
+            SessionEvent::Update(update, numbered) => {
                 // A replay is the history, made into rows whole once it is
                 // all here (`Ready`).
                 if self.replaying.get() {
                     if let Ok(value) = serde_json::to_value(&update) {
-                        self.replay_record.borrow_mut().push(value);
+                        if let Some(numbered) = &numbered {
+                            *self.recorded_seq.borrow_mut() = Some(numbered.clone());
+                        }
+                        self.replay_record
+                            .borrow_mut()
+                            .push(taste_core::chatarchive::Entry {
+                                update: value,
+                                seq: numbered,
+                            });
                     }
                     return;
                 }
                 self.record_taken();
-                self.stash_update(&update);
+                self.stash_update(&update, numbered);
                 self.render_update(update)
+            }
+            // Attached to an agent in the middle of a turn the IDE that
+            // started it did not see end (`taste_acp::hosted`): the chat is
+            // busy with it as with its own, and its end comes as any does.
+            SessionEvent::TurnRunning { since } => {
+                tracing::info!(
+                    "chat {}: attached to its agent mid-turn (its prompt reached the host at \
+                     {since} ms)",
+                    self.environment
+                );
+                self.stop_button.set_visible(true);
+                self.set_busy(true);
+                self.set_status("working…");
             }
             SessionEvent::Permission { request, reply } => self.on_permission(request, reply),
             SessionEvent::Elicitation { request, reply } => self.on_questions(request, reply),
@@ -11703,9 +11760,16 @@ impl ChatPane {
     /// `taste_core::chatarchive`, which says why a transcript is the one
     /// artifact that does not become a ref. Buffered here and written at
     /// the turn boundary by [`ChatPane::flush_stash`].
-    fn stash_update(&self, update: &SessionUpdate) {
+    fn stash_update(
+        &self,
+        update: &SessionUpdate,
+        numbered: Option<taste_core::chatarchive::Numbered>,
+    ) {
         match serde_json::to_value(update) {
-            Ok(value) => self.record(value),
+            Ok(value) => self.record_entry(taste_core::chatarchive::Entry {
+                update: value,
+                seq: numbered,
+            }),
             // A stashed transcript is a convenience. Failing to write one
             // is not worth a toast in front of the user, and the app log is
             // where the IDE's own faults go.
@@ -11720,14 +11784,22 @@ impl ChatPane {
     /// model a live one's are (`model::Model::apply`). Nothing is recorded
     /// while a record is being drawn back.
     fn record(&self, value: serde_json::Value) {
+        self.record_entry(value.into());
+    }
+
+    /// [`Self::record`], with the number the agent host gave it, if any.
+    fn record_entry(&self, entry: taste_core::chatarchive::Entry) {
         if self.replaying.get() || self.from_record.get() {
             return;
         }
         if let Some(held) = self.holding.borrow_mut().as_mut() {
-            held.records.push(value);
+            held.records.push(entry.update);
             return;
         }
-        self.archive_buffer.borrow_mut().push(value);
+        if let Some(numbered) = &entry.seq {
+            *self.recorded_seq.borrow_mut() = Some(numbered.clone());
+        }
+        self.archive_buffer.borrow_mut().push(entry);
     }
 
     /// Run `draw` as drawing from the record: what it draws is recorded
@@ -12072,11 +12144,15 @@ impl ChatPane {
     /// Replace the stash with `session`'s history as a load replayed it,
     /// off the main thread: what the live stash lacked, it now has, and the
     /// next reconnect resumes without a replay.
-    fn replace_record(&self, session: &str, replay: Vec<serde_json::Value>) {
+    fn replace_record(&self, session: &str, replay: Vec<taste_core::chatarchive::Entry>) {
         // What streamed since the replay ended is after it, and the prompts
         // still on their way, which no replay has.
         let mut since = std::mem::take(&mut *self.archive_buffer.borrow_mut());
-        since.extend(self.pending_prompt_records());
+        since.extend(
+            self.pending_prompt_records()
+                .into_iter()
+                .map(taste_core::chatarchive::Entry::from),
+        );
         let id = session.to_string();
         *self.stash_session.borrow_mut() = Some(id.clone());
         self.archive_write(move |archive, env| {
@@ -12786,6 +12862,8 @@ impl ChatPane {
                     .map_or(0, |d| d.as_secs());
                 let record = taste_core::chatarchive::ArchivedUpdate {
                     at,
+                    seq: None,
+                    epoch: None,
                     update: update.clone(),
                 };
                 serde_json::to_string(&record).map_or(0, |line| line.len() + 1)
@@ -14023,7 +14101,7 @@ impl ChatPane {
         let text = |t: &str| ContentChunk::new(ContentBlock::Text(TextContent::new(t)));
         let live = |pane: &Rc<Self>, update: SessionUpdate| {
             pane.record_taken();
-            pane.stash_update(&update);
+            pane.stash_update(&update, None);
             pane.render_update(update);
         };
         let send = |pane: &Rc<Self>, words: &str| {
@@ -14435,16 +14513,19 @@ impl ChatPane {
             // The live turn goes on where it was.
             let mut fields = ToolCallUpdateFields::new();
             fields.status = Some(ToolCallStatus::Completed);
-            pane.stash_update(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                "d1".to_string(),
-                fields.clone(),
-            )));
+            pane.stash_update(
+                &SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                    "d1".to_string(),
+                    fields.clone(),
+                )),
+                None,
+            );
             pane.render_update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                 "d1".to_string(),
                 fields,
             )));
             let more = SessionUpdate::AgentMessageChunk(text("they agree with the code."));
-            pane.stash_update(&more);
+            pane.stash_update(&more, None);
             pane.render_update(more);
             pane.finalize_stream();
             glib::timeout_future(std::time::Duration::from_millis(500)).await;
@@ -17851,7 +17932,7 @@ fn task_notification(block: &str) -> TaskNotification {
 /// and for an update, the start of what it is.
 fn session_event_label(event: &SessionEvent) -> String {
     match event {
-        SessionEvent::Update(update) => {
+        SessionEvent::Update(update, _) => {
             format!("update {}", crate::stall::short_debug(update, 80))
         }
         SessionEvent::TurnEnded { .. } => "the turn's end".into(),
@@ -17887,7 +17968,7 @@ fn without_nul(event: SessionEvent) -> SessionEvent {
         }
     };
     match event {
-        SessionEvent::Update(update) => SessionEvent::Update(nul_free(update)),
+        SessionEvent::Update(update, numbered) => SessionEvent::Update(nul_free(update), numbered),
         SessionEvent::Permission { request, reply } => SessionEvent::Permission {
             request: nul_free(request),
             reply,
@@ -18407,8 +18488,8 @@ mod tests {
             TextContent::new("1332 :: sh -c tr '\0' ' '"),
         ))]);
         let update = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("call", fields));
-        let SessionEvent::Update(SessionUpdate::ToolCallUpdate(clean)) =
-            without_nul(SessionEvent::Update(update))
+        let SessionEvent::Update(SessionUpdate::ToolCallUpdate(clean), _) =
+            without_nul(SessionEvent::Update(update, None))
         else {
             panic!("not an update");
         };

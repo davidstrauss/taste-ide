@@ -69,8 +69,9 @@ fn describe(event: &SessionEvent) -> String {
         SessionEvent::Ready { .. } => "Ready".into(),
         SessionEvent::AuthRequired { .. } => "AuthRequired".into(),
         SessionEvent::Closed(e) => format!("Closed({e:?})"),
-        SessionEvent::Update(_) => "Update".into(),
+        SessionEvent::Update(_, _) => "Update".into(),
         SessionEvent::TurnEnded { .. } => "TurnEnded".into(),
+        SessionEvent::TurnRunning { .. } => "TurnRunning".into(),
         SessionEvent::QueuedJoined { count } => format!("QueuedJoined({count})"),
         SessionEvent::QueuedDropped { count } => format!("QueuedDropped({count})"),
         SessionEvent::TurnCancelled => "TurnCancelled".into(),
@@ -177,7 +178,7 @@ fn attach_strip(
                     loop {
                         match next_event(&client, READY_TIMEOUT).await {
                             SessionEvent::Ready { .. } => break,
-                            SessionEvent::Update(_) => continue,
+                            SessionEvent::Update(_, _) => continue,
                             other => panic!("sub-agent did not come up: {}", describe(&other)),
                         }
                     }
@@ -430,7 +431,7 @@ async fn an_orchestrator_delegates_and_a_second_agent_starts_working() {
                 }
                 break;
             }
-            SessionEvent::Update(_) => continue,
+            SessionEvent::Update(_, _) => continue,
             other => panic!("the orchestrator did not come up: {}", describe(&other)),
         }
     }
@@ -479,7 +480,7 @@ async fn an_orchestrator_delegates_and_a_second_agent_starts_working() {
                     ),
                 );
             }
-            SessionEvent::Update(_) => continue,
+            SessionEvent::Update(_, _) => continue,
             other => panic!("the orchestrator's turn failed: {}", describe(&other)),
         }
     }

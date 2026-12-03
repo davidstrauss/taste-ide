@@ -89,8 +89,9 @@ fn describe(event: &SessionEvent) -> String {
         SessionEvent::Ready { .. } => "Ready".into(),
         SessionEvent::AuthRequired { .. } => "AuthRequired".into(),
         SessionEvent::Closed(e) => format!("Closed({e:?})"),
-        SessionEvent::Update(_) => "Update".into(),
+        SessionEvent::Update(_, _) => "Update".into(),
         SessionEvent::TurnEnded { .. } => "TurnEnded".into(),
+        SessionEvent::TurnRunning { .. } => "TurnRunning".into(),
         SessionEvent::QueuedJoined { count } => format!("QueuedJoined({count})"),
         SessionEvent::QueuedDropped { count } => format!("QueuedDropped({count})"),
         SessionEvent::TurnCancelled => "TurnCancelled".into(),
@@ -187,7 +188,7 @@ async fn live_proxy_roundtrip() {
         let event = next_event(&client, READY_TIMEOUT).await;
         match event {
             SessionEvent::Ready { .. } => break,
-            SessionEvent::Update(_) => continue,
+            SessionEvent::Update(_, _) => continue,
             other => panic!("expected Ready, got {}", describe(&other)),
         }
     }
@@ -202,7 +203,7 @@ async fn live_proxy_roundtrip() {
             // should not trigger tool use, so treat one as a failure
             // rather than auto-approving anything.
             SessionEvent::Permission { .. } => panic!("unexpected permission request"),
-            SessionEvent::Update(u) => {
+            SessionEvent::Update(u, _) => {
                 if std::env::var_os("TASTE_LIVE_DEBUG").is_some() {
                     println!("update: {u:?}");
                 }

@@ -34,8 +34,9 @@ async fn full_session_roundtrip() {
         let what = match &ready {
             SessionEvent::AuthRequired { .. } => "AuthRequired".to_string(),
             SessionEvent::Closed(e) => format!("Closed({e:?})"),
-            SessionEvent::Update(_) => "Update".to_string(),
+            SessionEvent::Update(_, _) => "Update".to_string(),
             SessionEvent::TurnEnded { .. } => "TurnEnded".to_string(),
+            SessionEvent::TurnRunning { .. } => "TurnRunning".to_string(),
             SessionEvent::QueuedJoined { count } => format!("QueuedJoined({count})"),
             SessionEvent::QueuedDropped { count } => format!("QueuedDropped({count})"),
             SessionEvent::TurnCancelled => "TurnCancelled".to_string(),
@@ -60,7 +61,7 @@ async fn full_session_roundtrip() {
     // A prompt streams a chunk and ends the turn.
     client.prompt("hi").unwrap();
     let update = next_event(&client).await;
-    let SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk)) = update else {
+    let SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) = update else {
         panic!("expected an agent message chunk");
     };
     let ContentBlock::Text(text) = &chunk.content else {
@@ -82,7 +83,7 @@ async fn full_session_roundtrip() {
     loop {
         match next_event(&client).await {
             SessionEvent::TurnEnded { .. } => break,
-            SessionEvent::Update(_) => {}
+            SessionEvent::Update(_, _) => {}
             SessionEvent::Closed(error) => panic!("connection closed early: {error:?}"),
             _ => {}
         }
@@ -134,7 +135,7 @@ async fn agent_file_reads_come_from_the_editor_then_the_disk() {
         client.prompt(format!("/read {}", path.display())).unwrap();
         loop {
             match next_event(client).await {
-                SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk)) => {
+                SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) => {
                     let ContentBlock::Text(text) = &chunk.content else {
                         panic!("expected text content");
                     };
@@ -209,7 +210,7 @@ async fn agent_file_writes_go_through_the_client() {
             .unwrap();
         loop {
             match next_event(client).await {
-                SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk)) => {
+                SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) => {
                     let ContentBlock::Text(text) = &chunk.content else {
                         panic!("expected text content");
                     };
@@ -266,7 +267,7 @@ async fn a_resumed_session_replays_its_history_and_keeps_its_id() {
     let mut replayed = Vec::new();
     loop {
         match next_event(&client).await {
-            SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk)) => {
+            SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) => {
                 let ContentBlock::Text(text) = &chunk.content else {
                     panic!("expected text content");
                 };
@@ -317,11 +318,12 @@ async fn a_session_with_its_history_here_resumes_without_a_replay() {
         Restore {
             session: "sess-1".into(),
             history_here: true,
+            have: None,
         },
     );
     loop {
         match next_event(&client).await {
-            SessionEvent::Update(update) => panic!("a resume replays nothing: {update:?}"),
+            SessionEvent::Update(update, _) => panic!("a resume replays nothing: {update:?}"),
             SessionEvent::Ready {
                 session_id,
                 restored,
@@ -410,7 +412,7 @@ async fn the_agents_questions_come_to_the_chat_and_the_answer_goes_back() {
                         None => drop(reply),
                     }
                 }
-                SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk)) => {
+                SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) => {
                     let ContentBlock::Text(text) = &chunk.content else {
                         panic!("expected text content");
                     };
@@ -466,7 +468,7 @@ async fn a_question_the_agent_takes_back_is_withdrawn() {
                 );
                 withdrawn = true;
             }
-            SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk)) => {
+            SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) => {
                 let ContentBlock::Text(text) = &chunk.content else {
                     panic!("expected text content");
                 };
@@ -505,7 +507,7 @@ async fn a_prompt_sent_during_a_turn_goes_after_it_with_a_note() {
         let mut ended = 0;
         while ended < turns {
             match next_event(client).await {
-                SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk)) => {
+                SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) => {
                     if let ContentBlock::Text(text) = chunk.content {
                         said.push(text.text);
                     }
@@ -607,7 +609,7 @@ async fn a_waiting_prompt_is_withdrawn_or_sent_next_alone() {
     while ended < 2 {
         match next_event(&client).await {
             SessionEvent::QueuedWithdrawn { ids } => withdrawn.extend(ids),
-            SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk)) => {
+            SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) => {
                 if let ContentBlock::Text(text) = chunk.content {
                     said.push(text.text);
                 }

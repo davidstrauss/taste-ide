@@ -3421,6 +3421,16 @@ impl Supervisor {
         self.open_channel().await
     }
 
+    /// This environment's agent host as a session reaches it
+    /// (`taste_core::agent_host`): through whichever attachment is live,
+    /// attached again if the last one ended, and refused once the
+    /// environment has no container — so an agent's session that lost its
+    /// stream finds the same agent again when the attachment alone went,
+    /// and learns at once when the container did.
+    pub fn host_link(self: &Arc<Self>) -> Arc<dyn taste_core::agent_host::HostLink> {
+        Arc::new(SupervisorLink(Arc::downgrade(self)))
+    }
+
     /// [`Self::ensure_channel`] without the state check, for the one caller
     /// that has not announced the container yet.
     ///
@@ -8929,5 +8939,25 @@ mod network_tests {
             "npm error request to https://registry.npmjs.org/x failed",
         ));
         assert!(network_failure(&npm).is_some());
+    }
+}
+
+/// A supervisor's agent host, as [`Supervisor::host_link`] hands it out.
+struct SupervisorLink(std::sync::Weak<Supervisor>);
+
+impl taste_core::agent_host::HostLink for SupervisorLink {
+    fn open(
+        &self,
+        service: taste_core::agent_host::HostService,
+    ) -> taste_core::agent_host::Opening {
+        let supervisor = self.0.upgrade();
+        Box::pin(async move {
+            let supervisor = supervisor.context("the environment no longer exists")?;
+            supervisor
+                .ensure_channel()
+                .await?
+                .open_stream(service.into())
+                .await
+        })
     }
 }

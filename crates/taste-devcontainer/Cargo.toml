@@ -26,3 +26,6 @@ getrandom.workspace = true
 [dev-dependencies]
 tempfile = "3"
 git2.workspace = true
+# The live provisioning test drives an agent's session under the agent host
+# in a VM's container. Dev-only: taste-acp does not depend on this crate.
+taste-acp.workspace = true

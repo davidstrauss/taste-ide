@@ -185,6 +185,8 @@ impl ChannelServices for IdeChannelServices {
         match service {
             Service::Mcp | Service::Tasks => true,
             Service::Auth => taste_acp::authproxy::handle().is_some(),
+            // The IDE's own to open on the host, never the container's.
+            Service::Acp | Service::Control => false,
         }
     }
 
@@ -203,6 +205,7 @@ impl ChannelServices for IdeChannelServices {
             Service::Tasks => {
                 tokio::spawn(serve_task_report(self.tasks.clone(), env.clone(), stream));
             }
+            Service::Acp | Service::Control => {}
         }
     }
 }

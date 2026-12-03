@@ -1,0 +1,307 @@
+//! An agent that runs under its container's agent host, as both ends of
+//! the IDE see it (docs/spikes/agent-continuity.md, phase 2).
+//!
+//! The host (`taste_devcontainer::channel`) owns the agent process; the IDE
+//! reaches it through the environment channel's attachment on two service
+//! codes the IDE opens: **Control**, where the IDE asks for an agent to be
+//! started, stopped, or described and hears that one exited, and **ACP**,
+//! where the agent's own protocol travels, numbered by the host so that an
+//! IDE that comes back can ask for what it missed and nothing it has.
+//!
+//! The types here are the wire, both ways, so the session that speaks it
+//! (`taste_acp::session`) and the tests that drive the host directly read
+//! one definition. [`HostLink`] is how a session opens those streams
+//! without knowing what an environment channel is.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use serde::{Deserialize, Serialize};
+
+/// The two things an IDE opens on the agent host, as opposed to the ones
+/// the container's clients open (MCP, auth, tasks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostService {
+    /// The agent's ACP stream: an [`AttachRequest`] line first, then ACP.
+    Acp,
+    /// JSON lines: [`ControlRequest`] in, [`ControlEvent`] out.
+    Control,
+}
+
+/// A stream being opened to the agent host.
+pub type Opening =
+    Pin<Box<dyn Future<Output = anyhow::Result<tokio::io::DuplexStream>> + Send + 'static>>;
+
+/// How a session reaches its environment's agent host: whatever attachment
+/// is current, attached again if the last one went. Implemented over the
+/// environment channel, and over the supervisor that keeps one.
+pub trait HostLink: Send + Sync + 'static {
+    fn open(&self, service: HostService) -> Opening;
+}
+
+/// What an IDE says on a control stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ControlRequest {
+    /// Describe agent `agent`: [`ControlEvent::Status`].
+    Status { agent: String },
+    /// Start agent `agent` with this command line, stopping whatever runs
+    /// under that name first: [`ControlEvent::Started`] or
+    /// [`ControlEvent::Failed`].
+    Start {
+        agent: String,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: String,
+        /// The whole start, hashed: argv, environment, and directory.
+        fingerprint: String,
+        /// The same without the credential's placeholder and the proxy's
+        /// address, which change at every spawn while the agent does not.
+        stable: String,
+    },
+    /// Stop agent `agent` if `epoch` is the one running, and say
+    /// [`ControlEvent::Stopped`] either way.
+    Stop { agent: String, epoch: String },
+}
+
+/// What the host says on a control stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "ev", rename_all = "snake_case")]
+pub enum ControlEvent {
+    Status {
+        agent: String,
+        running: bool,
+        #[serde(default)]
+        epoch: Option<String>,
+        #[serde(default)]
+        pid: Option<u32>,
+        #[serde(default)]
+        fingerprint: Option<String>,
+        #[serde(default)]
+        stable: Option<String>,
+        /// The placeholder it spends with, so an IDE can tell whether its
+        /// proxy still honours it.
+        #[serde(default)]
+        token: Option<String>,
+        #[serde(default)]
+        sessions: Vec<String>,
+        #[serde(default)]
+        turn: bool,
+    },
+    Started {
+        agent: String,
+        epoch: String,
+        pid: u32,
+    },
+    Failed {
+        agent: String,
+        error: String,
+    },
+    Stopped {
+        agent: String,
+    },
+    /// Said to every control stream when an agent's process ends.
+    Exited {
+        agent: String,
+        epoch: String,
+        #[serde(default)]
+        code: Option<i32>,
+        #[serde(default)]
+        signal: Option<String>,
+        #[serde(default)]
+        stderr: String,
+    },
+}
+
+/// The first line an IDE writes on an ACP stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachRequest {
+    pub agent: String,
+    /// The highest sequence number of this agent's the IDE has recorded,
+    /// 0 for none: everything above it is replayed, nothing at or below.
+    pub have: u64,
+}
+
+/// The host's first line back: attached, with the agent's state, or why
+/// not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachReply {
+    Attached(AttachAnswer),
+    Refused(String),
+}
+
+/// A running agent as the host has seen it: what an IDE that did not
+/// start it takes as if it had.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttachAnswer {
+    /// This agent process's own name: sequence numbers are its.
+    pub epoch: String,
+    pub pid: u32,
+    /// The last number it has given a message.
+    pub seq: u64,
+    /// The oldest number the journal still holds; a `have` below it lost
+    /// what lay between.
+    pub oldest: u64,
+    /// Its `initialize` result.
+    #[serde(default)]
+    pub initialize: Option<serde_json::Value>,
+    #[serde(default)]
+    pub sessions: Vec<HostedSession>,
+    /// The turn in progress, or one that ended after `have`.
+    #[serde(default)]
+    pub turn: Option<HostedTurn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostedSession {
+    pub session: String,
+    /// ACP `SessionModeState`, as current as the agent's updates made it.
+    #[serde(default)]
+    pub modes: Option<serde_json::Value>,
+    /// ACP `SessionConfigOption`s, likewise.
+    #[serde(default)]
+    pub config: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedTurn {
+    /// When its prompt reached the host, Unix milliseconds.
+    pub since: u64,
+    pub session: String,
+    /// It ended after `have`: its end is in the replay.
+    #[serde(default)]
+    pub ended: bool,
+}
+
+/// Every line the host writes on an ACP stream after its [`AttachReply`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Envelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// A message from the agent, ids already the IDE's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<serde_json::Value>,
+    /// A request the agent is still waiting on, sent again to a new
+    /// attachment whatever its number.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+    /// A turn's end whose prompt came from another attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ended>,
+    /// A request the host answered itself while no IDE listened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
+    /// The agent's process ended; the stream ends after this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited: Option<Exited>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ended {
+    pub session: String,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    pub method: String,
+    pub id: serde_json::Value,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    /// What the host answered: `{"result": …}` or `{"error": …}`.
+    pub answer: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Exited {
+    #[serde(default)]
+    pub code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<String>,
+    #[serde(default)]
+    pub stderr: String,
+}
+
+impl Exited {
+    /// Said as the ACP crate says a child's exit, so the chat's reading of
+    /// an agent's death (`describe_close_error`) reads this one too.
+    pub fn describe(&self) -> String {
+        let status = match (self.code, &self.signal) {
+            (Some(code), _) => code.to_string(),
+            (None, Some(signal)) => format!("signal {signal}"),
+            (None, None) => "unknown".into(),
+        };
+        format!("Process exited with exit status: {status}: {}", self.stderr)
+    }
+}
+
+/// The `_meta` key a session update's host sequence number rides under, on
+/// its way from the session's line pump to its notification handler.
+pub const SEQ_META: &str = "tasteSeq";
+
+/// The `_meta` key of the agent process (its epoch) the number is its.
+pub const EPOCH_META: &str = "tasteEpoch";
+
+/// The extension request a session sends to wait for a turn it did not
+/// start — one running when it attached — whose answer is that turn's
+/// `session/prompt` result. Answered by the session's own line pump; it
+/// never reaches the host.
+pub const AWAIT_TURN: &str = "_taste/await_turn";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wire as the host's node program writes and reads it: tagged
+    /// lines, snake-case names, and the reply's one key.
+    #[test]
+    fn the_wire_is_what_the_host_speaks() {
+        let start = ControlRequest::Start {
+            agent: "chat".into(),
+            argv: vec!["node".into()],
+            env: vec![("HOME".into(), "/h".into())],
+            cwd: "/w".into(),
+            fingerprint: "f".into(),
+            stable: "s".into(),
+        };
+        let line = serde_json::to_string(&start).unwrap();
+        assert!(
+            line.starts_with(r#"{"op":"start","agent":"chat""#),
+            "{line}"
+        );
+        assert!(line.contains(r#""env":[["HOME","/h"]]"#), "{line}");
+        let exited: ControlEvent = serde_json::from_str(
+            r#"{"ev":"exited","agent":"chat","epoch":"e","code":1,"stderr":"x"}"#,
+        )
+        .unwrap();
+        assert!(matches!(exited, ControlEvent::Exited { code: Some(1), .. }));
+        let reply: AttachReply = serde_json::from_str(
+            r#"{"attached":{"epoch":"e","pid":3,"seq":9,"oldest":1,"sessions":[{"session":"s"}]}}"#,
+        )
+        .unwrap();
+        let AttachReply::Attached(answer) = reply else {
+            panic!("attached");
+        };
+        assert_eq!(answer.sessions[0].session, "s");
+        assert!(answer.turn.is_none());
+        let refused: AttachReply = serde_json::from_str(r#"{"refused":"no agent"}"#).unwrap();
+        assert_eq!(refused, AttachReply::Refused("no agent".into()));
+        let envelope: Envelope =
+            serde_json::from_str(r#"{"seq":4,"msg":{"jsonrpc":"2.0","method":"x"}}"#).unwrap();
+        assert_eq!(envelope.seq, Some(4));
+        assert!(!envelope.again);
+        assert_eq!(
+            Exited {
+                code: Some(127),
+                signal: None,
+                stderr: "sh: npx: not found".into()
+            }
+            .describe(),
+            "Process exited with exit status: 127: sh: npx: not found"
+        );
+    }
+}

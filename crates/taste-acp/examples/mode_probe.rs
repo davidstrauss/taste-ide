@@ -44,7 +44,7 @@ async fn main() {
                 println!("MODE-FAILED mode={mode} message={message}");
                 break;
             }
-            SessionEvent::Update(update) => {
+            SessionEvent::Update(update, _) => {
                 let text = format!("{update:?}");
                 if text.contains("CurrentModeUpdate") {
                     println!("MODE-UPDATE OK: {}", &text[..text.len().min(120)]);

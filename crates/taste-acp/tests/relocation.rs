@@ -245,7 +245,7 @@ impl ChannelServices for TestServices {
         match service {
             Service::Mcp => self.mcp.clone().serve_stream(env.clone(), stream),
             Service::Auth => self.proxy.serve_stream(stream),
-            Service::Tasks => {}
+            Service::Tasks | Service::Acp | Service::Control => {}
         }
     }
 }
@@ -267,7 +267,7 @@ async fn ask(client: &AgentClient, prompt: &str) -> String {
     let mut answer = String::new();
     loop {
         match next_event(client).await {
-            SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk)) => {
+            SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) => {
                 let ContentBlock::Text(text) = &chunk.content else {
                     panic!("expected text");
                 };
@@ -449,6 +449,11 @@ impl Relocated {
                 node_bin: None,
                 task_dir: None,
                 task_wrapper: None,
+                // Run by the container's agent host, as the IDE runs it.
+                host: Some(taste_acp::HostAgent {
+                    link: channel.link(),
+                    name: "chat".into(),
+                }),
             }),
             Some(terminals),
             false,
@@ -867,4 +872,239 @@ async fn with_nowhere_to_run_no_terminals_are_served() {
         refused.contains("never fall back to the user's host"),
         "an unadvertised terminal must be refused with a reason: {refused}"
     );
+}
+
+/// The deterministic ACP agent the agent host's tests run, in node: the
+/// same prompt streams the same updates, so a turn lived across a lost
+/// attachment can be compared with the same turn lived attached.
+const NODE_AGENT: &str = include_str!("../../taste-devcontainer/tests/fixtures/fake-acp-agent.js");
+
+/// The agent's text in an update, if it is a message chunk.
+fn chunk_text(update: &SessionUpdate) -> Option<String> {
+    match update {
+        SessionUpdate::AgentMessageChunk(chunk) => match &chunk.content {
+            ContentBlock::Text(text) => Some(text.text.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An agent under the container's agent host keeps working through the
+/// loss of the IDE's attachment, against a real confined container: a turn
+/// runs, the attachment — its `podman exec -i` — is killed mid-turn, the
+/// turn goes on in the container, and a new attachment's session attaches
+/// to the agent without initializing it, taking the turn over and asking
+/// for what lies above the record's highest number. The record afterwards
+/// is the same turn lived attached: every update once, none missing.
+///
+/// The agent is the deterministic one of the host's own tests, run under
+/// the host by the same path the IDE runs Claude Code by — a real model
+/// call needs a project's credential, which no test reads.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: needs podman and the devcontainer image on this machine"]
+async fn a_hosted_agents_turn_outlives_its_attachment() {
+    println!("SELinux: {}", selinux_mode());
+    let repo: PathBuf = std::env::var("TASTE_TEST_REPO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .canonicalize()
+        .unwrap();
+    let env = TestEnvironment::start(&repo);
+    let environment = EnvironmentId::parse("hosted").unwrap();
+    struct Nothing;
+    impl ChannelServices for Nothing {
+        fn serves(&self, _: Service) -> bool {
+            true
+        }
+        fn accept(&self, _: &EnvironmentId, _: Service, _: ChannelStream) {}
+    }
+    let podman = substrate();
+    let attach = || {
+        EnvChannel::start(
+            environment.clone(),
+            &env.container,
+            None,
+            "node",
+            &podman,
+            Arc::new(Nothing),
+        )
+    };
+    let state = tempfile::tempdir().unwrap();
+    let archive = taste_core::chatarchive::ChatArchive::at(state.path().join("chats"));
+    let spawn = |channel: &Arc<EnvChannel>, restore: Option<taste_acp::Restore>| {
+        let spec = AgentSpec::new("fake", "Fake", "node", &["-e", NODE_AGENT], &[]);
+        AgentClient::spawn(
+            spec,
+            repo.clone(),
+            taste_core::files::Files::Local,
+            repo.clone(),
+            None,
+            None,
+            AgentHome {
+                environment: "hosted".into(),
+                volume: env.volume.clone(),
+            },
+            Some(Relocation {
+                podman: substrate().target().clone(),
+                container: env.container.clone(),
+                user: None,
+                mcp_socket: channel.paths().mcp.clone(),
+                auth: None,
+                node_bin: None,
+                task_dir: None,
+                task_wrapper: None,
+                host: Some(taste_acp::HostAgent {
+                    link: channel.link(),
+                    name: "chat".into(),
+                }),
+            }),
+            None,
+            false,
+            restore,
+            None,
+        )
+        .expect("spawning the hosted agent")
+    };
+    let keep = |update: &SessionUpdate, numbered| {
+        archive
+            .append_all(
+                &environment,
+                vec![taste_core::chatarchive::Entry {
+                    update: serde_json::to_value(update).unwrap(),
+                    seq: numbered,
+                }],
+            )
+            .unwrap();
+    };
+
+    let first_channel = attach().await.expect("the channel");
+    let host_pid = first_channel.host_pid();
+    let first = spawn(&first_channel, None);
+    let SessionEvent::Ready { session_id, .. } = next_event(&first).await else {
+        panic!("ready first");
+    };
+    // The turn lived attached, for what it streams.
+    first.prompt("/slow 12 10").unwrap();
+    let mut lived = Vec::new();
+    loop {
+        match next_event(&first).await {
+            SessionEvent::Update(update, _) => lived.extend(chunk_text(&update)),
+            SessionEvent::TurnEnded { .. } => break,
+            SessionEvent::Closed(e) => panic!("closed: {e:?}"),
+            _ => {}
+        }
+    }
+    // Again, recorded, and the attachment killed mid-turn.
+    first.prompt("/slow 12 300").unwrap();
+    let mut said = Vec::new();
+    while said.len() < 3 {
+        if let SessionEvent::Update(update, numbered) = next_event(&first).await {
+            assert!(numbered.is_some());
+            keep(&update, numbered);
+            said.extend(chunk_text(&update));
+        }
+    }
+    drop(first);
+    drop(first_channel);
+    let killed = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // The turn went on in the container meanwhile: the journal there holds
+    // more than the record does.
+    let journal = podman_ok(&[
+        "exec",
+        &env.container,
+        "cat",
+        &taste_core::environment::container_channel_dir(&environment)
+            .join("agents/chat.journal")
+            .display()
+            .to_string(),
+    ]);
+    let have = archive.recorded_seq(&environment).unwrap();
+    let journaled = journal.lines().count() as u64;
+    assert!(
+        journaled > have.seq,
+        "the turn went on while nothing was attached: {journaled} journaled, {} recorded",
+        have.seq
+    );
+
+    let second_channel = attach().await.expect("attached again");
+    assert_eq!(second_channel.host_pid(), host_pid, "the same host");
+    let second = spawn(
+        &second_channel,
+        Some(taste_acp::Restore {
+            session: session_id.clone(),
+            history_here: true,
+            have: Some(have.clone()),
+        }),
+    );
+    let SessionEvent::Ready {
+        session_id: attached,
+        restored,
+        replayed,
+        ..
+    } = next_event(&second).await
+    else {
+        panic!("ready first");
+    };
+    eprintln!(
+        "attached again {:.1?} after the attachment was killed",
+        killed.elapsed()
+    );
+    assert_eq!(attached, session_id);
+    assert!(restored && !replayed);
+    assert!(matches!(
+        next_event(&second).await,
+        SessionEvent::TurnRunning { .. }
+    ));
+    loop {
+        match next_event(&second).await {
+            SessionEvent::Update(update, numbered) => {
+                assert!(numbered.as_ref().unwrap().seq > have.seq);
+                keep(&update, numbered);
+                said.extend(chunk_text(&update));
+            }
+            SessionEvent::TurnEnded { .. } => break,
+            SessionEvent::Closed(e) => panic!("closed: {e:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        said, lived,
+        "the turn, lived across the loss, as lived attached"
+    );
+    let seqs: Vec<u64> = archive
+        .load(&environment)
+        .updates
+        .iter()
+        .filter_map(|r| r.seq)
+        .collect();
+    assert_eq!(
+        seqs,
+        (seqs[0]..seqs[0] + 12).collect::<Vec<_>>(),
+        "recorded once each, none missing"
+    );
+    let journal = podman_ok(&[
+        "exec",
+        &env.container,
+        "cat",
+        &taste_core::environment::container_channel_dir(&environment)
+            .join("agents/chat.journal")
+            .display()
+            .to_string(),
+    ]);
+    assert_eq!(
+        journal
+            .lines()
+            .filter(|l| l.contains(r#""method":"initialize""#))
+            .count(),
+        1,
+        "initialized once"
+    );
+    second.stop();
+    loop {
+        if let SessionEvent::Closed(_) = next_event(&second).await {
+            break;
+        }
+    }
 }

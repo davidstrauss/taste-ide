@@ -184,6 +184,14 @@ pub fn handle() -> Option<&'static Handle> {
     PROXY.get().and_then(|proxy| proxy.as_ref())
 }
 
+/// Whether this process's proxy honours placeholder `token` — one it issued
+/// and has not forgotten. An agent started with a placeholder the proxy
+/// does not know (another IDE process's) cannot spend, so it is not
+/// attached to.
+pub fn honours(token: &str) -> bool {
+    handle().is_some_and(|handle| handle.honours(token))
+}
+
 /// The custom model this project was provisioned with, if it was.
 ///
 /// A pure read, safe from the GTK thread, and free of the server's key —

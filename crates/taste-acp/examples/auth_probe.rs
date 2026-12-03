@@ -40,7 +40,7 @@ async fn main() {
                 println!("MODE-FAILED (connection alive): {message}");
                 break;
             }
-            SessionEvent::Update(update) => {
+            SessionEvent::Update(update, _) => {
                 let text = format!("{update:?}");
                 if text.contains("CurrentModeUpdate") {
                     println!("MODE-OK (connection alive)");

@@ -94,9 +94,9 @@ use tokio::sync::mpsc;
 /// rather than a name: the container asks for one of the things the IDE
 /// offers, and there is no string for it to get creative with.
 ///
-/// Codes 4 and 5 are reserved for the agent's ACP stream and the host's
-/// control stream (docs/spikes/agent-continuity.md, phase 2), and are
-/// refused as unknown until then.
+/// Codes 4 and 5 are the other direction: streams the IDE opens on the
+/// host, for the agent that runs under it (docs/spikes/agent-continuity.md)
+/// — never opened by the container, and closed again if one asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Service {
     /// This environment's MCP server — the tools, routed to this
@@ -112,6 +112,12 @@ pub enum Service {
     /// channel is the identity, as for MCP: a run is the environment's whose
     /// container it was reported from.
     Tasks,
+    /// An agent's ACP stream, opened by the IDE: an attach line, then the
+    /// agent's protocol, numbered by the host (`taste_core::agent_host`).
+    Acp,
+    /// The host's control stream, opened by the IDE: start, stop, and
+    /// describe an agent, and hear that one exited.
+    Control,
 }
 
 impl Service {
@@ -120,6 +126,8 @@ impl Service {
             Service::Mcp => 1,
             Service::Auth => 2,
             Service::Tasks => 3,
+            Service::Acp => 4,
+            Service::Control => 5,
         }
     }
 
@@ -128,6 +136,8 @@ impl Service {
             1 => Some(Service::Mcp),
             2 => Some(Service::Auth),
             3 => Some(Service::Tasks),
+            4 => Some(Service::Acp),
+            5 => Some(Service::Control),
             _ => None,
         }
     }
@@ -137,6 +147,8 @@ impl Service {
             Service::Mcp => "mcp",
             Service::Auth => "auth",
             Service::Tasks => "tasks",
+            Service::Acp => "acp",
+            Service::Control => "control",
         }
     }
 }
@@ -187,11 +199,12 @@ const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// A frame header: `u32be channel | u8 kind | u32be len`.
 pub const HEADER_LEN: usize = 9;
 
-/// Frame kinds. `Open` only ever travels container→IDE: the container's
-/// clients are the ones that connect, and the IDE never opens a channel of
-/// its own. (Agent-created terminals are `podman exec`s in their own right
-/// and want nothing from this pipe.) `Hello` travels both ways, on channel
-/// 0, which no connection is given.
+/// Frame kinds. `Open` travels container→IDE for what the container's
+/// clients connect to, and IDE→container for the agent's ACP and control
+/// streams, on channel ids with the top bit set so the two never collide.
+/// (Agent-created terminals are `podman exec`s in their own right and want
+/// nothing from this pipe.) `Hello` travels both ways, on channel 0, which
+/// no connection is given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     /// A client in the container connected to `service`; `channel` is its
@@ -268,7 +281,11 @@ impl Frame {
 
 /// Service codes as bytes, so an `Open` frame's one-byte payload can be
 /// borrowed rather than allocated. Indexed by the code itself.
-const SERVICE_CODES: [u8; 4] = [0, 1, 2, 3];
+const SERVICE_CODES: [u8; 6] = [0, 1, 2, 3, 4, 5];
+
+/// The first channel id of those the IDE opens: the host numbers its own
+/// from 1 and never reaches it.
+const IDE_CHANNELS: u32 = 0x8000_0000;
 
 /// What the agent host says as an attachment opens.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -289,6 +306,13 @@ pub struct HostHello {
     /// from here on.
     #[serde(default)]
     pub attached: bool,
+    /// Agents running under it.
+    #[serde(default)]
+    pub agents: u32,
+    /// Whether one of them is in a turn: a host of another protocol is
+    /// replaced only once none is.
+    #[serde(default)]
+    pub turn: bool,
 }
 
 /// What an IDE says back: attached from now on, or asking the host to go.
@@ -318,26 +342,29 @@ impl AttachHello {
 pub enum Meeting {
     /// Its protocol: attach.
     Attach,
-    /// Another protocol, and nothing using it: retire it and start ours.
+    /// Another protocol, and no turn running under it: retire it — or, if
+    /// connections keep it from retiring, end it — and start ours. Its
+    /// agent, if it has one, goes with it, and the chat continues the
+    /// conversation with `session/resume` on an agent started under ours.
     Replace,
-    /// Another protocol, in use: nothing can be done until it is not.
-    Refuse(String),
+    /// Another protocol, with a turn running under it: wait for the turn
+    /// to end, and meet it again.
+    Wait(String),
 }
 
 /// Whether an IDE can use the host that said `host`. One protocol at a
-/// time, in phase 1: a host of another version, older or newer, is
-/// replaced when nothing is using it, and otherwise left alone with a
-/// reason, since retiring it would cut what runs through it.
+/// time: a host of another version, older or newer, is replaced, but not
+/// while one of its agents is in a turn, which replacing it would cut.
 pub fn meet(host: &HostHello) -> Meeting {
     if host.v == HOST_PROTOCOL {
         Meeting::Attach
-    } else if host.open == 0 {
+    } else if !host.turn {
         Meeting::Replace
     } else {
-        Meeting::Refuse(format!(
+        Meeting::Wait(format!(
             "the agent host in this container speaks protocol {} and this IDE speaks {}; it is \
-             replaced once nothing uses it, and {} connection(s) do now",
-            host.v, HOST_PROTOCOL, host.open
+             replaced once the turn running under it ends",
+            host.v, HOST_PROTOCOL
         ))
     }
 }
@@ -350,7 +377,7 @@ pub fn meet(host: &HostHello) -> Meeting {
 /// would notice; a host of any other version is replaced once nothing
 /// uses it ([`meet`]). The hello itself, `{"v":…}` both ways, and the
 /// retire it can carry are fixed forever, so any IDE can ask any host.
-pub const HOST_PROTOCOL: u32 = 1;
+pub const HOST_PROTOCOL: u32 = 2;
 
 /// How long the host holds a connection opened while no IDE is attached,
 /// before closing it: long enough to ride out a quick restart or a dropped
@@ -361,7 +388,8 @@ pub const HOLD: Duration = Duration::from_secs(10);
 /// The agent host, as a node program: the channel's end in the container,
 /// started with `podman exec -d` so it lives under the container's conmon
 /// and outlives whichever IDE started it (`argv`: its directory, then
-/// `<code>:<socket name>` per service, then `hold:<ms>`).
+/// `<code>:<socket name>[:jsonrpc]` per service, then `hold:<ms>`, and
+/// optionally `journal:<bytes>`).
 ///
 /// `node` for the same reason every other in-container program here is
 /// node: the image belongs to the repo, and the one interpreter an ACP
@@ -371,21 +399,53 @@ pub const HOLD: Duration = Duration::from_secs(10);
 /// It binds the attach socket first, and that bind is its lock: a socket
 /// file there that answers is a host already running, and this one exits;
 /// one that refuses is left by a host that is gone, and is replaced. Then
-/// one socket per service, as the helper it replaces did, and from there
-/// each connection a client in the container makes goes to the newest
-/// attached IDE as an `Open` on its own channel, for as long as it lives —
-/// a newer attachment takes new connections, never ones in flight. With no
-/// IDE attached, a new connection waits [`HOLD`] for one, unread, and is
-/// then closed; an attachment that ends takes its connections with it.
+/// one socket per service, as the helper it replaces did.
 ///
-/// An attachment's first frame is the host's hello (`{"v","pid","open"}`);
-/// the IDE answers with its own (`{"v"}`), and the host says hello again
-/// with `"attached":true` before anything else, so an IDE that has read it
-/// knows every connection from then on is its own.
+/// **Raw services** (auth, tasks): each connection a client in the
+/// container makes goes to the newest attached IDE as an `Open` on its own
+/// channel, for as long as it lives — a newer attachment takes new
+/// connections, never ones in flight — and ends with its attachment. With
+/// no IDE attached, a new connection waits [`HOLD`] for one, unread, and is
+/// then closed.
+///
+/// **JSON-RPC services** (`:jsonrpc`, the agent's MCP): terminated here, so
+/// a connection outlives every attachment and Claude Code never sees its
+/// server go away. Each request goes to the current attachment, on an
+/// upstream channel the host opens for that connection there, which begins
+/// with the client's own `initialize` said again (its answer swallowed); a
+/// request in flight is answered on the attachment it started on, or told
+/// it was cut if that attachment goes first. With none attached, a request
+/// waits [`HOLD`] and is then answered with an error that says only what is
+/// known: no IDE is attached, since when, it may come back at any time or
+/// not for a long while, and the request was not run.
+///
+/// **Agents** ([`Service::Control`], [`Service::Acp`], opened by the IDE):
+/// a control stream starts an agent by name with the command line, the
+/// environment, and the directory the IDE gives (`taste_acp::relocate`
+/// builds them, as it built the `podman exec` they replace), stops one, or
+/// describes one, and hears when one exits. The agent is the host's child
+/// in a process group of its own, out of the OOM killer's way as the host
+/// is. Every message it sends the client is numbered and journaled — in
+/// memory for a replay and in `agents/<name>.journal` beside it, the oldest
+/// half dropped past the cap — and an ACP stream opened later says which
+/// number it has and is answered with the agent's `initialize` result, its
+/// sessions with their current modes and options, the turn in progress,
+/// and then the journal above that number, and whatever the agent still
+/// waits on, asked again. What the client sends while the agent is
+/// starting is held until it has. A request the agent makes while no IDE
+/// is attached waits [`HOLD`], then a permission is declined once, a
+/// question cancelled, and anything else refused as unrun — each noted in
+/// the journal as kept, for the IDE that comes back.
+///
+/// An attachment's first frame is the host's hello (`{"v","pid","open",
+/// "agents","turn"}`); the IDE answers with its own (`{"v"}`), and the host
+/// says hello again with `"attached":true` before anything else, so an IDE
+/// that has read it knows every connection from then on is its own.
 /// `{"v","retire":true}` instead asks a host the IDE cannot use to go: it
-/// exits if no connection is open, and otherwise says `refused`.
+/// exits if nothing is open, and otherwise says `refused`. SIGTERM takes
+/// its agents with it.
 ///
-/// Backpressure is honoured in both directions, as the helper's was — an
+/// Backpressure is honoured in both directions on the raw services — an
 /// SSE turn streams through here and a dropped byte is a corrupted turn.
 /// What goes wrong before it is ready is written to `host.err` in its
 /// directory, which the bridge reports when it finds no host, since a
@@ -394,12 +454,18 @@ const HOST: &str = r#"'use strict';
 // taste-ide agent host
 const net = require('net'), fs = require('fs'), path = require('path');
 const { spawn } = require('child_process');
+const { StringDecoder } = require('string_decoder');
 const VERSION = @VERSION@;
 const MAX = 65536;
 const [dir, ...args] = process.argv.slice(1);
 const specs = args.filter((a) => /^[0-9]+:/.test(a));
-const holdArg = args.find((a) => a.startsWith('hold:'));
-const HOLD = holdArg ? Number(holdArg.slice(5)) : 10000;
+const opt = (name, dflt) => {
+  const a = args.find((x) => x.startsWith(name + ':'));
+  return a ? Number(a.slice(name.length + 1)) : dflt;
+};
+const HOLD = opt('hold', 10000);
+const CAP = opt('journal', 32 * 1024 * 1024);
+const ACP = 4, CONTROL = 5;
 const attachPath = path.join(dir, 'attach.sock'), errPath = path.join(dir, 'host.err');
 const fail = (m) => {
   try { fs.writeFileSync(errPath, m + '\n'); } catch (e) {}
@@ -416,31 +482,74 @@ const header = (id, kind, len) => {
 const send = (att, id, kind, payload) => att.sock.write(Buffer.concat([header(id, kind, payload.length), payload]));
 
 const atts = new Set();   // every live attachment
-let current = null;       // the newest that said hello: where new connections go
-const chans = new Map();  // channel id -> { c, att }
+let current = null;       // the newest that said hello: where new work goes
+let away = Date.now();    // since when no IDE has been attached
+const chans = new Map();  // channel id -> { att, data(payload), close(byIde), raw? }
 let next = 1;
-const held = [];          // connections opened while no IDE was attached
-const openCount = () => chans.size + held.length;
-const hello = (att, extra) => send(att, 0, 3, Buffer.from(JSON.stringify(
-  Object.assign({ v: VERSION, pid: process.pid, open: openCount() }, extra || {}))));
+const held = [];          // raw connections opened while no IDE was attached
+const clients = new Set(); // JSON-RPC connections, which outlive attachments
+const agents = new Map(); // name -> the agent running under that name
+const ctls = new Set();   // control streams
+const openCount = () => [...chans.values()].filter((c) => c.raw).length + held.length + clients.size + agents.size;
+const turning = () => [...agents.values()].some((a) => a.turn);
+const hello = (att, extra) => send(att, 0, 3, Buffer.from(JSON.stringify(Object.assign(
+  { v: VERSION, pid: process.pid, open: openCount(), agents: agents.size, turn: turning() }, extra || {}))));
+const hhmm = (t) => new Date(t).toISOString().slice(11, 16) + ' UTC';
+const notRun = (t) => 'No IDE is attached (since ' + hhmm(t) + '). It may return at any time, or not for a long while. This request was not run.';
+const cut = (t) => 'The IDE went away while this request was running (since ' + hhmm(t) + '); whether it finished is not known. It may return at any time, or not for a long while.';
+const key = (id) => JSON.stringify(id);
+const lines = (onLine) => {
+  const dec = new StringDecoder('utf8');
+  let rest = '';
+  return (d) => {
+    rest += dec.write(d);
+    let i;
+    while ((i = rest.indexOf('\n')) >= 0) {
+      const l = rest.slice(0, i);
+      rest = rest.slice(i + 1);
+      if (l.trim()) onLine(l);
+    }
+  };
+};
+const parse = (l) => {
+  try { const m = JSON.parse(l); return m && typeof m === 'object' && !Array.isArray(m) ? m : null; } catch (e) { return null; }
+};
+const own = (att, id, ch) => { chans.set(id, Object.assign({ att }, ch)); att.open.add(id); };
+const shut = (att, id) => {
+  if (!chans.delete(id)) return;
+  att.open.delete(id);
+  if (atts.has(att)) send(att, id, 2, Buffer.alloc(0));
+};
+const writeLine = (att, id, obj) => {
+  if (!atts.has(att) || !chans.has(id)) return;
+  const b = Buffer.from(JSON.stringify(obj) + '\n');
+  for (let i = 0; i < b.length; i += MAX) send(att, id, 1, b.subarray(i, Math.min(i + MAX, b.length)));
+};
 
-// A client's connection, given to the current attachment for its whole life.
+// A raw connection (auth, tasks), given to the current attachment for its
+// whole life, and ended with it.
 const route = (code, c) => {
   const att = current, id = next++;
-  chans.set(id, { c, att });
-  att.open.add(id);
+  own(att, id, {
+    raw: true,
+    data: (p) => {
+      if (!c.write(p)) {
+        att.sock.pause();
+        const go = () => att.sock.resume();
+        c.once('drain', go);
+        c.once('close', go);
+      }
+    },
+    close: (byIde) => { if (byIde) c.end(); else c.destroy(); },
+  });
   send(att, id, 0, Buffer.from([code]));
   c.on('data', (d) => {
-    if (!atts.has(att)) return;
+    if (!atts.has(att) || !chans.has(id)) return;
     for (let i = 0; i < d.length; i += MAX) {
       if (!send(att, id, 1, d.subarray(i, Math.min(i + MAX, d.length)))) { c.pause(); att.paused.push(c); }
     }
   });
-  const gone = () => {
-    if (!chans.delete(id)) return;
-    att.open.delete(id);
-    if (atts.has(att)) send(att, id, 2, Buffer.alloc(0));
-  };
+  const gone = () => shut(att, id);
   c.on('close', gone);
   c.on('error', gone);
   c.resume();
@@ -460,6 +569,387 @@ const accept = (code) => (c) => {
     const i = held.indexOf(h);
     if (i >= 0) { held.splice(i, 1); clearTimeout(h.timer); }
   });
+};
+
+// A JSON-RPC connection (the agent's MCP): terminated here, so it outlives
+// every attachment. Each request goes to the current attachment, on an
+// upstream channel of this connection's there, which starts with the
+// client's own `initialize` said again; one in flight is answered where it
+// started, or told it was cut if that attachment goes first. With none
+// attached, a request waits HOLD for one and is then refused unrun.
+const INIT = 'taste-host-initialize';
+const jsonrpc = (code) => (c) => {
+  c.on('error', () => {});
+  const conn = { c, code, init: null, initialized: false, ups: new Map(), waiting: [], asked: new Map() };
+  clients.add(conn);
+  c.on('data', lines((l) => {
+    const m = parse(l);
+    if (!m) return;
+    if (current) relay(conn, m); else wait(conn, m);
+  }));
+  const gone = () => {
+    if (!clients.delete(conn)) return;
+    for (const up of [...conn.ups.values()]) upShut(up);
+    for (const w of conn.waiting) clearTimeout(w.timer);
+    conn.waiting = [];
+  };
+  c.on('close', gone);
+};
+const refuse = (conn, id, message) => {
+  try { conn.c.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message } }) + '\n'); } catch (e) {}
+};
+const isRequest = (m) => m.method !== undefined && m.id !== undefined && m.id !== null;
+const isResponse = (m) => m.method === undefined && m.id !== undefined && m.id !== null;
+const wait = (conn, m) => {
+  if (isResponse(m)) return; // to a server request whose upstream is gone
+  const w = { m };
+  if (isRequest(m)) {
+    w.timer = setTimeout(() => {
+      const i = conn.waiting.indexOf(w);
+      if (i >= 0) conn.waiting.splice(i, 1);
+      refuse(conn, m.id, notRun(away));
+    }, HOLD);
+  }
+  conn.waiting.push(w);
+};
+const flush = (conn) => {
+  const ws = conn.waiting;
+  conn.waiting = [];
+  for (const w of ws) { clearTimeout(w.timer); relay(conn, w.m); }
+};
+const relay = (conn, m) => {
+  if (isResponse(m)) {
+    const up = conn.asked.get(key(m.id));
+    conn.asked.delete(key(m.id));
+    if (up && chans.has(up.id)) writeLine(up.att, up.id, m);
+    return;
+  }
+  if (m.method === 'notifications/cancelled' && m.params) {
+    for (const up of conn.ups.values()) {
+      if (up.inflight.has(key(m.params.requestId))) { writeLine(up.att, up.id, m); return; }
+    }
+  }
+  const up = conn.ups.get(current) || upOpen(conn, current);
+  if (isRequest(m)) up.inflight.add(key(m.id));
+  writeLine(up.att, up.id, m);
+  if (m.method === 'initialize' && isRequest(m)) conn.init = m;
+  if (m.method === 'notifications/initialized') conn.initialized = true;
+};
+const upOpen = (conn, att) => {
+  const id = next++;
+  const up = { conn, att, id, inflight: new Set() };
+  own(att, id, { data: lines((l) => fromServer(up, l)), close: () => upGone(up) });
+  conn.ups.set(att, up);
+  send(att, id, 0, Buffer.from([conn.code]));
+  if (conn.init) {
+    writeLine(att, id, Object.assign({}, conn.init, { id: INIT }));
+    if (conn.initialized) writeLine(att, id, { jsonrpc: '2.0', method: 'notifications/initialized' });
+  }
+  return up;
+};
+const fromServer = (up, l) => {
+  const conn = up.conn, m = parse(l);
+  if (m && m.method === undefined && m.id === INIT) return;
+  if (m && isRequest(m)) conn.asked.set(key(m.id), up);
+  else if (m && isResponse(m)) up.inflight.delete(key(m.id));
+  try { conn.c.write(l + '\n'); } catch (e) {}
+  if (up.att !== current && up.inflight.size === 0) upShut(up);
+};
+const upGone = (up) => {
+  const conn = up.conn;
+  if (conn.ups.get(up.att) === up) conn.ups.delete(up.att);
+  for (const k of up.inflight) refuse(conn, JSON.parse(k), cut(Date.now()));
+  up.inflight.clear();
+};
+const upShut = (up) => {
+  shut(up.att, up.id);
+  if (up.conn.ups.get(up.att) === up) up.conn.ups.delete(up.att);
+};
+
+// --- agents: started, numbered, journaled, and attached to -------------
+let starts = 0;
+const control = (att, id) => {
+  const k = { att, id };
+  ctls.add(k);
+  own(att, id, { data: lines((l) => order(k, parse(l))), close: () => ctls.delete(k) });
+};
+const tell = (k, ev) => writeLine(k.att, k.id, ev);
+const order = (k, r) => {
+  if (!r || typeof r.agent !== 'string' || !/^[a-z0-9-]{1,40}$/.test(r.agent)) return;
+  const a = agents.get(r.agent);
+  if (r.op === 'status') {
+    tell(k, a ? { ev: 'status', agent: r.agent, running: true, epoch: a.epoch, pid: a.pid,
+      fingerprint: a.fingerprint, stable: a.stable, token: a.token, sessions: [...a.sessions.keys()],
+      turn: !!a.turn } : { ev: 'status', agent: r.agent, running: false });
+  } else if (r.op === 'start') {
+    stop(a, () => start(k, r));
+  } else if (r.op === 'stop') {
+    const said = () => tell(k, { ev: 'stopped', agent: r.agent });
+    if (a && a.epoch === r.epoch) stop(a, said); else said();
+  }
+};
+const stop = (a, then) => {
+  if (!a || a.gone) { then(); return; }
+  const prev = a.then;
+  a.then = () => { if (prev) prev(); then(); };
+  if (a.stopping) return;
+  a.stopping = true;
+  const kill = (sig) => {
+    try { process.kill(-a.proc.pid, sig); } catch (e) { try { a.proc.kill(sig); } catch (e2) {} }
+  };
+  try { a.proc.stdin.end(); } catch (e) {}
+  kill('SIGTERM');
+  setTimeout(() => { if (!a.gone) kill('SIGKILL'); }, 5000).unref();
+};
+const start = (k, r) => {
+  const name = r.agent;
+  const env = Object.assign({}, process.env);
+  for (const [n, v] of r.env || []) env[n] = v;
+  const a = {
+    name, epoch: process.pid + '-' + Date.now() + '-' + (++starts), fingerprint: r.fingerprint || '',
+    stable: r.stable || '', token: env.ANTHROPIC_AUTH_TOKEN || null, pid: 0, seq: 0, journal: [],
+    bytes: 0, fd: null, init: null, initSent: false, initWaiters: [], sessions: new Map(), turn: null,
+    lastEnd: null, out: new Map(), nextId: 1, pending: new Map(), answered: new Set(), acp: null,
+    away: Date.now(), queue: [], ready: false, err: '', gone: null, then: null, stopping: false,
+  };
+  try {
+    const jdir = path.join(dir, 'agents');
+    fs.mkdirSync(jdir, { recursive: true, mode: 0o700 });
+    a.file = path.join(jdir, name + '.journal');
+    fs.writeFileSync(a.file, '', { mode: 0o600 });
+    a.fd = fs.openSync(a.file, 'a');
+  } catch (e) { a.fd = null; }
+  let child;
+  try {
+    child = spawn(r.argv[0], r.argv.slice(1), { cwd: r.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+  } catch (e) {
+    tell(k, { ev: 'failed', agent: name, error: e.message });
+    return;
+  }
+  a.proc = child;
+  agents.set(name, a);
+  child.on('spawn', () => {
+    a.ready = true;
+    a.pid = child.pid;
+    for (const l of a.queue) child.stdin.write(l);
+    a.queue = [];
+    tell(k, { ev: 'started', agent: name, epoch: a.epoch, pid: child.pid });
+  });
+  child.on('error', (e) => {
+    if (a.ready) return;
+    tell(k, { ev: 'failed', agent: name, error: e.message });
+    ended(a, null, null);
+  });
+  child.stdin.on('error', () => {});
+  child.stdout.on('data', lines((l) => fromAgent(a, l)));
+  child.stderr.on('data', (d) => { a.err = (a.err + d.toString()).slice(-16384); });
+  // Its output read to the end first; a grandchild holding the pipe open
+  // past its exit gets half a second.
+  child.on('exit', (code, signal) => setTimeout(() => ended(a, code, signal), 500).unref());
+  child.on('close', (code, signal) => ended(a, code, signal));
+};
+const ended = (a, code, signal) => {
+  if (a.gone) return;
+  a.gone = { code: code === null || code === undefined ? null : code, signal: signal || null, stderr: a.err };
+  a.turn = null;
+  for (const p of a.pending.values()) clearTimeout(p.timer);
+  if (a.acp) {
+    const ch = a.acp;
+    a.acp = null;
+    writeLine(ch.att, ch.id, { exited: a.gone });
+    shut(ch.att, ch.id);
+  }
+  if (agents.get(a.name) === a) agents.delete(a.name);
+  if (a.fd !== null) { try { fs.closeSync(a.fd); } catch (e) {} a.fd = null; }
+  if (a.ready) for (const k of ctls) tell(k, Object.assign({ ev: 'exited', agent: a.name, epoch: a.epoch }, a.gone));
+  const then = a.then;
+  a.then = null;
+  if (then) then();
+};
+// Every message the agent sends the client, numbered and journaled: kept
+// in memory for a replay and written beside it, the oldest half dropped
+// past the cap.
+const entryLine = (e) => JSON.stringify({ seq: e.seq, kind: e.kind, method: e.method, session: e.session, msg: e.m }) + '\n';
+const record = (a, kind, m, o) => {
+  const e = { seq: ++a.seq, kind, m, method: o ? o.method : undefined,
+    session: o && o.params ? o.params.sessionId : undefined };
+  const text = entryLine(e);
+  e.size = Buffer.byteLength(text);
+  a.journal.push(e);
+  a.bytes += e.size;
+  if (a.fd !== null) { try { fs.writeSync(a.fd, text); } catch (err) {} }
+  if (a.bytes > CAP) {
+    let drop = 0, freed = 0;
+    while (drop < a.journal.length - 1 && a.bytes - freed > CAP / 2) freed += a.journal[drop++].size;
+    a.journal.splice(0, drop);
+    a.bytes -= freed;
+    if (a.fd !== null) {
+      try {
+        fs.closeSync(a.fd);
+        fs.writeFileSync(a.file, a.journal.map(entryLine).join(''));
+        a.fd = fs.openSync(a.file, 'a');
+      } catch (err) { a.fd = null; }
+    }
+  }
+  return e;
+};
+const deliver = (a, env) => { if (a.acp) writeLine(a.acp.att, a.acp.id, env); };
+const toAgent = (a, m) => {
+  const l = JSON.stringify(m) + '\n';
+  if (!a.ready) a.queue.push(l); else { try { a.proc.stdin.write(l); } catch (e) {} }
+};
+const endOf = (session, m) => ({ session: session || '', result: m.result === undefined ? null : m.result,
+  error: m.error === undefined ? null : m.error });
+// What the host says for a request the agent made while no IDE listened:
+// a permission declined once, questions cancelled, anything else refused.
+const unattended = (m, since) => {
+  if (m.method === 'session/request_permission') {
+    const opts = (m.params && m.params.options) || [];
+    const o = opts.find((x) => x.kind === 'reject_once') || opts.find((x) => String(x.kind).startsWith('reject'));
+    return { result: { outcome: o ? { outcome: 'selected', optionId: o.optionId } : { outcome: 'cancelled' } } };
+  }
+  if (m.method === 'elicitation/create') return { result: { action: 'cancel' } };
+  return { error: { code: -32000, message: notRun(since) } };
+};
+const keep = (a, k) => {
+  const p = a.pending.get(k);
+  if (!p) return;
+  a.pending.delete(k);
+  a.answered.add(k);
+  const answer = unattended(p.m, a.away);
+  toAgent(a, Object.assign({ jsonrpc: '2.0', id: p.m.id }, answer));
+  record(a, 'kept', { method: p.m.method, id: p.m.id, params: p.m.params === undefined ? null : p.m.params, answer });
+};
+const learn = (a, o, m, e) => {
+  const r = m.result, p = o.params || {};
+  if (o.method === 'initialize') {
+    if (r) a.init = r;
+    for (const w of a.initWaiters) if (w.acp === a.acp) deliver(a, { msg: { jsonrpc: '2.0', id: w.id, result: m.result, error: m.error } });
+    a.initWaiters = [];
+  } else if (o.method === 'session/new' && r && r.sessionId) {
+    a.sessions.set(r.sessionId, { modes: r.modes || null, config: r.configOptions || null });
+  } else if ((o.method === 'session/load' || o.method === 'session/resume') && r && p.sessionId) {
+    a.sessions.set(p.sessionId, { modes: r.modes || null, config: r.configOptions || null });
+  } else if (o.method === 'session/prompt') {
+    if (a.turn && a.turn.hostId === o.hostId) a.turn = null;
+    a.lastEnd = { seq: e.seq, since: o.since, session: p.sessionId || '' };
+  } else if (o.method === 'session/set_mode' && !m.error) {
+    const s = a.sessions.get(p.sessionId);
+    if (s && s.modes) s.modes.currentModeId = p.modeId;
+  } else if (o.method === 'session/set_config_option' && r && r.configOptions) {
+    const s = a.sessions.get(p.sessionId);
+    if (s) s.config = r.configOptions;
+  }
+};
+const learnUpdate = (a, m) => {
+  if (m.method !== 'session/update' || !m.params || !m.params.update) return;
+  const s = a.sessions.get(m.params.sessionId), u = m.params.update;
+  if (!s) return;
+  if (u.sessionUpdate === 'current_mode_update' && s.modes) s.modes.currentModeId = u.currentModeId;
+  if (u.sessionUpdate === 'config_option_update') s.config = u.configOptions;
+};
+const fromAgent = (a, l) => {
+  const m = parse(l);
+  if (!m) return;
+  if (isRequest(m)) {
+    const e = record(a, 'req', m);
+    const p = { m, seq: e.seq, timer: null };
+    a.pending.set(key(m.id), p);
+    if (a.acp) deliver(a, { seq: e.seq, msg: m });
+    else p.timer = setTimeout(() => keep(a, key(m.id)), HOLD);
+  } else if (m.method !== undefined) {
+    learnUpdate(a, m);
+    const e = record(a, 'note', m);
+    deliver(a, { seq: e.seq, msg: m });
+  } else if (isResponse(m)) {
+    const o = a.out.get(m.id);
+    if (!o) return;
+    a.out.delete(m.id);
+    const e = record(a, 'resp', m, o);
+    learn(a, o, m, e);
+    if (o.acp === a.acp && a.acp) deliver(a, { seq: e.seq, msg: Object.assign({}, m, { id: o.id }) });
+    else if (o.method === 'session/prompt') deliver(a, { seq: e.seq, ended: endOf(o.params && o.params.sessionId, m) });
+  }
+};
+const fromIde = (a, ch, l) => {
+  const m = parse(l);
+  if (!m) return;
+  if (isRequest(m)) {
+    if (m.method === 'initialize' && a.initSent) {
+      if (a.init) writeLine(ch.att, ch.id, { msg: { jsonrpc: '2.0', id: m.id, result: a.init } });
+      else a.initWaiters.push({ acp: ch, id: m.id });
+      return;
+    }
+    const hid = a.nextId++;
+    const o = { acp: ch, id: m.id, method: m.method, params: m.params, hostId: hid, since: Date.now() };
+    a.out.set(hid, o);
+    if (m.method === 'initialize') a.initSent = true;
+    if (m.method === 'session/prompt') a.turn = { since: o.since, session: (m.params && m.params.sessionId) || '', hostId: hid };
+    toAgent(a, Object.assign({}, m, { id: hid }));
+  } else if (isResponse(m)) {
+    const k = key(m.id), p = a.pending.get(k);
+    if (!p) return; // answered already, by the host while nobody was here
+    clearTimeout(p.timer);
+    a.pending.delete(k);
+    toAgent(a, m);
+  } else {
+    toAgent(a, m);
+  }
+};
+// An ACP stream: its first line names the agent and the highest number the
+// IDE holds; the host answers with the agent's state, replays the journal
+// above that number, and asks again whatever the agent still waits on.
+const acp = (att, id) => {
+  const ch = { att, id, agent: null };
+  own(att, id, {
+    data: lines((l) => { if (ch.agent) fromIde(ch.agent, ch, l); else attachAgent(ch, parse(l)); }),
+    close: () => detachAgent(ch),
+  });
+};
+const attachAgent = (ch, r) => {
+  const a = r && agents.get(r.agent);
+  if (!a || a.gone) {
+    writeLine(ch.att, ch.id, { refused: 'no agent ' + JSON.stringify(r && r.agent) + ' runs in this container' });
+    shut(ch.att, ch.id);
+    return;
+  }
+  if (a.acp) { const old = a.acp; a.acp = null; shut(old.att, old.id); }
+  ch.agent = a;
+  a.acp = ch;
+  const have = Math.max(0, Number(r.have) || 0);
+  const turn = a.turn ? { since: a.turn.since, session: a.turn.session, ended: false }
+    : a.lastEnd && a.lastEnd.seq > have ? { since: a.lastEnd.since, session: a.lastEnd.session, ended: true } : null;
+  writeLine(ch.att, ch.id, { attached: {
+    epoch: a.epoch, pid: a.pid, seq: a.seq, oldest: a.journal.length ? a.journal[0].seq : a.seq + 1,
+    initialize: a.init, sessions: [...a.sessions].map(([session, s]) => ({ session, modes: s.modes, config: s.config })),
+    turn } });
+  for (const e of a.journal) {
+    if (e.seq <= have) continue;
+    if (e.kind === 'note') deliver(a, { seq: e.seq, msg: e.m });
+    else if (e.kind === 'kept') deliver(a, { seq: e.seq, kept: e.m });
+    else if (e.kind === 'resp' && e.method === 'session/prompt') deliver(a, { seq: e.seq, ended: endOf(e.session, e.m) });
+  }
+  for (const p of a.pending.values()) {
+    clearTimeout(p.timer);
+    p.timer = null;
+    deliver(a, { seq: p.seq, msg: p.m, again: true });
+  }
+};
+const detachAgent = (ch) => {
+  const a = ch.agent;
+  if (!a || a.acp !== ch) return;
+  a.acp = null;
+  a.away = Date.now();
+  for (const [k, p] of a.pending) {
+    clearTimeout(p.timer);
+    p.timer = setTimeout(() => keep(a, k), HOLD);
+  }
+};
+const opened = (att, id, code) => {
+  if (id < 0x80000000 || chans.has(id)) return;
+  if (code === CONTROL) control(att, id);
+  else if (code === ACP) acp(att, id);
+  else send(att, id, 2, Buffer.alloc(0));
 };
 
 // Each task's last run that ended while no IDE was listening, told to the
@@ -486,6 +976,10 @@ const said = (att, payload) => {
     clearTimeout(w.timer);
     if (!w.c.destroyed) route(w.code, w.c);
   }
+  for (const conn of clients) {
+    for (const up of [...conn.ups.values()]) if (up.att !== att && up.inflight.size === 0) upShut(up);
+    flush(conn);
+  }
   announce();
 };
 
@@ -502,32 +996,23 @@ const attach = (sock) => {
       const id = buf.readUInt32BE(0), kind = buf.readUInt8(4), len = buf.readUInt32BE(5);
       if (len > MAX) { sock.destroy(); return; }
       if (buf.length < 9 + len) break;
-      const payload = buf.subarray(9, 9 + len);
+      const payload = Buffer.from(buf.subarray(9, 9 + len));
       buf = buf.subarray(9 + len);
       if (kind === 3) { said(att, payload); continue; }
+      if (kind === 0) { opened(att, id, payload[0]); continue; }
       const ch = chans.get(id);
       if (!ch || ch.att !== att) continue;
-      if (kind === 1) {
-        if (!ch.c.write(Buffer.from(payload))) {
-          sock.pause();
-          const go = () => sock.resume();
-          ch.c.once('drain', go);
-          ch.c.once('close', go);
-        }
-      } else if (kind === 2) {
-        chans.delete(id);
-        att.open.delete(id);
-        ch.c.end();
-      }
+      if (kind === 1) ch.data(payload);
+      else if (kind === 2) { chans.delete(id); att.open.delete(id); ch.close(true); }
     }
   });
   sock.on('close', () => {
     atts.delete(att);
-    if (current === att) current = null;
-    for (const id of att.open) {
+    if (current === att) { current = null; away = Date.now(); }
+    for (const id of [...att.open]) {
       const ch = chans.get(id);
       chans.delete(id);
-      if (ch) ch.c.destroy();
+      if (ch) ch.close(false);
     }
     att.open.clear();
   });
@@ -535,12 +1020,19 @@ const attach = (sock) => {
 };
 
 const listen = (spec) => new Promise((resolve) => {
-  const [code, name] = spec.split(':');
+  const [code, name, kind] = spec.split(':');
   const p = path.join(dir, name);
   try { fs.unlinkSync(p); } catch (e) {}
-  const srv = net.createServer(accept(parseInt(code, 10)));
+  const n = parseInt(code, 10);
+  const srv = net.createServer(kind === 'jsonrpc' ? jsonrpc(n) : accept(n));
   srv.on('error', (e) => fail(p + ': ' + e.message));
   srv.listen(p, () => { fs.chmodSync(p, 0o600); resolve(); });
+});
+
+// Its agents go with it.
+process.on('SIGTERM', () => {
+  for (const a of agents.values()) { try { process.kill(-a.proc.pid, 'SIGTERM'); } catch (e) {} }
+  process.exit(0);
 });
 
 // The attach socket first: binding it is this host's claim to the directory.
@@ -667,7 +1159,9 @@ fn host_argv(env: &EnvironmentId, node: &str, hold: Duration, version: u32) -> V
         environment::container_channel_dir(env)
             .display()
             .to_string(),
-        format!("{}:mcp.sock", Service::Mcp.code()),
+        // The agent's MCP, terminated by the host so it outlives an
+        // attachment; the others piped as they come.
+        format!("{}:mcp.sock:jsonrpc", Service::Mcp.code()),
         format!("{}:auth.sock", Service::Auth.code()),
         format!("{}:tasks.sock", Service::Tasks.code()),
         format!("hold:{}", hold.as_millis()),
@@ -1004,6 +1498,12 @@ pub struct EnvChannel {
     paths: ChannelPaths,
     host: HostHello,
     alive: Arc<AtomicBool>,
+    /// Frames to the host, for the streams this IDE opens.
+    writes: mpsc::Sender<Vec<u8>>,
+    /// Those streams' IDE ends, handed to the read loop before their
+    /// `Open` is sent, so nothing the host says on one can arrive first.
+    opened: mpsc::UnboundedSender<(u32, tokio::io::WriteHalf<ChannelStream>)>,
+    next_open: std::sync::atomic::AtomicU32,
     _child: ChildGuard,
     _pump: AbortOnDrop,
 }
@@ -1018,19 +1518,38 @@ impl Drop for ChildGuard {
     }
 }
 
+/// The attachment's tasks, ended with it. Not aborted at once: the bridge
+/// is killed first (`ChildGuard`, dropped before this), and the read loop
+/// reading its end is what hangs up every stream that rode it — an MCP
+/// server's, a session's — so each sees its end rather than waiting for
+/// ever on a stream nobody will write to again. Aborted only if that has
+/// not happened within a few seconds.
 struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        for handle in &self.0 {
-            handle.abort();
+        let handles = std::mem::take(&mut self.0);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    for handle in handles {
+                        handle.abort();
+                    }
+                });
+            }
+            Err(_) => {
+                for handle in handles {
+                    handle.abort();
+                }
+            }
         }
     }
 }
 
 /// How the channel's commands reach the container: `podman exec` against
-/// the substrate it lives on, or, for the tests of the host itself, this
-/// machine with no container at all.
+/// the substrate it lives on, or, for the tests of the host itself and of
+/// the sessions that speak to it, this machine with no container at all.
 #[derive(Clone)]
 enum Launch {
     Podman {
@@ -1038,7 +1557,6 @@ enum Launch {
         user: Option<String>,
         substrate: Box<crate::substrate::Substrate>,
     },
-    #[cfg(test)]
     Here,
 }
 
@@ -1062,7 +1580,6 @@ impl Launch {
                 args.extend(argv);
                 crate::reconcile::podman(substrate, &args)
             }
-            #[cfg(test)]
             Launch::Here if detached => {
                 let mut command = tokio::process::Command::new("sh");
                 command
@@ -1070,7 +1587,6 @@ impl Launch {
                     .args(argv);
                 command
             }
-            #[cfg(test)]
             Launch::Here => {
                 let mut command = tokio::process::Command::new(&argv[0]);
                 command.args(&argv[1..]);
@@ -1185,8 +1701,9 @@ impl Attachment {
     }
 
     /// Ask the host to go, since this IDE cannot use it, and wait until it
-    /// has: the bridge ending is the host gone.
-    async fn retire(mut self) -> Result<()> {
+    /// has: the bridge ending is the host gone. `Ok(false)` is a host that
+    /// would not, since connections are open through it.
+    async fn retire(mut self) -> Result<bool> {
         self.stdin
             .write_all(&AttachHello::frame(true).encode())
             .await
@@ -1213,13 +1730,8 @@ impl Attachment {
         .await;
         let _ = self.child.start_kill();
         match answer {
-            Ok(Ok(None)) => Ok(()),
-            Ok(Ok(Some(hello))) => bail!(
-                "the agent host in this container speaks protocol {} and would not retire: \
-                 {} connection(s) are using it",
-                hello.v,
-                hello.open
-            ),
+            Ok(Ok(None)) => Ok(true),
+            Ok(Ok(Some(_))) => Ok(false),
             Ok(Err(e)) => Err(e),
             Err(_) => bail!("the agent host neither retired nor answered within 5s"),
         }
@@ -1268,13 +1780,15 @@ impl Attachment {
             }
         });
         let (writes_tx, writes_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (opened_tx, opened_rx) = mpsc::unbounded_channel();
         let writer = tokio::spawn(write_loop(self.stdin, writes_rx));
         let pump = tokio::spawn(read_loop(
             self.stdout,
             self.rest,
             env.clone(),
             services,
-            writes_tx,
+            writes_tx.clone(),
+            opened_rx,
             alive.clone(),
         ));
         Ok(Arc::new(EnvChannel {
@@ -1286,6 +1800,9 @@ impl Attachment {
             env,
             host: self.hello,
             alive,
+            writes: writes_tx,
+            opened: opened_tx,
+            next_open: std::sync::atomic::AtomicU32::new(IDE_CHANNELS),
             _child: ChildGuard(Mutex::new(self.child)),
             _pump: AbortOnDrop(vec![pump, writer, noisy]),
         }))
@@ -1308,6 +1825,51 @@ impl EnvChannel {
     /// one host across every attachment while its container runs.
     pub fn host_pid(&self) -> u32 {
         self.host.pid
+    }
+
+    /// Open a stream of the IDE's own on the host — an agent's ACP or the
+    /// host's control stream — on this attachment.
+    pub async fn open_stream(&self, service: Service) -> Result<ChannelStream> {
+        if !matches!(service, Service::Acp | Service::Control) {
+            bail!(
+                "the IDE opens only an agent's streams on the host, not {}",
+                service.name()
+            );
+        }
+        if !self.alive() {
+            bail!(
+                "environment {}'s attachment to its agent host has ended",
+                self.env
+            );
+        }
+        let channel = self.next_open.fetch_add(1, Ordering::SeqCst);
+        let (ours, theirs) = tokio::io::duplex(CHANNEL_BUFFER);
+        let (read_half, write_half) = tokio::io::split(ours);
+        self.opened
+            .send((channel, write_half))
+            .map_err(|_| anyhow::anyhow!("environment {}'s attachment has ended", self.env))?;
+        // Ended between the check and the send: the read loop may have
+        // drained what it had before this arrived, and nobody would hang
+        // the stream up.
+        if !self.alive() {
+            bail!(
+                "environment {}'s attachment to its agent host has ended",
+                self.env
+            );
+        }
+        self.writes
+            .send(Frame::Open { channel, service }.encode())
+            .await
+            .map_err(|_| anyhow::anyhow!("environment {}'s attachment has ended", self.env))?;
+        tokio::spawn(client_bound(channel, read_half, self.writes.clone()));
+        Ok(theirs)
+    }
+
+    /// This attachment as a [`taste_core::agent_host::HostLink`], for as
+    /// long as it lives: a session whose stream it was finds it gone
+    /// rather than keeping it.
+    pub fn link(self: &Arc<Self>) -> Arc<dyn taste_core::agent_host::HostLink> {
+        Arc::new(ChannelLink(Arc::downgrade(self)))
     }
 
     /// Whether the attachment is still carrying. One whose bridge ended —
@@ -1354,6 +1916,19 @@ impl EnvChannel {
         Self::start_via(env, &launch, node, host_command, services).await
     }
 
+    /// [`Self::start`] on this machine, with no container: the host and its
+    /// bridge run on the `node` the tests run with, under
+    /// [`environment::container_channel_dir`] here. For the tests of the
+    /// sessions that speak to a host (`taste_acp`), which have no podman of
+    /// their own to ask; never the IDE's, whose agents run in a VM.
+    #[doc(hidden)]
+    pub async fn start_here_for_tests(
+        env: EnvironmentId,
+        services: Arc<dyn ChannelServices>,
+    ) -> Result<Arc<Self>> {
+        Self::start_via(env, &Launch::Here, "node", host_command, services).await
+    }
+
     /// [`Self::start`], with how commands reach the container and how the
     /// host is started given, so the tests can run the host on this machine
     /// at another version or hold.
@@ -1364,9 +1939,10 @@ impl EnvChannel {
         host: fn(&EnvironmentId, &str) -> Vec<String>,
         services: Arc<dyn ChannelServices>,
     ) -> Result<Arc<Self>> {
-        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        let mut deadline = tokio::time::Instant::now() + READY_TIMEOUT;
         let mut started = false;
         let mut replaced = false;
+        let mut waiting: Option<tokio::time::Instant> = None;
         loop {
             match Attachment::dial(&env, launch, node).await? {
                 Reached::Host(found) => match meet(&found.hello) {
@@ -1377,15 +1953,40 @@ impl EnvChannel {
                             found.hello.v,
                             HOST_PROTOCOL
                         );
-                        found.retire().await?;
+                        let pid = found.hello.pid;
+                        if !found.retire().await? {
+                            // Connections keep it — an idle agent's own,
+                            // a task's report — and no turn: it is ended,
+                            // and what used it comes back through ours.
+                            tracing::info!(
+                                "environment {env}: its agent host (pid {pid}) is in use but \
+                                 between turns; ending it"
+                            );
+                            let _ = launch
+                                .command(false, end_host(pid))
+                                .stdin(Stdio::null())
+                                .output()
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
                         replaced = true;
                         started = false;
+                        deadline = tokio::time::Instant::now() + READY_TIMEOUT;
                     }
                     Meeting::Replace => bail!(
                         "the agent host was replaced and its successor still speaks protocol {}",
                         found.hello.v
                     ),
-                    Meeting::Refuse(why) => bail!(why),
+                    Meeting::Wait(why) => {
+                        drop(found);
+                        let since = *waiting.get_or_insert_with(tokio::time::Instant::now);
+                        if since.elapsed() >= SKEW_PATIENCE {
+                            bail!("{why}; it has run for {SKEW_PATIENCE:?} since this IDE came");
+                        }
+                        tracing::info!("environment {env}: {why}; waiting");
+                        tokio::time::sleep(skew_poll()).await;
+                        deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+                    }
                 },
                 Reached::Absent(said) => {
                     if !started {
@@ -1412,6 +2013,56 @@ impl EnvChannel {
     }
 }
 
+/// How long an IDE that finds an agent host of another protocol in a turn
+/// waits for the turn to end before giving up on the environment's channel.
+const SKEW_PATIENCE: Duration = Duration::from_secs(15 * 60);
+
+/// How often it looks again meanwhile.
+fn skew_poll() -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
+/// End the host whose pid is `pid`, in its container: SIGTERM, which takes
+/// a current host's agents with it and ends an older one outright.
+fn end_host(pid: u32) -> Vec<String> {
+    vec![
+        "sh".into(),
+        "-c".into(),
+        "kill \"$1\"".into(),
+        "taste-ide".into(),
+        pid.to_string(),
+    ]
+}
+
+/// An attachment as a [`taste_core::agent_host::HostLink`].
+struct ChannelLink(std::sync::Weak<EnvChannel>);
+
+impl taste_core::agent_host::HostLink for ChannelLink {
+    fn open(
+        &self,
+        service: taste_core::agent_host::HostService,
+    ) -> taste_core::agent_host::Opening {
+        let channel = self.0.upgrade();
+        Box::pin(async move {
+            let channel = channel.context("the attachment to the agent host has ended")?;
+            channel.open_stream(service.into()).await
+        })
+    }
+}
+
+impl From<taste_core::agent_host::HostService> for Service {
+    fn from(service: taste_core::agent_host::HostService) -> Self {
+        match service {
+            taste_core::agent_host::HostService::Acp => Service::Acp,
+            taste_core::agent_host::HostService::Control => Service::Control,
+        }
+    }
+}
+
 /// Everything the IDE wants to send the host, serialized through one
 /// task: concurrent channels must never interleave halves of a frame.
 async fn write_loop(mut stdin: tokio::process::ChildStdin, mut rx: mpsc::Receiver<Vec<u8>>) {
@@ -1430,6 +2081,7 @@ async fn read_loop(
     env: EnvironmentId,
     services: Arc<dyn ChannelServices>,
     writes: mpsc::Sender<Vec<u8>>,
+    mut opened: mpsc::UnboundedReceiver<(u32, tokio::io::WriteHalf<ChannelStream>)>,
     alive: Arc<AtomicBool>,
 ) {
     use std::collections::HashMap;
@@ -1452,9 +2104,17 @@ async fn read_loop(
             };
             let (frame, used) = decoded;
             buf.drain(..used);
+            // The streams this IDE opened, before anything the host says on
+            // them: each is handed over before its `Open` goes out.
+            while let Ok((channel, write_half)) = opened.try_recv() {
+                open.insert(channel, write_half);
+            }
             match frame {
                 Frame::Open { channel, service } => {
-                    if !services.serves(service) {
+                    // The agent's streams are the IDE's to open; one the
+                    // container asks for is refused, as an unknown would be.
+                    let ours = matches!(service, Service::Acp | Service::Control);
+                    if ours || channel >= IDE_CHANNELS || !services.serves(service) {
                         let _ = writes.send(Frame::Close { channel }.encode()).await;
                         continue;
                     }
@@ -1490,6 +2150,9 @@ async fn read_loop(
         buf.extend_from_slice(&chunk[..read]);
     }
     alive.store(false, Ordering::SeqCst);
+    while let Ok((channel, write_half)) = opened.try_recv() {
+        open.insert(channel, write_half);
+    }
     // The attachment is gone — its container stopped, the host died, or
     // the bridge was killed — and the host closes every connection that
     // started on it, so each is hung up here too, so whatever
@@ -1562,12 +2225,14 @@ mod tests {
             let kept = Arc::new(Keep(Mutex::new(Vec::new())));
             let (mut host, ide) = tokio::io::duplex(64 * 1024);
             let (writes, _frames) = mpsc::channel::<Vec<u8>>(64);
+            let (_opened, opened) = mpsc::unbounded_channel();
             let looping = tokio::spawn(read_loop(
                 ide,
                 Vec::new(),
                 EnvironmentId::primary(),
                 kept.clone(),
                 writes,
+                opened,
                 Arc::new(AtomicBool::new(true)),
             ));
             for channel in [1, 2] {
@@ -1762,12 +2427,14 @@ mod tests {
             .is_ok_and(|out| out.status.success())
     }
 
-    /// The IDE's end of a channel, small enough to read: MCP lines echoed
-    /// back with which attachment answered, the auth proxy's 401, and the
-    /// task reports kept.
+    /// The IDE's end of a channel, small enough to read: an MCP server that
+    /// answers every request with which attachment it is (`slow` after
+    /// 600ms) and counts the `initialize`s it is given, the auth proxy's
+    /// 401, and the task reports kept.
     struct Echo {
         label: &'static str,
         tasks: Arc<Mutex<String>>,
+        inits: Arc<Mutex<u32>>,
     }
 
     impl Echo {
@@ -1775,6 +2442,7 @@ mod tests {
             Arc::new(Self {
                 label,
                 tasks: Arc::default(),
+                inits: Arc::default(),
             })
         }
     }
@@ -1786,22 +2454,58 @@ mod tests {
         fn accept(&self, _: &EnvironmentId, service: Service, stream: ChannelStream) {
             let label = self.label;
             let tasks = self.tasks.clone();
+            let inits = self.inits.clone();
             tokio::spawn(async move {
-                let (read, mut write) = tokio::io::split(stream);
+                let (read, write) = tokio::io::split(stream);
+                let write = Arc::new(tokio::sync::Mutex::new(write));
                 let mut lines = BufReader::new(read).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let reply = match service {
-                        Service::Mcp => format!("{label}:{line}\n"),
+                        Service::Mcp => {
+                            let Ok(m) = serde_json::from_str::<serde_json::Value>(&line) else {
+                                continue;
+                            };
+                            let (Some(method), Some(id)) = (m["method"].as_str(), m.get("id"))
+                            else {
+                                continue;
+                            };
+                            if method == "initialize" {
+                                *inits.lock().unwrap() += 1;
+                            }
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": { "by": label, "method": method },
+                            });
+                            if method == "slow" {
+                                let write = write.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(600)).await;
+                                    let _ = write
+                                        .lock()
+                                        .await
+                                        .write_all(format!("{reply}\n").as_bytes())
+                                        .await;
+                                });
+                                continue;
+                            }
+                            format!("{reply}\n")
+                        }
                         Service::Auth if line.is_empty() => {
                             "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".into()
                         }
-                        Service::Auth => continue,
+                        Service::Auth | Service::Acp | Service::Control => continue,
                         Service::Tasks => {
                             tasks.lock().unwrap().push_str(&format!("{line}\n"));
                             continue;
                         }
                     };
-                    if write.write_all(reply.as_bytes()).await.is_err() {
+                    if write
+                        .lock()
+                        .await
+                        .write_all(reply.as_bytes())
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1832,27 +2536,33 @@ mod tests {
             .is_ok_and(|cmdline| cmdline.contains("taste-ide agent host"))
     }
 
-    /// One line to the MCP socket and its answer — `None` when the
-    /// connection ends unanswered.
-    async fn ask(stream: &mut tokio::net::UnixStream, line: &str) -> Option<String> {
+    /// One JSON-RPC line to the MCP socket, and the line that answers it.
+    async fn say(stream: &mut tokio::net::UnixStream, line: serde_json::Value) {
         stream
             .write_all(format!("{line}\n").as_bytes())
             .await
-            .ok()?;
+            .unwrap();
+    }
+
+    /// The next line on an MCP connection, parsed — `None` when it ends.
+    async fn heard(reader: &mut tokio::net::UnixStream) -> Option<serde_json::Value> {
         let mut got = Vec::new();
         let mut byte = [0u8; 1];
-        let read = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                match stream.read(&mut byte).await {
+                match reader.read(&mut byte).await {
                     Ok(0) | Err(_) => return None,
-                    Ok(_) if byte[0] == b'\n' => return Some(()),
+                    Ok(_) if byte[0] == b'\n' => return serde_json::from_slice(&got).ok(),
                     Ok(_) => got.push(byte[0]),
                 }
             }
         })
         .await
-        .expect("an answer or the end within 5s");
-        read.map(|()| String::from_utf8_lossy(&got).into_owned())
+        .expect("an answer or the end within 5s")
+    }
+
+    fn request(id: u64, method: &str) -> serde_json::Value {
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {} })
     }
 
     /// The IDE's own reach probe, as the hosting probe runs it in the
@@ -1872,28 +2582,26 @@ mod tests {
     }
 
     /// The host's routing, with node where the tests run: started once and
-    /// found by a second start; a newer attachment taking new connections
-    /// while one in flight finishes on the attachment it started on; an
-    /// attachment's end taking its connections; and, with none attached, a
-    /// connection waiting for the next attachment, or closed when none
-    /// comes within the hold. The host the same process throughout.
+    /// found by a second start, the newest attachment taking new work; and
+    /// the agent's MCP connection, which the host terminates, outliving
+    /// every attachment — each request answered by the attachment current
+    /// when it was made, one in flight by the attachment it started on, a
+    /// new upstream begun with the client's own `initialize` said again,
+    /// one made while none is attached held for the next, refused unrun
+    /// past the hold, and one cut by its attachment's end told so. The host
+    /// the same process throughout.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_host_routes_to_the_newest_attachment_and_holds_while_detached() {
+    async fn the_host_routes_to_the_newest_attachment_and_its_mcp_outlives_them() {
         if !node_here() {
             println!("no node here — skipped");
             return;
         }
         let env = fresh("route");
-        let start = |label| {
-            EnvChannel::start_via(
-                env.clone(),
-                &Launch::Here,
-                "node",
-                quick_host,
-                Echo::new(label),
-            )
+        let start = |echo: Arc<Echo>| {
+            EnvChannel::start_via(env.clone(), &Launch::Here, "node", quick_host, echo)
         };
-        let a = start("A").await.expect("the first start");
+        let (a_echo, b_echo, c_echo) = (Echo::new("A"), Echo::new("B"), Echo::new("C"));
+        let a = start(a_echo.clone()).await.expect("the first start");
         let pid = a.host_pid();
         assert!(running(pid), "the host runs on its own, pid {pid}");
         let attach = environment::container_attach_socket(&env);
@@ -1905,47 +2613,101 @@ mod tests {
         }
         assert!(reaches(&a).await, "MCP and auth through the host");
         let mcp = a.paths().mcp.clone();
-        let mut kept = tokio::net::UnixStream::connect(&mcp).await.unwrap();
-        assert_eq!(ask(&mut kept, "one").await.as_deref(), Some("A:one"));
-
-        // Found running by a second start, which is the newest.
-        let b = start("B").await.expect("the second start");
+        let mut agent = tokio::net::UnixStream::connect(&mcp).await.unwrap();
+        say(&mut agent, request(1, "initialize")).await;
+        assert_eq!(heard(&mut agent).await.unwrap()["result"]["by"], "A");
+        say(
+            &mut agent,
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        // A call in flight on A when B attaches finishes on A; the next
+        // goes to B, which is given the client's `initialize` first.
+        say(&mut agent, request(2, "slow")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let b = start(b_echo.clone()).await.expect("the second start");
         assert_eq!(b.host_pid(), pid, "one host, not two");
-        let mut fresh_one = tokio::net::UnixStream::connect(&mcp).await.unwrap();
-        assert_eq!(ask(&mut fresh_one, "two").await.as_deref(), Some("B:two"));
+        say(&mut agent, request(3, "tools/list")).await;
+        let mut by = std::collections::BTreeMap::new();
+        for _ in 0..2 {
+            let answer = heard(&mut agent).await.unwrap();
+            by.insert(
+                answer["id"].as_u64().unwrap(),
+                answer["result"]["by"].clone(),
+            );
+        }
+        assert_eq!(by[&3], "B", "a new request goes to the newest");
+        assert_eq!(by[&2], "A", "in flight on the attachment it started on");
         assert_eq!(
-            ask(&mut kept, "three").await.as_deref(),
-            Some("A:three"),
-            "in flight on the attachment it started on"
+            *b_echo.inits.lock().unwrap(),
+            1,
+            "B was told the initialize"
         );
-
-        // The first attachment gone: what started on it ends; the rest
-        // carries on.
+        // A gone: the connection goes on through B.
         drop(a);
-        assert_eq!(ask(&mut kept, "four").await, None);
-        assert_eq!(ask(&mut fresh_one, "five").await.as_deref(), Some("B:five"));
+        say(&mut agent, request(4, "tools/call")).await;
+        assert_eq!(heard(&mut agent).await.unwrap()["result"]["by"], "B");
         assert!(reaches(&b).await);
 
-        // None attached: a new connection waits for the next attachment.
+        // None attached: a request waits for the next attachment.
         drop(b);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(ask(&mut fresh_one, "six").await, None);
-        let mut waiting = tokio::net::UnixStream::connect(&mcp).await.unwrap();
-        waiting.write_all(b"seven\n").await.unwrap();
-        let c = start("C").await.expect("attached again");
+        say(&mut agent, request(5, "tools/call")).await;
+        let c = start(c_echo.clone()).await.expect("attached again");
         assert_eq!(c.host_pid(), pid);
-        assert_eq!(ask(&mut waiting, "eight").await.as_deref(), Some("C:seven"));
+        assert_eq!(heard(&mut agent).await.unwrap()["result"]["by"], "C");
+        assert_eq!(*c_echo.inits.lock().unwrap(), 1);
         assert!(reaches(&c).await, "the round trips work again");
 
-        // ...and is closed once the hold runs out with nobody attached.
+        // A call in flight when its attachment goes is told it was cut.
+        say(&mut agent, request(6, "slow")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         drop(c);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let mut lonely = tokio::net::UnixStream::connect(&mcp).await.unwrap();
+        let cut = heard(&mut agent).await.unwrap();
+        assert_eq!(cut["id"], 6);
+        let said = cut["error"]["message"].as_str().unwrap();
+        assert!(
+            said.contains("went away while this request was running"),
+            "{said}"
+        );
+
+        // ...and one made with none attached is refused, unrun, once the
+        // hold runs out — saying only what is known.
         let asked = std::time::Instant::now();
-        assert_eq!(ask(&mut lonely, "nine").await, None);
+        say(&mut agent, request(7, "tools/call")).await;
+        let refused = heard(&mut agent).await.unwrap();
         assert!(
             asked.elapsed() >= Duration::from_millis(600),
-            "held for the hold first, not refused: {:?}",
+            "held for the hold first: {:?}",
+            asked.elapsed()
+        );
+        let said = refused["error"]["message"].as_str().unwrap();
+        assert!(said.starts_with("No IDE is attached (since "), "{said}");
+        assert!(
+            said.ends_with(
+                "It may return at any time, or not for a long while. This request was not run."
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("restart"), "{said}");
+        // The connection itself is never cut.
+        let d = start(Echo::new("D")).await.unwrap();
+        say(&mut agent, request(8, "tools/call")).await;
+        assert_eq!(heard(&mut agent).await.unwrap()["result"]["by"], "D");
+
+        // A raw service's connection still ends with its attachment, and
+        // one made while none is attached is closed past the hold.
+        let auth = d.paths().auth.clone();
+        drop(d);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut lonely = tokio::net::UnixStream::connect(&auth).await.unwrap();
+        let asked = std::time::Instant::now();
+        lonely.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut sink = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), lonely.read_to_end(&mut sink)).await;
+        assert!(
+            asked.elapsed() >= Duration::from_millis(600),
+            "{:?}",
             asked.elapsed()
         );
         assert!(running(pid), "and the host outlived every attachment");
@@ -1953,10 +2715,388 @@ mod tests {
         let _ = std::fs::remove_dir_all(environment::container_channel_dir(&env));
     }
 
-    /// A host of another protocol is replaced when nothing uses it, and
-    /// left alone, with the reason, when something does.
+    /// The deterministic ACP agent the agent host's tests run under it.
+    const FAKE_AGENT: &str = include_str!("../tests/fixtures/fake-acp-agent.js");
+
+    /// A stream the IDE opened on the host, as JSON lines.
+    struct Talk {
+        lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<ChannelStream>>>,
+        write: tokio::io::WriteHalf<ChannelStream>,
+    }
+
+    impl Talk {
+        async fn open(channel: &EnvChannel, service: Service) -> Self {
+            let stream = channel
+                .open_stream(service)
+                .await
+                .expect("a stream on the host");
+            let (read, write) = tokio::io::split(stream);
+            Self {
+                lines: BufReader::new(read).lines(),
+                write,
+            }
+        }
+
+        async fn send(&mut self, line: serde_json::Value) {
+            self.write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        /// The next line, or `None` at the stream's end.
+        async fn next(&mut self) -> Option<serde_json::Value> {
+            let line = tokio::time::timeout(Duration::from_secs(10), self.lines.next_line())
+                .await
+                .expect("a line within 10s")
+                .ok()??;
+            Some(serde_json::from_str(&line).unwrap())
+        }
+
+        /// Lines until one `want` takes, which is returned with those before.
+        async fn until(
+            &mut self,
+            want: impl Fn(&serde_json::Value) -> bool,
+        ) -> (Vec<serde_json::Value>, serde_json::Value) {
+            let mut before = Vec::new();
+            loop {
+                let line = self.next().await.expect("the stream ended first");
+                if want(&line) {
+                    return (before, line);
+                }
+                before.push(line);
+            }
+        }
+    }
+
+    /// Start the fake agent under the host as `name`, and say its epoch.
+    async fn start_agent(channel: &EnvChannel, name: &str) -> String {
+        let mut control = Talk::open(channel, Service::Control).await;
+        control
+            .send(serde_json::json!({
+                "op": "start", "agent": name, "argv": ["node", "-e", FAKE_AGENT],
+                "env": [["TASTE_TEST", "1"]], "cwd": "/", "fingerprint": "f", "stable": "s",
+            }))
+            .await;
+        let (_, started) = control.until(|l| l["agent"] == name).await;
+        assert_eq!(started["ev"], "started", "{started}");
+        started["epoch"].as_str().unwrap().to_string()
+    }
+
+    /// Attach to agent `name`, asking for what lies above `have`: the
+    /// stream and the host's answer.
+    async fn attach_agent(
+        channel: &EnvChannel,
+        name: &str,
+        have: u64,
+    ) -> (Talk, serde_json::Value) {
+        let mut acp = Talk::open(channel, Service::Acp).await;
+        acp.send(serde_json::json!({ "agent": name, "have": have }))
+            .await;
+        let answer = acp.next().await.expect("an answer to the attach");
+        (acp, answer)
+    }
+
+    fn prompt(id: u64, session: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
+            "params": {"sessionId": session, "prompt": [{"type": "text", "text": text}]}})
+    }
+
+    /// Initialize the agent and open a session on it: the session's id.
+    async fn begin(acp: &mut Talk) -> String {
+        acp.send(request(1, "initialize")).await;
+        let (_, init) = acp.until(|l| l["msg"]["id"] == 1).await;
+        assert_eq!(init["msg"]["result"]["protocolVersion"], 1, "{init}");
+        acp.send(
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": "/", "mcpServers": []}}),
+        )
+        .await;
+        let (_, new) = acp.until(|l| l["msg"]["id"] == 2).await;
+        new["msg"]["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn text_of(line: &serde_json::Value) -> Option<String> {
+        line["msg"]["params"]["update"]["content"]["text"]
+            .as_str()
+            .map(str::to_string)
+    }
+
+    /// An agent runs under the host and outlives its attachment: a turn
+    /// streams, the attachment is dropped mid-turn, the turn goes on, and a
+    /// new attachment that says the highest number it has is answered with
+    /// the agent's `initialize`, its session and modes, the turn in
+    /// progress — no `initialize` sent again — and then exactly the
+    /// updates above that number and the turn's end. Every update is had
+    /// once: the numbers seen across both run on without a gap or a repeat,
+    /// and the words are those the turn streams lived attached.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_outdated_host_is_replaced_only_when_idle() {
+    async fn an_agent_outlives_its_attachment_and_a_new_one_gets_exactly_what_it_missed() {
+        if !node_here() {
+            println!("no node here — skipped");
+            return;
+        }
+        let env = fresh("agent");
+        let a = EnvChannel::start_via(
+            env.clone(),
+            &Launch::Here,
+            "node",
+            quick_host,
+            Echo::new("A"),
+        )
+        .await
+        .unwrap();
+        let pid = a.host_pid();
+        let epoch = start_agent(&a, "chat").await;
+        let (mut acp, answer) = attach_agent(&a, "chat", 0).await;
+        assert_eq!(answer["attached"]["epoch"], epoch.as_str(), "{answer}");
+        assert!(
+            answer["attached"]["initialize"].is_null(),
+            "not initialized yet"
+        );
+        let session = begin(&mut acp).await;
+
+        // The same turn lived attached, for what it streams.
+        acp.send(prompt(3, &session, "/slow 12 20")).await;
+        let (lived, end) = acp.until(|l| l["msg"]["id"] == 3).await;
+        assert_eq!(end["msg"]["result"]["stopReason"], "end_turn");
+        let lived: Vec<String> = lived.iter().filter_map(text_of).collect();
+        assert_eq!(lived.len(), 12);
+
+        // Again, and the attachment goes mid-turn.
+        acp.send(prompt(4, &session, "/slow 12 150")).await;
+        let mut seen: Vec<(u64, String)> = Vec::new();
+        while seen.len() < 4 {
+            let line = acp.next().await.unwrap();
+            if let Some(text) = text_of(&line) {
+                seen.push((line["seq"].as_u64().unwrap(), text));
+            }
+        }
+        drop(acp);
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(running(pid));
+
+        let b = EnvChannel::start_via(
+            env.clone(),
+            &Launch::Here,
+            "node",
+            quick_host,
+            Echo::new("B"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b.host_pid(), pid);
+        let have = seen.last().unwrap().0;
+        let (mut acp, answer) = attach_agent(&b, "chat", have).await;
+        let attached = &answer["attached"];
+        assert_eq!(attached["epoch"], epoch.as_str());
+        assert_eq!(attached["initialize"]["protocolVersion"], 1, "{answer}");
+        assert_eq!(attached["sessions"][0]["session"], session.as_str());
+        assert_eq!(attached["sessions"][0]["modes"]["currentModeId"], "default");
+        assert_eq!(attached["turn"]["session"], session.as_str(), "{answer}");
+        assert_eq!(attached["oldest"], 1);
+        let (rest, end) = acp.until(|l| l.get("ended").is_some()).await;
+        assert_eq!(end["ended"]["result"]["stopReason"], "end_turn", "{end}");
+        assert_eq!(end["ended"]["session"], session.as_str());
+        for line in &rest {
+            seen.push((line["seq"].as_u64().unwrap(), text_of(line).unwrap()));
+        }
+        let seqs: Vec<u64> = seen.iter().map(|(seq, _)| *seq).collect();
+        let first = seqs[0];
+        assert_eq!(
+            seqs,
+            (first..first + 12).collect::<Vec<_>>(),
+            "each update once, in order, none missing"
+        );
+        assert_eq!(end["seq"].as_u64(), Some(first + 12));
+        let texts: Vec<String> = seen.into_iter().map(|(_, text)| text).collect();
+        assert_eq!(
+            texts, lived,
+            "the turn lived across a detach streams what it streams attached"
+        );
+
+        // A third attachment that has everything is given nothing more.
+        drop(acp);
+        let (mut acp, answer) = attach_agent(&b, "chat", first + 12).await;
+        assert!(answer["attached"]["turn"].is_null(), "{answer}");
+        // ...and its own prompt's answer comes back as its own, by its id.
+        acp.send(prompt(9, &session, "hello")).await;
+        let (before, end) = acp.until(|l| l["msg"]["id"] == 9).await;
+        assert_eq!(before.len(), 1, "only the new turn: {before:?}");
+        assert_eq!(text_of(&before[0]).as_deref(), Some("echo: hello"));
+        assert_eq!(end["seq"].as_u64(), Some(first + 14));
+        // The journal is in the container, beside the host.
+        let journal = std::fs::read_to_string(
+            environment::container_channel_dir(&env).join("agents/chat.journal"),
+        )
+        .unwrap();
+        assert_eq!(journal.lines().count() as u64, first + 14);
+        kill(pid);
+        let _ = std::fs::remove_dir_all(environment::container_channel_dir(&env));
+    }
+
+    /// What the agent asks while no IDE is attached is held for the hold,
+    /// then answered by the host — a permission declined once, a question
+    /// cancelled, a file read refused unrun — and noted in the journal as
+    /// kept, so the attachment that comes back is told; the turn carries
+    /// on. Asked again to an attachment that comes back within the hold,
+    /// the request is answered by it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_the_agent_asks_with_nobody_attached_is_declined_once_and_kept() {
+        if !node_here() {
+            println!("no node here — skipped");
+            return;
+        }
+        let env = fresh("kept");
+        let attach = || {
+            EnvChannel::start_via(
+                env.clone(),
+                &Launch::Here,
+                "node",
+                quick_host,
+                Echo::new("K"),
+            )
+        };
+        let a = attach().await.unwrap();
+        let pid = a.host_pid();
+        start_agent(&a, "chat").await;
+        let (mut acp, _) = attach_agent(&a, "chat", 0).await;
+        let session = begin(&mut acp).await;
+        let mut next = 10;
+        let mut have = 0;
+        let mut channel = a;
+        for (ask, answered) in [
+            (
+                "/ask",
+                r#"permission: {"outcome":{"outcome":"selected","optionId":"reject"}}"#,
+            ),
+            ("/question", r#"answer: {"action":"cancel"}"#),
+            ("/read /etc/hostname", "read: "),
+        ] {
+            acp.send(prompt(next, &session, ask)).await;
+            let (_, asked) = acp
+                .until(|l| l["msg"]["method"].is_string() && l["msg"]["id"].is_number())
+                .await;
+            have = asked["seq"].as_u64().unwrap();
+            drop(acp);
+            drop(channel);
+            tokio::time::sleep(Duration::from_millis(1400)).await;
+            channel = attach().await.unwrap();
+            let (talk, _) = attach_agent(&channel, "chat", have).await;
+            acp = talk;
+            let (rest, end) = acp.until(|l| l.get("ended").is_some()).await;
+            let kept = rest.iter().find(|l| l.get("kept").is_some()).expect("kept");
+            assert_eq!(kept["kept"]["method"], asked["msg"]["method"]);
+            let said = rest.iter().find_map(text_of).unwrap();
+            assert!(said.starts_with(answered), "{said}");
+            if ask.starts_with("/read") {
+                assert!(said.contains("No IDE is attached (since "), "{said}");
+                assert!(said.contains("This request was not run."), "{said}");
+            }
+            assert_eq!(end["ended"]["result"]["stopReason"], "end_turn");
+            have = end["seq"].as_u64().unwrap();
+            next += 1;
+        }
+        // Back within the hold: asked again, and answered by the IDE.
+        acp.send(prompt(next, &session, "/ask")).await;
+        let (_, asked) = acp
+            .until(|l| l["msg"]["method"] == "session/request_permission")
+            .await;
+        drop(acp);
+        drop(channel);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let channel = attach().await.unwrap();
+        let (mut acp, _) = attach_agent(&channel, "chat", asked["seq"].as_u64().unwrap()).await;
+        let (_, again) = acp.until(|l| l["again"] == true).await;
+        assert_eq!(again["msg"]["id"], asked["msg"]["id"]);
+        acp.send(
+            serde_json::json!({"jsonrpc": "2.0", "id": again["msg"]["id"],
+            "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}}),
+        )
+        .await;
+        let (rest, _) = acp.until(|l| l.get("ended").is_some()).await;
+        let said = rest.iter().find_map(text_of).unwrap();
+        assert!(said.contains(r#""optionId":"allow""#), "{said}");
+        assert!(have > 0);
+        kill(pid);
+        let _ = std::fs::remove_dir_all(environment::container_channel_dir(&env));
+    }
+
+    /// The journal is bounded: past its cap the oldest half goes, in memory
+    /// and on disk, and an attach is told the oldest number left. An agent
+    /// is stopped only by the epoch it runs as, and its exit is said on
+    /// every control stream and ends its ACP stream with its status.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_journal_is_capped_and_an_agent_stops_only_by_its_own_epoch() {
+        if !node_here() {
+            println!("no node here — skipped");
+            return;
+        }
+        fn small(env: &EnvironmentId, node: &str) -> Vec<String> {
+            let mut argv = host_argv(env, node, Duration::from_millis(800), HOST_PROTOCOL);
+            argv.push("journal:8192".into());
+            argv
+        }
+        let env = fresh("cap");
+        let channel =
+            EnvChannel::start_via(env.clone(), &Launch::Here, "node", small, Echo::new("J"))
+                .await
+                .unwrap();
+        let pid = channel.host_pid();
+        let epoch = start_agent(&channel, "chat").await;
+        let (mut acp, _) = attach_agent(&channel, "chat", 0).await;
+        let session = begin(&mut acp).await;
+        acp.send(prompt(3, &session, "/slow 200 1")).await;
+        acp.until(|l| l["msg"]["id"] == 3).await;
+        drop(acp);
+        let (mut acp, answer) = attach_agent(&channel, "chat", 0).await;
+        let oldest = answer["attached"]["oldest"].as_u64().unwrap();
+        assert!(oldest > 100, "the oldest half went: {answer}");
+        let first = acp.next().await.unwrap();
+        assert!(first["seq"].as_u64().unwrap() >= oldest, "{first}");
+        let file = environment::container_channel_dir(&env).join("agents/chat.journal");
+        assert!(std::fs::metadata(&file).unwrap().len() <= 8192 + 512);
+
+        let mut control = Talk::open(&channel, Service::Control).await;
+        control
+            .send(serde_json::json!({"op": "stop", "agent": "chat", "epoch": "someone-else"}))
+            .await;
+        control.until(|l| l["ev"] == "stopped").await;
+        control
+            .send(serde_json::json!({"op": "status", "agent": "chat"}))
+            .await;
+        let (_, status) = control.until(|l| l["ev"] == "status").await;
+        assert_eq!(
+            status["running"], true,
+            "another epoch's stop stops nothing"
+        );
+        assert_eq!(status["sessions"][0], session.as_str());
+        control
+            .send(serde_json::json!({"op": "stop", "agent": "chat", "epoch": epoch}))
+            .await;
+        let (_, exited) = control.until(|l| l["ev"] == "exited").await;
+        assert_eq!(exited["epoch"], epoch.as_str());
+        let (_, gone) = acp.until(|l| l.get("exited").is_some()).await;
+        assert!(gone["exited"].is_object());
+        assert!(acp.next().await.is_none(), "the stream ends with the agent");
+        control
+            .send(serde_json::json!({"op": "status", "agent": "chat"}))
+            .await;
+        let (_, status) = control.until(|l| l["ev"] == "status").await;
+        assert_eq!(status["running"], false);
+        kill(pid);
+        let _ = std::fs::remove_dir_all(environment::container_channel_dir(&env));
+    }
+
+    /// A host of another protocol is replaced when nothing runs a turn
+    /// under it — idle, or kept by connections and ended — and waited for
+    /// while one does: the new host comes once the turn has ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_outdated_host_is_replaced_once_no_turn_runs_under_it() {
         if !node_here() {
             println!("no node here — skipped");
             return;
@@ -1964,85 +3104,191 @@ mod tests {
         fn old_host(env: &EnvironmentId, node: &str) -> Vec<String> {
             host_argv(env, node, Duration::from_secs(30), HOST_PROTOCOL - 1)
         }
-        async fn hello_of(env: &EnvironmentId) -> HostHello {
-            let attach = environment::container_attach_socket(env);
+        let start_old = |env: EnvironmentId| async move {
+            let started = Launch::Here
+                .command(true, old_host(&env, "node"))
+                .status()
+                .await
+                .unwrap();
+            assert!(started.success());
+            let attach = environment::container_attach_socket(&env);
             for _ in 0..100 {
-                if let Ok(mut stream) = tokio::net::UnixStream::connect(&attach).await {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 512];
-                    loop {
-                        if let Some((Frame::Hello { body }, _)) = Frame::decode(&buf).unwrap() {
-                            return serde_json::from_slice(&body).unwrap();
-                        }
-                        let n = stream.read(&mut chunk).await.unwrap();
-                        assert!(n > 0, "the host hung up before saying hello");
-                        buf.extend_from_slice(&chunk[..n]);
-                    }
+                if tokio::net::UnixStream::connect(&attach).await.is_ok() {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            panic!("no host came up");
-        }
+        };
+        let new = |env: EnvironmentId| {
+            EnvChannel::start_via(env, &Launch::Here, "node", quick_host, Echo::new("N"))
+        };
 
         // Idle: replaced.
         let env = fresh("old");
-        let started = Launch::Here
-            .command(true, old_host(&env, "node"))
-            .status()
-            .await
-            .unwrap();
-        assert!(started.success());
-        let old = hello_of(&env).await;
-        assert_eq!(old.v, HOST_PROTOCOL - 1);
-        let channel = EnvChannel::start_via(
-            env.clone(),
-            &Launch::Here,
-            "node",
-            quick_host,
-            Echo::new("N"),
-        )
-        .await
-        .expect("replaced and attached");
-        assert_ne!(channel.host_pid(), old.pid);
-        assert!(!running(old.pid), "the old host retired");
+        start_old(env.clone()).await;
+        let channel = new(env.clone()).await.expect("replaced and attached");
         assert!(reaches(&channel).await);
-        let pid = channel.host_pid();
+        kill(channel.host_pid());
         drop(channel);
-        kill(pid);
 
-        // In use — a connection held for an attachment — left alone.
+        // Kept by a connection, with no turn: ended, and replaced.
         let env = fresh("busy");
-        Launch::Here
-            .command(true, old_host(&env, "node"))
-            .status()
-            .await
-            .unwrap();
-        let old = hello_of(&env).await;
+        start_old(env.clone()).await;
         let _held = tokio::net::UnixStream::connect(environment::container_mcp_socket(&env))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let refused = EnvChannel::start_via(
-            env.clone(),
-            &Launch::Here,
-            "node",
-            quick_host,
-            Echo::new("N"),
-        )
-        .await
-        .err()
-        .expect("an outdated host in use is not replaced");
+        let channel = new(env.clone())
+            .await
+            .expect("an old host between turns is replaced");
+        assert!(reaches(&channel).await);
+        kill(channel.host_pid());
+        drop(channel);
+
+        // A turn running under it: waited for.
+        let env = fresh("turn");
+        start_old(env.clone()).await;
+        let old = old_attach(&env).await;
+        let waited = std::time::Instant::now();
+        let channel = new(env.clone())
+            .await
+            .expect("replaced once the turn ended");
         assert!(
-            refused
-                .to_string()
-                .contains(&format!("protocol {}", HOST_PROTOCOL - 1)),
-            "{refused:#}"
+            waited.elapsed() >= Duration::from_millis(900),
+            "waited for the turn: {:?}",
+            waited.elapsed()
         );
-        assert!(running(old.pid), "and goes on");
-        kill(old.pid);
-        for env in ["old", "busy"] {
+        assert!(!running(old), "the old host is gone");
+        assert!(reaches(&channel).await);
+        kill(channel.host_pid());
+        for env in ["old", "busy", "turn"] {
             let _ = std::fs::remove_dir_all(environment::container_channel_dir(&fresh(env)));
         }
+    }
+
+    /// Attach to an old host by hand, as an IDE of its own protocol would,
+    /// start the fake agent under it, and set it on a turn of about 1.5s:
+    /// the old host's pid. The attachment lives on in a task.
+    async fn old_attach(env: &EnvironmentId) -> u32 {
+        let mut stream = tokio::net::UnixStream::connect(environment::container_attach_socket(env))
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let read_frame = |buf: &mut Vec<u8>| -> Option<Frame> {
+            let (frame, used) = Frame::decode(buf).unwrap()?;
+            buf.drain(..used);
+            Some(frame)
+        };
+        let hello: HostHello = loop {
+            if let Some(Frame::Hello { body }) = read_frame(&mut buf) {
+                break serde_json::from_slice(&body).unwrap();
+            }
+            let n = stream.read(&mut chunk).await.unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        async fn say(stream: &mut tokio::net::UnixStream, frame: Frame) {
+            stream.write_all(&frame.encode()).await.unwrap();
+        }
+        let line = |channel: u32, value: serde_json::Value| Frame::Data {
+            channel,
+            bytes: format!("{value}\n").into_bytes(),
+        };
+        say(
+            &mut stream,
+            Frame::Hello {
+                body: format!(r#"{{"v":{}}}"#, hello.v).into_bytes(),
+            },
+        )
+        .await;
+        let (control, acp) = (IDE_CHANNELS, IDE_CHANNELS + 1);
+        say(
+            &mut stream,
+            Frame::Open {
+                channel: control,
+                service: Service::Control,
+            },
+        )
+        .await;
+        say(
+            &mut stream,
+            line(
+                control,
+                serde_json::json!({
+            "op": "start", "agent": "chat", "argv": ["node", "-e", FAKE_AGENT], "env": [],
+            "cwd": "/", "fingerprint": "f", "stable": "s"}),
+            ),
+        )
+        .await;
+        // Lines on the ACP channel, as they come.
+        let mut text = String::new();
+        let mut acp_lines = Vec::<serde_json::Value>::new();
+        let mut started = false;
+        while !started {
+            while let Some(frame) = read_frame(&mut buf) {
+                if let Frame::Data { channel, bytes } = frame {
+                    if channel == control && String::from_utf8_lossy(&bytes).contains("started") {
+                        started = true;
+                    }
+                }
+            }
+            if !started {
+                let n = stream.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        say(
+            &mut stream,
+            Frame::Open {
+                channel: acp,
+                service: Service::Acp,
+            },
+        )
+        .await;
+        say(
+            &mut stream,
+            line(acp, serde_json::json!({"agent": "chat", "have": 0})),
+        )
+        .await;
+        say(&mut stream, line(acp, request(1, "initialize"))).await;
+        say(
+            &mut stream,
+            line(
+                acp,
+                serde_json::json!({"jsonrpc": "2.0", "id": 2,
+            "method": "session/new", "params": {"cwd": "/", "mcpServers": []}}),
+            ),
+        )
+        .await;
+        let session = loop {
+            while let Some(frame) = read_frame(&mut buf) {
+                if let Frame::Data { channel, bytes } = frame {
+                    if channel == acp {
+                        text.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                }
+            }
+            while let Some(at) = text.find('\n') {
+                let l: String = text.drain(..=at).collect();
+                acp_lines.push(serde_json::from_str(&l).unwrap());
+            }
+            if let Some(id) = acp_lines
+                .iter()
+                .find_map(|l| l["msg"]["result"]["sessionId"].as_str())
+            {
+                break id.to_string();
+            }
+            let n = stream.read(&mut chunk).await.unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        say(&mut stream, line(acp, prompt(3, &session, "/slow 10 150"))).await;
+        // Kept attached, reading, until the host goes.
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            while matches!(stream.read(&mut chunk).await, Ok(n) if n > 0) {}
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        hello.pid
     }
 
     /// The whole in-container path of a reported run, with node where the
@@ -2218,8 +3464,12 @@ mod tests {
         assert_eq!(Service::from_code(2), Some(Service::Auth));
         assert_eq!(Service::Tasks.code(), 3);
         assert_eq!(Service::from_code(3), Some(Service::Tasks));
+        assert_eq!(Service::Acp.code(), 4);
+        assert_eq!(Service::from_code(4), Some(Service::Acp));
+        assert_eq!(Service::Control.code(), 5);
+        assert_eq!(Service::from_code(5), Some(Service::Control));
         assert_eq!(Service::from_code(0), None);
-        assert_eq!(Service::from_code(4), None);
+        assert_eq!(Service::from_code(6), None);
     }
 
     /// The host's argv is the whole of what the container is told: where
@@ -2242,7 +3492,7 @@ mod tests {
         assert!(argv[2].contains(&format!("const VERSION = {HOST_PROTOCOL};")));
         let dir = environment::container_channel_dir(&env);
         assert_eq!(argv[3], dir.display().to_string());
-        assert_eq!(argv[4], format!("{}:mcp.sock", Service::Mcp.code()));
+        assert_eq!(argv[4], format!("{}:mcp.sock:jsonrpc", Service::Mcp.code()));
         assert_eq!(argv[5], format!("{}:auth.sock", Service::Auth.code()));
         assert_eq!(argv[6], format!("{}:tasks.sock", Service::Tasks.code()));
         assert_eq!(argv[7], format!("hold:{}", HOLD.as_millis()));
@@ -2323,6 +3573,8 @@ mod tests {
                 open: 3,
                 refused: false,
                 attached: false,
+                agents: 0,
+                turn: false,
             }
         );
         let refused: HostHello =
@@ -2354,20 +3606,30 @@ mod tests {
     /// otherwise refused with what is using it — older or newer alike.
     #[test]
     fn an_ide_meets_a_host_by_its_protocol() {
-        let host = |v, open| HostHello {
+        let host = |v, open, turn| HostHello {
             v,
             pid: 7,
             open,
             refused: false,
             attached: false,
+            agents: u32::from(turn),
+            turn,
         };
-        assert_eq!(meet(&host(HOST_PROTOCOL, 0)), Meeting::Attach);
-        assert_eq!(meet(&host(HOST_PROTOCOL, 5)), Meeting::Attach);
-        assert_eq!(meet(&host(HOST_PROTOCOL - 1, 0)), Meeting::Replace);
-        assert_eq!(meet(&host(HOST_PROTOCOL + 1, 0)), Meeting::Replace);
-        let Meeting::Refuse(why) = meet(&host(HOST_PROTOCOL - 1, 2)) else {
-            panic!("an outdated host in use is refused");
+        assert_eq!(meet(&host(HOST_PROTOCOL, 0, false)), Meeting::Attach);
+        assert_eq!(meet(&host(HOST_PROTOCOL, 5, true)), Meeting::Attach);
+        assert_eq!(meet(&host(HOST_PROTOCOL - 1, 0, false)), Meeting::Replace);
+        assert_eq!(meet(&host(HOST_PROTOCOL + 1, 0, false)), Meeting::Replace);
+        assert_eq!(
+            meet(&host(HOST_PROTOCOL - 1, 2, false)),
+            Meeting::Replace,
+            "in use between turns: replaced"
+        );
+        let Meeting::Wait(why) = meet(&host(HOST_PROTOCOL - 1, 2, true)) else {
+            panic!("an outdated host in a turn is waited for");
         };
-        assert!(why.contains("2 connection(s)"), "{why}");
+        assert!(why.contains("once the turn"), "{why}");
+        // A phase-1 host, which says nothing of agents, is between turns.
+        let first: HostHello = serde_json::from_str(r#"{"v":1,"pid":42,"open":3}"#).unwrap();
+        assert_eq!(meet(&first), Meeting::Replace);
     }
 }

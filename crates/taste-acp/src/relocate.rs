@@ -37,6 +37,7 @@
 //! and [`AuthForward::socket`].
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::AgentSpec;
 
@@ -121,6 +122,104 @@ pub struct Relocation {
     /// IDE's Tasks section as the user's are. The wrapper finds the real
     /// Task as before, so the image's own still wins. `None` adds nothing.
     pub task_wrapper: Option<PathBuf>,
+    /// The container's agent host, when the agent is to run under it
+    /// (docs/spikes/agent-continuity.md): started and owned by the host,
+    /// which outlives the IDE, rather than `podman exec -i`'d by the IDE
+    /// and ended with it. `None` keeps the exec.
+    pub host: Option<HostAgent>,
+}
+
+/// An agent run by its container's agent host: how to reach the host, and
+/// the agent's name there.
+#[derive(Clone)]
+pub struct HostAgent {
+    pub link: Arc<dyn taste_core::agent_host::HostLink>,
+    /// One agent per name per container: a start under a name in use stops
+    /// what ran under it first.
+    pub name: String,
+}
+
+impl std::fmt::Debug for HostAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostAgent")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for HostAgent {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && Arc::ptr_eq(&self.link, &other.link)
+    }
+}
+
+impl Eq for HostAgent {}
+
+/// The agent's start as its container's agent host runs it: the same
+/// command, environment, and directory the `podman exec` carried, less the
+/// exec itself — the host is already in the container, as the container's
+/// user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedStart {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: String,
+}
+
+impl HostedStart {
+    /// The whole start, hashed: an agent running under the host is the one
+    /// this start would make only if its fingerprint is this.
+    pub fn fingerprint(&self) -> String {
+        self.hash(|_| true)
+    }
+
+    /// The same without what changes at every spawn while the agent does
+    /// not: the credential's placeholder and the address of the proxy that
+    /// honours it (the forwarder sets its own).
+    pub fn stable(&self) -> String {
+        self.hash(|key| key != "ANTHROPIC_AUTH_TOKEN" && key != "ANTHROPIC_BASE_URL")
+    }
+
+    /// The placeholder this start spends with, if any.
+    pub fn token(&self) -> Option<&str> {
+        self.env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "ANTHROPIC_AUTH_TOKEN")
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn hash(&self, keep: impl Fn(&str) -> bool) -> String {
+        use sha2::Digest;
+        let mut env: Vec<&(String, String)> =
+            self.env.iter().filter(|(key, _)| keep(key)).collect();
+        env.sort();
+        let text = serde_json::to_string(&(&self.argv, env, &self.cwd)).unwrap_or_default();
+        sha2::Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+/// Compose the agent's start for its container's agent host: what
+/// [`relocated_agent_command`] runs after `podman exec … <container>`, its
+/// `--env`s as an environment, and its `--workdir` as the directory.
+/// `extra` goes on the end of the command line (the MCP flag of an agent
+/// that takes its server that way).
+pub fn hosted_agent_start(
+    spec: &AgentSpec,
+    cwd: &Path,
+    relocation: &Relocation,
+    extra: &[String],
+) -> HostedStart {
+    let mut argv = in_container_argv(spec, relocation);
+    argv.extend(extra.iter().cloned());
+    HostedStart {
+        argv,
+        env: agent_env(spec),
+        cwd: cwd.display().to_string(),
+    }
 }
 
 /// The in-container auth forwarder, as a node program.
@@ -251,7 +350,17 @@ fn exec_in_environment(
     }
     args.push("--workdir".into());
     args.push(cwd.display().to_string());
+    for (key, value) in agent_env(spec) {
+        args.push("--env".into());
+        args.push(format!("{key}={value}"));
+    }
+    args.push(relocation.container.clone());
+    args.extend(in_container_argv(spec, relocation));
+    relocation.podman.argv(args)
+}
 
+/// The agent's environment in its container, wherever it is started from.
+fn agent_env(spec: &AgentSpec) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = Vec::new();
     // The agent's own home: the per-environment volume the supervisor
     // already mounts, so a rebuilt container finds the same conversations
@@ -283,12 +392,13 @@ fn exec_in_environment(
     // — the forwarder overwrites it with the port it actually listened on,
     // and a value that never reaches the agent cannot go stale.
     env.extend(spec.env.iter().cloned());
-    for (key, value) in env {
-        args.push("--env".into());
-        args.push(format!("{key}={value}"));
-    }
+    env
+}
 
-    args.push(relocation.container.clone());
+/// The agent's command line in its container, behind the preludes that set
+/// its `PATH` and Claude Code's settings.
+fn in_container_argv(spec: &AgentSpec, relocation: &Relocation) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
     let inner = inner_command(spec, relocation.auth.as_ref());
     // Claude Code reads and changes files through the IDE's tools, so a
     // file open in the editor is read from, and changed in, its buffer;
@@ -304,7 +414,7 @@ fn exec_in_environment(
             claude_settings_script(&relocation.mcp_socket),
         ]);
         args.extend(inner);
-        return relocation.podman.argv(args);
+        return args;
     }
     // Set in the container's own shell rather than with `--env`, which
     // would replace the image's `PATH` wholesale, and it is the image's
@@ -324,7 +434,7 @@ fn exec_in_environment(
         ]);
     }
     args.extend(inner);
-    relocation.podman.argv(args)
+    args
 }
 
 /// Claude Code's own file tools, turned off for an agent the IDE runs: it
@@ -558,6 +668,7 @@ mod tests {
             node_bin: None,
             task_dir: None,
             task_wrapper: None,
+            host: None,
         }
     }
 
@@ -880,6 +991,7 @@ mod tests {
                 node_bin: None,
                 task_dir: None,
                 task_wrapper: None,
+                host: None,
             },
         );
         let container = args.iter().position(|a| a == "c").unwrap();

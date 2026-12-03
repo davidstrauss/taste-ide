@@ -684,6 +684,17 @@ impl Handle {
     ///
     /// The agent gets this in `ANTHROPIC_AUTH_TOKEN`; it is worthless off
     /// this loopback port, and identifies the spender when it comes back.
+    /// Whether `token` is a placeholder this proxy issued and still
+    /// honours: what decides whether an agent still running under its
+    /// container's host, started with it, can be attached to and spend.
+    pub fn honours(&self, token: &str) -> bool {
+        self.state
+            .tokens
+            .lock()
+            .map(|tokens| tokens.contains_key(token))
+            .unwrap_or(false)
+    }
+
     pub fn issue_placeholder(&self, env_id: &str) -> String {
         self.issue_placeholder_for(env_id, Route::Anthropic)
     }

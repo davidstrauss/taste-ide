@@ -52,6 +52,12 @@
 //! read of a few bytes rather than of the whole conversation
 //! ([`ChatArchive::marked_session`]).
 //!
+//! **An update the agent host numbered keeps its number**
+//! ([`ArchivedUpdate::seq`], docs/spikes/agent-continuity.md): a chat that
+//! attaches to an agent still running asks for what lies above the highest
+//! number it holds ([`ChatArchive::recorded_seq`]), so an update is recorded
+//! once, however often the IDE went away while the agent worked on.
+//!
 //! **Retention is seven days** ([`RETENTION`]), swept by mtime. "Delete old
 //! chat archives after 7 days" — so an archive restored after a fortnight
 //! finds nothing and starts fresh, which is the intended outcome and not a
@@ -81,8 +87,55 @@ pub struct ArchivedUpdate {
     /// Unix seconds. Not for display — this is for ordering a file two
     /// writers appended to, and for saying how old a conversation is.
     pub at: u64,
+    /// The number the agent host gave this update, and the agent process
+    /// it numbers in (`crate::agent_host`): what a chat asks to be replayed
+    /// from is the highest it holds, plus one, so an update is recorded
+    /// once however often its IDE went away. Absent in records written
+    /// before the host numbered anything, and for what no host numbers —
+    /// the user's messages, the IDE's notes, an agent outside a container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
     /// The ACP `SessionUpdate` exactly as it arrived.
     pub update: serde_json::Value,
+}
+
+/// One record to append: its payload, and its number when the agent host
+/// gave it one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub update: serde_json::Value,
+    pub seq: Option<Numbered>,
+}
+
+/// A host's number for an update: the agent process's epoch, and the
+/// number within it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Numbered {
+    pub epoch: String,
+    pub seq: u64,
+}
+
+impl From<serde_json::Value> for Entry {
+    fn from(update: serde_json::Value) -> Self {
+        Self { update, seq: None }
+    }
+}
+
+impl Entry {
+    fn archived(self, at: u64) -> ArchivedUpdate {
+        let (seq, epoch) = match self.seq {
+            Some(numbered) => (Some(numbered.seq), Some(numbered.epoch)),
+            None => (None, None),
+        };
+        ArchivedUpdate {
+            at,
+            seq,
+            epoch,
+            update: self.update,
+        }
+    }
 }
 
 /// The key of a session marker's payload.
@@ -144,6 +197,41 @@ impl ChatArchive {
         self.dir.join(format!("{env}.session"))
     }
 
+    /// Where the last number recorded in an environment's stash is kept:
+    /// `<epoch> <seq>`.
+    fn seq_path_for(&self, env: &EnvironmentId) -> PathBuf {
+        self.dir.join(format!("{env}.seq"))
+    }
+
+    /// The last number the agent host gave an update this stash holds,
+    /// with its agent process — what a chat that attaches again asks to be
+    /// replayed from — read from a few bytes beside the stash rather than
+    /// from the stash.
+    pub fn recorded_seq(&self, env: &EnvironmentId) -> Option<Numbered> {
+        if !self.has(env) {
+            return None;
+        }
+        let text = std::fs::read_to_string(self.seq_path_for(env)).ok()?;
+        let (epoch, seq) = text.trim().rsplit_once(' ')?;
+        Some(Numbered {
+            epoch: epoch.to_string(),
+            seq: seq.parse().ok()?,
+        })
+    }
+
+    /// Note the last number among `records`, if any carries one.
+    fn note_seq(&self, env: &EnvironmentId, records: &[ArchivedUpdate]) -> Result<()> {
+        let last = records
+            .iter()
+            .rev()
+            .find_map(|r| Some((r.epoch.as_deref()?, r.seq?)));
+        if let Some((epoch, seq)) = last {
+            std::fs::write(self.seq_path_for(env), format!("{epoch} {seq}"))
+                .with_context(|| format!("recording {env}'s last numbered update"))?;
+        }
+        Ok(())
+    }
+
     /// The session whose history the stash holds from its marker on, if
     /// any: what a reconnect may `session/resume` without a replay.
     pub fn marked_session(&self, env: &EnvironmentId) -> Option<String> {
@@ -166,22 +254,26 @@ impl ChatArchive {
     /// Replace the stash with `session`'s whole history, `updates`, oldest
     /// first: what a `session/load` replayed, which is complete where the
     /// live stash was not. Written beside and renamed over.
-    pub fn replace(
+    pub fn replace<E: Into<Entry>>(
         &self,
         env: &EnvironmentId,
         session: &str,
-        updates: Vec<serde_json::Value>,
+        updates: impl IntoIterator<Item = E>,
     ) -> Result<()> {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
         let at = now_secs();
         let mut text = String::new();
-        let marker = serde_json::json!({ SESSION_MARKER: session });
-        for update in std::iter::once(marker).chain(updates) {
-            let record = ArchivedUpdate { at, update };
-            text.push_str(&serde_json::to_string(&record).context("serialising a chat update")?);
+        let marker = Entry::from(serde_json::json!({ SESSION_MARKER: session }));
+        let records: Vec<ArchivedUpdate> = std::iter::once(marker)
+            .chain(updates.into_iter().map(Into::into))
+            .map(|entry| entry.archived(at))
+            .collect();
+        for record in &records {
+            text.push_str(&serde_json::to_string(record).context("serialising a chat update")?);
             text.push('\n');
         }
+        self.note_seq(env, &records)?;
         let path = self.path_for(env);
         let staged = path.with_extension("jsonl.replace");
         std::fs::write(&staged, &text).with_context(|| format!("writing {}", staged.display()))?;
@@ -218,17 +310,24 @@ impl ChatArchive {
     /// chat pane buffers a turn and writes it here once — which also makes
     /// the write atomic per turn rather than per chunk, so two flushes that
     /// overlap can only reorder turns and never interleave lines.
-    pub fn append_all(&self, env: &EnvironmentId, updates: Vec<serde_json::Value>) -> Result<()> {
-        if updates.is_empty() {
+    pub fn append_all<E: Into<Entry>>(
+        &self,
+        env: &EnvironmentId,
+        updates: impl IntoIterator<Item = E>,
+    ) -> Result<()> {
+        let at = now_secs();
+        let records: Vec<ArchivedUpdate> = updates
+            .into_iter()
+            .map(|entry| entry.into().archived(at))
+            .collect();
+        if records.is_empty() {
             return Ok(());
         }
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
-        let at = now_secs();
         let mut text = String::new();
-        for update in updates {
-            let record = ArchivedUpdate { at, update };
-            text.push_str(&serde_json::to_string(&record).context("serialising a chat update")?);
+        for record in &records {
+            text.push_str(&serde_json::to_string(record).context("serialising a chat update")?);
             text.push('\n');
         }
         let path = self.path_for(env);
@@ -241,6 +340,7 @@ impl ChatArchive {
         file.write_all(text.as_bytes())
             .with_context(|| format!("appending to {}", path.display()))?;
         drop(file);
+        self.note_seq(env, &records)?;
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if size > MAX_STASH_BYTES {
             self.keep_newest(&path, MAX_STASH_BYTES / 2)?;
@@ -276,6 +376,8 @@ impl ChatArchive {
             .find_map(|line| serde_json::from_str::<ArchivedUpdate>(line).ok());
         let trim = ArchivedUpdate {
             at: last_gone.as_ref().map_or_else(now_secs, |record| record.at),
+            seq: None,
+            epoch: None,
             update: serde_json::json!({
                 TRIM_MARKER: last_gone
                     .as_ref()
@@ -327,6 +429,7 @@ impl ChatArchive {
     /// the user asked.
     pub fn forget(&self, env: &EnvironmentId) -> Result<()> {
         let _ = std::fs::remove_file(self.session_path_for(env));
+        let _ = std::fs::remove_file(self.seq_path_for(env));
         let path = self.path_for(env);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -409,6 +512,75 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
 
+    /// A numbered update keeps its number and its agent process through the
+    /// stash, the last of them is a read of a few bytes, and a record
+    /// written before numbers were — or one no host numbered — still loads,
+    /// with none.
+    #[test]
+    fn a_numbered_update_is_recorded_with_its_number_and_old_records_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = ChatArchive::at(dir.path().to_path_buf());
+        let env = EnvironmentId::primary();
+        assert_eq!(archive.recorded_seq(&env), None);
+        let numbered = |seq| Entry {
+            update: serde_json::json!({ "sessionUpdate": "agent_message_chunk", "n": seq }),
+            seq: Some(Numbered {
+                epoch: "41-1700000000000-1".into(),
+                seq,
+            }),
+        };
+        archive
+            .append_all(
+                &env,
+                vec![
+                    Entry::from(serde_json::json!({ "tasteSay": "hello" })),
+                    numbered(7),
+                    numbered(8),
+                ],
+            )
+            .unwrap();
+        // ...and one line as an IDE before numbers wrote it.
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(archive.path_for(&env))
+            .unwrap();
+        writeln!(file, r#"{{"at":1,"update":{{"sessionUpdate":"plan"}}}}"#).unwrap();
+        drop(file);
+        let loaded = archive.load(&env);
+        assert_eq!(loaded.skipped, 0);
+        assert_eq!(loaded.updates.len(), 4);
+        assert_eq!(loaded.updates[0].seq, None);
+        assert_eq!(loaded.updates[1].seq, Some(7));
+        assert_eq!(
+            loaded.updates[2].epoch.as_deref(),
+            Some("41-1700000000000-1")
+        );
+        assert_eq!(loaded.updates[3].seq, None);
+        assert_eq!(loaded.updates[3].update["sessionUpdate"], "plan");
+        assert_eq!(
+            archive.recorded_seq(&env),
+            Some(Numbered {
+                epoch: "41-1700000000000-1".into(),
+                seq: 8
+            })
+        );
+        // Nothing numbered in an append leaves the last number as it was.
+        archive
+            .append_all(&env, vec![serde_json::json!({ "tasteSay": "more" })])
+            .unwrap();
+        assert_eq!(archive.recorded_seq(&env).unwrap().seq, 8);
+        // A replay replacing the stash records its own numbers.
+        archive.replace(&env, "s", vec![numbered(3)]).unwrap();
+        assert_eq!(archive.recorded_seq(&env).unwrap().seq, 3);
+        // The serialised line carries the number only when there is one.
+        let text = std::fs::read_to_string(archive.path_for(&env)).unwrap();
+        assert!(text.lines().next().unwrap().find("\"seq\"").is_none());
+        assert!(text.lines().nth(1).unwrap().contains("\"seq\":3"));
+        archive.forget(&env).unwrap();
+        assert_eq!(archive.recorded_seq(&env), None);
+    }
+
     /// A session's history is what follows its marker, until another
     /// session's; a replace puts a whole history under one; a trim keeps
     /// the marker the remaining records belong to.
@@ -446,11 +618,7 @@ mod tests {
         assert_eq!(loaded.session("s2").unwrap().len(), 1);
 
         archive
-            .replace(
-                &env,
-                "s3",
-                (0..5).map(|n| serde_json::json!({"n": n})).collect(),
-            )
+            .replace(&env, "s3", (0..5).map(|n| serde_json::json!({"n": n})))
             .unwrap();
         let loaded = archive.load(&env);
         assert_eq!(loaded.session("s3").unwrap().len(), 5);
@@ -507,9 +675,7 @@ mod tests {
         let env = env("review");
         let chunk = |n: u32| json!({ "sessionUpdate": "agent_message_chunk", "n": n });
         archive.mark_session(&env, "s1").unwrap();
-        archive
-            .append_all(&env, (0..20).map(chunk).collect())
-            .unwrap();
+        archive.append_all(&env, (0..20).map(chunk)).unwrap();
         let path = archive.path_for(&env);
         archive.keep_newest(&path, 200).unwrap();
         let kept = archive.load(&env);
@@ -580,7 +746,9 @@ mod tests {
                 vec![json!({"n": 1}), json!({"n": 2}), json!({"n": 3})],
             )
             .unwrap();
-        archive.append_all(&one, vec![]).unwrap();
+        archive
+            .append_all(&one, Vec::<serde_json::Value>::new())
+            .unwrap();
         let loaded = archive.load(&one);
         assert_eq!(loaded.updates.len(), 3, "an empty flush writes nothing");
         let order: Vec<i64> = loaded

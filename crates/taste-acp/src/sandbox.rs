@@ -591,6 +591,7 @@ mod tests {
                 node_bin: None,
                 task_dir: None,
                 task_wrapper: None,
+                host: None,
             },
         );
         assert!(inside.contains(&format!("HOME={home}")), "{inside:?}");

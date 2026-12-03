@@ -1,0 +1,925 @@
+//! A session's end of an agent its container's agent host runs
+//! (docs/spikes/agent-continuity.md, phase 2).
+//!
+//! The host owns the process and numbers what it says; the session speaks
+//! ACP through a line pump that sits between the host's ACP stream and the
+//! ACP crate's [`agent_client_protocol::Lines`] transport. The pump is what
+//! lets an attachment come and go under a session that never notices:
+//!
+//! - **Setup**, on the host's control stream: an agent already running
+//!   under this name, on the conversation being restored, started by a
+//!   start this one would make (or one whose placeholder the IDE's proxy
+//!   still honours), is **attached to** — its `initialize` and session come
+//!   from the host, and the session takes them as if it had made them.
+//!   Anything else is started afresh, and the session initializes it as
+//!   it always has.
+//! - **Numbers**: each update carries the host's number to the chat, in
+//!   its notification's `_meta` ([`taste_core::agent_host::SEQ_META`]), and
+//!   anything at or below the highest the session has seen is dropped — so
+//!   a replay overlapping what arrived is recorded once.
+//! - **A lost attachment** is attached again with the highest number seen;
+//!   the turn in flight finishes through the new one (its end arrives as
+//!   the host's `ended` and is answered to the prompt that is waiting on
+//!   it), a request the agent is still waiting on is asked again and
+//!   dropped here if the chat already holds it, and one the host answered
+//!   meanwhile is withdrawn from the chat. Only when the host cannot be
+//!   reached, or no longer runs this agent, does the session end.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use futures::SinkExt as _;
+use serde_json::Value;
+use taste_core::agent_host::{
+    AttachAnswer, AttachReply, AttachRequest, ControlEvent, ControlRequest, Ended, Envelope,
+    HostService, AWAIT_TURN, EPOCH_META, SEQ_META,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tracing_mutex::stdsync::Mutex;
+
+use crate::relocate::{HostAgent, HostedStart};
+use crate::session::Restore;
+
+/// What setup found, for the session to begin from.
+pub(crate) struct Hosting {
+    /// Attached to an agent already running, rather than one just started.
+    pub attached: bool,
+    pub answer: AttachAnswer,
+}
+
+/// The session's half of the pump's setup: what it found, and the word to
+/// start pumping once the session has said `Ready` — nothing the agent
+/// says may reach the chat before it.
+pub(crate) struct HostedSession {
+    pub ready: tokio::sync::oneshot::Receiver<Result<Hosting, String>>,
+    pub go: tokio::sync::oneshot::Sender<()>,
+}
+
+/// What the client keeps: enough to stop its agent on purpose.
+pub(crate) struct HostedHandle {
+    host: HostAgent,
+    epoch: Arc<Mutex<Option<String>>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl HostedHandle {
+    /// Stop the agent this session started or attached to, if it is still
+    /// the one running under its name; a later start under the name is
+    /// never stopped by this.
+    pub fn stop(&self) {
+        let Some(epoch) = self.epoch.lock().ok().and_then(|e| e.clone()) else {
+            return;
+        };
+        let host = self.host.clone();
+        self.runtime.spawn(async move {
+            let stopped = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                let mut control = Control::open(&host).await?;
+                control
+                    .send(&ControlRequest::Stop {
+                        agent: host.name.clone(),
+                        epoch,
+                    })
+                    .await?;
+                control
+                    .until(
+                        |ev| matches!(ev, ControlEvent::Stopped { agent } if *agent == host.name),
+                    )
+                    .await
+                    .map(|_| ())
+            })
+            .await;
+            match stopped {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::info!("stopping agent {}: {e}", host.name),
+                Err(_) => tracing::info!("stopping agent {}: no answer within 8s", host.name),
+            }
+        });
+    }
+}
+
+/// The transport a hosted session connects through, its setup half, and
+/// its handle. `exit` is where the pump leaves why the session ended, for
+/// the session's `Closed`.
+pub(crate) fn connect(
+    host: HostAgent,
+    start: HostedStart,
+    restore: Option<Restore>,
+    exit: Arc<Mutex<Option<String>>>,
+) -> (
+    agent_client_protocol::DynConnectTo<agent_client_protocol::Client>,
+    HostedSession,
+    HostedHandle,
+) {
+    let (to_lib, incoming) = futures::channel::mpsc::unbounded::<std::io::Result<String>>();
+    let (outgoing, from_lib) = futures::channel::mpsc::unbounded::<String>();
+    let lines = agent_client_protocol::Lines::new(
+        outgoing.sink_map_err(|_| std::io::Error::other("the session's line pump has ended")),
+        incoming,
+    );
+    let (ready_tx, ready) = tokio::sync::oneshot::channel();
+    let (go, go_rx) = tokio::sync::oneshot::channel();
+    let epoch = Arc::new(Mutex::new(None));
+    let handle = HostedHandle {
+        host: host.clone(),
+        epoch: epoch.clone(),
+        runtime: tokio::runtime::Handle::current(),
+    };
+    tokio::spawn(pump(
+        host, start, restore, to_lib, from_lib, ready_tx, go_rx, epoch, exit,
+    ));
+    (
+        agent_client_protocol::DynConnectTo::new(lines),
+        HostedSession { ready, go },
+        handle,
+    )
+}
+
+/// A control stream, as JSON lines.
+struct Control {
+    lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+}
+
+impl Control {
+    async fn open(host: &HostAgent) -> Result<Self, String> {
+        let stream = host
+            .link
+            .open(HostService::Control)
+            .await
+            .map_err(|e| format!("the environment's agent host cannot be reached: {e:#}"))?;
+        let (read, write) = tokio::io::split(stream);
+        Ok(Self {
+            lines: BufReader::new(read).lines(),
+            write,
+        })
+    }
+
+    async fn send(&mut self, request: &ControlRequest) -> Result<(), String> {
+        let mut line = serde_json::to_string(request).map_err(|e| e.to_string())?;
+        line.push('\n');
+        self.write
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("the agent host's control stream closed: {e}"))
+    }
+
+    /// The next event `want` takes, within 20s; an exit said meanwhile is
+    /// kept for the asking.
+    async fn until(
+        &mut self,
+        want: impl Fn(&ControlEvent) -> bool,
+    ) -> Result<ControlEvent, String> {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                match self.lines.next_line().await {
+                    Ok(Some(line)) => {
+                        if let Ok(event) = serde_json::from_str::<ControlEvent>(&line) {
+                            if want(&event) {
+                                return Ok(event);
+                            }
+                        }
+                    }
+                    _ => return Err("the agent host's control stream closed".to_string()),
+                }
+            }
+        })
+        .await
+        .map_err(|_| "the agent host did not answer within 20s".to_string())?
+    }
+}
+
+/// The ACP stream to the host, as lines.
+struct Stream {
+    lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+}
+
+impl Stream {
+    /// Open an ACP stream on agent `name`, asking for what lies above
+    /// `have`, and read the host's answer.
+    async fn attach(host: &HostAgent, have: u64) -> Result<(Self, AttachReply), String> {
+        let stream = host
+            .link
+            .open(HostService::Acp)
+            .await
+            .map_err(|e| format!("the environment's agent host cannot be reached: {e:#}"))?;
+        let (read, mut write) = tokio::io::split(stream);
+        let mut line = serde_json::to_string(&AttachRequest {
+            agent: host.name.clone(),
+            have,
+        })
+        .map_err(|e| e.to_string())?;
+        line.push('\n');
+        write
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("the agent host's ACP stream closed: {e}"))?;
+        let mut lines = BufReader::new(read).lines();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(20), lines.next_line())
+            .await
+            .map_err(|_| "the agent host did not answer an attach within 20s".to_string())?
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "the agent host hung up on an attach".to_string())?;
+        let reply: AttachReply = serde_json::from_str(&first).map_err(|e| {
+            format!("the agent host's answer to an attach is not one ({e}): {first}")
+        })?;
+        Ok((Self { lines, write }, reply))
+    }
+}
+
+/// Whether the agent running under the host is the one to attach to, and
+/// with which number: running, on the conversation being restored, and
+/// started as this start would start it — or differing only in a
+/// placeholder this IDE's proxy still honours. The number is the
+/// restore's when it is this agent process's, and 0 otherwise: everything
+/// this process said is then new to the chat.
+fn attachable(
+    status: &ControlEvent,
+    start: &HostedStart,
+    restore: Option<&Restore>,
+) -> Option<(String, u64)> {
+    let ControlEvent::Status {
+        running: true,
+        epoch: Some(epoch),
+        fingerprint,
+        stable,
+        token,
+        sessions,
+        ..
+    } = status
+    else {
+        return None;
+    };
+    let restore = restore?;
+    if !sessions.contains(&restore.session) {
+        return None;
+    }
+    let same = fingerprint.as_deref() == Some(start.fingerprint().as_str());
+    let honoured = stable.as_deref() == Some(start.stable().as_str())
+        && token
+            .as_deref()
+            .is_none_or(|token| Some(token) == start.token() || crate::authproxy::honours(token));
+    if !(same || honoured) {
+        return None;
+    }
+    let have = restore
+        .have
+        .as_ref()
+        .filter(|numbered| numbered.epoch == *epoch)
+        .map_or(0, |numbered| numbered.seq);
+    Some((epoch.clone(), have))
+}
+
+/// Set up: attach to the agent running, or start one, and open its ACP
+/// stream.
+async fn setup(
+    host: &HostAgent,
+    start: &HostedStart,
+    restore: Option<&Restore>,
+    epoch_slot: &Mutex<Option<String>>,
+) -> Result<(Stream, Hosting, u64), String> {
+    let mut control = Control::open(host).await?;
+    control
+        .send(&ControlRequest::Status {
+            agent: host.name.clone(),
+        })
+        .await?;
+    let status = control
+        .until(|ev| matches!(ev, ControlEvent::Status { agent, .. } if *agent == host.name))
+        .await?;
+    let found = attachable(&status, start, restore);
+    let attached = found.is_some();
+    let (epoch, have) = match found {
+        Some(found) => found,
+        None => {
+            control
+                .send(&ControlRequest::Start {
+                    agent: host.name.clone(),
+                    argv: start.argv.clone(),
+                    env: start.env.clone(),
+                    cwd: start.cwd.clone(),
+                    fingerprint: start.fingerprint(),
+                    stable: start.stable(),
+                })
+                .await?;
+            let started = control
+                .until(|ev| match ev {
+                    ControlEvent::Started { agent, .. } | ControlEvent::Failed { agent, .. } => {
+                        *agent == host.name
+                    }
+                    _ => false,
+                })
+                .await?;
+            match started {
+                ControlEvent::Started { epoch, .. } => (epoch, 0),
+                ControlEvent::Failed { error, .. } => {
+                    return Err(match start.argv.first() {
+                        Some(program) if error.contains("ENOENT") => format!(
+                            "`{program}` is not installed where this chat's agent runs — the \
+                             environment's container has no such command"
+                        ),
+                        _ => format!("the agent did not start: {error}"),
+                    });
+                }
+                _ => unreachable!("until took only these"),
+            }
+        }
+    };
+    if let Ok(mut slot) = epoch_slot.lock() {
+        *slot = Some(epoch.clone());
+    }
+    let (stream, reply) = Stream::attach(host, have).await?;
+    match reply {
+        AttachReply::Attached(answer) if answer.epoch == epoch => {
+            if answer.oldest > have + 1 && have > 0 {
+                tracing::warn!(
+                    "agent {}: its journal no longer holds {}..{}; the chat's record misses them",
+                    host.name,
+                    have + 1,
+                    answer.oldest - 1
+                );
+            }
+            Ok((stream, Hosting { attached, answer }, have))
+        }
+        AttachReply::Attached(_) => {
+            Err("the agent host replaced the agent while it was being reached".into())
+        }
+        AttachReply::Refused(why) => {
+            // An agent that died at once said why on the control stream.
+            let exited = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                control
+                    .until(|ev| matches!(ev, ControlEvent::Exited { epoch: e, .. } if *e == epoch)),
+            )
+            .await;
+            match exited {
+                Ok(Ok(ControlEvent::Exited {
+                    code,
+                    signal,
+                    stderr,
+                    ..
+                })) => Err(taste_core::agent_host::Exited {
+                    code,
+                    signal,
+                    stderr,
+                }
+                .describe()),
+                _ => Err(why),
+            }
+        }
+    }
+}
+
+/// The JSON-RPC id of a message, as a key.
+fn id_key(id: &Value) -> String {
+    id.to_string()
+}
+
+fn is_request(msg: &Value) -> bool {
+    msg.get("method").is_some() && msg.get("id").is_some_and(|id| !id.is_null())
+}
+
+fn is_response(msg: &Value) -> bool {
+    msg.get("method").is_none() && msg.get("id").is_some_and(|id| !id.is_null())
+}
+
+/// What the pump keeps between the host and the session.
+struct State {
+    epoch: String,
+    /// The highest number the session has been given.
+    last: u64,
+    /// The session's requests out, by id: their methods.
+    out: HashMap<String, (Value, String)>,
+    /// The session's `session/prompt` waiting on its turn's end.
+    prompt: Option<Value>,
+    /// Its [`AWAIT_TURN`] for a turn it attached to.
+    await_turn: Option<Value>,
+    /// A turn's end with nobody waiting on it yet.
+    ended: Option<Ended>,
+    /// The agent's requests the session holds unanswered.
+    asked: HashSet<String>,
+    /// Those the host answered itself meanwhile: the session's own answer
+    /// goes nowhere.
+    answered: HashSet<String>,
+    to_lib: futures::channel::mpsc::UnboundedSender<std::io::Result<String>>,
+}
+
+enum Heard {
+    Fine,
+    /// The agent exited: the session ends with this.
+    Exited(String),
+}
+
+impl State {
+    fn give(&self, msg: &Value) {
+        if let Ok(line) = serde_json::to_string(msg) {
+            let _ = self.to_lib.unbounded_send(Ok(line));
+        }
+    }
+
+    /// A line from the host.
+    fn heard(&mut self, line: &str) -> Heard {
+        let Ok(envelope) = serde_json::from_str::<Envelope>(line) else {
+            tracing::warn!("agent host: a line that is not an envelope: {line:.200}");
+            return Heard::Fine;
+        };
+        if let Some(exited) = envelope.exited {
+            return Heard::Exited(exited.describe());
+        }
+        if let Some(seq) = envelope.seq {
+            if !envelope.again {
+                if seq <= self.last {
+                    return Heard::Fine;
+                }
+                self.last = seq;
+            }
+        }
+        if let Some(kept) = envelope.kept {
+            let key = id_key(&kept.id);
+            tracing::info!(
+                "agent host: answered the agent's {} itself while no IDE was attached: {}",
+                kept.method,
+                kept.answer
+            );
+            if self.asked.remove(&key) {
+                self.answered.insert(key);
+                self.give(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancel_request",
+                    "params": { "requestId": kept.id },
+                }));
+            }
+            return Heard::Fine;
+        }
+        if let Some(ended) = envelope.ended {
+            self.end_turn(ended);
+            return Heard::Fine;
+        }
+        let Some(mut msg) = envelope.msg else {
+            return Heard::Fine;
+        };
+        if is_request(&msg) {
+            let key = id_key(&msg["id"]);
+            if envelope.again && self.asked.contains(&key) {
+                return Heard::Fine;
+            }
+            self.asked.insert(key);
+        } else if is_response(&msg) {
+            let key = id_key(&msg["id"]);
+            self.out.remove(&key);
+            if self.prompt.as_ref().map(id_key) == Some(key) {
+                self.prompt = None;
+            }
+        } else if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+            if let (Some(seq), Some(params)) = (envelope.seq, msg.get_mut("params")) {
+                if let Some(params) = params.as_object_mut() {
+                    let meta = params
+                        .entry("_meta")
+                        .or_insert_with(|| Value::Object(Default::default()));
+                    if let Some(meta) = meta.as_object_mut() {
+                        meta.insert(SEQ_META.into(), seq.into());
+                        meta.insert(EPOCH_META.into(), self.epoch.clone().into());
+                    }
+                }
+            }
+        }
+        self.give(&msg);
+        Heard::Fine
+    }
+
+    /// A turn's end, answered to whatever waits on it.
+    fn end_turn(&mut self, ended: Ended) {
+        let Some(id) = self.prompt.take().or_else(|| self.await_turn.take()) else {
+            self.ended = Some(ended);
+            return;
+        };
+        self.out.remove(&id_key(&id));
+        let reply = match (ended.result, ended.error) {
+            (_, Some(error)) if !error.is_null() => {
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": error })
+            }
+            (result, _) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result.unwrap_or_else(|| serde_json::json!({ "stopReason": "end_turn" })),
+            }),
+        };
+        self.give(&reply);
+    }
+
+    /// A line from the session: `Some` to send on to the host.
+    fn said(&mut self, line: String) -> Option<String> {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            return Some(line);
+        };
+        if is_request(&msg) {
+            let id = msg["id"].clone();
+            let method = msg["method"].as_str().unwrap_or_default().to_string();
+            if method == AWAIT_TURN {
+                self.await_turn = Some(id);
+                if let Some(ended) = self.ended.take() {
+                    self.end_turn(ended);
+                }
+                return None;
+            }
+            if method == "session/prompt" {
+                self.prompt = Some(id.clone());
+            }
+            self.out.insert(id_key(&id), (id, method));
+        } else if is_response(&msg) {
+            let key = id_key(&msg["id"]);
+            if self.answered.remove(&key) {
+                return None;
+            }
+            self.asked.remove(&key);
+        }
+        Some(line)
+    }
+
+    /// Attached again with `answer`: what the session asked over the
+    /// stream that went is answered now, since nothing else will — but a
+    /// prompt whose turn the host has keeps waiting for its end.
+    fn reattached(&mut self, answer: &AttachAnswer) {
+        let prompt = self.prompt.as_ref().map(id_key);
+        let lost: Vec<(Value, String)> = self
+            .out
+            .iter()
+            .filter(|(key, _)| Some(*key) != prompt.as_ref())
+            .map(|(_, sent)| sent.clone())
+            .collect();
+        for (id, method) in lost {
+            self.out.remove(&id_key(&id));
+            self.give(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32603,
+                    "message": format!(
+                        "the IDE's connection to the agent dropped while {method} was on its \
+                         way; it may or may not have reached the agent"
+                    ),
+                },
+            }));
+        }
+        if self.prompt.is_some() && answer.turn.is_none() {
+            // The host has no turn and none ended since: the prompt never
+            // reached it.
+            if let Some(id) = self.prompt.take() {
+                self.out.remove(&id_key(&id));
+                self.give(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32603,
+                        "message": "the prompt did not reach the agent: the IDE's connection to \
+                                    it dropped as it was sent",
+                    },
+                }));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump(
+    host: HostAgent,
+    start: HostedStart,
+    restore: Option<Restore>,
+    to_lib: futures::channel::mpsc::UnboundedSender<std::io::Result<String>>,
+    mut from_lib: futures::channel::mpsc::UnboundedReceiver<String>,
+    ready: tokio::sync::oneshot::Sender<Result<Hosting, String>>,
+    go: tokio::sync::oneshot::Receiver<()>,
+    epoch_slot: Arc<Mutex<Option<String>>>,
+    exit: Arc<Mutex<Option<String>>>,
+) {
+    use futures::StreamExt as _;
+    let (mut stream, hosting, have) =
+        match setup(&host, &start, restore.as_ref(), &epoch_slot).await {
+            Ok(set) => set,
+            Err(message) => {
+                let _ = ready.send(Err(message));
+                return;
+            }
+        };
+    let mut state = State {
+        epoch: hosting.answer.epoch.clone(),
+        last: have,
+        out: HashMap::new(),
+        prompt: None,
+        await_turn: None,
+        ended: None,
+        asked: HashSet::new(),
+        answered: HashSet::new(),
+        to_lib,
+    };
+    if ready.send(Ok(hosting)).is_err() || go.await.is_err() {
+        return;
+    }
+    let end = |state: &State, message: String| {
+        if let Ok(mut slot) = exit.lock() {
+            *slot = Some(message.clone());
+        }
+        let _ = state
+            .to_lib
+            .unbounded_send(Err(std::io::Error::other(message)));
+    };
+    loop {
+        tokio::select! {
+            line = stream.lines.next_line() => match line {
+                Ok(Some(line)) => {
+                    if let Heard::Exited(message) = state.heard(&line) {
+                        end(&state, message);
+                        return;
+                    }
+                }
+                // The attachment went, and the agent did not: attach again
+                // and carry on from the highest number seen.
+                _ => match Stream::attach(&host, state.last).await {
+                    Ok((again, AttachReply::Attached(answer))) if answer.epoch == state.epoch => {
+                        tracing::info!(
+                            "agent {}: attached again after its attachment went, from {}",
+                            host.name,
+                            state.last
+                        );
+                        stream = again;
+                        state.reattached(&answer);
+                    }
+                    Ok((_, AttachReply::Attached(_))) => {
+                        end(&state, "the agent host now runs another agent in this one's place".into());
+                        return;
+                    }
+                    Ok((_, AttachReply::Refused(why))) => {
+                        end(&state, format!("the agent is gone: {why}"));
+                        return;
+                    }
+                    Err(why) => {
+                        end(&state, format!("the agent's host went away: {why}"));
+                        return;
+                    }
+                },
+            },
+            line = from_lib.next() => match line {
+                Some(line) => {
+                    if let Some(mut line) = state.said(line) {
+                        line.push('\n');
+                        // A write to a stream that went is noticed by the
+                        // read above, which attaches again.
+                        let _ = stream.write.write_all(line.as_bytes()).await;
+                    }
+                }
+                // The session is over: detach, and leave the agent running.
+                None => return,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> (
+        State,
+        futures::channel::mpsc::UnboundedReceiver<std::io::Result<String>>,
+    ) {
+        let (to_lib, rx) = futures::channel::mpsc::unbounded();
+        (
+            State {
+                epoch: "e1".into(),
+                last: 0,
+                out: HashMap::new(),
+                prompt: None,
+                await_turn: None,
+                ended: None,
+                asked: HashSet::new(),
+                answered: HashSet::new(),
+                to_lib,
+            },
+            rx,
+        )
+    }
+
+    fn drain(
+        rx: &mut futures::channel::mpsc::UnboundedReceiver<std::io::Result<String>>,
+    ) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(Ok(line)) = rx.try_recv() {
+            out.push(serde_json::from_str(&line).unwrap());
+        }
+        out
+    }
+
+    fn update(seq: u64, text: &str) -> String {
+        serde_json::json!({
+            "seq": seq,
+            "msg": {"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s", "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text}}}},
+        })
+        .to_string()
+    }
+
+    /// Each update reaches the session numbered, in its notification's
+    /// `_meta`, once: a replay that overlaps what arrived — or anything at
+    /// or below the number the session began from — is dropped.
+    #[test]
+    fn an_update_is_given_once_with_its_number() {
+        let (mut state, mut rx) = state();
+        state.last = 2;
+        for line in [
+            update(2, "old"),
+            update(3, "a"),
+            update(4, "b"),
+            update(3, "a"),
+        ] {
+            assert!(matches!(state.heard(&line), Heard::Fine));
+        }
+        let given = drain(&mut rx);
+        assert_eq!(given.len(), 2, "{given:?}");
+        assert_eq!(given[0]["params"]["_meta"][SEQ_META], 3);
+        assert_eq!(given[0]["params"]["_meta"][EPOCH_META], "e1");
+        assert_eq!(given[1]["params"]["update"]["content"]["text"], "b");
+        assert_eq!(state.last, 4);
+    }
+
+    /// A turn's end that the host sends as `ended` answers the prompt
+    /// waiting on it, or the session's wait for a turn it attached to —
+    /// and one that comes before either waits for it.
+    #[test]
+    fn a_turn_end_answers_whoever_waits_on_it() {
+        let (mut state, mut rx) = state();
+        assert!(state
+            .said(r#"{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{}}"#.into())
+            .is_some());
+        state.heard(r#"{"seq":5,"ended":{"session":"s","result":{"stopReason":"end_turn"}}}"#);
+        let given = drain(&mut rx);
+        assert_eq!(given[0]["id"], 7);
+        assert_eq!(given[0]["result"]["stopReason"], "end_turn");
+        assert!(state.out.is_empty() && state.prompt.is_none());
+
+        // Before the wait is asked: kept, and given when it is.
+        state.heard(r#"{"seq":6,"ended":{"session":"s","result":{"stopReason":"cancelled"}}}"#);
+        assert!(drain(&mut rx).is_empty());
+        let asked = format!(r#"{{"jsonrpc":"2.0","id":9,"method":"{AWAIT_TURN}","params":{{}}}}"#);
+        assert!(state.said(asked).is_none(), "never sent to the host");
+        let given = drain(&mut rx);
+        assert_eq!(given[0]["id"], 9);
+        assert_eq!(given[0]["result"]["stopReason"], "cancelled");
+    }
+
+    /// A request the agent waits on, asked again after an attach, is not
+    /// given twice; one the host answered itself is withdrawn from the
+    /// session, whose own late answer then goes nowhere.
+    #[test]
+    fn a_request_asked_again_is_given_once_and_one_kept_is_withdrawn() {
+        let (mut state, mut rx) = state();
+        let ask = |again: bool| {
+            serde_json::json!({ "seq": 3, "again": again, "msg": {"jsonrpc": "2.0", "id": 0,
+                "method": "session/request_permission", "params": {}}})
+            .to_string()
+        };
+        state.heard(&ask(false));
+        state.heard(&ask(true));
+        assert_eq!(drain(&mut rx).len(), 1);
+        state.heard(
+            r#"{"seq":4,"kept":{"method":"session/request_permission","id":0,"params":{},"answer":{"result":{}}}}"#,
+        );
+        let given = drain(&mut rx);
+        assert_eq!(given[0]["method"], "$/cancel_request");
+        assert_eq!(given[0]["params"]["requestId"], 0);
+        assert!(state
+            .said(r#"{"jsonrpc":"2.0","id":0,"result":{"outcome":{"outcome":"cancelled"}}}"#.into())
+            .is_none());
+    }
+
+    /// Attached again: what the session asked is answered, since nothing
+    /// will be over the stream that went — but a prompt whose turn the
+    /// host has goes on waiting, and one it has not is said to be lost.
+    #[test]
+    fn what_was_asked_over_a_lost_attachment_is_answered() {
+        let (mut state, mut rx) = state();
+        state.said(r#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{}}"#.into());
+        state.said(r#"{"jsonrpc":"2.0","id":2,"method":"session/set_mode","params":{}}"#.into());
+        let answer = |turn: bool| AttachAnswer {
+            epoch: "e1".into(),
+            pid: 1,
+            seq: 0,
+            oldest: 1,
+            initialize: None,
+            sessions: Vec::new(),
+            turn: turn.then(|| taste_core::agent_host::HostedTurn {
+                since: 0,
+                session: "s".into(),
+                ended: false,
+            }),
+        };
+        state.reattached(&answer(true));
+        let given = drain(&mut rx);
+        assert_eq!(given.len(), 1);
+        assert_eq!(given[0]["id"], 2);
+        assert!(given[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("session/set_mode"));
+        assert!(state.prompt.is_some());
+        state.reattached(&answer(false));
+        let given = drain(&mut rx);
+        assert_eq!(given[0]["id"], 1);
+        assert!(given[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not reach"));
+    }
+
+    /// The agent's exit ends the session with what it said, in the words
+    /// the chat already reads an agent's death in.
+    #[test]
+    fn an_exit_ends_the_session_with_its_status() {
+        let (mut state, _rx) = state();
+        let Heard::Exited(message) =
+            state.heard(r#"{"exited":{"code":1,"signal":null,"stderr":"Error: boom"}}"#)
+        else {
+            panic!("an exit");
+        };
+        assert_eq!(message, "Process exited with exit status: 1: Error: boom");
+    }
+
+    /// Who is attached to: the agent on the conversation being restored,
+    /// started as this start would start it, or with only a placeholder
+    /// apart; anything else is started afresh. The number asked from is
+    /// the restore's only when it is this agent process's.
+    #[test]
+    fn an_agent_is_attached_to_only_when_it_is_this_conversation_s() {
+        let start = HostedStart {
+            argv: vec!["node".into()],
+            env: vec![("ANTHROPIC_AUTH_TOKEN".into(), "sk-ant-taste-new".into())],
+            cwd: "/w".into(),
+        };
+        let mut old = start.clone();
+        old.env[0].1 = "sk-ant-taste-old".into();
+        let status = |of: &HostedStart, sessions: &[&str]| ControlEvent::Status {
+            agent: "chat".into(),
+            running: true,
+            epoch: Some("e1".into()),
+            pid: Some(9),
+            fingerprint: Some(of.fingerprint()),
+            stable: Some(of.stable()),
+            token: of.token().map(str::to_string),
+            sessions: sessions.iter().map(|s| s.to_string()).collect(),
+            turn: true,
+        };
+        let restore = |have: Option<(&str, u64)>| Restore {
+            session: "s1".into(),
+            history_here: true,
+            have: have.map(|(epoch, seq)| taste_core::chatarchive::Numbered {
+                epoch: epoch.into(),
+                seq,
+            }),
+        };
+        assert_eq!(
+            attachable(
+                &status(&start, &["s1"]),
+                &start,
+                Some(&restore(Some(("e1", 40))))
+            ),
+            Some(("e1".into(), 40))
+        );
+        assert_eq!(
+            attachable(
+                &status(&start, &["s1"]),
+                &start,
+                Some(&restore(Some(("e0", 40))))
+            ),
+            Some(("e1".into(), 0)),
+            "a number of another agent process's asks for everything"
+        );
+        assert_eq!(
+            attachable(&status(&start, &["s2"]), &start, Some(&restore(None))),
+            None
+        );
+        assert_eq!(attachable(&status(&start, &["s1"]), &start, None), None);
+        // A placeholder this process's proxy never issued: started afresh.
+        assert_eq!(
+            attachable(&status(&old, &["s1"]), &start, Some(&restore(None))),
+            None
+        );
+        let mut other = start.clone();
+        other.argv.push("--flag".into());
+        assert_eq!(
+            attachable(&status(&other, &["s1"]), &start, Some(&restore(None))),
+            None
+        );
+        let stopped = ControlEvent::Status {
+            agent: "chat".into(),
+            running: false,
+            epoch: None,
+            pid: None,
+            fingerprint: None,
+            stable: None,
+            token: None,
+            sessions: Vec::new(),
+            turn: false,
+        };
+        assert_eq!(attachable(&stopped, &start, Some(&restore(None))), None);
+    }
+}

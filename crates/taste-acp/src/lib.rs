@@ -27,6 +27,7 @@
 pub mod aim;
 pub mod authproxy;
 pub mod escape;
+mod hosted;
 pub mod registry;
 pub mod relocate;
 pub mod sandbox;
@@ -35,7 +36,7 @@ pub mod terminal;
 
 pub use aim::AgentAim;
 pub use registry::{builtin_agents, AgentSpec, CLAUDE_CODE, CLAUDE_CODE_CUSTOM};
-pub use relocate::{AuthForward, Relocation};
+pub use relocate::{AuthForward, HostAgent, HostedStart, Relocation};
 pub use session::{
     login_command, AgentClient, AgentHome, ElicitationReply, LoginCommand, PermissionReply,
     Restore, SessionEvent,

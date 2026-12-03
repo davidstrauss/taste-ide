@@ -17,13 +17,13 @@ use agent_client_protocol::schema::v1::{
     AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification, ContentBlock,
     CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
     CreateTerminalResponse, ElicitationAction, ElicitationCapabilities,
-    ElicitationFormCapabilities, InitializeRequest, KillTerminalRequest, KillTerminalResponse,
-    LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOption,
-    PermissionOptionKind, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
-    ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
-    SelectedPermissionOutcome, SessionConfigId, SessionConfigOption, SessionConfigValueId,
-    SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
+    ElicitationFormCapabilities, InitializeRequest, InitializeResponse, KillTerminalRequest,
+    KillTerminalResponse, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
+    PermissionOption, PermissionOptionKind, PromptRequest, ReadTextFileRequest,
+    ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigOption,
+    SessionConfigValueId, SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TerminalOutputRequest,
     TextContent, Usage, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
     WriteTextFileRequest, WriteTextFileResponse,
@@ -107,8 +107,15 @@ pub enum SessionEvent {
         config_options: Vec<SessionConfigOption>,
     },
     /// Streamed session update: message/thought chunks, tool calls, plans,
-    /// mode/config change notifications.
-    Update(SessionUpdate),
+    /// mode/config change notifications — with the number the agent host
+    /// gave it when the agent runs under one, which the chat records beside
+    /// it so a later attach asks only for what lies above it.
+    Update(SessionUpdate, Option<taste_core::chatarchive::Numbered>),
+    /// The session attached to an agent in the middle of a turn — one the
+    /// IDE that started it did not see end — whose end comes as
+    /// [`SessionEvent::TurnEnded`] like any other. `since` is when its
+    /// prompt reached the host, Unix milliseconds.
+    TurnRunning { since: u64 },
     /// The agent asked for permission; answer through `reply`.
     Permission {
         request: RequestPermissionRequest,
@@ -172,6 +179,10 @@ pub struct AgentClient {
     /// This session's client-served terminals, when the extension is served
     /// at all (container mode only — see [`crate::terminal`]).
     terminals: Option<crate::terminal::Terminals>,
+    /// The agent's host, when its container's agent host runs it: dropping
+    /// the client detaches and leaves the agent working; [`Self::stop`]
+    /// ends it.
+    hosted: Option<crate::hosted::HostedHandle>,
 }
 
 /// A session's terminals do not outlive it.
@@ -210,10 +221,16 @@ pub struct AgentHome {
 /// `session/resume`, the reconnect asks for no history — it is drawn from
 /// what was kept — and a long conversation is no longer streamed back
 /// update by update on every launch. Otherwise `session/load` replays it.
+///
+/// `have` is the highest number the agent host gave an update this
+/// machine recorded, with the agent process it numbers in: when the agent
+/// is still running under its container's host, the session attaches to
+/// it rather than starting another, and asks for what lies above that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restore {
     pub session: String,
     pub history_here: bool,
+    pub have: Option<taste_core::chatarchive::Numbered>,
 }
 
 impl From<String> for Restore {
@@ -221,6 +238,7 @@ impl From<String> for Restore {
         Self {
             session,
             history_here: false,
+            have: None,
         }
     }
 }
@@ -281,6 +299,21 @@ impl AgentClient {
     /// waiting behind it — if it is still waiting.
     pub fn expedite(&self, id: &str) -> Result<()> {
         self.send(Command::Expedite(id.to_string()))
+    }
+
+    /// End the agent on purpose — a respawn, a new conversation, another
+    /// agent — when its container's agent host runs it; dropping the
+    /// client alone detaches and leaves it running. Nothing for an agent
+    /// the IDE runs itself, which ends with its client.
+    pub fn stop(&self) {
+        if let Some(hosted) = &self.hosted {
+            hosted.stop();
+        }
+    }
+
+    /// Whether the agent runs under its container's agent host.
+    pub fn hosted(&self) -> bool {
+        self.hosted.is_some()
     }
 
     /// Cancel the in-flight turn (no-op when idle).
@@ -431,7 +464,6 @@ impl AgentClient {
             // Where podman is, and which podman, both come off the
             // relocation — it is the value that knows which container this
             // is and therefore which service it lives on.
-            let (program, args) = crate::relocate::relocated_agent_command(&spec, &cwd, relocation);
             // The IDE binary's path means nothing inside a container — and
             // neither does the aim's socket path, which is a HOST socket the
             // unconfined IDE bound and a confined container may not dial.
@@ -439,6 +471,24 @@ impl AgentClient {
             // endpoint, which is why that address rides on the relocation
             // and not on the aim.
             let bridge = crate::sandbox::mcp_bridge_command(&relocation.mcp_socket);
+            // Run by the container's agent host, which outlives the IDE,
+            // when there is one to run it; `podman exec -i`'d otherwise.
+            let transport = match &relocation.host {
+                Some(host) => Transport::Hosted {
+                    host: host.clone(),
+                    start: crate::relocate::hosted_agent_start(
+                        &spec,
+                        &cwd,
+                        relocation,
+                        &mcp_flag_args(&spec, Some(&bridge)),
+                    ),
+                },
+                None => {
+                    let (program, args) =
+                        crate::relocate::relocated_agent_command(&spec, &cwd, relocation);
+                    Transport::Process { program, args }
+                }
+            };
             return Ok(Self::spawn_with_command(
                 spec,
                 cwd,
@@ -448,8 +498,7 @@ impl AgentClient {
                 ui_probe,
                 terminals,
                 safe_mode,
-                program,
-                args,
+                transport,
             ));
         }
 
@@ -480,8 +529,7 @@ impl AgentClient {
                 ui_probe,
                 terminals,
                 safe_mode,
-                program,
-                args,
+                Transport::Process { program, args },
             ));
         }
 
@@ -526,8 +574,7 @@ impl AgentClient {
             ui_probe,
             terminals,
             safe_mode,
-            program,
-            args,
+            Transport::Process { program, args },
         ))
     }
 
@@ -547,8 +594,7 @@ impl AgentClient {
             None,
             None,
             false,
-            program,
-            args,
+            Transport::Process { program, args },
         )
     }
 
@@ -575,8 +621,7 @@ impl AgentClient {
             None,
             None,
             false,
-            program,
-            args,
+            Transport::Process { program, args },
         )
     }
 
@@ -599,8 +644,7 @@ impl AgentClient {
             Some(ui_probe),
             None,
             false,
-            program,
-            args,
+            Transport::Process { program, args },
         )
     }
 
@@ -618,40 +662,60 @@ impl AgentClient {
         ui_probe: Option<taste_core::ui_probe::UiProbe>,
         terminal_host: Option<crate::TerminalHost>,
         safe_mode: bool,
-        program: String,
-        args: Vec<String>,
+        transport: Transport,
     ) -> Self {
         let (command_tx, command_rx) = async_channel::unbounded::<Command>();
         let (event_tx, event_rx) = async_channel::unbounded::<SessionEvent>();
+        // Why a hosted agent's session ended, when the host said: its exit,
+        // or the host gone. Said in `Closed` in place of the transport's
+        // own reading.
+        let hosted_exit: std::sync::Arc<tracing_mutex::stdsync::Mutex<Option<String>>> =
+            Default::default();
 
-        // Preflight: a missing launcher must fail with its NAME, not a bare
-        // ENOENT — "os error 2" cost a debugging session once.
-        if resolve_program(&program).is_none() {
-            let _ = event_tx.try_send(SessionEvent::Closed(Some(format!(
-                "agent launcher '{program}' is not installed in this environment                  — self-hosting runs start via ./bootstrap.sh (inside the                  devcontainer, which provides it)"
-            ))));
-        }
-
-        let mut config = AcpAgentConfig::new(&program);
-        for arg in &args {
-            config = config.arg(arg);
-        }
-        // An agent that takes no stdio MCP server over ACP gets the IDE's
-        // bridge through its own flag, on the end of its command line —
-        // which is the end of the wrapped one too, whatever wraps it
-        // (`registry::AgentSpec::mcp_config_flag`). The bridge here is the
-        // one for where the agent runs: inside its container, that is the
-        // in-container path. session/new still lists the server for the
-        // agents that honour it.
-        if let (Some(flag), Some((command, bridge_args))) = (&spec.mcp_config_flag, &mcp_bridge) {
-            config = config
-                .arg(flag)
-                .arg(crate::registry::mcp_config_json(command, bridge_args));
-        }
-        for (k, v) in &spec.env {
-            config = config.env(k, v);
-        }
-        let agent = AcpAgent::new(config);
+        let (agent, hosting, hosted) = match transport {
+            Transport::Process { program, args } => {
+                // Preflight: a missing launcher must fail with its NAME, not
+                // a bare ENOENT — "os error 2" cost a debugging session once.
+                if resolve_program(&program).is_none() {
+                    let _ = event_tx.try_send(SessionEvent::Closed(Some(format!(
+                        "agent launcher '{program}' is not installed in this environment                  — self-hosting runs start via ./bootstrap.sh (inside the                  devcontainer, which provides it)"
+                    ))));
+                }
+                let mut config = AcpAgentConfig::new(&program);
+                for arg in &args {
+                    config = config.arg(arg);
+                }
+                // An agent that takes no stdio MCP server over ACP gets the
+                // IDE's bridge through its own flag, on the end of its
+                // command line — which is the end of the wrapped one too,
+                // whatever wraps it (`registry::AgentSpec::mcp_config_flag`).
+                // The bridge here is the one for where the agent runs:
+                // inside its container, that is the in-container path.
+                // session/new still lists the server for the agents that
+                // honour it.
+                for arg in mcp_flag_args(&spec, mcp_bridge.as_ref()) {
+                    config = config.arg(arg);
+                }
+                for (k, v) in &spec.env {
+                    config = config.env(k, v);
+                }
+                (
+                    agent_client_protocol::DynConnectTo::new(AcpAgent::new(config)),
+                    None,
+                    None,
+                )
+            }
+            Transport::Hosted { host, start } => {
+                let (agent, session, handle) = crate::hosted::connect(
+                    host,
+                    start,
+                    resume_session.clone(),
+                    hosted_exit.clone(),
+                );
+                (agent, Some(session), Some(handle))
+            }
+        };
+        let exit_for_close = hosted_exit.clone();
 
         let events_for_notify = event_tx.clone();
         let events_for_perm = event_tx.clone();
@@ -775,8 +839,19 @@ impl AgentClient {
                         if let Some(observed) = &observed_for_notify {
                             observed.observe(&notification.update);
                         }
+                        // The agent host's number, which its line pump put
+                        // in `_meta` on the way past (`crate::hosted`).
+                        let numbered = notification.meta.as_ref().and_then(|meta| {
+                            Some(taste_core::chatarchive::Numbered {
+                                seq: meta.get(taste_core::agent_host::SEQ_META)?.as_u64()?,
+                                epoch: meta
+                                    .get(taste_core::agent_host::EPOCH_META)?
+                                    .as_str()?
+                                    .to_string(),
+                            })
+                        });
                         let _ = events_for_notify
-                            .send(SessionEvent::Update(notification.update))
+                            .send(SessionEvent::Update(notification.update, numbered))
                             .await;
                         Ok(())
                     },
@@ -997,6 +1072,8 @@ impl AgentClient {
                         command_rx,
                         event_tx,
                         serves_terminals,
+                        hosting,
+                        hosted_exit,
                     )
                     .await
                 })
@@ -1011,7 +1088,11 @@ impl AgentClient {
             if let Some(observed) = &observed_for_close {
                 observed.release_all();
             }
-            let error = result.err().map(|e| describe_close_error(&e.to_string()));
+            let said = exit_for_close.lock().ok().and_then(|mut slot| slot.take());
+            let error = match said {
+                Some(said) => Some(describe_close_error(&said)),
+                None => result.err().map(|e| describe_close_error(&e.to_string())),
+            };
             let _ = events_for_close.send(SessionEvent::Closed(error)).await;
         });
 
@@ -1020,7 +1101,33 @@ impl AgentClient {
             commands: command_tx,
             events: event_rx,
             terminals,
+            hosted,
         }
+    }
+}
+
+/// How a session reaches its agent: a process it starts, or the agent
+/// host in the agent's container.
+enum Transport {
+    Process {
+        program: String,
+        args: Vec<String>,
+    },
+    Hosted {
+        host: crate::relocate::HostAgent,
+        start: crate::relocate::HostedStart,
+    },
+}
+
+/// The IDE's MCP bridge on the end of an agent's command line, for an agent
+/// that takes its server through a flag of its own rather than over ACP.
+fn mcp_flag_args(spec: &AgentSpec, mcp_bridge: Option<&(String, Vec<String>)>) -> Vec<String> {
+    match (&spec.mcp_config_flag, mcp_bridge) {
+        (Some(flag), Some((command, bridge_args))) => vec![
+            flag.clone(),
+            crate::registry::mcp_config_json(command, bridge_args),
+        ],
+        _ => Vec::new(),
     }
 }
 
@@ -1131,6 +1238,7 @@ fn resolve_program(program: &str) -> Option<PathBuf> {
 
 /// The session driver: initialize → (authenticate?) → session/new → serve
 /// commands until the UI drops its handle.
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     connection: ConnectionTo<Agent>,
     cwd: PathBuf,
@@ -1139,7 +1247,38 @@ async fn run_session(
     command_rx: async_channel::Receiver<Command>,
     event_tx: async_channel::Sender<SessionEvent>,
     serves_terminals: bool,
+    hosting: Option<crate::hosted::HostedSession>,
+    hosted_exit: std::sync::Arc<tracing_mutex::stdsync::Mutex<Option<String>>>,
 ) -> Result<(), agent_client_protocol::Error> {
+    // Under the agent host: attached to an agent already running, the
+    // session takes its `initialize` and its session from the host and is
+    // never initialized again; started afresh, it goes on as below, its
+    // messages relayed by the host.
+    if let Some(hosting) = hosting {
+        match hosting.ready.await {
+            Ok(Ok(found)) if found.attached => {
+                return attach_session(
+                    &connection,
+                    found.answer,
+                    hosting.go,
+                    resume_session,
+                    command_rx,
+                    event_tx,
+                )
+                .await;
+            }
+            Ok(Ok(_)) => {
+                let _ = hosting.go.send(());
+            }
+            Ok(Err(message)) => {
+                if let Ok(mut slot) = hosted_exit.lock() {
+                    *slot = Some(message);
+                }
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
+        }
+    }
     // First contact can include npx downloading the adapter; generous but
     // bounded, so a dead registry doesn't leave the pane spinning forever.
     let init = match tokio::time::timeout(std::time::Duration::from_secs(180), {
@@ -1254,6 +1393,7 @@ async fn run_session(
                         command_rx,
                         event_tx,
                         auth_methods,
+                        false,
                     )
                     .await;
                 }
@@ -1292,6 +1432,7 @@ async fn run_session(
                     command_rx,
                     event_tx,
                     auth_methods,
+                    false,
                 )
                 .await;
             }
@@ -1359,6 +1500,80 @@ async fn run_session(
         command_rx,
         event_tx,
         auth_methods,
+        false,
+    )
+    .await
+}
+
+/// The attach path, beside resume and load: an agent already running under
+/// its container's host, whose `initialize` and session the host kept, is
+/// taken as if this session had made them — `Ready` for its conversation,
+/// its modes and options as they are now, and a turn it is in the middle
+/// of followed to its end. Its history is the one this machine kept, as
+/// for a resume; what it said past that comes from the host's journal as
+/// ordinary updates after `Ready`.
+async fn attach_session(
+    connection: &ConnectionTo<Agent>,
+    answer: taste_core::agent_host::AttachAnswer,
+    go: tokio::sync::oneshot::Sender<()>,
+    resume_session: Option<Restore>,
+    command_rx: async_channel::Receiver<Command>,
+    event_tx: async_channel::Sender<SessionEvent>,
+) -> Result<(), agent_client_protocol::Error> {
+    let wanted = resume_session.map(|restore| restore.session);
+    let Some(session) = answer
+        .sessions
+        .iter()
+        .find(|s| Some(&s.session) == wanted.as_ref())
+        .or_else(|| answer.sessions.first())
+        .cloned()
+    else {
+        return Err(agent_client_protocol::Error::new(
+            -32603,
+            "the agent host attached to an agent with no session",
+        ));
+    };
+    let auth_methods = answer
+        .initialize
+        .clone()
+        .and_then(|init| serde_json::from_value::<InitializeResponse>(init).ok())
+        .map(|init| init.auth_methods)
+        .unwrap_or_default();
+    let modes = session
+        .modes
+        .clone()
+        .and_then(|modes| serde_json::from_value::<SessionModeState>(modes).ok());
+    let config_options = session
+        .config
+        .clone()
+        .and_then(|config| serde_json::from_value::<Vec<SessionConfigOption>>(config).ok())
+        .unwrap_or_default();
+    let _ = event_tx
+        .send(SessionEvent::Ready {
+            session_id: session.session.clone(),
+            restored: true,
+            replayed: false,
+            restore_failed: false,
+            modes,
+            config_options,
+        })
+        .await;
+    let running = answer.turn.is_some();
+    if let Some(turn) = &answer.turn {
+        let _ = event_tx
+            .send(SessionEvent::TurnRunning { since: turn.since })
+            .await;
+    }
+    // From here the journal's replay, and what the agent says next.
+    let _ = go.send(());
+    serve_commands(
+        connection,
+        session.session.into(),
+        std::collections::VecDeque::new(),
+        command_rx,
+        event_tx,
+        auth_methods,
+        running,
     )
     .await
 }
@@ -1449,11 +1664,12 @@ fn take_waiting(queued: &mut std::collections::VecDeque<Command>) -> TakenMessag
     taken
 }
 
-/// The post-setup command loop, shared by fresh and restored sessions.
-/// Commands arriving while a turn is in flight are queued (Cancel excepted),
-/// never dropped, and run in the order they came: a prompt typed during a
-/// turn runs right after it, after a note that it waited
-/// (`taste_core::queued`).
+/// The post-setup command loop, shared by fresh, restored, and attached
+/// sessions. Commands arriving while a turn is in flight are queued (Cancel
+/// excepted), never dropped, and run in the order they came: a prompt typed
+/// during a turn runs right after it, after a note that it waited
+/// (`taste_core::queued`). `running` is a turn the session attached to in
+/// the middle of, followed to its end first.
 async fn serve_commands(
     connection: &ConnectionTo<Agent>,
     session_id: agent_client_protocol::schema::v1::SessionId,
@@ -1461,7 +1677,43 @@ async fn serve_commands(
     command_rx: async_channel::Receiver<Command>,
     event_tx: async_channel::Sender<SessionEvent>,
     auth_methods: Vec<AuthMethod>,
+    running: bool,
 ) -> Result<(), agent_client_protocol::Error> {
+    if running {
+        // Its end is the host's to say: the line pump answers this with
+        // that turn's own `session/prompt` result (`crate::hosted`).
+        let wait = connection.send_request(agent_client_protocol::UntypedMessage::new(
+            taste_core::agent_host::AWAIT_TURN,
+            serde_json::json!({}),
+        )?);
+        let turn = Box::pin(async move {
+            let value = wait.block_task().await?;
+            serde_json::from_value::<agent_client_protocol::schema::v1::PromptResponse>(value)
+                .map_err(agent_client_protocol::Error::into_internal_error)
+        });
+        match drive_turn(
+            connection,
+            &session_id,
+            turn,
+            &mut queued,
+            &command_rx,
+            &event_tx,
+            &auth_methods,
+        )
+        .await?
+        {
+            Turned::Ended(response) => {
+                let _ = event_tx
+                    .send(SessionEvent::TurnEnded {
+                        reason: response.stop_reason,
+                        usage: response.usage,
+                    })
+                    .await;
+            }
+            Turned::Failed => {}
+            Turned::Over => return Ok(()),
+        }
+    }
     loop {
         // Whether it waited: taken from the queue rather than straight off
         // the channel to an idle loop.
@@ -1485,125 +1737,30 @@ async fn serve_commands(
                         let _ = event_tx.send(SessionEvent::QueuedJoined { count }).await;
                     }
                 }
-                // Keep serving Cancel while the turn runs; the prompt then
-                // resolves with StopReason::Cancelled on its own.
                 let request =
                     connection.send_request(PromptRequest::new(session_id.clone(), blocks));
-                let mut turn = std::pin::pin!(request.block_task());
-                let response = loop {
-                    tokio::select! {
-                        result = &mut turn => match result {
-                            Ok(response) => break Some(response),
-                            Err(error) => {
-                                // A rejected prompt (auth expiry, agent
-                                // hiccup) must not kill the connection.
-                                let message = error.to_string();
-                                let auth_failure = message.contains("Authentication required");
-                                if auth_failure && !auth_methods.is_empty() {
-                                    let _ = event_tx
-                                        .send(SessionEvent::AuthRequired {
-                                            methods: auth_methods.clone(),
-                                        })
-                                        .await;
-                                }
-                                let _ = event_tx
-                                    .send(SessionEvent::PromptFailed { message })
-                                    .await;
-                                if auth_failure {
-                                    // Probed behavior: after rejecting a
-                                    // prompt for auth, the adapter stops
-                                    // answering requests entirely. End the
-                                    // session; the next send spawns fresh.
-                                    return Ok(());
-                                }
-                                break None;
-                            }
-                        },
-                        command = command_rx.recv() => match command {
-                            Ok(Command::Cancel) => {
-                                connection.send_notification(
-                                    CancelNotification::new(session_id.clone()),
-                                )?;
-                                let _ = event_tx.send(SessionEvent::TurnCancelled).await;
-                            }
-                            Ok(Command::CancelAll) => {
-                                connection.send_notification(
-                                    CancelNotification::new(session_id.clone()),
-                                )?;
-                                let _ = event_tx.send(SessionEvent::TurnCancelled).await;
-                                // What waits behind the turn goes too; a
-                                // mode or a setting changed meanwhile stays.
-                                let before = queued.len();
-                                queued.retain(|command| !matches!(command, Command::Prompt { .. }));
-                                let count = before - queued.len();
-                                if count > 0 {
-                                    let _ = event_tx
-                                        .send(SessionEvent::QueuedDropped { count })
-                                        .await;
-                                }
-                            }
-                            Ok(Command::TakeWaiting(reply)) => {
-                                let taken = take_waiting(&mut queued);
-                                let ids: Vec<String> =
-                                    taken.iter().map(|(id, _)| id.clone()).collect();
-                                // Said to the chat before the hook has them,
-                                // so a turn that ends meanwhile cannot send
-                                // them again.
-                                if !ids.is_empty() {
-                                    let _ = event_tx.send(SessionEvent::QueuedTaken { ids }).await;
-                                }
-                                let _ = reply.send(taken);
-                            }
-                            Ok(Command::Withdraw(id)) => {
-                                let before = queued.len();
-                                queued.retain(|command| !is_prompt(command, &id));
-                                if queued.len() < before {
-                                    let _ = event_tx
-                                        .send(SessionEvent::QueuedWithdrawn { ids: vec![id] })
-                                        .await;
-                                }
-                            }
-                            Ok(Command::Expedite(id)) => {
-                                // Still waiting, or nothing: once it has gone
-                                // there is no turn of its to bring forward.
-                                if let Some(at) = queued.iter().position(|c| is_prompt(c, &id)) {
-                                    let kept = queued.remove(at);
-                                    let mut dropped = Vec::new();
-                                    queued.retain(|command| match command {
-                                        Command::Prompt { id, .. } => {
-                                            dropped.push(id.clone().unwrap_or_default());
-                                            false
-                                        }
-                                        _ => true,
-                                    });
-                                    if let Some(kept) = kept {
-                                        queued.push_front(kept);
-                                    }
-                                    connection.send_notification(CancelNotification::new(
-                                        session_id.clone(),
-                                    ))?;
-                                    let _ = event_tx.send(SessionEvent::TurnCancelled).await;
-                                    if !dropped.is_empty() {
-                                        let _ = event_tx
-                                            .send(SessionEvent::QueuedWithdrawn { ids: dropped })
-                                            .await;
-                                    }
-                                }
-                            }
-                            Ok(other) => queued.push_back(other),
-                            Err(_) => return Ok(()), // UI dropped the client
-                        },
+                match drive_turn(
+                    connection,
+                    &session_id,
+                    Box::pin(request.block_task()),
+                    &mut queued,
+                    &command_rx,
+                    &event_tx,
+                    &auth_methods,
+                )
+                .await?
+                {
+                    Turned::Ended(response) => {
+                        let _ = event_tx
+                            .send(SessionEvent::TurnEnded {
+                                reason: response.stop_reason,
+                                usage: response.usage,
+                            })
+                            .await;
                     }
-                };
-                let Some(response) = response else {
-                    continue;
-                };
-                let _ = event_tx
-                    .send(SessionEvent::TurnEnded {
-                        reason: response.stop_reason,
-                        usage: response.usage,
-                    })
-                    .await;
+                    Turned::Failed => {}
+                    Turned::Over => return Ok(()),
+                }
             }
             // Nothing in flight, so nothing waits behind it either.
             Command::Cancel | Command::CancelAll | Command::Withdraw(_) | Command::Expedite(_) => {}
@@ -1680,6 +1837,138 @@ async fn serve_commands(
                         .await;
                 }
             }
+        }
+    }
+}
+
+/// How a turn [`drive_turn`] followed came out.
+enum Turned {
+    Ended(Box<agent_client_protocol::schema::v1::PromptResponse>),
+    /// Refused or failed; the connection goes on.
+    Failed,
+    /// The session is over: the UI dropped its client, or the adapter
+    /// stopped answering after an authentication failure.
+    Over,
+}
+
+type TurnFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    agent_client_protocol::schema::v1::PromptResponse,
+                    agent_client_protocol::Error,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+
+/// Follow one turn to its end, serving Cancel and its kin meanwhile and
+/// queuing everything else behind it.
+async fn drive_turn(
+    connection: &ConnectionTo<Agent>,
+    session_id: &agent_client_protocol::schema::v1::SessionId,
+    mut turn: TurnFuture<'_>,
+    queued: &mut std::collections::VecDeque<Command>,
+    command_rx: &async_channel::Receiver<Command>,
+    event_tx: &async_channel::Sender<SessionEvent>,
+    auth_methods: &[AuthMethod],
+) -> Result<Turned, agent_client_protocol::Error> {
+    // Keep serving Cancel while the turn runs; the prompt then resolves
+    // with StopReason::Cancelled on its own.
+    loop {
+        tokio::select! {
+            result = &mut turn => match result {
+                Ok(response) => return Ok(Turned::Ended(Box::new(response))),
+                Err(error) => {
+                    // A rejected prompt (auth expiry, agent hiccup) must not
+                    // kill the connection.
+                    let message = error.to_string();
+                    let auth_failure = message.contains("Authentication required");
+                    if auth_failure && !auth_methods.is_empty() {
+                        let _ = event_tx
+                            .send(SessionEvent::AuthRequired {
+                                methods: auth_methods.to_vec(),
+                            })
+                            .await;
+                    }
+                    let _ = event_tx
+                        .send(SessionEvent::PromptFailed { message })
+                        .await;
+                    if auth_failure {
+                        // Probed behavior: after rejecting a prompt for
+                        // auth, the adapter stops answering requests
+                        // entirely. End the session; the next send spawns
+                        // fresh.
+                        return Ok(Turned::Over);
+                    }
+                    return Ok(Turned::Failed);
+                }
+            },
+            command = command_rx.recv() => match command {
+                Ok(Command::Cancel) => {
+                    connection.send_notification(CancelNotification::new(session_id.clone()))?;
+                    let _ = event_tx.send(SessionEvent::TurnCancelled).await;
+                }
+                Ok(Command::CancelAll) => {
+                    connection.send_notification(CancelNotification::new(session_id.clone()))?;
+                    let _ = event_tx.send(SessionEvent::TurnCancelled).await;
+                    // What waits behind the turn goes too; a mode or a
+                    // setting changed meanwhile stays.
+                    let before = queued.len();
+                    queued.retain(|command| !matches!(command, Command::Prompt { .. }));
+                    let count = before - queued.len();
+                    if count > 0 {
+                        let _ = event_tx.send(SessionEvent::QueuedDropped { count }).await;
+                    }
+                }
+                Ok(Command::TakeWaiting(reply)) => {
+                    let taken = take_waiting(queued);
+                    let ids: Vec<String> = taken.iter().map(|(id, _)| id.clone()).collect();
+                    // Said to the chat before the hook has them, so a turn
+                    // that ends meanwhile cannot send them again.
+                    if !ids.is_empty() {
+                        let _ = event_tx.send(SessionEvent::QueuedTaken { ids }).await;
+                    }
+                    let _ = reply.send(taken);
+                }
+                Ok(Command::Withdraw(id)) => {
+                    let before = queued.len();
+                    queued.retain(|command| !is_prompt(command, &id));
+                    if queued.len() < before {
+                        let _ = event_tx
+                            .send(SessionEvent::QueuedWithdrawn { ids: vec![id] })
+                            .await;
+                    }
+                }
+                Ok(Command::Expedite(id)) => {
+                    // Still waiting, or nothing: once it has gone there is
+                    // no turn of its to bring forward.
+                    if let Some(at) = queued.iter().position(|c| is_prompt(c, &id)) {
+                        let kept = queued.remove(at);
+                        let mut dropped = Vec::new();
+                        queued.retain(|command| match command {
+                            Command::Prompt { id, .. } => {
+                                dropped.push(id.clone().unwrap_or_default());
+                                false
+                            }
+                            _ => true,
+                        });
+                        if let Some(kept) = kept {
+                            queued.push_front(kept);
+                        }
+                        connection.send_notification(CancelNotification::new(session_id.clone()))?;
+                        let _ = event_tx.send(SessionEvent::TurnCancelled).await;
+                        if !dropped.is_empty() {
+                            let _ = event_tx
+                                .send(SessionEvent::QueuedWithdrawn { ids: dropped })
+                                .await;
+                        }
+                    }
+                }
+                Ok(other) => queued.push_back(other),
+                Err(_) => return Ok(Turned::Over), // UI dropped the client
+            },
         }
     }
 }
