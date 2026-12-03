@@ -1,0 +1,229 @@
+# Spike: running the fleet from a phone
+
+David, 2026-12-02, asking for Remote Control in Claude Code (the main one, not
+Custom), on by default with a way to turn it off; and, once it turned out
+the IDE's auth rules it out: "Maybe we need our own remote control system."
+Then: "Though I'm also considering just giving the agents creds." This note
+covers both paths and what each one costs. Nothing here is built yet.
+
+## Why Claude Code's own Remote Control does not work here
+
+Claude Code's Remote Control (`/remote-control`, `--remote-control`, the
+`remoteControlAtStartup` setting) lets a local session be continued from
+claude.ai/code or the Claude app. The pinned adapter (0.113.0) supports it:
+`remote-control.js` handles the slash command, and on v2 it connects at
+startup when Claude Code's initialize result says
+`remote_control_auto_enable`. The IDE's auth arrangement rules it out on
+three documented counts (code.claude.com/docs/en/remote-control):
+
+- It needs a full-scope claude.ai login made with `/login`. API keys,
+  `ANTHROPIC_AUTH_TOKEN`, `apiKeyHelper`, and `claude setup-token` tokens
+  are all named as blockers. A `setup-token` token is refused as not "a
+  full-scope login token".
+- `ANTHROPIC_BASE_URL` set to anything but `api.anthropic.com` makes it
+  unavailable, even with a claude.ai login.
+- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and the feature-flag switches
+  turn it off too.
+
+The IDE's agents get the base URL of the auth proxy (`taste-authproxy`) and a
+placeholder token. The proxy holds the project's credential, which is an API
+key or a `setup-token` token (`credentials.rs`), so all three counts apply.
+The user's own claude.ai login lives in Claude Code's private storage on
+the host, which the IDE never reads (CLAUDE.md → "Credentials are the
+project's").
+
+## Path A: give the agent a credential of its own
+
+A per-project opt-in under Model and security: "This project's agent signs
+in itself." The user runs `/login` inside that project's agent container (in
+the terminal, or through a card that opens the URL Claude Code prints). That
+is a fresh login, not the machine's, so it doesn't break the rule against
+importing machine credentials. Claude Code keeps it in the agent's home
+volume. For that project, the IDE starts the agent without
+`ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN`, and Remote Control's toggle
+(on by default, as asked) writes `remoteControlAtStartup` where Claude Code
+honours a `true` (only user or managed settings, per the docs; the agent's
+own `~/.claude/settings.json` in its home volume is the user scope, as Claude
+Code sees it). Claude Code (Custom) never offers it.
+
+What it costs:
+
+- **The agent holds a real, full-scope account token.** Today, anything
+  that takes the agent over (a prompt injection from a README, an issue, or a
+  dependency) can spend the project's allocation through the proxy, but it
+  cannot take the credential away with it: the placeholder is worthless
+  outside the proxy, and the proxy is on the host. With Path A the token is
+  in the container, on the agent's side of the boundary, and it is good
+  for the whole claude.ai account (its chats, its other Remote Control
+  sessions, its plan) until the user revokes it. ENVIRONMENTS → "Isolation:
+  the standard, and what meets it" grants a project spending; this is
+  more than spending.
+- **On a cloud host, the token is in GCP**, for the host's week.
+- **What the proxy gives the IDE goes dark for that project**: the Plan
+  gauge and the Utilization tab (the proxy reads the quota headers), spend
+  accounting, and placeholders that die with a restart. The keeper's model
+  access (agent-continuity phase 5) is not needed for that project, since
+  the agent reaches the API itself.
+- **Transcripts on Anthropic's servers** while a session is connected, per
+  the docs. That is Anthropic's product working as designed, and the user's
+  call.
+- **The house rule on adapter features points this way.** When the
+  adapter brings a feature, the IDE uses it rather than keeping its own.
+  Path A follows that rule, and Path B goes against it for a reason that
+  belongs in this note (below).
+
+A use that limits the damage: a claude.ai account kept for agents, separate
+from the user's own, so a stolen token reaches only that account. The IDE
+cannot enforce that, only suggest it.
+
+Effort: small. One setting, one spawn-site branch (with the relocation
+hash's credential exclusion, `relocate.rs`, extended to cover the absence of
+the proxy's variables), the login card, and a test that the setting's
+`false` keeps the agent off the network path Remote Control needs.
+
+## Path B: the IDE's own remote
+
+### What it is for
+
+David works from the coordinator's chat (CLAUDE.md → "Supervision happens
+at the orchestrator level"). Away from the desk, the questions are: is anything
+waiting on me, did anything fail, and can I unblock it. So the first version
+is:
+
+- **The coordinator's chat**, read and written: its transcript, a prompt
+  sent, Stop.
+- **What is waiting on the user**, answerable: permission cards, the agent's
+  questions (`elicit.rs`'s forms), and suggested replies, for every
+  environment, since one blocked agent anywhere is news.
+- **The fleet, one line each**: running, building, failed, stopped, or
+  waiting, with the reason as the IDE's row has it.
+- **A notification** when something starts waiting or fails.
+
+Not in the first version: environment chats other than the coordinator's
+(readable later), the editor, diffs beyond a read-only view, terminals,
+and anything that writes a file.
+
+### Where it runs
+
+In the keeper's process (`taste-keep`, agent-continuity phase 5), whether or
+not a window is open: the window and the keeper share one `taste_serve::Core`
+(phase 4), and a remote attaches to the agent hosts exactly as a returning
+IDE does (phase 2's attach and journal). Concretely:
+
+- **The model of a conversation is already GTK-free.** `chat/model.rs` and
+  `chat/subagents.rs` use no GTK. They move to a core crate, and the remote
+  renders the same items the transcript does, as HTML, rather than a second
+  reading of raw ACP that would drift.
+- **More than one attacher.** Today a newer attachment takes new work. With a
+  remote, the window and a phone may both be attached. The agent host gains a
+  read-only follower kind (journal and live updates, no new work). The
+  remote's writes (a prompt, an answer, Stop) go through the keeper or the
+  window, whichever is attached for work, so there is still one writer and
+  the record stays exactly-once.
+- **Answers already have one path.** A permission answered from the phone is
+  the same `taste_core::standing` and ACP response the card sends. While no
+  IDE is attached, agent-continuity's kept requests are what the phone
+  answers (answering a kept question sends a new prompt, as the returning
+  IDE does).
+
+### How a phone reaches it
+
+The default is reachable from nowhere. The keeper serves the remote on a unix
+socket in `$XDG_RUNTIME_DIR/taste-ide/`, mode 0600. It never opens a port,
+which matches its "binding no listener" commitment in agent-continuity's
+Security section. Getting from a phone to that socket is the user's choice,
+and the IDE has two rungs:
+
+1. **The user's own private network.** Tailscale's `tailscale serve`
+   publishes a local service over HTTPS on the tailnet, with a real
+   certificate for the machine's tailnet name and the caller's tailnet
+   identity in a header. Cloudflare Tunnel does the same with Access in
+   front. The IDE documents the command and checks that what fronts it
+   speaks HTTPS. It never runs the tunnel itself and never reads its
+   configuration. To check: whether `tailscale serve` proxies to a unix
+   socket (otherwise a loopback port, with the auth below doing all the
+   work).
+2. **Through the project's GCP** (the cloud-host machinery,
+   `taste_gcp`): a small relay behind Identity-Aware Proxy, so the phone
+   signs in with the user's Google account and the keeper dials out to it.
+   It works from anywhere with no VPN. To check: Cloud Run's direct IAP
+   integration (a `run.app` URL with IAP and no load balancer), and a
+   relay pinned to one instance so the phone and the keeper meet. It needs
+   new roles in `gcp-setup.sh`'s custom role, and the test that holds that
+   list equal to the crate's.
+
+A relay Taste operates is ruled out: it is infrastructure to run, and
+every transcript would pass through it.
+
+### Sign-in
+
+Anything that can send the remote a prompt can make an agent run commands in
+its container, so the remote sits on the agents' side of the boundary, not
+the host's. It reaches what the agent hosts' attach reaches, and nothing on
+the host: no files outside the files service's view, no git with the user's
+keys, no supervisor acts the coordinator could not already take. Inside that,
+it still needs real sign-in, because the agent's side is still the user's
+allocation and the user's code.
+
+- **Pairing:** the IDE shows a QR code holding the remote's URL and a
+  one-time secret (good for five minutes). The phone opens it and registers a
+  passkey for that origin. WebAuthn needs a secure context, which is one
+  more reason rung 1 must be HTTPS with a real certificate. A self-signed
+  one does not give a secure context, and browsers turn WebAuthn off on a
+  page with a certificate error.
+- **After that:** a passkey assertion starts a session, which is an
+  HTTP-only, `SameSite=Strict` cookie lasting a day, and the IDE lists
+  paired devices where the user can drop one. The keys the server verifies
+  sit in the workspace's state, mode 0600, beside `passkeys.rs`'s.
+  (`passkeys.rs` is the other half of WebAuthn, an authenticator for the
+  port browser, so it shares a file layout, not code.)
+- **The tunnel's identity is a second factor**, not a replacement: a
+  tailnet login or an IAP identity that is not the user's is refused even
+  with a passkey.
+
+### Notifications
+
+Web Push, from the keeper, through the browser vendor's push service. The
+payload is encrypted end to end (RFC 8291), so the vendor sees only that
+something was sent. It says "i-0004 is waiting on a permission" and no
+more. On iOS, Web Push needs the page added to the home screen, so the
+remote is an installable web app (a manifest and a service worker). Waiting
+and failed events come from the same feed the event queue keeps.
+
+### Why this is not "an adapter feature the IDE copies"
+
+House rules say a feature the pinned adapter provides is removed from the
+IDE. Remote Control is provided, and the IDE cannot use it without Path A's
+trade. If Path A is taken for a project, that project uses Claude Code's
+Remote Control and Path B stays off for it. Path B also covers what the
+adapter's cannot: Claude Code (Custom), every other ACP agent, and the fleet
+and its permission cards rather than one session.
+
+### Effort and order
+
+Path B depends on agent-continuity phases 4 and 5 (the core and the keeper).
+After them:
+
+1. The chat model moved to a core crate, and a read-only follower on the
+   agent host. Live: two attachments, one following, the record unchanged.
+2. The remote's server in the keeper: the unix socket, pairing, passkeys,
+   sessions, and the read-only fleet and coordinator transcript. Looked at
+   on a phone over rung 1.
+3. Writes: prompt, Stop, permission and question answers.
+4. Web Push.
+5. Rung 2, if wanted.
+
+## Recommendation
+
+Both can exist, chosen per project, and they do not conflict:
+
+- **Path A** for a project where the user accepts a full account token in
+  the container, ideally an account kept for agents. It is days of work, and
+  it uses Claude Code's own phone app.
+- **Path B** as the IDE's answer for everything else: weeks of work, built
+  after the keeper, covering the fleet rather than one session and keeping
+  the credential on the host.
+
+The question for David is whether Path A's trade is acceptable as a
+per-project opt-in at all. If it is, build it first, since it is small and
+gives a phone today; Path B follows the keeper either way.
