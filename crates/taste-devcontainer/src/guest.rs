@@ -1144,7 +1144,19 @@ mod tests {
         let held = lock_file(path.clone()).await.unwrap();
         assert!(try_lock_file(path.clone()).await.unwrap().is_none());
         drop(held);
-        let had = try_lock_file(path.clone()).await.unwrap();
+        // A flock belongs to the open file, and another test of this binary
+        // forking a process copies every open descriptor into the child until
+        // its exec closes them, so the lock can outlive the drop by that
+        // moment: it failed one gate run in a few (2026-12-02). Let go is let
+        // go within a second, then.
+        let mut had = None;
+        for _ in 0..50 {
+            had = try_lock_file(path.clone()).await.unwrap();
+            if had.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         assert!(had.is_some());
         assert!(try_lock_file(path).await.unwrap().is_none());
     }
