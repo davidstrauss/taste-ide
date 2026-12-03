@@ -1600,9 +1600,11 @@ fn open_workspace(app: &adw::Application, root: std::path::PathBuf) {
     // nothing (`taste_authproxy::credentials`).
     //
     // A keeper serving this folder while no window was open
-    // (`taste_serve::keeper`) is asked to stand down first: it lets the
-    // folder's lock go at once, so this window supervises, and drains
-    // while this window attaches — its agents' next requests come here.
+    // (`taste_serve::keeper`) is asked to stand down first, through its
+    // request file: it lets the folder's lock go at once, so this window
+    // supervises, and drains while this window attaches — its agents' next
+    // requests come here. Only one that does not let go is stopped through
+    // systemd.
     // Off this thread, the application held meanwhile; a probe leaves
     // every keeper alone.
     if std::env::var("TASTE_PROBE_CHECK").is_ok() {
@@ -1620,8 +1622,16 @@ fn open_workspace(app: &adw::Application, root: std::path::PathBuf) {
             })
             .await
             .unwrap_or_default();
-        if !stood.is_empty() {
-            tracing::info!("asked the keeper to stand down: {}", stood.join(", "));
+        if !stood.units.is_empty() {
+            tracing::info!(
+                "asked the keeper to stand down: {}{}",
+                stood.units.join(", "),
+                if stood.stopped {
+                    " (it did not let the folder go, and was stopped)"
+                } else {
+                    ""
+                }
+            );
         }
         taste_serve::start_auth_proxy(runtime::runtime().handle(), &root);
         window::build_window(&app, root).present();

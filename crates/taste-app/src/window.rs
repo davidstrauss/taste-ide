@@ -5416,12 +5416,14 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     // The keeper (docs/spikes/agent-continuity.md, phase 5): what it kept
     // while no window was open is applied here, once — shortly, as the
     // chats come up, and again once the keepers from before this window
-    // have drained and gone — and a keeper is started to stand by for this
+    // have drained and gone — and, once a chat's agent runs under its
+    // container's agent host, a keeper is started to stand by for this
     // window's crash, waiting on the folder's lock until then. Each entry
     // lands in its environment's transcript as a note, or the app log for
     // an environment with no chat here; phase 6 draws them as cards.
     if supervising && !probe_mode {
         let standing_by = root.clone();
+        let hosting = chats.clone();
         let (root, chats) = (root.clone(), chats.clone());
         glib::spawn_future_local(async move {
             glib::timeout_future(std::time::Duration::from_secs(5)).await;
@@ -5434,19 +5436,42 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         .into_iter()
                         .filter(|unit| !unit.contains(&mine))
                         .collect();
-                    taste_serve::keeper::wait_gone(&old, std::time::Duration::from_secs(11 * 60))
+                    let gone = taste_serve::keeper::wait_gone(
+                        &old,
+                        std::time::Duration::from_secs(11 * 60),
+                    );
+                    // Past its drain's bound and still there: stopped
+                    // through systemd, the fallback.
+                    if !gone {
+                        taste_serve::keeper::stop_units(&old);
+                    }
+                    gone
                 })
                 .await
                 .unwrap_or(false);
             if !gone {
-                tracing::warn!("a keeper from before this window did not go in eleven minutes");
+                tracing::warn!(
+                    "a keeper from before this window did not go in eleven minutes, and was stopped"
+                );
             }
             apply_kept(&root, &chats).await;
         });
-        crate::runtime::runtime().spawn_blocking(move || {
-            if let Err(e) = taste_serve::keeper::stand_by(&standing_by) {
-                tracing::warn!("no keeper stands by for this window: {e}");
+        // Only once there is something to keep: a chat's agent started
+        // under its container's agent host, which outlives this window. A
+        // window whose agents all die with it has a keeper wait on its
+        // lock for nothing. Once per window; `stand_by` starts none when
+        // one is already there.
+        let stood = Rc::new(Cell::new(false));
+        hosting.set_on_hosted(move || {
+            if stood.replace(true) {
+                return;
             }
+            let standing_by = standing_by.clone();
+            crate::runtime::runtime().spawn_blocking(move || {
+                if let Err(e) = taste_serve::keeper::stand_by(&standing_by) {
+                    tracing::warn!("no keeper stands by for this window: {e}");
+                }
+            });
         });
     }
 

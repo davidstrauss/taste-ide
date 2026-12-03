@@ -664,7 +664,10 @@ async fn role_of(role: &str) {
                 "stood down {stood:?}; the folder was this IDE's {:.1?} after it asked",
                 asked.elapsed()
             );
-            assert_eq!(stood.len(), 1, "{stood:?}");
+            assert_eq!(stood.units.len(), 1, "{stood:?}");
+            // Asked through its request file and let go by itself: no stop
+            // through systemd, which under the Flatpak may not reach it.
+            assert!(!stood.stopped, "{stood:?}");
             let channel = channel(&root, &container, &env, server(&root)).await;
             let have = archive.recorded_seq(&env).expect("numbers recorded");
             let client = spawn(

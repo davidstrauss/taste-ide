@@ -840,6 +840,15 @@ fn keeper_state(substrate: &crate::substrate::Substrate, name: &str) -> Result<(
     Ok((state.to_string(), revision.to_string()))
 }
 
+/// Whether the files service's container is running in `substrate` as
+/// this build makes it, so a client may connect to it without
+/// [`ensure_container`] building, starting, or replacing anything. A
+/// question that cannot be put says no.
+pub fn is_up(substrate: &crate::substrate::Substrate, workspace_root: &Path) -> bool {
+    keeper_state(substrate, &container_name(workspace_root))
+        .is_ok_and(|(state, revision)| state == "running" && revision == KEEPER_REVISION)
+}
+
 /// Whether [`ensure_container`] will keep a keeper that is already there,
 /// running or stopped, rather than make one — and so needs no image. A
 /// question that cannot be put says no: the answer decides only what the

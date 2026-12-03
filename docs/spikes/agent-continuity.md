@@ -607,6 +607,45 @@ kept requests — are `taste_serve` code that assumes no host.
     whole 660 s before `KillMode=mixed` kills it.
   - The keeper's report of a stretch (when it served, and how long) is
     only its journal; the stretch note needs it written down.
+- **Hardened afterwards** (the "not done" list above, 2026-12-02):
+  - **The stand-down needs no signal.** A returning IDE writes
+    `<key>.keeper.stop` beside the hello (`keeper::ask_to_stand_down`,
+    `{"at_ms"}`); a keeper that started before then — serving or still
+    waiting on the lock — reads it within a quarter second, lets the lock
+    go, and drains and exits by itself. One started after it (the
+    returning IDE's own standby) is not asked by it, so the file is never
+    removed. SIGTERM still drains the same way when it arrives.
+    `systemctl --user stop` is the fallback only: for a keeper still
+    holding the lock `keeper::ASK_GRACE` (5 s) after it was asked, and for
+    one still there after the window's eleven-minute wait for the drain.
+    `tests/stand_down.rs` (no podman, no systemd) asks a serving keeper,
+    a waiting one, and one started after the last ask, and sends no
+    signal: the lock was free 0.25 s after the ask. Live, the keeper test
+    above again: the unit stood down through the file (`stopped: false`),
+    the folder the second IDE's 0.11 s after it asked, the unit gone
+    about a second later, `Served(Drained)`.
+  - **One relocation.** `taste_serve::aim` decides where a chat's agent
+    works and runs; the chat pane and `keeper::target_for` both call it,
+    the keeper with `Hosting::Running` (the agent its host already runs is
+    the container's answer, so the hosting probe a window makes is not
+    asked for), the chat with `Hosting::Asked`.
+  - **A standby only when there is something to keep**: the window starts
+    one the first time a chat's agent starts under its container's agent
+    host (`Chats::set_on_hosted`), and never for a window whose agents die
+    with it.
+  - **The keeper starts no files service.** `attach_running` connects to
+    a VM's files service only when its container runs as this build makes
+    it (`EnvironmentRegistry::running_keeper`, `keeper::is_up`); otherwise
+    the environments are attached without it, and their file requests fail
+    saying the service is not connected. An environment whose config is
+    read through the files service then reads the mirror the last window
+    left; one that cannot be resolved at all is not adopted, and its agent
+    waits alone, as before the keeper.
+  - **Cloud hosts stay deferred**: `attach_running` still skips them, so
+    an agent on a cloud host works alone while no window is open (its
+    model calls refused after the host's hold). Cloud environments are
+    immature (David, 2026-12-02: "don't over-index on how they work now"),
+    and remote.md's Path B′ moves this serving into stations anyway.
 - **Phase 6 needs**: kept entries as cards (`queue::Event::Kept` has
   what was asked and answered; answering one sends a new prompt), and the
   notes `apply_kept` adds made part of the record rather than meta rows

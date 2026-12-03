@@ -1282,6 +1282,10 @@ pub struct ChatPane {
     /// Who focuses the box this chat is typed into — the universal
     /// composer, which is the window's (compose.rs), not this pane's.
     on_focus_composer: RefCell<Option<Rc<dyn Fn(Rc<ChatPane>)>>>,
+    /// Who is told when this chat's agent starts under its container's
+    /// agent host, where it outlives the window — which is when a keeper
+    /// has something to keep (`taste_serve::keeper`).
+    on_hosted: RefCell<Option<Rc<dyn Fn()>>>,
     // --- slash commands ----------------------------------------------------
     command_provider: crate::command_completion::CommandProvider,
     /// Which spawn the live client is: bumped by every `ensure_client`.
@@ -2602,10 +2606,6 @@ impl CustomForm {
 /// The key of the note a refused agent launch writes, which the launch
 /// that succeeds rewrites in place.
 const LAUNCH_NOTE: &str = "launch";
-
-/// The name a chat's agent runs under in its container's agent host: one
-/// chat per environment, so one name.
-const HOSTED_AGENT: &str = taste_core::agent_host::CHAT_AGENT;
 
 /// "Get a token"'s tooltip while it can run.
 const GET_TOKEN_TOOLTIP: &str = "Runs the agent's own sign-in (claude setup-token) in a console \
@@ -4028,6 +4028,7 @@ impl ChatPane {
             permission_detail,
             on_open_document: RefCell::new(None),
             on_focus_composer: RefCell::new(None),
+            on_hosted: RefCell::new(None),
             client: RefCell::new(None),
             probe_posed_choices: Cell::new(false),
             probe_builds: RefCell::new(None),
@@ -5601,27 +5602,13 @@ impl ChatPane {
     /// checkout, socket and mode, read fresh because the mode moves under
     /// us (a container coming up unlocks the workspace mid-conversation).
     fn aim(&self) -> AgentAim {
-        let environment = self.environment.clone();
-        // An environment with no supervisor is one that no longer exists;
-        // safe mode is the only honest answer, and never the host.
-        match self.environments.get(&environment) {
-            // The checkout's own path and the way its files are reached —
-            // this host's, or the keeper of the VM the checkout is in.
-            Some(supervisor) => AgentAim::for_checkout(
-                self.workspace.root(),
-                environment,
-                supervisor.checkout().path().to_path_buf(),
-                supervisor.files(),
-                &self.bridge_command,
-                supervisor.exec().is_container(),
-            ),
-            None => AgentAim::new(
-                self.workspace.root(),
-                environment,
-                &self.bridge_command,
-                false,
-            ),
-        }
+        // The one place that decides it, which the keeper asks too.
+        taste_serve::aim::aim(
+            self.workspace.root(),
+            self.environment.clone(),
+            self.environments.get(&self.environment).as_deref(),
+            &self.bridge_command,
+        )
     }
 
     /// Whether this chat's agent is outside a container that is coming
@@ -5675,17 +5662,14 @@ impl ChatPane {
     ///   spends. Relocating a Claude agent away from a reachable proxy would
     ///   trade a working chat for a topology.
     fn relocation(&self, spec: &taste_acp::AgentSpec) -> Option<taste_acp::Relocation> {
-        use taste_devcontainer::AgentHosting;
-        if taste_acp::sandbox::inside_container() {
-            return None;
-        }
-        let environment = self.environment.clone();
-        let supervisor = self.environments.get(&environment)?;
-        if !supervisor.exec().has_exec_target() {
-            return None;
-        }
-        match supervisor.agent_hosting() {
-            AgentHosting::Yes => {}
+        use taste_serve::aim::Outside;
+        let supervisor = self.environments.get(&self.environment)?;
+        // The one place that decides it, which the keeper asks too, so the
+        // agent it attaches to is the one this chat started
+        // (docs/spikes/agent-continuity.md).
+        match taste_serve::aim::relocation(&supervisor, spec, taste_serve::aim::Hosting::Asked) {
+            Ok(relocation) => Some(relocation),
+            Err(Outside::InsideContainer | Outside::NoExecTarget) => None,
             // `Unknown` is not `No`: the probe simply has not come back, and
             // the environment republishes `Running` when it does, which is
             // when this chat gets its second look. The gate holds every
@@ -5697,62 +5681,32 @@ impl ChatPane {
             // or a chat that gave up on its container — so it is logged,
             // not a row: "starts outside it" was untrue in the first, and
             // in both a transient written into the record for good.
-            AgentHosting::Unknown => {
+            Err(Outside::NotAnswered) => {
                 tracing::info!(
                     "chat {}: not relocated — its container has not yet answered whether it \
                      can host an agent",
                     self.environment
                 );
-                return None;
+                None
             }
-            AgentHosting::No { reason } => {
+            Err(Outside::Refused(reason)) => {
                 self.report_hosting_refusal(&reason);
-                return None;
+                None
+            }
+            // `AgentHosting::Yes` means a channel answered a probe on this
+            // container, but a helper can die (a `podman restart`, an OOM)
+            // between then and now — and an agent pointed at a socket
+            // nothing serves is the exact failure relocation exists to
+            // remove.
+            Err(Outside::NoChannel) => {
+                self.report_hosting_refusal(
+                    "this environment's channel to the IDE is not up — the chat's agent \
+                     stays outside the container, where it can still reach the IDE's \
+                     tools and the auth proxy",
+                );
+                None
             }
         }
-        // The addresses a relocated agent dials are the channel's, inside
-        // the container, and they are only real while the channel is up.
-        // `AgentHosting::Yes` means one answered a probe on this container,
-        // but a helper can die (a `podman restart`, an OOM) between then and
-        // now — and an agent pointed at a socket nothing serves is the exact
-        // failure this batch exists to remove.
-        let Some(paths) = supervisor.channel_paths() else {
-            self.report_hosting_refusal(
-                "this environment's channel to the IDE is not up — the chat's agent \
-                 stays outside the container, where it can still reach the IDE's \
-                 tools and the auth proxy",
-            );
-            return None;
-        };
-        let auth = taste_acp::authproxy::proxies(spec).then_some(taste_acp::AuthForward {
-            socket: paths.auth.clone(),
-        });
-        Some(taste_acp::Relocation {
-            container: supervisor.container_name(),
-            // As whoever the container's commands run as, which is who
-            // the channel's sockets belong to.
-            user: supervisor.container_user(),
-            // Which podman that container is on. The agent follows its
-            // environment onto the substrate; the name alone is not an
-            // address.
-            podman: supervisor.substrate().target().clone(),
-            mcp_socket: paths.mcp,
-            auth,
-            // The IDE's own node when the container runs it, the image's
-            // otherwise (`taste_devcontainer::agentnode`).
-            node_bin: supervisor.agent_node_bin().map(std::path::PathBuf::from),
-            task_dir: supervisor.agent_task_dir().map(std::path::PathBuf::from),
-            // The channel's `task` wrapper, first: the agent's runs of a task
-            // are shown in the Tasks section.
-            task_wrapper: Some(paths.task_wrapper),
-            // Run by the container's agent host, which outlives this IDE:
-            // the agent works on through a dropped attachment, and a chat
-            // that comes back attaches to it (docs/spikes/agent-continuity.md).
-            host: Some(taste_acp::HostAgent {
-                link: supervisor.host_link(),
-                name: HOSTED_AGENT.into(),
-            }),
-        })
     }
 
     /// Whether this chat's session serves the ACP terminal extension, and
@@ -9857,6 +9811,12 @@ impl ChatPane {
         *self.on_focus_composer.borrow_mut() = Some(hook);
     }
 
+    /// Who is told when this chat's agent starts under its container's
+    /// agent host.
+    pub fn set_on_hosted(&self, hook: Rc<dyn Fn()>) {
+        *self.on_hosted.borrow_mut() = Some(hook);
+    }
+
     /// Spawn the selected agent's subprocess if there is no live session.
     fn ensure_client(self: &Rc<Self>, resume: Option<String>) {
         if self.client.borrow().is_some() {
@@ -10014,6 +9974,14 @@ impl ChatPane {
         };
         self.relocated.set(relocating);
         self.refused_launch.borrow_mut().take();
+        // Every relocation is run by the container's agent host, so a
+        // relocated agent outlives this window: a keeper has it to keep.
+        if relocating {
+            let hook = self.on_hosted.borrow().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let refusal_shown = self.keyed_notes.borrow().contains_key(LAUNCH_NOTE);
         if refusal_shown {
             self.note_keyed(

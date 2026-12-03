@@ -2300,6 +2300,32 @@ impl EnvironmentRegistry {
     /// The keeper for `vm` — the files service every checkout in that VM
     /// is reached through — connected on first need. Blocking: it may
     /// build the baseline image in the guest and exec into a container.
+    /// [`Self::keeper_for`] for a client that must start nothing (the
+    /// headless keeper, `taste_serve::keeper`): the files service of `vm`
+    /// connected to when its container runs as this build makes it, and
+    /// `None` otherwise — no image built, no container started or
+    /// replaced, no node deployed. Blocking.
+    pub fn running_keeper(&self, vm: &Vm) -> Result<Option<Arc<Keeper>>> {
+        if let Some(keeper) = self.keepers.lock().unwrap().get(&vm.domain) {
+            if keeper.alive() {
+                return Ok(Some(keeper.clone()));
+            }
+        }
+        let Some(substrate) = self.substrate_of_vm(&vm.domain) else {
+            bail!("{} is not a VM this workspace has registered", vm.domain);
+        };
+        if !crate::keeper::is_up(&substrate, &self.workspace_root) {
+            return Ok(None);
+        }
+        let container = crate::keeper::container_name(&self.workspace_root);
+        let keeper = Keeper::in_container(&substrate, &container, format!("VM {}", vm.domain))?;
+        self.keepers
+            .lock()
+            .unwrap()
+            .insert(vm.domain.clone(), keeper.clone());
+        Ok(Some(keeper))
+    }
+
     pub fn keeper_for(&self, vm: &Vm) -> Result<Arc<Keeper>> {
         if let Some(keeper) = self.keepers.lock().unwrap().get(&vm.domain) {
             if keeper.alive() {
@@ -4125,9 +4151,10 @@ impl EnvironmentRegistry {
     /// (docs/spikes/agent-continuity.md, phase 5). Nothing is booted,
     /// placed, synced, built, or started: only the workspace's VMs already
     /// up on this host are looked at, each registered with its files
-    /// service, and each environment whose checkout is in one adopts its
-    /// own running container by label ([`Supervisor::recheck`]). A cloud
-    /// host is not looked at. The environments found running, in no
+    /// service when that runs ([`Self::running_keeper`], which starts
+    /// none), and each environment whose checkout is in one adopts its own
+    /// running container by label ([`Supervisor::recheck`]). A cloud host
+    /// is not looked at. The environments found running, in no
     /// particular order.
     pub async fn attach_running(self: &Arc<Self>) -> Vec<EnvironmentId> {
         self.restore_from_disk();
@@ -4161,25 +4188,38 @@ impl EnvironmentRegistry {
                 });
                 primary.set_substrate(substrate.clone());
             }
+            // Connected to only if it runs: the files service is started by
+            // a window, never by whoever attaches with none open. Without
+            // it the environments go on, and their file requests fail
+            // saying the service is not connected.
             let registry = self.clone();
             let held = vm.clone();
-            let keeper = match tokio::task::spawn_blocking(move || registry.keeper_for(&held)).await
-            {
-                Ok(Ok(keeper)) => keeper,
-                Ok(Err(e)) => {
-                    tracing::warn!("VM {}: its files service: {e:#}", vm.domain);
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!("VM {}: {e}", vm.domain);
-                    continue;
-                }
-            };
+            let keeper =
+                match tokio::task::spawn_blocking(move || registry.running_keeper(&held)).await {
+                    Ok(Ok(keeper)) => keeper,
+                    Ok(Err(e)) => {
+                        tracing::warn!("VM {}: its files service: {e:#}", vm.domain);
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!("VM {}: {e}", vm.domain);
+                        None
+                    }
+                };
+            if keeper.is_none() {
+                tracing::info!(
+                    "VM {}: its files service is not running; its environments are attached \
+                     without it",
+                    vm.domain
+                );
+            }
             for supervisor in self.list() {
                 if supervisor.checkout().vm() != Some(vm.domain.as_str()) {
                     continue;
                 }
-                supervisor.set_keeper(keeper.clone());
+                if let Some(keeper) = &keeper {
+                    supervisor.set_keeper(keeper.clone());
+                }
                 let checking = supervisor.clone();
                 match tokio::task::spawn_blocking(move || checking.recheck()).await {
                     Ok(Ok(())) => {}

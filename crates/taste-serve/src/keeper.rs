@@ -13,10 +13,18 @@
 //! **One supervisor per folder still holds.** The keeper takes the
 //! folder's instance lock (`taste_core::instance`), waiting on it while an
 //! IDE has it — which is how a keeper started beside a running IDE stands
-//! by for its crash. A SIGTERM — `systemctl --user stop`, which is how a
-//! returning IDE asks — lets the lock go at once and drains: the returning
-//! IDE takes the lock, attaches, and the keeper exits once what it serves
-//! is done, within ten minutes.
+//! by for its crash.
+//!
+//! **A returning IDE asks it to stand down** by writing a request beside
+//! its hello, `<key>.keeper.stop`, saying when it asked. A keeper that
+//! started before then lets the lock go at once and drains: the returning
+//! IDE takes the lock, attaches, and the keeper exits on its own once what
+//! it serves is done, within ten minutes. A file is the door rather than a
+//! signal because a signal may not arrive: under the Flatpak the unit's
+//! main process is `flatpak run`, and nothing says bwrap passes a SIGTERM
+//! into the sandbox. A SIGTERM still drains the same way when it does
+//! arrive, and `systemctl --user stop` is only the fallback, for a keeper
+//! that did not let the lock go when asked, or did not go after its drain.
 //!
 //! **Its hello** is a small file beside the lock, `<key>.keeper`: its pid,
 //! and whether it is waiting for the lock or serving. A closing IDE that
@@ -84,6 +92,68 @@ fn say_hello(root: &Path, phase: &str, attached: usize) {
     }
 }
 
+/// Where a returning IDE asks `root`'s keepers to stand down.
+fn request_path(root: &Path) -> PathBuf {
+    taste_core::instance::supervision_dir().join(format!("{}.keeper.stop", workspace_key(root)))
+}
+
+/// A request to stand down: every keeper that started before `at_ms` (Unix
+/// milliseconds) is asked. A keeper started after it — the returning IDE's
+/// own standby — is not, so the file needs no removing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct StopRequest {
+    at_ms: u64,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Ask `root`'s keepers to stand down: each that started before now lets
+/// the folder's lock go and drains, by itself, within a quarter second.
+pub fn ask_to_stand_down(root: &Path) -> std::io::Result<()> {
+    let path = request_path(root);
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")))?;
+    let part = path.with_extension("stop.part");
+    let request = StopRequest { at_ms: now_ms() };
+    std::fs::write(&part, serde_json::to_vec(&request).unwrap_or_default())?;
+    std::fs::rename(&part, &path)
+}
+
+/// Whether a keeper of `root` that started at `started_ms` has been asked
+/// to stand down.
+fn asked_to_stand_down(root: &Path, started_ms: u64) -> bool {
+    std::fs::read(request_path(root))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<StopRequest>(&bytes).ok())
+        .is_some_and(|request| request.at_ms >= started_ms)
+}
+
+/// What stops a keeper: a returning IDE's request, or a SIGTERM. Polled
+/// every quarter second; which one it was.
+async fn stop_asked(
+    root: &Path,
+    started_ms: u64,
+    term: &mut Option<tokio::signal::unix::Signal>,
+) -> &'static str {
+    loop {
+        if asked_to_stand_down(root, started_ms) {
+            return "a returning IDE asked";
+        }
+        tokio::select! {
+            Some(()) = async {
+                match term.as_mut() {
+                    Some(term) => term.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => return "SIGTERM",
+            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+    }
+}
+
 fn say_goodbye(root: &Path) {
     if hello(root).is_some_and(|h| h.pid == std::process::id()) {
         let _ = std::fs::remove_file(hello_path(root));
@@ -122,7 +192,8 @@ pub enum Exit {
 /// Wait for the folder's lock, or for a stop: `None` when stopped first.
 async fn wait_for_lock(
     root: &Path,
-    term: &mut tokio::signal::unix::Signal,
+    started_ms: u64,
+    term: &mut Option<tokio::signal::unix::Signal>,
 ) -> Option<taste_core::instance::SupervisionLock> {
     say_hello(root, WAITING, 0);
     loop {
@@ -130,7 +201,8 @@ async fn wait_for_lock(
             taste_core::instance::Supervision::Granted(lock) => return Some(lock),
             taste_core::instance::Supervision::HeldElsewhere { .. } => {
                 tokio::select! {
-                    _ = term.recv() => {
+                    why = stop_asked(root, started_ms, term) => {
+                        tracing::info!("keeper: stood down before serving ({why})");
                         say_goodbye(root);
                         return None;
                     }
@@ -141,6 +213,8 @@ async fn wait_for_lock(
     }
 }
 
+/// SIGTERM, watched when it can be: a keeper that cannot watch it still
+/// stands down when asked through its request file.
 fn terminate() -> Option<tokio::signal::unix::Signal> {
     use tokio::signal::unix::{signal, SignalKind};
     match signal(SignalKind::terminate()) {
@@ -154,10 +228,9 @@ fn terminate() -> Option<tokio::signal::unix::Signal> {
 
 /// [`main`]'s work, on the current runtime.
 pub async fn run(root: PathBuf, timing: Timing) -> Exit {
-    let Some(mut term) = terminate() else {
-        return Exit::StoodDown;
-    };
-    let Some(lock) = wait_for_lock(&root, &mut term).await else {
+    let started_ms = now_ms();
+    let mut term = terminate();
+    let Some(lock) = wait_for_lock(&root, started_ms, &mut term).await else {
         return Exit::StoodDown;
     };
     tracing::info!("keeper: serving {}", root.display());
@@ -191,7 +264,7 @@ pub async fn run(root: PathBuf, timing: Timing) -> Exit {
         core.server.clone(),
         targets,
         lock,
-        term,
+        (started_ms, term),
     )
     .await
 }
@@ -206,20 +279,29 @@ pub async fn run_with_targets(
     timing: Timing,
     prepare: impl std::future::Future<Output = (Arc<taste_mcp::McpServer>, Vec<Target>)>,
 ) -> Exit {
-    let Some(mut term) = terminate() else {
-        return Exit::StoodDown;
-    };
-    let Some(lock) = wait_for_lock(&root, &mut term).await else {
+    let started_ms = now_ms();
+    let mut term = terminate();
+    let Some(lock) = wait_for_lock(&root, started_ms, &mut term).await else {
         return Exit::StoodDown;
     };
     let standing = taste_core::StandingAnswers::new(&root);
     standing.hydrate_from(&taste_core::state::load(&root));
     let (server, targets) = prepare.await;
-    serve(root, timing, standing, server, targets, lock, term).await
+    serve(
+        root,
+        timing,
+        standing,
+        server,
+        targets,
+        lock,
+        (started_ms, term),
+    )
+    .await
 }
 
-/// Serve `targets` with the lock held: a stop lets it go at once and
-/// drains.
+/// Serve `targets` with the lock held: a stop — a returning IDE's
+/// request, or a SIGTERM — lets it go at once and drains. `stop` is when
+/// this keeper started and its SIGTERM, if it watches one.
 async fn serve(
     root: PathBuf,
     timing: Timing,
@@ -227,7 +309,7 @@ async fn serve(
     server: Arc<taste_mcp::McpServer>,
     targets: Vec<Target>,
     lock: taste_core::instance::SupervisionLock,
-    mut term: tokio::signal::unix::Signal,
+    stop: (u64, Option<tokio::signal::unix::Signal>),
 ) -> Exit {
     let keep = Keep::new(
         crate::queue::Queue::for_workspace(&root),
@@ -243,12 +325,12 @@ async fn serve(
     let draining = keep.clone();
     let root_for_term = root.clone();
     tokio::spawn(async move {
-        if term.recv().await.is_some() {
-            drop(lock);
-            tracing::info!("keeper: asked to stop; the lock is free, draining");
-            say_hello(&root_for_term, DRAINING, draining.attached());
-            draining.drain();
-        }
+        let (started_ms, mut term) = stop;
+        let why = stop_asked(&root_for_term, started_ms, &mut term).await;
+        drop(lock);
+        tracing::info!("keeper: asked to stop ({why}); the lock is free, draining");
+        say_hello(&root_for_term, DRAINING, draining.attached());
+        draining.drain();
     });
     let ending = keep.run(move || in_flight(&server, &envs)).await;
     say_goodbye(&root);
@@ -289,38 +371,24 @@ async fn target_for(
         .environments
         .get(&env)
         .ok_or("no such environment here")?;
-    let channel = supervisor
+    // Attached to as it runs: the channel to its host is opened again if
+    // this process has none, which starts no agent.
+    supervisor
         .ensure_channel()
         .await
         .map_err(|e| format!("its channel: {e:#}"))?;
-    let paths = channel.paths().clone();
-    let auth = taste_acp::authproxy::proxies(&spec).then(|| taste_acp::AuthForward {
-        socket: paths.auth.clone(),
-    });
-    let relocation = taste_acp::Relocation {
-        container: supervisor.container_name(),
-        user: supervisor.container_user(),
-        podman: supervisor.substrate().target().clone(),
-        mcp_socket: paths.mcp.clone(),
-        auth,
-        node_bin: supervisor.agent_node_bin().map(PathBuf::from),
-        task_dir: supervisor.agent_task_dir().map(PathBuf::from),
-        task_wrapper: Some(paths.task_wrapper.clone()),
-        host: Some(taste_acp::HostAgent {
-            link: supervisor.host_link(),
-            name: taste_core::agent_host::CHAT_AGENT.into(),
-        }),
-    };
+    // Where the chat put its agent, by the chat's own reckoning
+    // (`crate::aim`), so this attaches to the agent the chat started.
+    let relocation = crate::aim::relocation(&supervisor, &spec, crate::aim::Hosting::Running)
+        .map_err(|why| format!("its agent is not in its container: {why:?}"))?;
     let bridge = std::env::current_exe()
         .map(|exe| exe.display().to_string())
         .unwrap_or_default();
-    let aim = taste_acp::AgentAim::for_checkout(
+    let aim = crate::aim::aim(
         core.workspace.root(),
         env.clone(),
-        supervisor.checkout().path().to_path_buf(),
-        supervisor.files(),
+        Some(&supervisor),
         &bridge,
-        supervisor.exec().is_container(),
     );
     Ok(Target {
         env,
@@ -429,8 +497,9 @@ pub fn start_unit(root: &Path) -> Result<String, String> {
         "--collect",
         &format!("--unit={unit}"),
         "--description=Taste keeper: serves a workspace's agents while no IDE is open",
-        // SIGTERM to the keeper alone, which drains; anything left after
-        // the drain's bound is killed with it.
+        // A stop is the fallback (a returning IDE asks through the
+        // request file): SIGTERM to the keeper alone, which drains when it
+        // arrives, and anything left after the drain's bound killed.
         "-p",
         "KillMode=mixed",
         "-p",
@@ -461,23 +530,74 @@ pub fn start_unit(root: &Path) -> Result<String, String> {
     Ok(unit)
 }
 
-/// Ask `root`'s keepers to stop — each lets the folder's lock go at once
-/// and drains — and wait, at most `bound`, for the lock to be free. The
-/// units asked; blocking.
-pub fn stand_down(root: &Path, bound: Duration) -> Vec<String> {
+/// What [`stand_down`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StandDown {
+    /// The keeper units there were, all asked.
+    pub units: Vec<String>,
+    /// Whether the lock stayed held past [`ASK_GRACE`], so the units were
+    /// also stopped through systemd.
+    pub stopped: bool,
+}
+
+/// How long a keeper asked through its request file has to let the lock
+/// go before it is stopped through systemd as well: it polls four times a
+/// second, so only a keeper that does not read the file — wedged, or from
+/// a build before it — takes this long.
+pub const ASK_GRACE: Duration = Duration::from_secs(5);
+
+/// Ask `root`'s keepers to stand down — each lets the folder's lock go at
+/// once and drains, by itself — and wait, at most `bound`, for the lock to
+/// be free. A keeper that has not let it go after [`ASK_GRACE`] is stopped
+/// through systemd, the fallback. Blocking.
+pub fn stand_down(root: &Path, bound: Duration) -> StandDown {
     let units = units(root);
     if units.is_empty() {
-        return units;
+        return StandDown::default();
+    }
+    if let Err(e) = ask_to_stand_down(root) {
+        tracing::warn!("keeper: asking it to stand down: {e}");
+    }
+    let began = Instant::now();
+    let mut stopped = false;
+    while taste_core::instance::held_elsewhere(root) && began.elapsed() < bound {
+        if !stopped && began.elapsed() >= ASK_GRACE {
+            tracing::warn!(
+                "keeper: still holding the folder {} s after it was asked; stopping {}",
+                ASK_GRACE.as_secs(),
+                units.join(", ")
+            );
+            stop_units(&units);
+            stopped = true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    StandDown { units, stopped }
+}
+
+/// Wait, at most `bound`, for `root`'s lock to be let go. Whether it was;
+/// blocking.
+pub fn wait_free(root: &Path, bound: Duration) -> bool {
+    let began = Instant::now();
+    while taste_core::instance::held_elsewhere(root) {
+        if began.elapsed() >= bound {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// Stop `units` through systemd, not waiting: the fallback for a keeper
+/// that did not stand down when asked, or did not go after its drain.
+pub fn stop_units(units: &[String]) {
+    if units.is_empty() {
+        return;
     }
     let _ = host_command("systemctl")
         .args(["--user", "stop", "--no-block"])
-        .args(&units)
+        .args(units)
         .status();
-    let began = Instant::now();
-    while taste_core::instance::held_elsewhere(root) && began.elapsed() < bound {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    units
 }
 
 /// Wait, at most `bound`, until none of `units` is running or stopping. Whether

@@ -139,6 +139,9 @@ pub struct Chats {
     /// Who focuses the box a chat is typed into (the universal composer),
     /// told which chat asked so its slash commands can complete there.
     on_focus_composer: RefCell<Option<Rc<dyn Fn(Rc<ChatPane>)>>>,
+    /// Who is told when a chat's agent starts under its container's agent
+    /// host, where it outlives the window.
+    on_hosted: RefCell<Option<Rc<dyn Fn()>>>,
     /// The results listing at the column's foot (results.rs): the hits in
     /// the conversation on screen. Every other conversation's count goes to
     /// its row in the backlog through `on_inner_hits`.
@@ -247,6 +250,7 @@ impl Chats {
             on_readiness: RefCell::new(None),
             on_open_document: RefCell::new(None),
             on_focus_composer: RefCell::new(None),
+            on_hosted: RefCell::new(None),
             results,
             search: RefCell::new(None),
             on_inner_hits: RefCell::new(None),
@@ -818,6 +822,12 @@ impl Chats {
         *self.on_focus_composer.borrow_mut() = Some(Rc::new(hook));
     }
 
+    /// Who is told when a chat's agent starts under its container's agent
+    /// host — each time one does.
+    pub fn set_on_hosted(&self, hook: impl Fn() + 'static) {
+        *self.on_hosted.borrow_mut() = Some(Rc::new(hook));
+    }
+
     /// This environment's pane, building it if this is the first time
     /// anyone has wanted a conversation here.
     fn ensure_pane(self: &Rc<Self>, env: &EnvironmentId) -> Rc<ChatPane> {
@@ -848,6 +858,16 @@ impl Chats {
                 }
             });
             pane.set_hooks(persist, busy);
+            {
+                let weak = Rc::downgrade(self);
+                pane.set_on_hosted(Rc::new(move || {
+                    let Some(chats) = weak.upgrade() else { return };
+                    let hook = chats.on_hosted.borrow().clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }));
+            }
             {
                 let weak = Rc::downgrade(self);
                 pane.set_on_focus_composer(Rc::new(move |pane| {

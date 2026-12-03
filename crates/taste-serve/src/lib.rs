@@ -20,6 +20,7 @@ use taste_devcontainer::EnvironmentRegistry;
 use taste_flatpak::Packager;
 use taste_mcp::McpServer;
 
+pub mod aim;
 pub mod channel;
 pub mod keep;
 pub mod keeper;
