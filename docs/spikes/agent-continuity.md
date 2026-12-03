@@ -141,10 +141,13 @@ listener. Nothing new crosses the host boundary.
 
 ## Limits David accepted
 
-- No lingering (David chose not to enable it): user services stop at
-  logout, so work survives an IDE restart but not a logout. A cloud host
-  keeps running in GCP for its week either way; its agent's model access
-  stops with the keeper.
+- Agents and builds respect the user's lingering setting (David: "agents
+  and builds respect my user's 'lingering' configuration"). The keeper and
+  every VM are systemd user units, so they go on after a logout exactly
+  when the user's systemd lingers (`loginctl enable-linger`), and stop at
+  a logout when it does not. The IDE never turns lingering on or off, and
+  never offers to. A cloud host runs in GCP for its week either way; its
+  agent's model access is the keeper's, and so follows the same setting.
 - A turn cut by the VM's 8-hour ceiling loses its tool call in progress.
 
 ## Phases
