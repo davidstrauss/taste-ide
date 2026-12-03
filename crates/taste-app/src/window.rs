@@ -5425,9 +5425,10 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         let standing_by = root.clone();
         let hosting = chats.clone();
         let (root, chats) = (root.clone(), chats.clone());
+        let marks = Rc::new(RefCell::new(taste_serve::queue::Marks::default()));
         glib::spawn_future_local(async move {
             glib::timeout_future(std::time::Duration::from_secs(5)).await;
-            apply_kept(&root, &chats).await;
+            apply_kept(&root, &chats, &marks).await;
             let before = root.clone();
             let gone = crate::runtime::runtime()
                 .spawn_blocking(move || {
@@ -5454,7 +5455,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                     "a keeper from before this window did not go in eleven minutes, and was stopped"
                 );
             }
-            apply_kept(&root, &chats).await;
+            apply_kept(&root, &chats, &marks).await;
         });
         // Only once there is something to keep: a chat's agent started
         // under its container's agent host, which outlives this window. A
@@ -6006,8 +6007,14 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
 
 /// Apply what the keeper kept while no window was open
 /// (`taste_serve::queue`), each entry once: read off this thread, shown on
-/// it, and marked applied off it again.
-async fn apply_kept(root: &std::path::Path, chats: &Rc<crate::chats::Chats>) {
+/// it, and marked applied off it again — each entry only once its chat has
+/// written it to its own record, so a window that quits first leaves it
+/// for the next (`taste_serve::queue::Marks`).
+async fn apply_kept(
+    root: &std::path::Path,
+    chats: &Rc<crate::chats::Chats>,
+    marks: &Rc<RefCell<taste_serve::queue::Marks>>,
+) {
     let queue = taste_serve::queue::Queue::for_workspace(root);
     let reading = queue.clone();
     let pending = crate::runtime::runtime()
@@ -6021,8 +6028,24 @@ async fn apply_kept(root: &std::path::Path, chats: &Rc<crate::chats::Chats>) {
         }
         Err(_) => return,
     };
-    let Some(last) = pending.last().map(|entry| entry.n) else {
+    let pending = marks.borrow_mut().offer(pending);
+    if pending.is_empty() {
         return;
+    }
+    // Moves the mark off this thread whenever a confirmation advances it.
+    let confirm: Rc<dyn Fn(u64)> = {
+        let (marks, queue) = (marks.clone(), queue.clone());
+        Rc::new(move |n| {
+            let moved = marks.borrow_mut().confirm(n);
+            if let Some(mark) = moved {
+                let queue = queue.clone();
+                crate::runtime::runtime().spawn_blocking(move || {
+                    if let Err(e) = queue.mark_applied(mark) {
+                        tracing::warn!("marking what the keeper kept as applied: {e}");
+                    }
+                });
+            }
+        })
     };
     // A batch per environment, which its chat shows under its
     // conversation once that is drawn and caught up (`ChatPane::take_kept`).
@@ -6038,20 +6061,15 @@ async fn apply_kept(root: &std::path::Path, chats: &Rc<crate::chats::Chats>) {
             .ok()
             .and_then(|env| chats.pane_for(&env));
         match pane {
-            Some(pane) => pane.take_kept(entries),
+            Some(pane) => pane.take_kept(entries, confirm.clone()),
             None => {
                 for entry in entries {
                     let line = entry.describe();
                     taste_core::app_log::push("info", "keeper", &format!("{env}: {line}"));
+                    confirm(entry.n);
                 }
             }
         }
-    }
-    let marked = crate::runtime::runtime()
-        .spawn_blocking(move || queue.mark_applied(last))
-        .await;
-    if let Ok(Err(e)) = marked {
-        tracing::warn!("marking what the keeper kept as applied: {e}");
     }
 }
 

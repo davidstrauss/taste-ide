@@ -94,7 +94,7 @@ impl Queued {
             .map_or(String::new(), |hm| format!("{hm} UTC — "));
         let what = match &self.event {
             Event::Refused { tool } => {
-                format!("{tool} was refused unrun: no IDE was attached")
+                format!("{tool} was not run: no IDE was attached")
             }
             Event::Kept {
                 request: KeptKind::Permission,
@@ -120,6 +120,48 @@ impl Queued {
             Event::Memory { tool, name } => format!("{tool}: {name}"),
         };
         format!("{when}{what}")
+    }
+}
+
+/// Which pending entries a window has handed out and which of those have
+/// been written to their chat's own record. The queue's mark may only pass
+/// a contiguous run of entries written, so one still waiting on its chat is
+/// re-offered by a relaunch rather than lost, and nothing is offered twice
+/// within a window.
+#[derive(Debug, Default)]
+pub struct Marks {
+    /// Offered, and whether written yet, by number.
+    offered: std::collections::BTreeMap<u64, bool>,
+    /// The highest number the mark has been taken to.
+    mark: u64,
+}
+
+impl Marks {
+    /// Those of `pending` not offered before, which are now offered.
+    pub fn offer(&mut self, pending: Vec<Queued>) -> Vec<Queued> {
+        let mut fresh = Vec::new();
+        for entry in pending {
+            if entry.n > self.mark && !self.offered.contains_key(&entry.n) {
+                self.offered.insert(entry.n, false);
+                fresh.push(entry);
+            }
+        }
+        fresh
+    }
+
+    /// Entry `n` is written. The new mark, if it moved: the highest number
+    /// below which every entry offered is written.
+    pub fn confirm(&mut self, n: u64) -> Option<u64> {
+        *self.offered.get_mut(&n)? = true;
+        let before = self.mark;
+        while let Some(entry) = self.offered.first_entry() {
+            if !*entry.get() {
+                break;
+            }
+            self.mark = *entry.key();
+            entry.remove();
+        }
+        (self.mark > before).then_some(self.mark)
     }
 }
 
@@ -292,6 +334,38 @@ mod tests {
         );
         assert_eq!(queue.append("e1", refused("git_fetch")).unwrap(), 3);
         assert_eq!(queue.pending().unwrap()[0].n, 3);
+    }
+
+    /// Entries confirmed out of order move the mark only past the
+    /// contiguous run, and a relaunch is offered the rest.
+    #[test]
+    fn the_mark_passes_only_a_contiguous_run_of_written_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Queue::at(dir.path());
+        for tool in ["a", "b", "c", "d"] {
+            queue.append("e", refused(tool)).unwrap();
+        }
+        let mut marks = Marks::default();
+        let offered = marks.offer(queue.pending().unwrap());
+        assert_eq!(offered.len(), 4);
+        assert!(
+            marks.offer(queue.pending().unwrap()).is_empty(),
+            "never offered twice in a window"
+        );
+        // 3 and 2 written, 1 not: the mark stays.
+        assert_eq!(marks.confirm(3), None);
+        assert_eq!(marks.confirm(2), None);
+        assert_eq!(marks.confirm(1), Some(3));
+        queue.mark_applied(3).unwrap();
+        // The window quits with 4 unwritten.
+        drop(marks);
+        let mut relaunched = Marks::default();
+        let again = relaunched.offer(queue.pending().unwrap());
+        assert_eq!(again.iter().map(|e| e.n).collect::<Vec<_>>(), vec![4]);
+        assert_eq!(relaunched.confirm(4), Some(4));
+        assert_eq!(relaunched.confirm(4), None, "confirmed once");
+        queue.mark_applied(4).unwrap();
+        assert!(queue.pending().unwrap().is_empty());
     }
 
     /// A drain cut off partway leaves the mark at the last entry applied:

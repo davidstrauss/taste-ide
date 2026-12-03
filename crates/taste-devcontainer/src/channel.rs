@@ -3737,7 +3737,7 @@ mod tests {
             .await
             .expect("replaced once the turn ended");
         assert!(
-            waited.elapsed() >= Duration::from_millis(900),
+            waited.elapsed() >= Duration::from_millis(1500),
             "waited for the turn: {:?}",
             waited.elapsed()
         );
@@ -3750,7 +3750,8 @@ mod tests {
     }
 
     /// Attach to an old host by hand, as an IDE of its own protocol would,
-    /// start the fake agent under it, and set it on a turn of about 1.5s:
+    /// start the fake agent under it, and set it on a turn of about 4.5s (long enough that a loaded machine
+    /// cannot let it end before the caller is waiting on it):
     /// the old host's pid. The attachment lives on in a task.
     async fn old_attach(env: &EnvironmentId) -> u32 {
         let mut stream = tokio::net::UnixStream::connect(environment::container_attach_socket(env))
@@ -3864,7 +3865,7 @@ mod tests {
             let n = stream.read(&mut chunk).await.unwrap();
             buf.extend_from_slice(&chunk[..n]);
         };
-        say(&mut stream, line(acp, prompt(3, &session, "/slow 10 150"))).await;
+        say(&mut stream, line(acp, prompt(3, &session, "/slow 30 150"))).await;
         // Kept attached, reading, until the host goes.
         tokio::spawn(async move {
             let mut chunk = [0u8; 4096];

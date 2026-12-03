@@ -1514,6 +1514,9 @@ pub struct ChatPane {
     /// What the keeper kept for this chat while no IDE was attached, held
     /// until the conversation is drawn and caught up ([`ChatPane::take_kept`]).
     kept_waiting: RefCell<Vec<taste_serve::queue::Queued>>,
+    /// Told each kept entry's number once the chat's own record holds it,
+    /// which is when the queue may count it applied.
+    kept_written: RefCell<Option<Rc<dyn Fn(u64)>>>,
     /// A kept question being asked again on the card: its number, for
     /// [`ChatPane::on_questions`] to take.
     asking_kept: Cell<Option<u64>>,
@@ -4198,6 +4201,7 @@ impl ChatPane {
             reattach_began: Cell::new(None),
             away_turn: Cell::new(None),
             kept_waiting: RefCell::new(Vec::new()),
+            kept_written: RefCell::new(None),
             asking_kept: Cell::new(None),
             stash_session: RefCell::new(None),
             replay_record: RefCell::new(Vec::new()),
@@ -4866,10 +4870,17 @@ impl ChatPane {
     /// (`taste_serve::queue`): held until the conversation is drawn and
     /// caught up, then shown under it — the stretch's note, a card for each
     /// request it answered in the user's absence, and a note for the rest.
-    pub fn take_kept(self: &Rc<Self>, entries: Vec<taste_serve::queue::Queued>) {
+    /// `written` is called with each entry's number once its record is
+    /// written, so a window that quits first leaves it in the queue.
+    pub fn take_kept(
+        self: &Rc<Self>,
+        entries: Vec<taste_serve::queue::Queued>,
+        written: Rc<dyn Fn(u64)>,
+    ) {
         if entries.is_empty() {
             return;
         }
+        *self.kept_written.borrow_mut() = Some(written);
         self.kept_waiting.borrow_mut().extend(entries);
         self.release_kept();
     }
@@ -4900,6 +4911,7 @@ impl ChatPane {
     fn show_kept(self: &Rc<Self>, mut entries: Vec<taste_serve::queue::Queued>) {
         use taste_serve::queue::{Event, KeptKind};
         self.finalize_stream();
+        let numbers: Vec<u64> = entries.iter().map(|entry| entry.n).collect();
         let count = |kind: KeptKind| {
             entries
                 .iter()
@@ -4950,7 +4962,7 @@ impl ChatPane {
                     self.update_model(|model| model.kept(card));
                 }
                 Event::Refused { tool } => self.meta_row(&format!(
-                    "{} — {tool} was refused unrun: no IDE was attached",
+                    "{} — {tool} was not run: no IDE was attached",
                     model::local_time(&entry.at, false)
                 )),
                 Event::Wrote { path } => self.meta_row(&format!(
@@ -4961,6 +4973,11 @@ impl ChatPane {
                     "{} — {tool}: {name}, while no IDE was attached",
                     model::local_time(&entry.at, false)
                 )),
+            }
+        }
+        if let Some(written) = self.kept_written.borrow().clone() {
+            for n in numbers {
+                written(n);
             }
         }
         if !self.busy.get() {
@@ -13394,7 +13411,7 @@ impl ChatPane {
             call.status = ToolCallStatus::InProgress;
             self.render_update(SessionUpdate::ToolCall(call));
         }
-        self.take_kept(probe_kept_entries());
+        self.take_kept(probe_kept_entries(), Rc::new(|_| {}));
         if running {
             // Followed from before this window came: its prompt reached the
             // host 25 minutes ago.
@@ -14757,7 +14774,7 @@ impl ChatPane {
         end_turn(self);
         // What a keeper kept while no IDE was attached, taken as the
         // returning window takes it, and a kept permission allowed now.
-        self.take_kept(probe_kept_entries());
+        self.take_kept(probe_kept_entries(), Rc::new(|_| {}));
         self.answer_kept(1);
         live(
             self,
