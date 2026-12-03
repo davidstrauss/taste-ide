@@ -213,17 +213,125 @@ After them:
 4. Web Push.
 5. Rung 2, if wanted.
 
+## Path B′: environments and clients as peers
+
+David, 2026-12-02: "I'm kind of interested in a Path B, but that still
+allows interacting with running cloud envs with the IDE shut down. It may
+imply that envs <-> IDE/clients are architecturally peers." And: "Cloud envs
+are pretty immature, so don't over-index on how they work now." So this
+section assumes only that a VM may run on a machine other than the one
+the IDE runs on, and that this machine may be off while it does. It says
+nothing about how such a VM is made or reached.
+
+Path B as written puts the remote's server in the keeper, on the machine
+the IDE runs on. That is the wrong place once a VM can run elsewhere: with
+this machine off, no keeper runs, and the VM's agents lose their model
+access, their MCP tools, and any client that could reach them. The fix is to
+move the serving into the VM itself and make every client, the IDE window
+included, an equal attacher.
+
+### The shape
+
+**A station per VM**, in the guest and outside every environment's
+container, outliving them as the files service's keeper does
+(`taste_devcontainer::keeper`, one container per VM from the IDE's own
+image). The keeper is the natural thing to grow into it: the IDE's own code
+is already running there, for each VM, beside the checkouts. The station
+serves, for every environment in its VM:
+
+- **The agents.** It attaches to each container's agent host locally (no
+  exec through ssh) and holds the conversation's record, sequence-numbered,
+  as the authority. Today the record is the IDE's, on this host; in this
+  shape each client keeps a copy brought up to date by sequence number.
+  Existing records are read once to seed it and never rewritten.
+- **Model access.** The auth proxy runs in the station, holding the
+  project's credential, and the agent still gets only a placeholder. The
+  credential moves from this host's process into the VM's guest. It stays
+  out of reach of the agent and of repository code, which are confined to
+  their container, but a container escape into the guest would now reach it.
+  That is the one boundary this shape weakens, and it is the price of model
+  access with this machine off; Path A has the same exposure, and worse,
+  since there the token is in the container.
+- **The window-free MCP tools** (agent-continuity's first kind), the same
+  `taste_serve` code the window runs, with the disk as the truth.
+- **Requests that need the user**: kept and served to whichever client
+  answers first, with the project's standing answers replicated to it.
+- **One client endpoint**, which every client uses: the IDE window, a phone,
+  or an IDE on a second machine.
+
+**Clients are peers of each other and attachers of stations.** The IDE
+window becomes one client with powers the others lack: the user's keys
+(fetch, push, signing), the folder and its mirror, the window-bound tools,
+and the supervisor's acts that need the user's cloud identity (making and
+deleting VMs). A phone is a client with a subset. Writes from any client
+(a prompt, an answer, Stop) go to the station, which serialises them, so
+the record stays exactly-once without a "newest attachment wins" rule
+between clients.
+
+**What becomes of the keeper on this host** (agent-continuity phase 5).
+For VMs on this machine, the station does the keeper's job from inside the
+VM, so the host-side keeper is not needed for model access or tools. With
+this machine off, its VMs are off too, so nothing is lost. What stays
+host-side is the close's sync of the user's work into the peers, which
+already runs before the IDE exits.
+
+**The fleet view** is assembled by a client from every station it can
+reach. Each station reports its own environments. A phone reaches them
+through the relay (rung 2 above), which every station dials out to. The
+relay just forwards traffic; the station is the authority.
+
+**The coordinator** is an environment like any other, so it is reachable
+with this machine off exactly when its VM runs elsewhere (ROADMAP →
+"Personal in the cloud"). Until then, with this machine off, a phone talks
+to the environments whose VMs run elsewhere, one by one, and the fleet line
+for the rest says they are off.
+
+**Git with this machine off:** commits pile up in the environment's
+checkout and come back to its peer at the next attach, as they do now. A
+push needs the user's keys, so it waits for the window, unless the project
+gives the environment a credential of its own (the GCP credentials plan's
+territory, not this note's).
+
+### What it changes in the plan
+
+- **Phase 4** (the window-free core in `taste_serve`) is exactly what a
+  station runs. It stands as it is.
+- **Phase 5** splits: the station (in the VM, grown from the files
+  keeper) in place of the host-side `taste-keep`, and the window
+  reattaching through the station rather than to agent hosts directly, so
+  there is one path for every client, not one for the window and another
+  for the rest. Agent-continuity's event queue becomes the station's
+  feed, which every client reads from its own mark.
+- **The remote** (Path B's steps) is then a client, not a server: the
+  station already serves; the phone needs pairing, a page, and the relay.
+
+### What it costs
+
+- **The credential in the guest**, as above.
+- **Shipping and updating the station** in every VM. The station is the
+  IDE's own code, so its version follows the IDE's: a client newer than a
+  station updates it when no turn is running, and supports stations one
+  version behind (the version skew rule agent-continuity already has).
+- **Authority moves away from this machine.** The chat record, kept
+  requests, and fleet state each have one home per VM rather than one in
+  the IDE. Losing a VM loses what it did not yet hand to a client, which
+  for the record is what no client has yet seen.
+
 ## Recommendation
 
-Both can exist, chosen per project, and they do not conflict:
+Build toward Path B′, in an order that does not commit to it early:
 
-- **Path A** for a project where the user accepts a full account token in
-  the container, ideally an account kept for agents. It is days of work, and
-  it uses Claude Code's own phone app.
-- **Path B** as the IDE's answer for everything else: weeks of work, built
-  after the keeper, covering the fleet rather than one session and keeping
-  the credential on the host.
-
-The question for David is whether Path A's trade is acceptable as a
-per-project opt-in at all. If it is, build it first, since it is small and
-gives a phone today; Path B follows the keeper either way.
+- **Now, common to every shape:** phase 4 (the window-free core), and
+  phase 5's parts that do not depend on where they run: kept requests,
+  window-bound holds, the event queue as a numbered feed, and attach by
+  sequence number. All of it lives in `taste_serve` and runs the same
+  whether it ends up in a host-side keeper or a station in the VM.
+- **David's decision before phase 5's placement:** whether the project's
+  credential may live in a VM's guest (Path B′) or must stay on this
+  machine (the keeper as agent-continuity designs it). Everything else in
+  B′ follows from that one answer.
+- **Path A** stays available as a per-project opt-in if a phone is wanted
+  before B′ exists, with its larger exposure (a full account token in the
+  container) said plainly where it is turned on.
+- **The remote client** (pairing, passkeys, the page, Web Push, the relay)
+  comes after the station, since a client needs something to attach to.
