@@ -841,12 +841,19 @@ to.
   questions. Only the rung below both — no podman, nothing to relocate
   into — spawns confined outside a container against a stand-in workspace,
   with no exec target at all; that path is permanent infrastructure, not
-  legacy. An agent living in the container dies with a
-  reload, so continuity comes from the persisted session id and
-  `session/load`, never from the process outliving anything — which works
-  only because the cwd and the home volume are identical in both
-  topologies. Changing either at one spawn site and not the other silently
-  loses every conversation.
+  legacy. An agent living in the container is run by that container's
+  agent host, which outlives the IDE: a window that quits or crashes
+  leaves it working, the keeper (`taste-keep`) serves it while no window
+  is open, and the next window attaches to the same process and catches
+  up from the host's numbered journal rather than starting another
+  (docs/spikes/agent-continuity.md). What ends the process — a reload, a
+  rebuild, a relocation, a VM stopped — still ends it, and across those
+  continuity comes from the persisted session id and `session/load`,
+  which works only because the cwd and the home volume are identical in
+  both topologies. Changing either at one spawn site and not the other
+  silently loses every conversation; and where an attach finds the agent
+  is decided once (`taste_serve::aim`), for the chat and the keeper alike,
+  so the two cannot name different ones.
 - New agent integrations go through ACP. The `EmbeddedAgent` escape hatch is
   for capabilities ACP cannot express yet — justify in the PR.
 - **Neither agents nor the repo are trusted.** Agents launch only confined

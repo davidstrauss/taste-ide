@@ -405,12 +405,15 @@ Host (Flatpak sandbox)                      ← the boundary is HERE
           └── podman (rootless, via flatpak-spawn --host when sandboxed)
                 ├── agent host      ← `podman exec -d node`, one per env
                 │     · binds /tmp/taste-ide-<env>/{mcp,auth}.sock IN HERE
-                │     · outlives the IDE; the IDE attaches through a bridge
+                │     · outlives the IDE; the IDE (or, with no window open,
+                │       the keeper) attaches through a bridge
                 │       (`podman exec -i node`) whose stdio carries the mux
+                │     · runs the agent, and journals what it says, numbered
                 └── devcontainer   ← terminals, builds, AND the agent
                       └── agent subprocess (e.g. claude-code-acp)
                             · the workspace is right there
-                            · talks ACP over stdio to taste-ide
+                            · started by the agent host, outlives the IDE
+                            · talks ACP over stdio, relayed by its host
                             · talks MCP, and pays for turns, over the
                               channel's in-container sockets
 ```
@@ -474,15 +477,33 @@ two config authorities, and a last-resort rung that is neither.
 > outside-confined when it cannot host, saying so in the transcript.
 > Details in `docs/ENVIRONMENTS.md` → Relocation.
 
-**Continuity comes from persisted state, not from the process.** The
-earlier design made the agent a sibling of the IDE so a container reload
-could not touch it. That turned out to be the wrong mechanism for the
-right goal: what must survive is the *conversation*, and it does because
-the IDE persists every chat's session id (`taste_core::state`,
-one `ChatEntry` per environment) while the agent
-keeps its history, and `session/load` reassembles them. An IDE restart
-already kills the agent outright and the chat comes back; a container
-rebuild is the same event. Covered by tests, not by hope.
+**The agent outlives the window; the conversation outlives the process.**
+An agent in a container is run by that container's agent host, not by
+the IDE (docs/spikes/agent-continuity.md, 2026-12-02): the host journals
+every message it relays, numbered, and the agent works on when the window
+goes — a quit, a crash, a kill. While no window is open the keeper
+(`taste-keep`, a transient systemd user unit) attaches in the window's
+place: it lets the agent's model calls through, answers what it can
+without the user, and keeps the rest — a call that needed the window, a
+permission declined and a question cancelled after a hold, the stretch it
+served — in a queue the next window applies once (`taste_serve::queue`).
+That window asks the keeper to stand down (a request file, no signal),
+attaches to the same process, and asks the journal for what lies above
+the chat's record's last number. The chat says it is reattaching while it
+catches up; a turn still running reads "Working since 14:02, while the
+IDE was away"; and what was kept comes in as the stretch's note ("The IDE
+was away 14:02–16:40. 3 turns ran; 2 questions and 1 permission are kept
+for you.") and cards the user answers, each answer a new prompt.
+
+What ends the process — a reload, a rebuild, a relocation, a VM stopped —
+still ends it, and across those continuity comes from persisted state, as
+it did for every restart before the host ran the agent: the IDE persists
+every chat's session id (`taste_core::state`, one `ChatEntry` per
+environment), the agent keeps its history, and `session/load`
+reassembles them. Both work because nothing addressable differs between
+the two topologies: the same cwd, the same home volume, and one decision
+of where the agent is (`taste_serve::aim`) for the chat and the keeper.
+Covered by tests, live ones included, not by hope.
 
 **A transcript is a model of rows, drawn only near the reader.** Every
 row the chat pane shows comes from one stream of records, kept per

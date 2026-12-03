@@ -183,7 +183,8 @@ Each passes the gate.
    and kept cards, looked at in probes. Live: a turn the host began from a
    handed-over message, followed by the chat attached when it began (see
    "Phase 6, as built").
-7. CLAUDE.md, ARCHITECTURE, and ENVIRONMENTS → Relocation.
+7. **Done (2026-12-02).** CLAUDE.md, ARCHITECTURE, and ENVIRONMENTS →
+   Relocation (see "Phase 7, as built").
 
 ## Phase 1, as built
 
@@ -740,3 +741,26 @@ kept requests — are `taste_serve` code that assumes no host.
   word instead. A permission's kept request is not offered to be
   asked again as a permission card, since the call it asked about is long
   over: allowing it is a message to the agent, which decides.
+
+## Phase 7, as built
+
+- **CLAUDE.md**'s commitment that continuity comes "never from the
+  process outliving anything" is rewritten in its rule "Where the agent
+  runs follows VS Code": an agent in a container is run by its host and
+  outlives the window, the keeper serves it meanwhile, the next window
+  attaches; `session/load` bridges what still ends the process (a reload,
+  a rebuild, a relocation, a VM stopped), and the cwd and home volume
+  must still match at every spawn site, now with `taste_serve::aim` as
+  the one place an attach's address is decided.
+- **ARCHITECTURE**: the process topology's diagram has the host running
+  the agent, journaling it, and attached to by the IDE or the keeper; and
+  "Continuity comes from persisted state, not from the process" is now
+  "The agent outlives the window; the conversation outlives the process",
+  which says both halves and what the returning chat shows.
+- **ENVIRONMENTS → Relocation** gains "The agent outlives the window":
+  the host's journal, the handover, the keeper's queue, the stand-down by
+  request, and the attach's catch-up; the confined-outside paragraph
+  above it no longer counts an IDE restart among the respawns.
+- **Still deferred**: cloud hosts (the keeper does not attach to them),
+  and what a chat holds of the queue in memory only (Phase 6, "Not
+  done").

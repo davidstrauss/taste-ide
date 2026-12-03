@@ -393,7 +393,10 @@ not legacy.** Every chat's agent must be spawnable in either topology —
 outside-confined (nothing running) or inside the env's container (up) —
 and the transition between them is a respawn bridged by the persisted
 session id and `session/load`, the same continuity mechanism reloads
-already rely on. The chat never restarts; the process does. What the
+rely on. The chat never restarts; the process does. (An IDE restart is no
+longer one of those transitions: the agent in a container outlives the
+window, and the next one attaches to it — see "The agent outlives the
+window" under Relocation.) What the
 baseline changes is how *often* that rung is reached: it is now the answer
 to "podman is gone", not to "this repo has no devcontainer".
 
@@ -464,6 +467,28 @@ did both, and died with the IDE; docs/spikes/agent-continuity.md). The agent's M
 is container-to-container and permitted. On the IDE side each demultiplexed
 connection is handed to `McpServer::serve_stream` or
 `AuthProxy::serve_stream` — the same servers, a different door.
+
+**The agent outlives the window** (docs/spikes/agent-continuity.md,
+2026-12-02). The agent host does more than carry connections: it starts
+the relocated agent itself, relays its ACP, and journals every message,
+numbered, in the container (`agents/<name>.journal` under the channel's
+directory). A window that goes — quit, crash, kill — leaves the agent at
+work, and one that closes hands the host the messages waiting behind the
+turn, which it sends after it (`after`). While no window is open the keeper
+(`taste-keep`, the user's transient systemd unit, started only once a
+chat's agent runs under a host) attaches in the window's place, through
+the same address the chat would use (`taste_serve::aim`, `Hosting::
+Running`): the agent's model calls go through it, what needs the window
+is refused, what needs the user is held, then declined and kept, and the
+stretch it served is written down, all in the workspace's queue
+(`taste_serve::queue`). The next window asks it to stand down through a
+request file (`keeper::ask_to_stand_down`; `systemctl stop` only as a
+fallback), takes the folder's lock, and attaches: a session that finds
+its agent running says `Reattaching`, takes what the journal holds above
+the chat's record's last number as ordinary updates, follows a turn still
+running (`TurnRunning`) and any the host begins itself, and then shows
+what the queue kept, once. What still ends the process — a reload, a
+rebuild, a move, a VM stopped — is bridged by `session/load`, as above.
 
 Why `podman exec` stdio and not a socket the container binds in a shared
 mount (which SELinux also permits): the exec pipe is one the IDE already
