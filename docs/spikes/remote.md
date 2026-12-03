@@ -140,15 +140,25 @@ and the IDE has two rungs:
    identity in a header. Cloudflare Tunnel does the same with Access in
    front. The IDE documents the command and checks that what fronts it
    speaks HTTPS. It never runs the tunnel itself and never reads its
-   configuration. To check: whether `tailscale serve` proxies to a unix
-   socket (otherwise a loopback port, with the auth below doing all the
-   work).
+   configuration. Checked 2026-12-02: `tailscale serve unix:/path`
+   exists in Tailscale's code (its serve tests cover it, and it refuses
+   tailscaled's own socket), but the official `serve` reference lists only
+   HTTP and HTTPS targets. Until it is documented, the IDE offers a
+   loopback port for this rung, bound only when the user turns the remote
+   on, with the sign-in below doing all the work, since any local process
+   can dial a loopback port.
 2. **Through the project's GCP** (the cloud-host machinery,
    `taste_gcp`): a small relay behind Identity-Aware Proxy, so the phone
    signs in with the user's Google account and the keeper dials out to it.
-   It works from anywhere with no VPN. To check: Cloud Run's direct IAP
-   integration (a `run.app` URL with IAP and no load balancer), and a
-   relay pinned to one instance so the phone and the keeper meet. It needs
+   It works from anywhere with no VPN. Checked 2026-12-02: Cloud Run
+   takes IAP directly (`gcloud run deploy --iap`, covering the default
+   `run.app` URL, no load balancer, announced as generally available,
+   though one Terraform example still marks it beta). Its identities must
+   be in the project's organisation unless the project makes its own
+   OAuth client. Still open: a relay pinned to one instance
+   (`--max-instances=1`) so the phone and every station meet, and Cloud
+   Run's request timeout (an hour at most), which a station's outbound
+   connection outlives by redialling. It needs
    new roles in `gcp-setup.sh`'s custom role, and the test that holds that
    list equal to the crate's.
 
