@@ -1052,6 +1052,9 @@ async fn a_hosted_agents_turn_outlives_its_attachment() {
             attach_only: false,
         }),
     );
+    let SessionEvent::Reattaching { .. } = next_event(&second).await else {
+        panic!("reattaching first");
+    };
     let SessionEvent::Ready {
         session_id: attached,
         restored,
@@ -1169,6 +1172,170 @@ async fn a_hosted_agents_turn_outlives_its_attachment() {
     assert_eq!(released["released"][0], kept["lease"], "{released}");
     let gone = self::podman(&["exec", &env.container, "test", "-e", &lease_marker]);
     assert!(!gone.status.success(), "released, its marker gone");
+}
+
+/// A turn the agent's host begins on its own — the messages a window
+/// handed over as it went, sent after the turn they waited behind — is
+/// followed by the chat attached when it begins, as one of its own: shown
+/// running, streamed, and ended (docs/spikes/agent-continuity.md, phase 6).
+/// The first attachment queues a message behind a long turn, hands it to
+/// the host, and is killed; the second attaches mid-turn, sees that turn
+/// end, then the host's own turn begin and end.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: needs podman and the devcontainer image on this machine"]
+async fn a_turn_the_host_begins_is_followed_by_the_attached_chat() {
+    let repo: PathBuf = std::env::var("TASTE_TEST_REPO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .canonicalize()
+        .unwrap();
+    let env = TestEnvironment::start(&repo);
+    let environment = EnvironmentId::parse("handed").unwrap();
+    struct Nothing;
+    impl ChannelServices for Nothing {
+        fn serves(&self, _: Service) -> bool {
+            true
+        }
+        fn accept(&self, _: &EnvironmentId, _: Service, _: ChannelStream) {}
+    }
+    let podman = substrate();
+    let attach = || {
+        EnvChannel::start(
+            environment.clone(),
+            &env.container,
+            None,
+            "node",
+            &podman,
+            Arc::new(Nothing),
+        )
+    };
+    let spawn = |channel: &Arc<EnvChannel>, restore: Option<taste_acp::Restore>| {
+        let spec = AgentSpec::new("fake", "Fake", "node", &["-e", NODE_AGENT], &[]);
+        AgentClient::spawn(
+            spec,
+            repo.clone(),
+            taste_core::files::Files::Local,
+            repo.clone(),
+            None,
+            None,
+            AgentHome {
+                environment: "handed".into(),
+                volume: env.volume.clone(),
+            },
+            Some(Relocation {
+                podman: substrate().target().clone(),
+                container: env.container.clone(),
+                user: None,
+                mcp_socket: channel.paths().mcp.clone(),
+                auth: None,
+                node_bin: None,
+                task_dir: None,
+                task_wrapper: None,
+                host: Some(taste_acp::HostAgent {
+                    link: channel.link(),
+                    name: "chat".into(),
+                }),
+            }),
+            None,
+            false,
+            restore,
+            None,
+        )
+        .expect("spawning the hosted agent")
+    };
+
+    let first_channel = attach().await.expect("the channel");
+    let first = spawn(&first_channel, None);
+    let SessionEvent::Ready { session_id, .. } = next_event(&first).await else {
+        panic!("ready first");
+    };
+    first.prompt("/slow 10 300").unwrap();
+    // Its first word, so the next message waits behind it.
+    loop {
+        if let SessionEvent::Update(..) = next_event(&first).await {
+            break;
+        }
+    }
+    // Written during the turn, as a chat writes one: what the host sends
+    // after it is the note it waited under, then its words.
+    first
+        .prompt_blocks_queued(
+            vec![ContentBlock::Text(
+                agent_client_protocol::schema::v1::TextContent::new("handed over"),
+            )],
+            taste_core::queued::Queued::new(
+                taste_core::queued::Reference::TurnStart,
+                &taste_core::queued::Progress::default(),
+            ),
+            Some("waiting".into()),
+        )
+        .unwrap();
+    let handed = first
+        .hand_over_waiting(session_id.clone())
+        .expect("a hosted agent")
+        .await;
+    assert_eq!(handed, 1, "the host holds the waiting message");
+    drop(first);
+    drop(first_channel);
+
+    let second_channel = attach().await.expect("attached again");
+    let second = spawn(
+        &second_channel,
+        Some(taste_acp::Restore {
+            session: session_id.clone(),
+            history_here: true,
+            have: None,
+            attach_only: false,
+        }),
+    );
+    let SessionEvent::Reattaching { .. } = next_event(&second).await else {
+        panic!("reattaching first");
+    };
+    let SessionEvent::Ready { .. } = next_event(&second).await else {
+        panic!("ready");
+    };
+    let began = std::time::Instant::now();
+    let mut turns: Vec<Vec<String>> = Vec::new();
+    let mut ended = 0;
+    while ended < 2 {
+        match tokio::time::timeout(Duration::from_secs(30), next_event(&second))
+            .await
+            .expect("the host's turns came through")
+        {
+            SessionEvent::TurnRunning { .. } => turns.push(Vec::new()),
+            SessionEvent::Update(update, _) => {
+                if let Some(said) = turns.last_mut() {
+                    said.extend(chunk_text(&update));
+                }
+            }
+            SessionEvent::TurnEnded { .. } => ended += 1,
+            SessionEvent::Closed(e) => panic!("closed: {e:?}"),
+            _ => {}
+        }
+    }
+    println!(
+        "both turns followed {:.1?} after the attach: {:?} words",
+        began.elapsed(),
+        turns.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        turns.len(),
+        2,
+        "the turn attached into, then the host's own"
+    );
+    // The fake agent echoes a prompt it does not understand, which is the
+    // note and the words together.
+    assert!(
+        turns[1].len() == 1 && turns[1][0].ends_with("handed over"),
+        "the handed-over message's turn, streamed to the attached chat: {:?}",
+        turns[1]
+    );
+    second.stop();
+    loop {
+        if let SessionEvent::Closed(_) = next_event(&second).await {
+            break;
+        }
+    }
 }
 
 /// One MCP tool call on the host's MCP socket, run in the container.
@@ -1445,6 +1612,9 @@ async fn restart_half(role: &str) {
         have: Some(have.clone()),
         attach_only: false,
     }));
+    let SessionEvent::Reattaching { .. } = next_event(&client).await else {
+        panic!("reattaching first");
+    };
     let SessionEvent::Ready {
         session_id,
         restored,

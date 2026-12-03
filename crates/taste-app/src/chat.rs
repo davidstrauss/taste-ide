@@ -397,6 +397,9 @@ enum Loading {
     Conversation,
     /// The agent stopped before it was ready, and is being started again.
     Again,
+    /// Attached to an agent that kept running while no IDE was, and
+    /// catching up on what it did meanwhile.
+    Reattaching,
 }
 
 impl Loading {
@@ -422,6 +425,16 @@ impl Loading {
             } => "opening a session".into(),
             Loading::Conversation => "loading the conversation".into(),
             Loading::Again => "trying again after the agent stopped".into(),
+            Loading::Reattaching => "catching up on what it did meanwhile".into(),
+        }
+    }
+
+    /// What the page's title says: the agent is being started, or — an
+    /// agent that kept running — reattached to.
+    fn title(&self, agent: &str) -> String {
+        match self {
+            Loading::Reattaching => format!("Reattaching to {agent}"),
+            _ => format!("Starting {agent}"),
         }
     }
 
@@ -446,6 +459,8 @@ struct LoadingFacts {
     session_live: bool,
     /// A restored session's record is being made into rows.
     drawing_history: bool,
+    /// Attached to an agent that kept running, and not yet caught up.
+    reattaching: bool,
     /// A process is running.
     client_live: bool,
     /// ...resuming a conversation rather than opening a fresh one.
@@ -477,6 +492,9 @@ struct LoadingFacts {
 fn loading(facts: &LoadingFacts) -> Option<Loading> {
     if facts.needs_auth {
         return None;
+    }
+    if facts.reattaching && (facts.session_live || facts.client_live) {
+        return Some(Loading::Reattaching);
     }
     if facts.session_live {
         // The session is open; its history may still be being drawn,
@@ -627,6 +645,42 @@ const SEND_TOOLTIP_QUEUED_WITHIN: &str =
 /// model is writing and there is genuinely nothing more specific to report.
 const BUSY_IDLE: &str = "Working…";
 
+/// How long a reattached chat waits with no update before it calls the
+/// journal's catch-up over ([`ChatPane::watch_catch_up`]), and the most it
+/// waits in all.
+const CATCH_UP_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+const CATCH_UP_BOUND: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// When this window's first chat pane was made, Unix milliseconds: a turn
+/// whose prompt reached the agent's host before it ran while no IDE was
+/// attached.
+fn launched_ms() -> u64 {
+    static LAUNCHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LAUNCHED.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64)
+    })
+}
+
+/// The working line for a turn this window did not start: "Working since
+/// 14:02, while the IDE was away", or without the last part when the turn
+/// began after this window came. It says the IDE went away, never that it
+/// was restarting.
+fn away_working(since_ms: u64, while_away: bool) -> String {
+    let at = glib::DateTime::from_unix_local((since_ms / 1000) as i64)
+        .ok()
+        .and_then(|moment| moment.format("%H:%M").ok())
+        .map(|text| text.to_string())
+        .unwrap_or_default();
+    match (at.is_empty(), while_away) {
+        (true, true) => "Working, since while the IDE was away".to_string(),
+        (true, false) => BUSY_IDLE.to_string(),
+        (false, true) => format!("Working since {at}, while the IDE was away"),
+        (false, false) => format!("Working since {at}"),
+    }
+}
+
 /// The key of a note the IDE put in a conversation, as its record holds it
 /// (`ChatPane::record`): beside the agent's updates and the user's
 /// messages, the third thing a transcript is drawn from.
@@ -661,6 +715,9 @@ struct PendingQuestions {
     form: crate::elicit::Form,
     reply: taste_acp::ElicitationReply,
     read: Rc<dyn Fn() -> std::collections::BTreeMap<String, crate::elicit::Answer>>,
+    /// Asked again from a kept question's card: its number. Its answer
+    /// goes to the agent as a new prompt, since nothing waits on `reply`.
+    kept: Option<u64>,
 }
 
 /// The chat column's hooks into one chat: "my restorable state changed"
@@ -921,6 +978,8 @@ fn row_kind_name(kind: &model::Kind) -> &'static str {
         model::Kind::Plan(_) => "plan",
         model::Kind::Note(_) => "note",
         model::Kind::Answered(_) => "answered",
+        model::Kind::Kept(_) => "kept",
+        model::Kind::Away(_) => "away",
         model::Kind::Marker { .. } => "marker",
     }
 }
@@ -1440,6 +1499,24 @@ pub struct ChatPane {
     /// What waits for a restored history to be drawn: the actions `Ready`
     /// runs last, which can send.
     after_history: Cell<bool>,
+    /// Attaching to an agent its container's host kept running, and not
+    /// yet caught up on what it did meanwhile: the journal's number the
+    /// catch-up runs to (`SessionEvent::Reattaching`).
+    reattaching: Cell<Option<u64>>,
+    /// When the catch-up last heard an update, and when it began
+    /// ([`ChatPane::watch_catch_up`]).
+    reattach_heard: Cell<Option<std::time::Instant>>,
+    reattach_began: Cell<Option<std::time::Instant>>,
+    /// A turn running that this window did not start, and when its prompt
+    /// reached the agent's host (Unix milliseconds): the working line says
+    /// since when, and that the IDE was away, when it was.
+    away_turn: Cell<Option<u64>>,
+    /// What the keeper kept for this chat while no IDE was attached, held
+    /// until the conversation is drawn and caught up ([`ChatPane::take_kept`]).
+    kept_waiting: RefCell<Vec<taste_serve::queue::Queued>>,
+    /// A kept question being asked again on the card: its number, for
+    /// [`ChatPane::on_questions`] to take.
+    asking_kept: Cell<Option<u64>>,
     /// The session whose whole history this machine's stash holds, read
     /// once off the main thread and kept as the stash is marked: what a
     /// reconnect may `session/resume` rather than replay.
@@ -2900,6 +2977,8 @@ impl ChatPane {
         bridge_command: String,
         environment: EnvironmentId,
     ) -> Rc<Self> {
+        // The moment this window came, which a turn's start is held to.
+        let _ = launched_ms();
         // Session controls are all AdwComboRows in boxed lists — labeled,
         // ellipsizing, native. The static group (agent, approvals) never
         // rebuilds; the agent-provided group below does, per session.
@@ -4114,6 +4193,12 @@ impl ChatPane {
             holding: RefCell::new(None),
             archive_io: RefCell::new(None),
             after_history: Cell::new(false),
+            reattaching: Cell::new(None),
+            reattach_heard: Cell::new(None),
+            reattach_began: Cell::new(None),
+            away_turn: Cell::new(None),
+            kept_waiting: RefCell::new(Vec::new()),
+            asking_kept: Cell::new(None),
             stash_session: RefCell::new(None),
             replay_record: RefCell::new(Vec::new()),
             needs_auth: Cell::new(false),
@@ -4773,6 +4858,181 @@ impl ChatPane {
                 if let Some(id) = self.meta_row_id(text) {
                     self.keyed_notes.borrow_mut().insert(key.to_string(), id);
                 }
+            }
+        }
+    }
+
+    /// What the keeper kept for this chat while no IDE was attached
+    /// (`taste_serve::queue`): held until the conversation is drawn and
+    /// caught up, then shown under it — the stretch's note, a card for each
+    /// request it answered in the user's absence, and a note for the rest.
+    pub fn take_kept(self: &Rc<Self>, entries: Vec<taste_serve::queue::Queued>) {
+        if entries.is_empty() {
+            return;
+        }
+        self.kept_waiting.borrow_mut().extend(entries);
+        self.release_kept();
+    }
+
+    /// Whether what the keeper kept must wait: a conversation on its way,
+    /// being drawn, or not yet caught up would draw over it, or under it.
+    fn kept_must_wait(&self) -> bool {
+        self.reattaching.get().is_some()
+            || self.drawing_history.get()
+            || self.replaying.get()
+            || (self.client.borrow().is_some() && self.session_info.borrow().is_none())
+    }
+
+    /// Show what the keeper kept, unless it must still wait.
+    fn release_kept(self: &Rc<Self>) {
+        if self.kept_must_wait() {
+            return;
+        }
+        let entries = std::mem::take(&mut *self.kept_waiting.borrow_mut());
+        if !entries.is_empty() {
+            self.show_kept(entries);
+        }
+    }
+
+    /// What the keeper kept, in the transcript and its record, through the
+    /// chat's own records (`model::AWAY_RECORD`, `model::KEPT_RECORD`, and
+    /// notes): the stretch's note first, which counts what follows it.
+    fn show_kept(self: &Rc<Self>, mut entries: Vec<taste_serve::queue::Queued>) {
+        use taste_serve::queue::{Event, KeptKind};
+        self.finalize_stream();
+        let count = |kind: KeptKind| {
+            entries
+                .iter()
+                .filter(
+                    |entry| matches!(&entry.event, Event::Kept { request, .. } if *request == kind),
+                )
+                .count() as u32
+        };
+        let (questions, permissions) = (count(KeptKind::Question), count(KeptKind::Permission));
+        entries.sort_by_key(|entry| !matches!(entry.event, Event::Away { .. }));
+        for entry in entries {
+            match entry.event {
+                Event::Away { from, until, turns } => {
+                    // A stretch in which nothing happened says nothing.
+                    if turns == 0 && questions + permissions == 0 {
+                        continue;
+                    }
+                    self.record(serde_json::json!({
+                        model::AWAY_RECORD: from,
+                        "until": until,
+                        "turns": turns,
+                        "questions": questions,
+                        "permissions": permissions,
+                    }));
+                    let text = model::away_text(&from, &until, turns, questions, permissions);
+                    self.update_model(|model| model.away(&text));
+                }
+                Event::Kept {
+                    request,
+                    title,
+                    answer,
+                    asked,
+                } => {
+                    let card = model::KeptCard {
+                        n: entry.n,
+                        request: match request {
+                            KeptKind::Permission => "permission",
+                            KeptKind::Question => "question",
+                        }
+                        .into(),
+                        at: entry.at,
+                        title,
+                        answer,
+                        asked,
+                        now: None,
+                    };
+                    self.record(card.record());
+                    self.update_model(|model| model.kept(card));
+                }
+                Event::Refused { tool } => self.meta_row(&format!(
+                    "{} — {tool} was refused unrun: no IDE was attached",
+                    model::local_time(&entry.at, false)
+                )),
+                Event::Wrote { path } => self.meta_row(&format!(
+                    "{} — wrote {path} while no IDE was attached",
+                    model::local_time(&entry.at, false)
+                )),
+                Event::Memory { tool, name } => self.meta_row(&format!(
+                    "{} — {tool}: {name}, while no IDE was attached",
+                    model::local_time(&entry.at, false)
+                )),
+            }
+        }
+        if !self.busy.get() {
+            self.flush_stash();
+        }
+    }
+
+    /// A kept request's card answered now: a permission allowed, or the
+    /// questions asked again on the card above the composer. Either way the
+    /// agent hears it as a new prompt, since what it asked was settled.
+    pub(super) fn answer_kept(self: &Rc<Self>, n: u64) {
+        let Some(card) = self.model.borrow().kept_card(n).cloned() else {
+            return;
+        };
+        if card.now.is_some() {
+            return;
+        }
+        if !card.is_question() {
+            let text = format!(
+                "While no IDE was attached, you asked permission for “{}”, and it was {}. I \
+                 allow it now; go ahead if it is still wanted.",
+                card.title,
+                card.answered_then()
+            );
+            if self.send_kept_answer(text) {
+                self.kept_answered(n, "allowed");
+            }
+            return;
+        }
+        if self.card_up() {
+            self.set_status("answer the card above first");
+            return;
+        }
+        let request = serde_json::from_value::<
+            agent_client_protocol::schema::v1::CreateElicitationRequest,
+        >(card.asked.clone());
+        let Ok(request) = request else {
+            self.set_status("the question's form was not kept: answer it in a message");
+            return;
+        };
+        let (reply, _) = tokio::sync::oneshot::channel();
+        self.asking_kept.set(Some(n));
+        self.on_questions(request, reply);
+        self.asking_kept.set(None);
+    }
+
+    /// Kept request `n` answered now, `how`: in the record, as a record of
+    /// its own, and on its card.
+    fn kept_answered(&self, n: u64, how: &str) {
+        self.record(serde_json::json!({ model::KEPT_ANSWER_RECORD: n, "how": how }));
+        self.update_model(|model| model.kept_answered(n, how));
+    }
+
+    /// Send a kept request's answer as the user's prompt: whether it went.
+    /// A probe, with no agent, lives it as a send does.
+    fn send_kept_answer(self: &Rc<Self>, text: String) -> bool {
+        if self.client.borrow().is_none() && std::env::var_os("TASTE_PROBE_CHECK").is_some() {
+            self.finalize_stream();
+            let id = new_prompt_id();
+            self.show_prompt(&id, &text, &[], model::Delivery::Sent);
+            let block = ContentBlock::Text(TextContent::new(text));
+            for record in prompt_records(&id, &[block]) {
+                self.record(record);
+            }
+            self.take_prompt(&id, None);
+            return true;
+        }
+        match self.send_from(text, Vec::new()) {
+            Ok(()) => true,
+            Err(why) => {
+                self.set_status(&why);
+                false
             }
         }
     }
@@ -7614,8 +7874,11 @@ impl ChatPane {
     fn refresh_placeholder(&self) {
         self.placeholder
             .set_title(&format!("Ask {}", self.agent_name()));
-        self.loading_page
-            .set_title(&format!("Starting {}", self.agent_name()));
+        let title = match self.loading.borrow().as_ref() {
+            Some(phase) => phase.title(&self.agent_name()),
+            None => format!("Starting {}", self.agent_name()),
+        };
+        self.loading_page.set_title(&title);
     }
 
     /// The sign-in TUI ended. On success, drop the latch optimistically
@@ -8911,7 +9174,7 @@ impl ChatPane {
         }
         if let Some(phase) = &now {
             self.loading_page
-                .set_title(&format!("Starting {}", self.agent_name()));
+                .set_title(&phase.title(&self.agent_name()));
             self.loading_page.set_description(Some(&phase.sentence()));
         }
         self.sync_placeholder();
@@ -8925,6 +9188,7 @@ impl ChatPane {
             needs_auth: self.needs_auth.get(),
             session_live: self.session_info.borrow().is_some(),
             drawing_history: self.drawing_history.get(),
+            reattaching: self.reattaching.get().is_some(),
             client_live: self.client.borrow().is_some(),
             resuming: self.replaying.get(),
             relocated: self.relocated.get(),
@@ -8991,8 +9255,8 @@ impl ChatPane {
         let loading = self.loading.borrow();
         let phase = loading.as_ref()?;
         Some(format!(
-            "Starting {} — {}…",
-            self.agent_name(),
+            "{} — {}…",
+            phase.title(&self.agent_name()),
             phase.words()
         ))
     }
@@ -9425,6 +9689,7 @@ impl ChatPane {
             self.start_quiet_tick();
         } else {
             // A turn that has ended has nothing in flight to name.
+            self.away_turn.set(None);
             *self.activity.borrow_mut() = BUSY_IDLE.to_string();
             self.busy_label.set_label(BUSY_IDLE);
             if let Some(tick) = self.quiet_tick.borrow_mut().take() {
@@ -9508,11 +9773,21 @@ impl ChatPane {
         }
         let text = single_line(title, 72);
         *self.activity.borrow_mut() = if text.is_empty() {
-            BUSY_IDLE.to_string()
+            self.idle_activity()
         } else {
             text
         };
         self.draw_activity_line();
+    }
+
+    /// What the working line says between a turn's steps: "Working…", or
+    /// for a turn this window did not start, since when — and that the IDE
+    /// was away, when its prompt reached the agent before this window was.
+    fn idle_activity(&self) -> String {
+        match self.away_turn.get() {
+            Some(since) => away_working(since, since < launched_ms()),
+            None => BUSY_IDLE.to_string(),
+        }
     }
 
     /// The working line as it should read now: what the turn is doing,
@@ -10055,6 +10330,19 @@ impl ChatPane {
     fn handle_event(self: &Rc<Self>, event: SessionEvent) {
         match event {
             SessionEvent::AuthRequired { methods } => self.show_auth(methods),
+            // An agent that kept running while no IDE was attached: the
+            // chat says it is reattaching, not starting, until it has
+            // caught up on what the agent did meanwhile.
+            SessionEvent::Reattaching { through } => {
+                tracing::info!(
+                    "chat {}: reattaching to its agent, catching up to {through}",
+                    self.environment
+                );
+                self.reattaching.set(Some(through));
+                self.reattach_heard.set(None);
+                self.reattach_began.set(None);
+                self.sync_loading();
+            }
             SessionEvent::Ready {
                 session_id,
                 restored,
@@ -10072,9 +10360,13 @@ impl ChatPane {
                 self.finalize_stream();
                 // The replay, if there was one, ends here — so updates from
                 // now on are new and belong in the stash. And a call it left
-                // open is history: the process that was running it is gone.
+                // open is history: the process that was running it is gone —
+                // unless this is an attach, whose agent is the one that was
+                // running it, and the catch-up says how it went.
                 self.replaying.set(false);
-                self.settle_running_steps();
+                if self.reattaching.get().is_none() {
+                    self.settle_running_steps();
+                }
                 // A silent blank where a conversation was expected reads
                 // as data loss; the placeholder alert says why it's fresh.
                 self.restore_notice.set_visible(restore_failed);
@@ -10196,20 +10488,30 @@ impl ChatPane {
                     return;
                 }
                 self.record_taken();
+                let seq = numbered.as_ref().map(|numbered| numbered.seq);
                 self.stash_update(&update, numbered);
-                self.render_update(update)
+                self.render_update(update);
+                if let Some(through) = self.reattaching.get() {
+                    self.reattach_heard.set(Some(std::time::Instant::now()));
+                    if seq.is_some_and(|seq| seq >= through) {
+                        self.caught_up();
+                    }
+                }
             }
             // Attached to an agent in the middle of a turn the IDE that
             // started it did not see end (`taste_acp::hosted`): the chat is
             // busy with it as with its own, and its end comes as any does.
             SessionEvent::TurnRunning { since } => {
                 tracing::info!(
-                    "chat {}: attached to its agent mid-turn (its prompt reached the host at \
-                     {since} ms)",
+                    "chat {}: following a turn this window did not start (its prompt reached \
+                     the host at {since} ms)",
                     self.environment
                 );
                 self.stop_button.set_visible(true);
                 self.set_busy(true);
+                self.away_turn.set(Some(since));
+                *self.activity.borrow_mut() = self.idle_activity();
+                self.draw_activity_line();
                 self.set_status("working…");
             }
             SessionEvent::Permission { request, reply } => self.on_permission(request, reply),
@@ -11942,6 +12244,71 @@ impl ChatPane {
         if self.after_history.replace(false) {
             self.after_ready();
         }
+        if self.reattaching.get().is_some() {
+            self.watch_catch_up();
+        }
+    }
+
+    /// The history is drawn and the journal's catch-up is coming as
+    /// ordinary updates: it is over when one numbered at or past the
+    /// attach's mark lands (`SessionEvent::Update`), or when none has for
+    /// [`CATCH_UP_QUIET`] — the chat already had everything, or the rest
+    /// was not numbered — and at most [`CATCH_UP_BOUND`] after it began.
+    fn watch_catch_up(self: &Rc<Self>) {
+        let now = std::time::Instant::now();
+        self.reattach_began.set(Some(now));
+        if self.reattach_heard.get().is_none() {
+            self.reattach_heard.set(Some(now));
+        }
+        let had = self
+            .recorded_seq
+            .borrow()
+            .as_ref()
+            .map(|numbered| numbered.seq);
+        if let (Some(through), Some(had)) = (self.reattaching.get(), had) {
+            if had >= through {
+                self.caught_up();
+                return;
+            }
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            let Some(pane) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if pane.reattaching.get().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            let quiet = pane
+                .reattach_heard
+                .get()
+                .is_none_or(|heard| heard.elapsed() >= CATCH_UP_QUIET);
+            let long = pane
+                .reattach_began
+                .get()
+                .is_none_or(|began| began.elapsed() >= CATCH_UP_BOUND);
+            if quiet || long {
+                pane.caught_up();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    /// Caught up on what a kept agent did while no IDE was attached: the
+    /// steps it left running settle unless a turn is still under way, and
+    /// what the keeper kept for the user is shown under it all.
+    fn caught_up(self: &Rc<Self>) {
+        if self.reattaching.take().is_none() {
+            return;
+        }
+        tracing::info!("chat {}: caught up with its agent", self.environment);
+        self.finalize_stream();
+        if !self.busy.get() {
+            self.settle_running_steps();
+        }
+        self.sync_loading();
+        self.release_kept();
     }
 
     /// The last of `Ready`: whoever was waiting for the session, and the
@@ -11949,6 +12316,9 @@ impl ChatPane {
     /// before: what they send is answered after it.
     fn after_ready(self: &Rc<Self>) {
         self.ready_ran.set(true);
+        if self.reattaching.get().is_none() {
+            self.release_kept();
+        }
         // Whoever was waiting for this session to come up — today, an
         // orchestrator's `chat_create` — runs now, once, after the
         // controls have applied this chat's model.
@@ -12952,6 +13322,7 @@ impl ChatPane {
             Ok("hosting") => Loading::Hosting,
             Ok("agent") => Loading::Agent { in_container: true },
             Ok("conversation") => Loading::Conversation,
+            Ok("reattaching") => Loading::Reattaching,
             Ok("container") => Loading::StartingContainer,
             _ if variant == "loading-kept" => Loading::Conversation,
             _ => Loading::StartingContainer,
@@ -12994,6 +13365,56 @@ impl ChatPane {
             _ => {}
         }
         self.sync_loading();
+    }
+
+    /// TASTE_PROBE_CHECK only: `TASTE_PROBE_CHAT=returned`,
+    /// `returned-ask`, and `returned-answered`. What the keeper kept is
+    /// taken as the returning window takes it (`take_kept`), from entries
+    /// as its queue holds them (`probe_kept_entries`); the turn the host
+    /// still runs is followed as `SessionEvent::TurnRunning` follows it.
+    #[doc(hidden)]
+    fn seed_returned_for_probe(self: &Rc<Self>, variant: &str) {
+        use agent_client_protocol::schema::v1::{ContentChunk, ToolCall, ToolCallStatus, ToolKind};
+        self.send_for_probe("Run the whole suite and fix what fails, then tidy the build.");
+        let mut call = ToolCall::new("probe-suite", "cargo test --workspace");
+        call.kind = ToolKind::Execute;
+        call.status = ToolCallStatus::Completed;
+        self.render_update(SessionUpdate::ToolCall(call));
+        self.render_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new(
+                "Two failures, both in the parser's error spans. Fixed; the suite passes.",
+            )),
+        )));
+        self.finalize_stream();
+        self.settle_running_steps();
+        let running = variant == "returned";
+        if running {
+            let mut call = ToolCall::new("probe-build", "cargo build --release");
+            call.kind = ToolKind::Execute;
+            call.status = ToolCallStatus::InProgress;
+            self.render_update(SessionUpdate::ToolCall(call));
+        }
+        self.take_kept(probe_kept_entries());
+        if running {
+            // Followed from before this window came: its prompt reached the
+            // host 25 minutes ago.
+            let since = launched_ms().saturating_sub(25 * 60 * 1000);
+            self.stop_button.set_visible(true);
+            self.set_busy(true);
+            self.away_turn.set(Some(since));
+            *self.activity.borrow_mut() = self.idle_activity();
+            self.draw_activity_line();
+            return;
+        }
+        match variant {
+            "returned-ask" => self.answer_kept(2),
+            "returned-answered" => {
+                self.answer_kept(1);
+                self.answer_kept(2);
+                self.answer_card_for_probe(&[1], None);
+            }
+            _ => {}
+        }
     }
 
     /// TASTE_PROBE_CHECK only: `TASTE_PROBE_CHAT=parked`. A finished turn,
@@ -13042,6 +13463,16 @@ impl ChatPane {
         let chat = std::env::var("TASTE_PROBE_CHAT").unwrap_or_default();
         if matches!(chat.as_str(), "loading" | "loading-sent" | "loading-kept") {
             self.seed_loading_for_probe(&chat);
+            return;
+        }
+        // `TASTE_PROBE_CHAT=returned` is a chat whose agent worked on while
+        // no IDE was attached, as the returning window shows it: the
+        // stretch's note, the kept requests' cards, and the turn still
+        // running since then; `returned-ask` a kept question asked again on
+        // the card, `returned-answered` a kept permission allowed and a kept
+        // question answered, each now a prompt.
+        if chat.starts_with("returned") {
+            self.seed_returned_for_probe(&chat);
             return;
         }
         // `TASTE_PROBE_CHAT=parked` is an environment's chat after its
@@ -14323,6 +14754,15 @@ impl ChatPane {
         end_turn(self);
         send(self, "Neither; leave it for now.");
         live(self, SessionUpdate::AgentMessageChunk(text("Leaving it.")));
+        end_turn(self);
+        // What a keeper kept while no IDE was attached, taken as the
+        // returning window takes it, and a kept permission allowed now.
+        self.take_kept(probe_kept_entries());
+        self.answer_kept(1);
+        live(
+            self,
+            SessionUpdate::AgentMessageChunk(text("Rebuilt from clean.")),
+        );
         end_turn(self);
         // Turn 7, live: mid-answer, a step still running.
         send(self, "And the docs?");
@@ -15784,7 +16224,12 @@ impl ChatPane {
             ));
             return;
         };
-        if self.card_up() {
+        let kept = self.asking_kept.take();
+        let mut form = form;
+        if kept.is_some() {
+            // Its call is long over: nothing on the rail waits on it.
+            form.tool_call = None;
+        } else if self.card_up() {
             self.question_queue.borrow_mut().push_back((request, reply));
             return;
         }
@@ -15796,11 +16241,13 @@ impl ChatPane {
             .set_icon_name(Some("dialog-question-symbolic"));
         self.permission_label.set_label(&form.message);
         self.permission_label.set_tooltip_text(Some(&form.message));
-        self.permission_subtitle.set_label(&format!(
-            "{} · {}",
-            self.agent_name(),
-            self.environment.as_str()
-        ));
+        let asked_at = kept
+            .and_then(|n| self.model.borrow().kept_card(n).map(|card| card.at.clone()))
+            .map(|at| model::local_time(&at, false));
+        self.permission_subtitle.set_label(&match asked_at {
+            Some(at) => format!("Asked at {at}, while no IDE was attached"),
+            None => format!("{} · {}", self.agent_name(), self.environment.as_str()),
+        });
         if let Some(card) = self.permission_bar.child() {
             card.update_property(&[gtk::accessible::Property::Label(&form.message)]);
         }
@@ -16049,7 +16496,12 @@ impl ChatPane {
             chat: self.notify_chat(),
             detail: form.message.clone(),
         });
-        *self.pending_questions.borrow_mut() = Some(PendingQuestions { form, reply, read });
+        *self.pending_questions.borrow_mut() = Some(PendingQuestions {
+            form,
+            reply,
+            read,
+            kept,
+        });
         self.permission_bar.set_reveal_child(true);
         self.note_activity();
         self.sync_busy_row();
@@ -16090,6 +16542,31 @@ impl ChatPane {
             self.mark_waiting(id, false);
         }
         self.note_activity();
+        // Asked again from a kept card: the answer is a new prompt, since
+        // the request it answers was settled long ago. Skipped, the card
+        // stays as it was, to answer later.
+        if let Some(n) = pending.kept {
+            if let Some((_, answers)) = response {
+                let answered = form_answered(&pending.form, Some(&answers));
+                let title = self
+                    .model
+                    .borrow()
+                    .kept_card(n)
+                    .map(|card| (card.title.clone(), card.answered_then()));
+                if let Some((title, then)) = title {
+                    let text = format!(
+                        "While no IDE was attached, you asked “{title}”, and it was {then}. \
+                         My answer now:\n{}",
+                        answered.text()
+                    );
+                    if self.send_kept_answer(text) {
+                        self.kept_answered(n, "answered");
+                    }
+                }
+            }
+            self.next_permission();
+            return;
+        }
         // The questions as answered, kept on AskUserQuestion's step — what
         // each offered and what was picked, or that they were skipped — or
         // on a row of their own for a form of no call.
@@ -17984,6 +18461,86 @@ fn working_line(
 /// TASTE_PROBE_CHECK only: the probe's AskUserQuestion, as the adapter
 /// sends it for call `call` — two questions, one a single choice and one a
 /// multiple, each with its "Other" box.
+/// TASTE_PROBE_CHECK only: what a keeper's queue holds for an environment
+/// after a stretch of two hours and more with no IDE attached — a permission
+/// declined, two questions cancelled, a call refused, and the stretch —
+/// timed back from now, so the notes read as today's.
+fn probe_kept_entries() -> Vec<taste_serve::queue::Queued> {
+    use taste_serve::queue::{Event, KeptKind, Queued};
+    let ago = |minutes: i32| {
+        glib::DateTime::now_utc()
+            .and_then(|now| now.add_minutes(-minutes))
+            .and_then(|then| then.format_iso8601())
+            .map(|text| text.to_string())
+            .unwrap_or_default()
+    };
+    let mut question = serde_json::to_value(probe_questions("probe-kept-q")).unwrap_or_default();
+    question["message"] = "Which install shape, and which gadgets?".into();
+    let second = serde_json::json!({
+        "mode": "form",
+        "sessionId": "probe-session",
+        "message": "Run the migration against staging too?",
+        "requestedSchema": {"type": "object", "properties": {"question_0": {
+            "type": "string", "title": "Staging",
+            "oneOf": [{"const": "Yes", "title": "Yes"}, {"const": "No", "title": "No"}]
+        }}}
+    });
+    let entry = |n: u64, minutes: i32, event: Event| Queued {
+        n,
+        at: ago(minutes),
+        env: "i-0002".into(),
+        event,
+    };
+    vec![
+        entry(
+            1,
+            150,
+            Event::Kept {
+                request: KeptKind::Permission,
+                title: "rm -rf build && cargo build --release".into(),
+                answer: "“Reject”".into(),
+                asked: serde_json::Value::Null,
+            },
+        ),
+        entry(
+            2,
+            95,
+            Event::Kept {
+                request: KeptKind::Question,
+                title: "Which install shape, and which gadgets?".into(),
+                answer: "cancel".into(),
+                asked: question,
+            },
+        ),
+        entry(
+            3,
+            60,
+            Event::Refused {
+                tool: "ide_open_file".into(),
+            },
+        ),
+        entry(
+            4,
+            41,
+            Event::Kept {
+                request: KeptKind::Question,
+                title: "Run the migration against staging too?".into(),
+                answer: "cancel".into(),
+                asked: second,
+            },
+        ),
+        entry(
+            5,
+            20,
+            Event::Away {
+                from: ago(158),
+                until: ago(20),
+                turns: 3,
+            },
+        ),
+    ]
+}
+
 fn probe_questions(call: &str) -> agent_client_protocol::schema::v1::CreateElicitationRequest {
     let other = |question: &str| {
         serde_json::json!({
@@ -18665,6 +19222,7 @@ mod tests {
             needs_auth: false,
             session_live: false,
             drawing_history: false,
+            reattaching: false,
             client_live: false,
             resuming: false,
             relocated: false,
@@ -18740,6 +19298,45 @@ mod tests {
             }),
             Some(Loading::Again)
         );
+    }
+
+    /// An attach to an agent that kept running says so from the moment the
+    /// host answers until the chat has caught up on what it did — while its
+    /// record is drawn too — and nothing after.
+    #[test]
+    fn a_chat_reattaches_until_it_has_caught_up() {
+        let attaching = LoadingFacts {
+            client_live: true,
+            relocated: true,
+            resuming: true,
+            reattaching: true,
+            ..idle_chat()
+        };
+        assert_eq!(loading(&attaching), Some(Loading::Reattaching));
+        let drawing = LoadingFacts {
+            session_live: true,
+            drawing_history: true,
+            ..attaching.clone()
+        };
+        assert_eq!(loading(&drawing), Some(Loading::Reattaching));
+        let catching_up = LoadingFacts {
+            drawing_history: false,
+            ..drawing
+        };
+        assert_eq!(loading(&catching_up), Some(Loading::Reattaching));
+        assert_eq!(
+            loading(&LoadingFacts {
+                reattaching: false,
+                ..catching_up
+            }),
+            None
+        );
+        assert_eq!(
+            Loading::Reattaching.title("Claude Code"),
+            "Reattaching to Claude Code"
+        );
+        // Never "restarting": nobody knows how long the IDE was gone.
+        assert!(!Loading::Reattaching.words().contains("restart"));
     }
 
     /// A chat waiting for its container gives up only on a state that

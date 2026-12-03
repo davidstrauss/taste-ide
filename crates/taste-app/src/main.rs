@@ -514,6 +514,11 @@ fn main() -> glib::ExitCode {
                     wraps to two — a capsule stretched that tall reads as \
                     a blob. */\n\
                  button.suggested-reply.pill-action { border-radius: 15px; }\n\
+                 /* A kept request's Allow Now or Answer… (chat/rows.rs): a \
+                    small pill in the accent, as a suggested reply is — an \
+                    offer on the rail, not a toolbar's button. */\n\
+                 button.kept-answer { padding: 2px 12px; min-height: 24px; \
+                   font-weight: normal; color: @accent_color; }\n\
                  .review-bar { padding: 4px 10px; background-color: \
                    color-mix(in srgb, currentColor 5%, transparent); }\n\
                  /* A log bar's one action (a failed task's Prompt Agent): \

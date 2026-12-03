@@ -1,7 +1,8 @@
 //! The keeper, live (docs/spikes/agent-continuity.md, phase 5): an IDE
 //! killed mid-turn, the turn finished through a keeper that stood by for
 //! it as a transient systemd user unit, and a fresh IDE that stands the
-//! keeper down, attaches, and applies what it kept, once.
+//! keeper down, attaches, and applies what it kept, once — the stretch it
+//! served among it.
 //!
 //! Three processes play the IDE twice and the keeper once, each this test
 //! binary under a role, against a container started the way
@@ -739,20 +740,35 @@ async fn role_of(role: &str) {
             let queue = Queue::for_workspace(&root);
             let mut applied = Vec::new();
             queue.drain(|entry| applied.push(entry.clone())).unwrap();
-            assert_eq!(applied.len(), 2, "{applied:?}");
+            assert_eq!(applied.len(), 3, "{applied:?}");
+            let Event::Kept {
+                request,
+                title,
+                answer,
+                asked,
+            } = &applied[0].event
+            else {
+                panic!("a kept request first: {applied:?}");
+            };
             assert_eq!(
-                applied[0].event,
-                Event::Kept {
-                    request: KeptKind::Permission,
-                    title: "rm -rf build".into(),
-                    answer: "“Reject”".into(),
-                }
+                (request, title.as_str(), answer.as_str()),
+                (&KeptKind::Permission, "rm -rf build", "“Reject”")
+            );
+            assert_eq!(
+                asked["toolCall"]["title"], "rm -rf build",
+                "the request kept whole, to be asked again: {asked}"
             );
             assert_eq!(
                 applied[1].event,
                 Event::Refused {
                     tool: "ide_open_files".into()
                 }
+            );
+            // The stretch, written as the keeper stopped serving: the turn
+            // it attached to in the middle of.
+            assert!(
+                matches!(applied[2].event, Event::Away { turns: 1, .. }),
+                "{applied:?}"
             );
             assert_eq!(queue.drain(|_| panic!("applied twice")).unwrap(), 0);
             for entry in &applied {

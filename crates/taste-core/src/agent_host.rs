@@ -350,6 +350,13 @@ pub const SEQ_META: &str = "tasteSeq";
 /// The `_meta` key of the agent process (its epoch) the number is its.
 pub const EPOCH_META: &str = "tasteEpoch";
 
+/// The `_meta` key that marks the user's message of a turn the host began
+/// itself (a prompt an IDE handed over as it went), with when its prompt
+/// reached the host, Unix milliseconds: the session follows that turn to
+/// its end as one it attached to in the middle of, waiting with
+/// [`AWAIT_TURN`].
+pub const TURN_BEGAN_META: &str = "tasteTurnBegan";
+
 /// The extension request a session sends to wait for a turn it did not
 /// start — one running when it attached — whose answer is that turn's
 /// `session/prompt` result. Answered by the session's own line pump; it

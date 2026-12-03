@@ -164,6 +164,14 @@ pub struct Keep {
     live: Arc<AtomicUsize>,
     /// When the last of them ended, while none is.
     alone_since: Mutex<Option<Instant>>,
+    /// When it began serving, RFC 3339: the stretch's start.
+    since: String,
+    /// The environments it attached to, and how many turns ran in each
+    /// while it served: written down as each one's stretch when it stops
+    /// serving ([`Event::Away`]).
+    served: Mutex<HashMap<String, u32>>,
+    /// The stretch is written once.
+    stretch_written: std::sync::atomic::AtomicBool,
 }
 
 impl Keep {
@@ -191,6 +199,9 @@ impl Keep {
             draining,
             live: Arc::default(),
             alone_since: Mutex::new(Some(Instant::now())),
+            since: taste_core::state::now_rfc3339(),
+            served: Mutex::new(HashMap::new()),
+            stretch_written: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -273,6 +284,21 @@ impl Keep {
                 } => {
                     mode = modes.map(|m| m.current_mode_id.to_string());
                     tracing::info!("keeper: attached to {env}'s agent, session {session_id}");
+                    self.served
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(env.as_str().to_string())
+                        .or_insert(0);
+                }
+                // A turn this keeper follows: one running when it attached,
+                // or one the agent's host began with a message handed over.
+                SessionEvent::TurnRunning { .. } => {
+                    *self
+                        .served
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(env.as_str().to_string())
+                        .or_insert(0) += 1;
                 }
                 SessionEvent::Update(SessionUpdate::CurrentModeUpdate(update), _) => {
                     mode = Some(update.current_mode_id.to_string());
@@ -302,12 +328,12 @@ impl Keep {
                         .or_else(|| crate::permission::request_key(&request))
                         .unwrap_or_else(|| "a tool call".into());
                     let decline = taste_acp::session::reject_option(&request.options).cloned();
+                    let asked = serde_json::to_value(&request).unwrap_or_default();
                     self.hold(
                         env,
                         over.clone(),
                         reply,
-                        KeptKind::Permission,
-                        title,
+                        (KeptKind::Permission, title, asked),
                         move || match &decline {
                             Some(option) => (
                                 taste_acp::session::outcome_for(option),
@@ -319,7 +345,9 @@ impl Keep {
                 }
                 SessionEvent::Elicitation { request, reply } => {
                     let title = request.message.clone();
-                    self.hold(env, over.clone(), reply, KeptKind::Question, title, || {
+                    let asked = serde_json::to_value(&request).unwrap_or_default();
+                    let kept = (KeptKind::Question, title, asked);
+                    self.hold(env, over.clone(), reply, kept, || {
                         (
                             CreateElicitationResponse::new(ElicitationAction::Cancel),
                             "cancel".into(),
@@ -353,8 +381,7 @@ impl Keep {
         env: &EnvironmentId,
         mut over: watch::Receiver<bool>,
         mut reply: tokio::sync::oneshot::Sender<T>,
-        kind: KeptKind,
-        title: String,
+        (kind, title, asked): (KeptKind, String, serde_json::Value),
         answer: impl FnOnce() -> (T, String) + Send + 'static,
     ) {
         let keep = self.clone();
@@ -397,9 +424,38 @@ impl Keep {
                     request: kind,
                     title,
                     answer: said,
+                    asked,
                 },
             );
         });
+    }
+
+    /// Write down each environment's stretch — from when this keeper began
+    /// serving until now, and the turns that ran — once, as it stops
+    /// serving: taken over, or idle.
+    fn write_stretch(&self) {
+        if self.stretch_written.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let until = taste_core::state::now_rfc3339();
+        let served = self
+            .served
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for (env, turns) in served {
+            let Ok(env) = EnvironmentId::parse(&env) else {
+                continue;
+            };
+            self.sink.append(
+                &env,
+                Event::Away {
+                    from: self.since.clone(),
+                    until: until.clone(),
+                    turns,
+                },
+            );
+        }
     }
 
     /// Run until the keeper's end, and say which: `in_flight` counts what
@@ -415,6 +471,7 @@ impl Keep {
             if self.attached() == 0 {
                 if let Some(since) = alone {
                     if since.elapsed() >= self.timing.idle {
+                        self.write_stretch();
                         return Ending::Idle;
                     }
                 }
@@ -424,6 +481,9 @@ impl Keep {
                 () = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
+        // Taken over: the stretch ends here, whatever the drain still waits
+        // on — the returning IDE has the agents from now.
+        self.write_stretch();
         let began = Instant::now();
         loop {
             // Done once nothing is in flight and every agent it had is
@@ -495,6 +555,43 @@ mod tests {
         assert_eq!(keep.run(|| 1).await, Ending::DrainTimedOut);
     }
 
+    fn rm() -> (KeptKind, String, serde_json::Value) {
+        (KeptKind::Permission, "rm".into(), serde_json::Value::Null)
+    }
+
+    /// Each environment it attached to has its stretch written once, as
+    /// it stops serving, with the turns that ran there.
+    #[tokio::test]
+    async fn a_stretch_is_written_once_as_it_stops_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        let (keep, queue) = keeper(dir.path());
+        keep.served
+            .lock()
+            .unwrap()
+            .extend([("e-keep01".to_string(), 3), ("e-keep02".to_string(), 0)]);
+        assert_eq!(keep.run(|| 0).await, Ending::Idle);
+        keep.drain();
+        assert_eq!(keep.run(|| 0).await, Ending::Drained);
+        let mut away: Vec<(String, u32)> = queue
+            .pending()
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry.event {
+                Event::Away { from, until, turns } => {
+                    assert!(from <= until, "{from} {until}");
+                    Some((entry.env, turns))
+                }
+                _ => None,
+            })
+            .collect();
+        away.sort();
+        assert_eq!(
+            away,
+            [("e-keep01".to_string(), 3), ("e-keep02".to_string(), 0)],
+            "once each"
+        );
+    }
+
     /// A request that needs the user is held for the hold, then answered
     /// once and kept, and the agent is told why on its next tool result;
     /// one whose session ends first, or that comes while the keeper is
@@ -507,12 +604,12 @@ mod tests {
         let (_over_tx, over) = watch::channel(false);
         let (reply, answered) = tokio::sync::oneshot::channel::<&'static str>();
         let began = Instant::now();
+        let asked = serde_json::json!({"message": "Which parser?"});
         keep.hold(
             &env,
             over,
             reply,
-            KeptKind::Question,
-            "Which parser?".into(),
+            (KeptKind::Question, "Which parser?".into(), asked.clone()),
             || ("cancel", "cancel".into()),
         );
         assert_eq!(answered.await.unwrap(), "cancel");
@@ -526,6 +623,7 @@ mod tests {
                 request: KeptKind::Question,
                 title: "Which parser?".into(),
                 answer: "cancel".into(),
+                asked,
             }
         );
         let notes = keep.sink.take_notes(&env);
@@ -537,9 +635,7 @@ mod tests {
         // Its session over first: never answered, never kept.
         let (over_tx, over) = watch::channel(false);
         let (reply, mut unanswered) = tokio::sync::oneshot::channel::<&'static str>();
-        keep.hold(&env, over, reply, KeptKind::Permission, "rm".into(), || {
-            ("no", "no".into())
-        });
+        keep.hold(&env, over, reply, rm(), || ("no", "no".into()));
         over_tx.send_replace(true);
         tokio::time::sleep(Duration::from_millis(350)).await;
         assert!(matches!(
@@ -551,9 +647,7 @@ mod tests {
         keep.drain();
         let (_over_tx, over) = watch::channel(false);
         let (reply, mut held) = tokio::sync::oneshot::channel::<&'static str>();
-        keep.hold(&env, over, reply, KeptKind::Permission, "rm".into(), || {
-            ("no", "no".into())
-        });
+        keep.hold(&env, over, reply, rm(), || ("no", "no".into()));
         tokio::time::sleep(Duration::from_millis(350)).await;
         assert!(matches!(
             held.try_recv(),

@@ -42,6 +42,21 @@ pub enum Event {
         title: String,
         /// What it was answered.
         answer: String,
+        /// The request itself, as the agent sent it — a
+        /// `RequestPermissionRequest` or a `CreateElicitationRequest` — for
+        /// the returning IDE to ask the user again.
+        #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+        asked: serde_json::Value,
+    },
+    /// The stretch a keeper served this environment while no IDE was
+    /// attached, written when it stops serving: from when it began, until
+    /// when it stopped, and how many turns ran meanwhile.
+    Away {
+        /// RFC 3339.
+        from: String,
+        /// RFC 3339.
+        until: String,
+        turns: u32,
     },
     /// A file written through the IDE's tools.
     Wrote { path: String },
@@ -85,6 +100,7 @@ impl Queued {
                 request: KeptKind::Permission,
                 title,
                 answer,
+                ..
             } => format!(
                 "asked permission for “{title}”, and was answered {answer}: no IDE was attached"
             ),
@@ -92,7 +108,14 @@ impl Queued {
                 request: KeptKind::Question,
                 title,
                 answer,
+                ..
             } => format!("asked “{title}”, and was answered {answer}: no IDE was attached"),
+            Event::Away { from, until, turns } => format!(
+                "no IDE was attached from {} to {} UTC; {turns} turn{} ran",
+                from.get(11..16).unwrap_or(from),
+                until.get(11..16).unwrap_or(until),
+                if *turns == 1 { "" } else { "s" }
+            ),
             Event::Wrote { path } => format!("wrote {path}"),
             Event::Memory { tool, name } => format!("{tool}: {name}"),
         };
@@ -250,6 +273,7 @@ mod tests {
                         request: KeptKind::Permission,
                         title: "rm -rf build".into(),
                         answer: "declined once".into(),
+                        asked: serde_json::Value::Null,
                     },
                 )
                 .unwrap(),
@@ -352,6 +376,7 @@ mod tests {
                 request: KeptKind::Question,
                 title: "Which parser?".into(),
                 answer: "cancel".into(),
+                asked: serde_json::json!({"message": "Which parser?"}),
             },
         };
         assert_eq!(
@@ -361,5 +386,33 @@ mod tests {
         let line = serde_json::to_string(&entry).unwrap();
         assert!(line.contains(r#""kind":"kept""#), "{line}");
         assert!(line.contains(r#""request":"question""#), "{line}");
+        let back: Queued = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, entry, "the question asked comes back with it");
+        // An entry from before the request was kept reads as asking nothing.
+        let old: Queued = serde_json::from_str(
+            r#"{"n":1,"at":"2026-12-02T14:05:09Z","env":"e","kind":"kept","request":"permission","title":"rm","answer":"no"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old.event,
+            Event::Kept {
+                asked: serde_json::Value::Null,
+                ..
+            }
+        ));
+        let away = Queued {
+            n: 2,
+            at: "2026-12-02T16:40:00Z".into(),
+            env: "e".into(),
+            event: Event::Away {
+                from: "2026-12-02T14:02:00Z".into(),
+                until: "2026-12-02T16:40:00Z".into(),
+                turns: 3,
+            },
+        };
+        assert_eq!(
+            away.describe(),
+            "16:40 UTC — no IDE was attached from 14:02 to 16:40 UTC; 3 turns ran"
+        );
     }
 }

@@ -72,6 +72,7 @@ fn describe(event: &SessionEvent) -> String {
         SessionEvent::Update(_, _) => "Update".into(),
         SessionEvent::TurnEnded { .. } => "TurnEnded".into(),
         SessionEvent::TurnRunning { .. } => "TurnRunning".into(),
+        SessionEvent::Reattaching { .. } => "Reattaching".into(),
         SessionEvent::QueuedJoined { count } => format!("QueuedJoined({count})"),
         SessionEvent::QueuedDropped { count } => format!("QueuedDropped({count})"),
         SessionEvent::TurnCancelled => "TurnCancelled".into(),

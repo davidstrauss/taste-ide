@@ -78,6 +78,13 @@ pub enum Command {
     /// first that carries a picture or a file, which stays
     /// ([`SessionEvent::QueuedHandedOver`]). `None` when nothing waits.
     HandOver(tokio::sync::oneshot::Sender<Option<Vec<ContentBlock>>>),
+    /// Follow a turn the agent's host began itself — a prompt an IDE that
+    /// went handed over — to its end: [`SessionEvent::TurnRunning`], then
+    /// [`SessionEvent::TurnEnded`]. Sent by the session to itself, when the
+    /// turn's first update says so (`crate::hosted`).
+    FollowHostTurn {
+        since: u64,
+    },
     Authenticate(AuthMethodId),
     SetMode(SessionModeId),
     SetConfigOption(SessionConfigId, SessionConfigValueId),
@@ -112,6 +119,11 @@ pub enum SessionEvent {
         modes: Option<SessionModeState>,
         config_options: Vec<SessionConfigOption>,
     },
+    /// The session is attaching to its agent, which kept running under its
+    /// container's agent host, rather than starting or resuming one: its
+    /// `Ready` follows, then what the host's journal holds above the
+    /// chat's last number, up to `through`, as ordinary updates.
+    Reattaching { through: u64 },
     /// Streamed session update: message/thought chunks, tool calls, plans,
     /// mode/config change notifications — with the number the agent host
     /// gave it when the agent runs under one, which the chat records beside
@@ -764,6 +776,9 @@ impl AgentClient {
         let exit_for_close = hosted_exit.clone();
 
         let events_for_notify = event_tx.clone();
+        // Weak, so the session still ends when the UI drops its client: a
+        // turn the host began is followed through the command loop.
+        let commands_for_notify = command_tx.downgrade();
         let events_for_perm = event_tx.clone();
         let events_for_elicit = event_tx.clone();
         let events_for_close = event_tx.clone();
@@ -896,9 +911,20 @@ impl AgentClient {
                                     .to_string(),
                             })
                         });
+                        // The user's message of a turn the host began itself
+                        // (`crate::hosted`): followed to its end as a turn
+                        // attached to mid-way is, once the message is shown.
+                        let began = notification.meta.as_ref().and_then(|meta| {
+                            meta.get(taste_core::agent_host::TURN_BEGAN_META)?.as_u64()
+                        });
                         let _ = events_for_notify
                             .send(SessionEvent::Update(notification.update, numbered))
                             .await;
+                        if let (Some(since), Some(commands)) =
+                            (began, commands_for_notify.upgrade())
+                        {
+                            let _ = commands.send(Command::FollowHostTurn { since }).await;
+                        }
                         Ok(())
                     },
                     agent_client_protocol::on_receive_notification!(),
@@ -1594,6 +1620,13 @@ async fn attach_session(
         .clone()
         .and_then(|config| serde_json::from_value::<Vec<SessionConfigOption>>(config).ok())
         .unwrap_or_default();
+    // Said before `Ready`: the chat is reattaching, not loading, and what
+    // the journal replays after it runs up to this number.
+    let _ = event_tx
+        .send(SessionEvent::Reattaching {
+            through: answer.seq,
+        })
+        .await;
     let _ = event_tx
         .send(SessionEvent::Ready {
             session_id: session.session.clone(),
@@ -1758,40 +1791,18 @@ async fn serve_commands(
     auth_methods: Vec<AuthMethod>,
     running: bool,
 ) -> Result<(), agent_client_protocol::Error> {
-    if running {
-        // Its end is the host's to say: the line pump answers this with
-        // that turn's own `session/prompt` result (`crate::hosted`).
-        let wait = connection.send_request(agent_client_protocol::UntypedMessage::new(
-            taste_core::agent_host::AWAIT_TURN,
-            serde_json::json!({}),
-        )?);
-        let turn = Box::pin(async move {
-            let value = wait.block_task().await?;
-            serde_json::from_value::<agent_client_protocol::schema::v1::PromptResponse>(value)
-                .map_err(agent_client_protocol::Error::into_internal_error)
-        });
-        match drive_turn(
+    if running
+        && !follow_host_turn(
             connection,
             &session_id,
-            turn,
             &mut queued,
             &command_rx,
             &event_tx,
             &auth_methods,
         )
         .await?
-        {
-            Turned::Ended(response) => {
-                let _ = event_tx
-                    .send(SessionEvent::TurnEnded {
-                        reason: response.stop_reason,
-                        usage: response.usage,
-                    })
-                    .await;
-            }
-            Turned::Failed => {}
-            Turned::Over => return Ok(()),
-        }
+    {
+        return Ok(());
     }
     loop {
         // Whether it waited: taken from the queue rather than straight off
@@ -1905,6 +1916,23 @@ async fn serve_commands(
                         .await;
                 }
             }
+            // A turn the host began itself: busy with it, as with one
+            // attached to mid-way, until it ends.
+            Command::FollowHostTurn { since } => {
+                let _ = event_tx.send(SessionEvent::TurnRunning { since }).await;
+                if !follow_host_turn(
+                    connection,
+                    &session_id,
+                    &mut queued,
+                    &command_rx,
+                    &event_tx,
+                    &auth_methods,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+            }
             Command::Authenticate(method) => {
                 // Late re-auth (e.g. expired credentials mid-session).
                 if let Err(e) = connection
@@ -1920,6 +1948,53 @@ async fn serve_commands(
                 }
             }
         }
+    }
+}
+
+/// Follow a turn this session did not start — one running when it
+/// attached, or one its host began itself — to its end, through the
+/// [`taste_core::agent_host::AWAIT_TURN`] the line pump answers with that
+/// turn's own `session/prompt` result (`crate::hosted`). `false` once the
+/// session is over.
+async fn follow_host_turn(
+    connection: &ConnectionTo<Agent>,
+    session_id: &agent_client_protocol::schema::v1::SessionId,
+    queued: &mut std::collections::VecDeque<Command>,
+    command_rx: &async_channel::Receiver<Command>,
+    event_tx: &async_channel::Sender<SessionEvent>,
+    auth_methods: &[AuthMethod],
+) -> Result<bool, agent_client_protocol::Error> {
+    let wait = connection.send_request(agent_client_protocol::UntypedMessage::new(
+        taste_core::agent_host::AWAIT_TURN,
+        serde_json::json!({}),
+    )?);
+    let turn = Box::pin(async move {
+        let value = wait.block_task().await?;
+        serde_json::from_value::<agent_client_protocol::schema::v1::PromptResponse>(value)
+            .map_err(agent_client_protocol::Error::into_internal_error)
+    });
+    match drive_turn(
+        connection,
+        session_id,
+        turn,
+        queued,
+        command_rx,
+        event_tx,
+        auth_methods,
+    )
+    .await?
+    {
+        Turned::Ended(response) => {
+            let _ = event_tx
+                .send(SessionEvent::TurnEnded {
+                    reason: response.stop_reason,
+                    usage: response.usage,
+                })
+                .await;
+            Ok(true)
+        }
+        Turned::Failed => Ok(true),
+        Turned::Over => Ok(false),
     }
 }
 

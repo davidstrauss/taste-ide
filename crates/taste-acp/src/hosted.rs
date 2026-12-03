@@ -27,9 +27,12 @@
 //!   another client took the agent over (`superseded`), which this one does
 //!   not fight for.
 //! - **A turn the host began itself** (a prompt handed over by an IDE that
-//!   went, `prompted`) reaches the chat as the user's message, numbered; a
-//!   prompt the session sends while it runs waits here for its end, so the
-//!   agent is never sent a prompt in the middle of one.
+//!   went, `prompted`) reaches the chat as the user's message, numbered and
+//!   marked with when it began ([`TURN_BEGAN_META`]), which the session
+//!   follows with an [`AWAIT_TURN`] as it does a turn it attached to — so a
+//!   chat attached when the host begins one is busy with it and sees it
+//!   end. A prompt the session sends before that wait waits here for the
+//!   turn's end, so the agent is never sent a prompt in the middle of one.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -38,7 +41,7 @@ use futures::SinkExt as _;
 use serde_json::Value;
 use taste_core::agent_host::{
     AttachAnswer, AttachReply, AttachRequest, ControlEvent, ControlRequest, Ended, Envelope,
-    HostService, AWAIT_TURN, EPOCH_META, SEQ_META,
+    HostService, AWAIT_TURN, EPOCH_META, SEQ_META, TURN_BEGAN_META,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing_mutex::stdsync::Mutex;
@@ -438,8 +441,10 @@ struct State {
     prompt: Option<Value>,
     /// Its [`AWAIT_TURN`] for a turn it attached to.
     await_turn: Option<Value>,
-    /// A turn's end with nobody waiting on it yet.
-    ended: Option<Ended>,
+    /// Turns' ends with nobody waiting on them yet: one a session that
+    /// attached mid-turn has not asked for, or a turn the host began that
+    /// its [`AWAIT_TURN`] has not reached here for.
+    ended: std::collections::VecDeque<Ended>,
     /// The agent's requests the session holds unanswered.
     asked: HashSet<String>,
     /// Those the host answered itself meanwhile: the session's own answer
@@ -533,6 +538,11 @@ impl State {
                     EPOCH_META: self.epoch.clone(),
                 });
             }
+            // Followed by the session only when nothing here waits on a
+            // turn already, which is when this one is counted.
+            if self.prompt.is_none() && self.await_turn.is_none() {
+                params["_meta"][TURN_BEGAN_META] = prompted.since.into();
+            }
             self.give(&serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -575,12 +585,11 @@ impl State {
     /// A turn's end, answered to whatever waits on it.
     fn end_turn(&mut self, ended: Ended) {
         let Some(id) = self.prompt.take().or_else(|| self.await_turn.take()) else {
-            if self.host_turns > 0 {
-                // A turn the host began, which nothing here waited on.
-                self.host_turns -= 1;
-            } else {
-                self.ended = Some(ended);
-            }
+            // A turn the host began, whose wait has not come yet, or the
+            // turn a session attached to before it asks: kept for the
+            // wait.
+            self.host_turns = self.host_turns.saturating_sub(1);
+            self.ended.push_back(ended);
             return;
         };
         self.out.remove(&id_key(&id));
@@ -608,10 +617,15 @@ impl State {
             if method == AWAIT_TURN {
                 // A wait on the turn running: one the host began is now
                 // waited on, so its end answers this rather than counting.
-                self.host_turns = self.host_turns.saturating_sub(1);
-                self.await_turn = Some(id);
-                if let Some(ended) = self.ended.take() {
-                    self.end_turn(ended);
+                match self.ended.pop_front() {
+                    Some(ended) => {
+                        self.await_turn = Some(id);
+                        self.end_turn(ended);
+                    }
+                    None => {
+                        self.host_turns = self.host_turns.saturating_sub(1);
+                        self.await_turn = Some(id);
+                    }
                 }
                 return None;
             }
@@ -710,7 +724,7 @@ async fn pump(
         out: HashMap::new(),
         prompt: None,
         await_turn: None,
-        ended: None,
+        ended: Default::default(),
         asked: HashSet::new(),
         answered: HashSet::new(),
         host_turns: 0,
@@ -744,8 +758,12 @@ async fn pump(
                         }
                     }
                     // A turn the host began has ended: what the session
-                    // sent meanwhile goes now.
-                    if state.host_turns == 0 && !state.held.is_empty() {
+                    // sent meanwhile goes now — not while the session still
+                    // waits on that turn.
+                    if state.host_turns == 0
+                        && state.await_turn.is_none()
+                        && !state.held.is_empty()
+                    {
                         for line in std::mem::take(&mut state.held) {
                             if let Some(mut line) = state.said(line) {
                                 line.push('\n');
@@ -812,7 +830,7 @@ mod tests {
                 out: HashMap::new(),
                 prompt: None,
                 await_turn: None,
-                ended: None,
+                ended: Default::default(),
                 asked: HashSet::new(),
                 answered: HashSet::new(),
                 host_turns: 0,
@@ -892,11 +910,16 @@ mod tests {
     }
 
     /// A turn the host began with a prompt handed over to it reaches the
-    /// session as the user's message, numbered; a prompt the session sends
-    /// while it runs is held until its end, which nothing here waited on.
+    /// session as the user's message, numbered and marked with when it
+    /// began; the session's wait on it is answered with its end, whether
+    /// the end comes first or the wait; and a prompt the session sends
+    /// before its wait is held until the turn is over.
     #[test]
-    fn a_turn_the_host_began_is_shown_and_followed() {
+    fn a_turn_the_host_began_is_shown_followed_and_waited_on() {
         let (mut state, mut rx) = state();
+        let wait = |id: u64| {
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{AWAIT_TURN}","params":{{}}}}"#)
+        };
         state.heard(
             r#"{"seq":3,"prompted":{"session":"s","prompt":[{"type":"text","text":"one"},{"type":"text","text":"two"}],"since":1}}"#,
         );
@@ -910,27 +933,48 @@ mod tests {
             "one\n\ntwo"
         );
         assert_eq!(given[0]["params"]["_meta"][SEQ_META], 3);
+        assert_eq!(given[0]["params"]["_meta"][TURN_BEGAN_META], 1);
+        // The session's wait reaches here first; the end answers it.
+        assert!(state.said(wait(9)).is_none());
+        state.heard(r#"{"seq":4,"ended":{"session":"s","result":{"stopReason":"end_turn"}}}"#);
+        let given = drain(&mut rx);
+        assert_eq!(given[0]["id"], 9);
+        assert_eq!(given[0]["result"]["stopReason"], "end_turn");
+        assert_eq!(state.host_turns, 0);
+
+        // The end first, then the wait: answered at once.
+        state.heard(r#"{"seq":5,"prompted":{"session":"s","prompt":[],"since":2}}"#);
+        drain(&mut rx);
+        state.heard(r#"{"seq":6,"ended":{"session":"s","result":{"stopReason":"end_turn"}}}"#);
+        assert!(drain(&mut rx).is_empty(), "nobody waits yet");
+        assert!(state.said(wait(10)).is_none());
+        assert_eq!(drain(&mut rx)[0]["id"], 10);
+        assert!(state.ended.is_empty());
+
+        // A prompt before the wait is held while the turn runs, and while
+        // the wait is out; it goes once the turn is over.
+        state.heard(r#"{"seq":7,"prompted":{"session":"s","prompt":[],"since":3}}"#);
+        drain(&mut rx);
         assert!(state
             .said(r#"{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{}}"#.into())
             .is_none());
         assert_eq!(state.held.len(), 1);
-        state.heard(r#"{"seq":4,"ended":{"session":"s","result":{"stopReason":"end_turn"}}}"#);
-        assert!(drain(&mut rx).is_empty(), "nobody waited on that end");
+        assert!(state.said(wait(11)).is_none());
         assert_eq!(state.host_turns, 0);
-        assert!(state.ended.is_none());
+        assert!(state.await_turn.is_some(), "the held prompt waits on this");
+        state.heard(r#"{"seq":8,"ended":{"session":"s","result":{"stopReason":"end_turn"}}}"#);
+        assert_eq!(drain(&mut rx)[0]["id"], 11);
+        assert!(state.await_turn.is_none());
         let line = state.held.pop().unwrap();
         assert!(state.said(line).is_some(), "sent once the turn is over");
         assert!(state.prompt.is_some());
 
-        // Attached during one: a wait on the turn takes it over.
-        state.prompt = None;
-        state.heard(r#"{"seq":5,"prompted":{"session":"s","prompt":[],"since":2}}"#);
-        drain(&mut rx);
-        let asked = format!(r#"{{"jsonrpc":"2.0","id":9,"method":"{AWAIT_TURN}","params":{{}}}}"#);
-        assert!(state.said(asked).is_none());
-        state.heard(r#"{"seq":6,"ended":{"session":"s","result":{"stopReason":"end_turn"}}}"#);
-        assert_eq!(drain(&mut rx)[0]["id"], 9);
-        assert_eq!(state.host_turns, 0);
+        // While the session's own prompt runs, the host begins nothing it
+        // follows: its message is not marked.
+        state.heard(r#"{"seq":9,"prompted":{"session":"s","prompt":[],"since":4}}"#);
+        assert!(drain(&mut rx)[0]["params"]["_meta"]
+            .get(TURN_BEGAN_META)
+            .is_none());
     }
 
     /// A request the agent waits on, asked again after an attach, is not

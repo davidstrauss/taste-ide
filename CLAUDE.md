@@ -132,11 +132,22 @@ a spinner in the middle of the empty transcript over "Starting Claude
 Code" and the phase it waits on, `TASTE_PROBE_LOADING` naming which
 (`container`, the default — its container starting —, `vm`, `hosting` —
 the container being asked whether it can run the agent, the wait a
-spawn is now held for —, `agent`, or `conversation`; `chat.rs`'s
-`loading`) —, `loading-sent` — the same with a message sent while
+spawn is now held for —, `agent`, `conversation`, or `reattaching` —
+an agent that kept running while no IDE was attached, the chat catching
+up on what it did meanwhile —; `chat.rs`'s `loading`) —, `loading-sent` — the same with a message sent while
 waiting, its held card and the `starting` line under it —,
 `loading-kept` — a conversation still on screen while its agent comes
 back, the phase said on the working line rather than over the rows —,
+`returned` — a chat whose agent worked on while no IDE was attached, as
+the returning window shows what the keeper kept (`ChatPane::take_kept`,
+from a keeper queue's entries): the stretch's note ("The IDE was away
+…; 3 turns ran; 2 questions and 1 permission are kept for you"), each
+kept request's amber card with its Allow Now or Answer…, a refused call's
+note, and the turn still running on the working line "since HH:MM, while
+the IDE was away" —, `returned-ask` — the same with a kept question asked
+again on the card above the composer —, `returned-answered` — a kept
+permission allowed and a kept question answered, each card settled and
+each answer sent as a prompt —,
 `parked` — an environment's chat after its container stopped under its
 agent: the one-line note saying so (`chat::CONTAINER_STOPPED_NOTE`), and
 the line above the composer saying the environment is stopped and that a
@@ -190,7 +201,8 @@ record read back and made into rows as a restore makes them, and the two
 compared row by row, widget by widget (text, what shows, its classes),
 printing `DIFFERS` with the first differences and whether they are the
 same — the Subagents tab's list as well, lived and read back, a stopped
-turn's among them —, then the live turn carried on —; the three permission variants
+turn's among them, and what a keeper kept with a kept permission allowed
+since —, then the live turn carried on —; the three permission variants
 are the permission card asking about a command (all four answers, which
 is the widest it gets), about a file edit, and about one of the IDE's own
 reads (the one whose "don't ask again" the PROJECT keeps, so the only one

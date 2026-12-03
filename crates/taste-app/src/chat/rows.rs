@@ -15,8 +15,8 @@ use agent_client_protocol::schema::v1::{
 };
 
 use super::model::{
-    Answer, Answered, Asked, Delivery, Dot, Kind, PlanCard, Rail, Row, RowId, Step, Task, Thought,
-    User,
+    Answer, Answered, Asked, Delivery, Dot, KeptCard, Kind, PlanCard, Rail, Row, RowId, Step, Task,
+    Thought, User,
 };
 use super::*;
 
@@ -85,6 +85,8 @@ impl ChatPane {
                 answers.set_margin_top(2);
                 self.railed(self.on_rail(&answers, row.rail.unwrap_or_default(), row.dot))
             }
+            Kind::Kept(card) => self.railed(self.kept_widget(row, card)),
+            Kind::Away(text) => self.railed(self.away_widget(row, text)),
             Kind::Marker { prompt, through } => (self.marker_widget(prompt, *through), None),
         };
         // The row's own box, which wears the blue while its document is
@@ -799,6 +801,81 @@ impl ChatPane {
         self.on_rail(&card, row.rail.unwrap_or_default(), row.dot)
     }
 
+    /// The note for a stretch no IDE was attached: dim, as a note is, but
+    /// whole rather than folded to a line, since it is the one that says
+    /// what happened meanwhile.
+    fn away_widget(&self, row: &Row, text: &str) -> Railed {
+        let label = gtk::Label::builder()
+            .label(text)
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .attributes(&no_hyphens())
+            .max_width_chars(40)
+            .css_classes(["dim-label", "caption", "away-note"])
+            .margin_top(2)
+            .margin_bottom(2)
+            .build();
+        self.on_rail(&label, row.rail.unwrap_or_default(), row.dot)
+    }
+
+    /// A request kept while no IDE was attached: what it asked, when, and
+    /// what it was answered then; and, until the user has, the way to
+    /// answer it now, which sends the agent a new prompt.
+    fn kept_widget(&self, row: &Row, card: &KeptCard) -> Railed {
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        body.add_css_class("kept-card");
+        body.append(
+            &gtk::Label::builder()
+                .label(&card.title)
+                .xalign(0.0)
+                .hexpand(true)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .attributes(&no_hyphens())
+                .css_classes(["tool-title"])
+                .build(),
+        );
+        body.append(
+            &gtk::Label::builder()
+                .label(kept_caption(card))
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .attributes(&no_hyphens())
+                .css_classes(["caption", "dim-label"])
+                .build(),
+        );
+        if card.now.is_none() {
+            let button = gtk::Button::builder()
+                .label(if card.is_question() {
+                    "Answer…"
+                } else {
+                    "Allow Now"
+                })
+                .tooltip_text(if card.is_question() {
+                    "Answer these questions now: your answer goes to the agent as a new message"
+                } else {
+                    "Tell the agent it may go ahead now, as a new message"
+                })
+                .halign(gtk::Align::Start)
+                .margin_top(4)
+                .margin_bottom(2)
+                .css_classes(["pill-action", "kept-answer"])
+                .build();
+            let weak = self.weak_self.borrow().clone();
+            let n = card.n;
+            button.connect_clicked(move |_| {
+                if let Some(pane) = weak.upgrade() {
+                    pane.answer_kept(n);
+                }
+            });
+            body.append(&button);
+        }
+        self.on_rail(&body, row.rail.unwrap_or_default(), row.dot)
+    }
+
     /// A note: one dim line, an aside between two steps — and a note too
     /// long for its line opens to the whole of it, since an ellipsis in
     /// the middle of a reason is half an error. The whole line is the
@@ -1191,6 +1268,26 @@ impl ChatPane {
             }
         }
     }
+}
+
+/// What a kept request's card says under its title: "Permission asked at
+/// 14:05, while no IDE was attached — answered “Reject”", and, once the
+/// user has answered it, "; you allowed it since".
+fn kept_caption(card: &KeptCard) -> String {
+    let what = if card.is_question() {
+        "Asked"
+    } else {
+        "Permission asked"
+    };
+    let mut caption = format!(
+        "{what} at {}, while no IDE was attached — {}",
+        super::model::local_time(&card.at, false),
+        card.answered_then()
+    );
+    if let Some(now) = &card.now {
+        caption.push_str(&format!("; you {now} it since"));
+    }
+    caption
 }
 
 /// A question's answer, as the log keeps it: each question's name and

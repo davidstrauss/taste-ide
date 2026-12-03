@@ -6024,14 +6024,27 @@ async fn apply_kept(root: &std::path::Path, chats: &Rc<crate::chats::Chats>) {
     let Some(last) = pending.last().map(|entry| entry.n) else {
         return;
     };
-    for entry in &pending {
-        let line = entry.describe();
-        let pane = taste_core::EnvironmentId::parse(&entry.env)
+    // A batch per environment, which its chat shows under its
+    // conversation once that is drawn and caught up (`ChatPane::take_kept`).
+    let mut by_env: Vec<(String, Vec<taste_serve::queue::Queued>)> = Vec::new();
+    for entry in pending {
+        match by_env.iter_mut().find(|(env, _)| *env == entry.env) {
+            Some((_, entries)) => entries.push(entry),
+            None => by_env.push((entry.env.clone(), vec![entry])),
+        }
+    }
+    for (env, entries) in by_env {
+        let pane = taste_core::EnvironmentId::parse(&env)
             .ok()
             .and_then(|env| chats.pane_for(&env));
         match pane {
-            Some(pane) => pane.note(&line),
-            None => taste_core::app_log::push("info", "keeper", &format!("{}: {line}", entry.env)),
+            Some(pane) => pane.take_kept(entries),
+            None => {
+                for entry in entries {
+                    let line = entry.describe();
+                    taste_core::app_log::push("info", "keeper", &format!("{env}: {line}"));
+                }
+            }
         }
     }
     let marked = crate::runtime::runtime()

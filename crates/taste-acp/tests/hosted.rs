@@ -353,6 +353,10 @@ async fn a_new_session_attaches_without_initializing_and_records_only_what_it_mi
             attach_only: false,
         }),
     );
+    let SessionEvent::Reattaching { through } = next(&second).await else {
+        panic!("reattaching first");
+    };
+    assert!(through > have.seq, "the journal runs past the record");
     let SessionEvent::Ready {
         session_id: attached,
         restored,

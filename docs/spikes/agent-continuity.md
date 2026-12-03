@@ -179,8 +179,10 @@ Each passes the gate.
    queue, window-bound holds, and kept requests. Live: the IDE killed
    mid-turn, the turn finishing through the keeper, and a fresh IDE
    draining the queue (see "Phase 5, as built").
-6. The chat's Reattaching state, the stretch note, and kept cards, looked
-   at in probes.
+6. **Done (2026-12-02).** The chat's Reattaching state, the stretch note,
+   and kept cards, looked at in probes. Live: a turn the host began from a
+   handed-over message, followed by the chat attached when it began (see
+   "Phase 6, as built").
 7. CLAUDE.md, ARCHITECTURE, and ENVIRONMENTS → Relocation.
 
 ## Phase 1, as built
@@ -655,3 +657,86 @@ kept requests — are `taste_serve` code that assumes no host.
   the attach answer, but one already attached gets the user's message and
   then the turn's updates, with no `TurnRunning` and no `TurnEnded`; and
   the stretch note, from the queue's times and the keeper's.
+
+## Phase 6, as built
+
+- **Reattaching.** `attach_session` says `SessionEvent::Reattaching
+  { through }` before `Ready`, `through` the journal's number the attach
+  answered with. The chat's loading state is `Loading::Reattaching` from
+  then until it has caught up: the page reads "Reattaching to Claude
+  Code" over "Catching up on what it did meanwhile", or the working line
+  says the same over a conversation already on screen. On that `Ready`
+  the steps the record left running are NOT settled — the agent that
+  runs them is the one attached to — and once the record is drawn
+  (`history_drawn`) the catch-up is watched (`watch_catch_up`): it ends at
+  an update numbered `through` or above, or when none has come for 400 ms
+  (the chat had everything already, which a recorded number at or past
+  `through` says at once), or at 4 s. Then the steps still running settle
+  unless a turn is under way, and what the keeper kept is shown under it
+  all (`caught_up`).
+- **A turn the window did not start.** `SessionEvent::TurnRunning
+  { since }` marks the chat busy with it, and its working line says
+  "Working since 14:02, while the IDE was away" — "while the IDE was
+  away" only when its prompt reached the host before this window came
+  (`launched_ms`), "Working since 14:02" otherwise. A tool's title still
+  replaces it while the tool runs, as with any turn.
+- **The handed-over turn, fixed.** A turn the host begins itself (the
+  messages a window handed over, sent by `after` once the turn they
+  waited behind ends) is now followed by a chat attached when it begins:
+  the pump (`hosted::State`) marks the `prompted` envelope's first update
+  with `_meta.tasteTurnBegan = since` when no prompt of the client's is
+  in flight and nothing awaits a turn (`agent_host::TURN_BEGAN_META`); the
+  session reads the mark and follows the turn as it follows the one an
+  attach found (`follow_host_turn`: `TurnRunning`, `AWAIT_TURN`, the
+  turn's updates, `TurnEnded`). A turn's end with no waiter is kept
+  (`ended`) for an `AWAIT_TURN` that comes after it, and prompts the
+  client sends are held until every host turn has ended. Live
+  (`relocation.rs`, `a_turn_the_host_begins_is_followed_by_the_attached_chat`):
+  a message queued behind a 3 s turn and handed over, its attachment
+  killed, a second attachment mid-turn sees that turn end and then the
+  host's own begin and end, both followed 2.9 s after the attach.
+- **The stretch the keeper served** is written down by the keeper:
+  `queue::Event::Away { from, until, turns }` per environment it served,
+  appended once (`Keep::write_stretch`) when it goes idle or starts to
+  drain, `turns` counted from the `TurnRunning`s it saw. Live (the keeper
+  test again): the second IDE applied the kept permission, the refused
+  call, and `Away { turns: 1 }`, three entries.
+- **What was kept, in the chat's own record.** `apply_kept` hands each
+  environment's entries to its chat (`ChatPane::take_kept`), which holds
+  them while its conversation is on its way, being drawn, or catching up,
+  then shows them (`show_kept`) as records of the chat's own format,
+  beside `tasteNote` and `tasteAnswer`, never by rewriting a user's
+  record: `{"tasteAway": from, "until", "turns", "questions",
+  "permissions"}` draws the stretch's note ("The IDE was away
+  14:02–16:40. 3 turns ran; 2 questions and 1 permission are kept for
+  you.", its day said when it was not today; nothing for a stretch in
+  which nothing ran or was kept); `{"tasteKept": n, "request", "at",
+  "title", "answer", "asked"}` draws a kept request's card; refused
+  calls, writes, and memory changes are notes, in local time. A chat with
+  no agent coming shows them at once.
+- **Kept cards.** A kept request is a card on the rail, amber until
+  answered (amber is for attention; nothing failed): its title, "Permission
+  asked at 14:05, while no IDE was attached — answered “Reject”" (a
+  question's says "cancelled"), and Allow Now or Answer…. Allow Now sends
+  "While no IDE was attached, you asked permission for “…”, and it was
+  answered “Reject”. I allow it now; go ahead if it is still wanted." as
+  the user's prompt. Answer… asks the kept form again on the card above
+  the composer (the request is in the queue entry's `asked`, the
+  `CreateElicitationRequest` itself), subtitled "Asked at 14:05, while no
+  IDE was attached"; its answer goes as a prompt that quotes the question,
+  and Skip leaves the card to answer later. Either answer is recorded as
+  `{"tasteKeptAnswer": n, "how"}`, a record of its own, and settles the
+  card ("; you allowed it since"). The words say the IDE went away, never
+  that it was restarting: nobody knows how long it is gone.
+- **Probes**: `TASTE_PROBE_LOADING=reattaching` with `TASTE_PROBE_CHAT=
+  loading` or `loading-kept`; `TASTE_PROBE_CHAT=returned`,
+  `returned-ask`, and `returned-answered`; and `roundtrip` now lives what
+  a keeper kept and a kept permission allowed, read back the same (61
+  rows, the same). Each was shot and looked at; near-miss.py names none
+  in the new rows.
+- **Not done**: what a chat holds in `kept_waiting` is in memory only
+  once the queue's mark has advanced past it, so a window that quits
+  before its chat catches up loses it; the mark could wait on the chats'
+  word instead. A permission's kept request is not offered to be
+  asked again as a permission card, since the call it asked about is long
+  over: allowing it is a message to the agent, which decides.

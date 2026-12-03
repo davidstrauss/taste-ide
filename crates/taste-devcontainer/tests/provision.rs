@@ -1027,6 +1027,9 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
             attach_only: false,
         }),
     );
+    let taste_acp::SessionEvent::Reattaching { .. } = next(&second).await else {
+        panic!("reattaching first");
+    };
     let taste_acp::SessionEvent::Ready {
         session_id: attached,
         restored,

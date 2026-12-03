@@ -245,6 +245,142 @@ pub(super) struct Answered {
     pub skipped: bool,
 }
 
+/// A request the agent made while no IDE was attached — a permission or
+/// questions — that the keeper answered once in the user's absence and
+/// kept for them (`taste_serve::queue::Event::Kept`): drawn as a card the
+/// user can answer now, which sends a new prompt. Its record
+/// ([`KEPT_RECORD`]) is this, as JSON.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct KeptCard {
+    /// The queue's number for it, which its answer names.
+    #[serde(rename = "tasteKept")]
+    pub n: u64,
+    /// `permission` or `question`.
+    pub request: String,
+    /// When it was asked, RFC 3339.
+    pub at: String,
+    /// What it asked, in the agent's words.
+    pub title: String,
+    /// What it was answered then: `“Reject”`, `cancel`, `cancelled`.
+    pub answer: String,
+    /// The request as the agent sent it, to ask the user again.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub asked: serde_json::Value,
+    /// How the user answered it since, once they have: a record of its
+    /// own ([`KEPT_ANSWER_RECORD`]), never a change to this one.
+    #[serde(skip)]
+    pub now: Option<String>,
+}
+
+impl KeptCard {
+    pub fn is_question(&self) -> bool {
+        self.request == "question"
+    }
+
+    /// What it was answered then, as the card says it.
+    pub fn answered_then(&self) -> String {
+        match self.answer.as_str() {
+            "cancel" | "cancelled" => "cancelled".to_string(),
+            answer => format!("answered {answer}"),
+        }
+    }
+
+    /// The card as the record keeps it.
+    pub fn record(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or_else(|_| serde_json::json!({}))
+    }
+
+    /// What it says, as text: for search, and the transcript's mirror.
+    pub fn text(&self) -> String {
+        let what = if self.is_question() {
+            format!("asked “{}”", self.title)
+        } else {
+            format!("asked permission for “{}”", self.title)
+        };
+        let mut text = format!(
+            "{what} while no IDE was attached, and was {}",
+            self.answered_then()
+        );
+        if let Some(now) = &self.now {
+            text.push_str(&format!("; the user {now} it since"));
+        }
+        text
+    }
+}
+
+/// A moment, RFC 3339, in this machine's local time: `14:02`, or with its
+/// day when `with_day` (`2026-12-01 14:02`). The text itself when it does
+/// not read.
+pub(super) fn local_time(rfc3339: &str, with_day: bool) -> String {
+    gtk::glib::DateTime::from_iso8601(rfc3339, None)
+        .and_then(|moment| moment.to_local())
+        .ok()
+        .and_then(|moment| {
+            moment
+                .format(if with_day { "%Y-%m-%d %H:%M" } else { "%H:%M" })
+                .ok()
+        })
+        .map(|text| text.to_string())
+        .unwrap_or_else(|| rfc3339.to_string())
+}
+
+/// The note for a stretch no IDE was attached: "The IDE was away
+/// 14:02–16:40. 3 turns ran; 2 questions and 1 permission are kept for
+/// you." Its day is said when the stretch is not all of today. It says the
+/// IDE went away, and never that it was restarting: nobody knows how long
+/// it would be gone.
+pub(super) fn away_text(
+    from: &str,
+    until: &str,
+    turns: u32,
+    questions: u32,
+    permissions: u32,
+) -> String {
+    let today = gtk::glib::DateTime::now_local()
+        .ok()
+        .and_then(|now| now.format("%Y-%m-%d").ok())
+        .map(|day| day.to_string());
+    let same_day = local_time(from, true).get(..10) == local_time(until, true).get(..10)
+        && local_time(until, true).get(..10) == today.as_deref();
+    let span = if same_day {
+        format!("{}–{}", local_time(from, false), local_time(until, false))
+    } else {
+        format!("{} – {}", local_time(from, true), local_time(until, true))
+    };
+    let plural = |n: u32, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    let ran = match turns {
+        0 => "No turns ran".to_string(),
+        n => format!("{} ran", plural(n, "turn", "turns")),
+    };
+    let kept = match (questions, permissions) {
+        (0, 0) => None,
+        (q, 0) => Some((plural(q, "question", "questions"), q == 1)),
+        (0, p) => Some((plural(p, "permission", "permissions"), p == 1)),
+        (q, p) => Some((
+            format!(
+                "{} and {}",
+                plural(q, "question", "questions"),
+                plural(p, "permission", "permissions")
+            ),
+            false,
+        )),
+    };
+    match kept {
+        None => format!("The IDE was away {span}. {ran}."),
+        Some((kept, one)) => format!(
+            "The IDE was away {span}. {ran}; {kept} {} kept for you.",
+            if one { "is" } else { "are" }
+        ),
+    }
+}
+
 impl Asked {
     /// The suggested replies `replies` as a question, nothing chosen yet.
     pub fn replies(replies: &[taste_core::Reply], several: bool) -> Asked {
@@ -335,6 +471,12 @@ pub(super) enum Kind {
     /// server put up outside any tool call — drawn on the line as a step's
     /// answer is drawn under it.
     Answered(Answered),
+    /// A request kept while no IDE was attached, to answer now.
+    Kept(KeptCard),
+    /// The note for a stretch no IDE was attached ([`away_text`]): a note
+    /// that wraps rather than folds, since it is the one that says what
+    /// happened meanwhile.
+    Away(String),
     /// Where a prompt was typed, which the agent took further down: the
     /// line runs through it when there are steps either side.
     Marker {
@@ -377,6 +519,8 @@ impl Row {
                 .join("\n"),
             Kind::Note(text) => text.clone(),
             Kind::Answered(answered) => answered.text(),
+            Kind::Kept(card) => card.text(),
+            Kind::Away(text) => text.clone(),
             Kind::Marker { .. } => String::new(),
         }
     }
@@ -434,6 +578,9 @@ pub(super) struct Model {
     /// The subagents the conversation's agent started, read from the same
     /// updates (`super::subagents`): the Subagents tab's list.
     subagents: Subagents,
+    /// The cards of requests kept while no IDE was attached, by their
+    /// queue number.
+    kept: HashMap<u64, RowId>,
 }
 
 impl Model {
@@ -1193,6 +1340,58 @@ impl Model {
         self.push_step(Kind::Note(text.to_string()), Dot::Note)
     }
 
+    /// The note for a stretch no IDE was attached.
+    pub fn away(&mut self, text: &str) -> RowId {
+        self.finalize();
+        self.lines.push(("note", text.to_string()));
+        self.push_step(Kind::Away(text.to_string()), Dot::Note)
+    }
+
+    /// A request kept while no IDE was attached, as its card: amber while
+    /// it waits on the user. Said again for the same number, it is not
+    /// drawn again.
+    pub fn kept(&mut self, card: KeptCard) -> Option<RowId> {
+        if self.kept.contains_key(&card.n) {
+            return None;
+        }
+        self.finalize();
+        self.lines.push(("note", card.text()));
+        let n = card.n;
+        let dot = if card.now.is_some() {
+            Dot::Note
+        } else {
+            Dot::Tone("wait")
+        };
+        let id = self.push_step(Kind::Kept(card), dot);
+        self.kept.insert(n, id);
+        Some(id)
+    }
+
+    /// The kept request `n` answered now, `how`: its card says so and
+    /// waits on nobody.
+    pub fn kept_answered(&mut self, n: u64, how: &str) {
+        let Some(id) = self.kept.get(&n).copied() else {
+            return;
+        };
+        if let Some(row) = self.row_mut(id) {
+            if let Kind::Kept(card) = &mut row.kind {
+                card.now = Some(how.to_string());
+            }
+            row.dot = Dot::Note;
+        }
+        self.lines
+            .push(("note", format!("the user {how} a kept request since")));
+        self.changed(id);
+    }
+
+    /// The kept request `n`'s card, while it is in the transcript.
+    pub fn kept_card(&self, n: u64) -> Option<&KeptCard> {
+        match &self.row(*self.kept.get(&n)?)?.kind {
+            Kind::Kept(card) => Some(card),
+            _ => None,
+        }
+    }
+
     /// A note about prompt `prompt` — what it was briefed with — which goes
     /// where it goes. Said again for the same prompt, it is not drawn
     /// again.
@@ -1863,6 +2062,19 @@ impl Model {
                 self.delivery_record(&prompt, &state, detail);
             }
             Record::Answer { call, answered } => self.answer(call.as_deref(), answered),
+            Record::Kept(card) => {
+                self.kept(card);
+            }
+            Record::KeptAnswer { n, how } => self.kept_answered(n, &how),
+            Record::Away {
+                from,
+                until,
+                turns,
+                questions,
+                permissions,
+            } => {
+                self.away(&away_text(&from, &until, turns, questions, permissions));
+            }
         }
     }
 
@@ -1912,6 +2124,21 @@ pub(super) enum Record {
     Trimmed {
         through: Option<String>,
     },
+    /// A request kept while no IDE was attached ([`KEPT_RECORD`]).
+    Kept(KeptCard),
+    /// How a kept request was answered since ([`KEPT_ANSWER_RECORD`]).
+    KeptAnswer {
+        n: u64,
+        how: String,
+    },
+    /// A stretch no IDE was attached ([`AWAY_RECORD`]).
+    Away {
+        from: String,
+        until: String,
+        turns: u32,
+        questions: u32,
+        permissions: u32,
+    },
 }
 
 /// An answer's chunk, by its `sessionUpdate`: what a trim that cut
@@ -1932,6 +2159,19 @@ pub(super) const NOTE_PROMPT: &str = "tastePrompt";
 /// "title": "Install shape", "options": [{"label": "Separate target",
 /// "chosen": true}, …], "several": false, "own": "…"}], "skipped": false}`.
 pub(super) const ANSWER_RECORD: &str = "tasteAnswer";
+/// The key a request kept while no IDE was attached is recorded under, its
+/// queue number the value, beside the rest of its [`KeptCard`]:
+/// `{"tasteKept": 7, "request": "permission", "at": "2026-12-02T14:05:09Z",
+/// "title": "rm -rf build", "answer": "“Reject”", "asked": {…}}`.
+pub(super) const KEPT_RECORD: &str = "tasteKept";
+/// The key how a kept request was answered since is recorded under, its
+/// number the value: `{"tasteKeptAnswer": 7, "how": "allowed"}`. A record
+/// of its own, beside the card's, which is never rewritten.
+pub(super) const KEPT_ANSWER_RECORD: &str = "tasteKeptAnswer";
+/// The key a stretch no IDE was attached is recorded under, when it began
+/// the value: `{"tasteAway": "2026-12-02T14:02:00Z", "until": "…",
+/// "turns": 3, "questions": 2, "permissions": 1}`.
+pub(super) const AWAY_RECORD: &str = "tasteAway";
 
 impl Record {
     pub fn update(update: SessionUpdate) -> Record {
@@ -1972,6 +2212,35 @@ impl Record {
             return serde_json::from_value::<Answered>(value)
                 .ok()
                 .map(|answered| Record::Answer { call, answered });
+        }
+        if value.get(KEPT_RECORD).is_some() {
+            return serde_json::from_value::<KeptCard>(value)
+                .ok()
+                .map(Record::Kept);
+        }
+        if let Some(n) = value
+            .get(KEPT_ANSWER_RECORD)
+            .and_then(serde_json::Value::as_u64)
+        {
+            return Some(Record::KeptAnswer {
+                n,
+                how: text("how").unwrap_or_default(),
+            });
+        }
+        if let Some(from) = text(AWAY_RECORD) {
+            let count = |key: &str| {
+                value
+                    .get(key)
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32
+            };
+            return Some(Record::Away {
+                from,
+                until: text("until").unwrap_or_default(),
+                turns: count("turns"),
+                questions: count("questions"),
+                permissions: count("permissions"),
+            });
         }
         if let Some(prompt) = text(DELIVERY_RECORD) {
             return Some(Record::Delivery {
@@ -2034,6 +2303,87 @@ mod tests {
         edit.status = ToolCallStatus::InProgress;
         records.push(Record::update(SessionUpdate::ToolCall(edit)));
         records
+    }
+
+    /// What a keeper kept while no IDE was attached is drawn from the
+    /// chat's own records as it was lived: the stretch's note, each kept
+    /// request's card amber until answered, and an answer given since as a
+    /// record of its own that settles its card — the card's own record never
+    /// rewritten.
+    #[test]
+    fn what_was_kept_is_drawn_from_its_records_as_lived() {
+        let card = KeptCard {
+            n: 7,
+            request: "permission".into(),
+            at: "2026-12-02T14:05:09Z".into(),
+            title: "rm -rf build".into(),
+            answer: "“Reject”".into(),
+            asked: serde_json::Value::Null,
+            now: None,
+        };
+        let away = serde_json::json!({
+            AWAY_RECORD: "2026-12-02T14:02:00Z", "until": "2026-12-02T16:40:00Z",
+            "turns": 3, "questions": 2, "permissions": 1,
+        });
+        let answered = serde_json::json!({ KEPT_ANSWER_RECORD: 7, "how": "allowed" });
+        let records: Vec<Record> = [away, card.record(), answered]
+            .into_iter()
+            .map(|value| Record::parse(value, "tasteNote").expect("a record"))
+            .collect();
+        let mut live = Model::default();
+        live.away(&away_text(
+            "2026-12-02T14:02:00Z",
+            "2026-12-02T16:40:00Z",
+            3,
+            2,
+            1,
+        ));
+        let id = live.kept(card.clone()).expect("drawn");
+        assert_eq!(live.row(id).map(|row| row.dot), Some(Dot::Tone("wait")));
+        assert!(live.kept(card.clone()).is_none(), "drawn once");
+        live.kept_answered(7, "allowed");
+        let restored = Model::of_record(0, records);
+        let kinds = |model: &Model| -> Vec<(Kind, Dot)> {
+            model
+                .rows()
+                .iter()
+                .map(|row| (row.kind.clone(), row.dot))
+                .collect()
+        };
+        assert_eq!(kinds(&live), kinds(&restored));
+        let kept = restored.kept_card(7).expect("its card");
+        assert_eq!(kept.now.as_deref(), Some("allowed"));
+        assert_eq!(restored.row(id).map(|row| row.dot), Some(Dot::Note));
+    }
+
+    /// The stretch's note says the IDE went away, never that it was
+    /// restarting, and counts what it kept.
+    #[test]
+    fn the_stretch_note_counts_what_was_kept() {
+        let text = away_text("2026-12-01T14:02:00Z", "2026-12-01T16:40:00Z", 3, 2, 1);
+        assert!(text.starts_with("The IDE was away "), "{text}");
+        assert!(
+            text.ends_with(". 3 turns ran; 2 questions and 1 permission are kept for you."),
+            "{text}"
+        );
+        assert!(!text.contains("restart"));
+        let one = away_text("2026-12-01T14:02:00Z", "2026-12-01T16:40:00Z", 1, 0, 1);
+        assert!(
+            one.ends_with(". 1 turn ran; 1 permission is kept for you."),
+            "{one}"
+        );
+        let none = away_text("2026-12-01T14:02:00Z", "2026-12-01T16:40:00Z", 2, 0, 0);
+        assert!(none.ends_with(". 2 turns ran."), "{none}");
+        let card = KeptCard {
+            n: 1,
+            request: "question".into(),
+            at: String::new(),
+            title: "Which parser?".into(),
+            answer: "cancel".into(),
+            asked: serde_json::Value::Null,
+            now: None,
+        };
+        assert_eq!(card.answered_then(), "cancelled");
     }
 
     /// A record trimmed through an answer draws the answer that runs on
@@ -2298,6 +2648,8 @@ mod tests {
                     Kind::Answer(_) => "answer",
                     Kind::Note(_) => "note",
                     Kind::Answered(_) => "answered",
+                    Kind::Kept(_) => "kept",
+                    Kind::Away(_) => "away",
                     Kind::Marker { .. } => "marker",
                     Kind::Task(_) => "task",
                 };

@@ -37,6 +37,7 @@ async fn full_session_roundtrip() {
             SessionEvent::Update(_, _) => "Update".to_string(),
             SessionEvent::TurnEnded { .. } => "TurnEnded".to_string(),
             SessionEvent::TurnRunning { .. } => "TurnRunning".to_string(),
+            SessionEvent::Reattaching { .. } => "Reattaching".to_string(),
             SessionEvent::QueuedJoined { count } => format!("QueuedJoined({count})"),
             SessionEvent::QueuedDropped { count } => format!("QueuedDropped({count})"),
             SessionEvent::TurnCancelled => "TurnCancelled".to_string(),
