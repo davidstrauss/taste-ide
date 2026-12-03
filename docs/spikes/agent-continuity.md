@@ -163,9 +163,10 @@ Each passes the gate.
    re-attach; the round trips work again through the same host. (The
    agent's MCP connection does not survive the drop yet: see "Phase 1, as
    built".)
-2. The agent runs under the host: the journal, replay, the attach path,
-   and the sequence number in the record. Live: a turn lived across a
-   detach, its record equal to the same turn lived attached.
+2. **Done (2026-12-02).** The agent runs under the host: the journal,
+   replay, the attach path, and the sequence number in the record. Live: a
+   turn lived across a detach, its record equal to the same turn lived
+   attached (see "Phase 2, as built").
 3. Busy markers, `keep_awake`, and the guest directory mounted into the
    container. Live: the marker exists during a turn.
 4. The window-free core extracted from `taste-app`, and placeholders
@@ -238,4 +239,102 @@ what matters for the phases after it:
   survives as is; ACP and control would ride it as two more service codes
   that the IDE, not the container, opens — the first frames the IDE sends
   `Open` for, which the framing's comments say never happens today.
+
+## Phase 2, as built
+
+The host (`channel.rs` `HOST`, `HOST_PROTOCOL` 2), the wire
+(`taste_core::agent_host`), the session's line pump (`taste_acp::hosted`),
+the attach path (`taste_acp::session::attach_session`), and the record's
+numbers (`taste_core::chatarchive`). What matters for the phases after it:
+
+- **Two streams the IDE opens** on the attachment, on channel ids with the
+  top bit set: Control (code 5) — `status`, `start` (argv, env, cwd, and
+  two fingerprints), `stop` (by epoch, so a late stop never ends a newer
+  agent), and `exited` said to every control stream — and ACP (code 4): an
+  `AttachRequest {agent, have}` line, the host's `attached` answer, then
+  envelopes `{seq, msg | ended | kept | exited, again}`. The start is what
+  `relocate::hosted_agent_start` builds: the exec's in-container command
+  line, its `--env`s, and its `--workdir`, run by the host as the
+  container's user, in a process group of its own (a stop is SIGTERM to the
+  group, SIGKILL five seconds on), out of the OOM killer's way as before.
+  One agent per name per container; the chat's is `chat`.
+- **Numbers are per agent process** (its `epoch`, `<host pid>-<ms>-<n>`),
+  from 1. The record keeps both (`ArchivedUpdate::seq`, `epoch`, and the
+  last of them in `<env>.seq` beside the stash), and a `have` of another
+  epoch asks for everything. The journal holds everything the agent sent:
+  updates, its requests, responses (a `session/prompt` result replays as
+  `ended`, the rest are not replayed), and `kept` notes. Past the cap the
+  oldest half goes; an attach below `oldest` is only logged.
+- **When a session attaches** rather than starts: the agent runs the
+  conversation being restored, and either its start's fingerprint is this
+  start's or they differ only in the placeholder, which this IDE's proxy
+  still honours (`authproxy::honours`). Placeholders are minted per spawn
+  and held in memory, so today that is true **within one IDE process** — a
+  lost attachment, or the chat's own respawn — and false across an IDE
+  restart, where the old agent is replaced and the conversation resumed
+  with `session/resume` exactly as before. Phase 4's persisted placeholders
+  are what make an attach across a restart happen; nothing else in this
+  path needs to change for it.
+- **The attach path**: `Ready {restored: true, replayed: false}` — the chat
+  draws the record as for a resume — then `TurnRunning {since}` when a turn
+  is in progress or ended above `have`, then the replay as ordinary
+  updates, each with its number (`SessionEvent::Update(update, numbered)`),
+  and the turn's end as `TurnEnded`: the session waits on a turn it did not
+  start with `_taste/await_turn`, which the pump answers with that turn's
+  own result and never sends to the host.
+- **A lost attachment under a live session** is attached again by the pump
+  with the highest number seen, through the supervisor's link (which
+  attaches the channel again when only the bridge went, and refuses at once
+  when the container did, so a reload still closes the session promptly).
+  The prompt in flight is answered by its `ended`; other requests in flight
+  get an error; a request the agent still waits on is asked again
+  (`again`) and dropped if the chat holds it; one the host answered
+  meanwhile is withdrawn from the chat with `$/cancel_request`. The chat
+  never sees it.
+- **MCP** (`mcp.sock`, flagged `jsonrpc` in the host's argv) is terminated
+  by the host: per client connection, an upstream channel per attachment,
+  opened on the first request after it attaches and begun with the
+  client's `initialize` (id `taste-host-initialize`, its answer swallowed)
+  and `notifications/initialized`; responses to server requests go back to
+  the upstream that asked. Auth and tasks are piped as in phase 1 and still
+  end with their attachment.
+- **With nobody attached**, an MCP request and a client-bound ACP request
+  each wait `HOLD` (10 s). Then MCP and `fs/*`/`terminal/*` get -32000 "No
+  IDE is attached (since HH:MM UTC). It may return at any time, or not for
+  a long while. This request was not run."; a permission is answered with
+  its `reject_once` option (else any `reject_*`, else cancelled), a form
+  elicitation with `cancel`; each is journaled as `kept {method, id,
+  params, answer}`. An MCP call in flight when its attachment goes is told
+  "The IDE went away while this request was running (since HH:MM UTC);
+  whether it finished is not known. …".
+- **Version skew**: `meet` replaces a host of another protocol when no turn
+  runs under it (retire, and if connections keep it, `kill` its pid in the
+  container), and otherwise waits for the turn (polling every 5 s, up to
+  15 minutes, the supervisor's channel start held meanwhile); a phase-1
+  host says nothing of turns and is replaced. Its agent goes with it, and
+  the chat continues with `session/resume`.
+- **Live**, 2026-12-02. `taste-acp`'s `tests/relocation.rs` against host
+  podman under SELinux enforcing, all eight through the host (the IDE's
+  MCP tools, the auth proxy, and terminals included), and
+  `a_hosted_agents_turn_outlives_its_attachment`: a turn of twelve updates,
+  the attachment's `podman exec -i` killed after three, the journal in the
+  container growing meanwhile, a new attachment's session attached 1.5 s
+  after the kill without an `initialize` (one in the journal), taking the
+  turn over, and the record afterwards twelve numbers in a row whose words
+  are those of the same turn lived attached. `tests/provision.rs` does the
+  same in a VM's container (attached again 1.9 s after the kill). The agent
+  in both is the deterministic one of the host's own tests
+  (`tests/fixtures/fake-acp-agent.js`), run by the path Claude Code runs
+  by: a real model call needs a project's credential, which no test reads.
+- **Phase 3 and on need to know**: the host knows when a turn runs
+  (`a.turn`, with its prompt in `out`), which is where phase 3's busy
+  marker goes. Until the keeper (phase 5), a detached agent's model calls
+  still fail: auth is piped, held ten seconds, and closed. Kept requests
+  are only logged by the session (and a card withdrawn); phase 6 draws
+  them. On an attach the chat's `Ready` still settles running steps as if
+  the process were gone, and redraws from the record before the replay —
+  phase 6's Reattaching state should own both. Messages queued behind a
+  turn when the IDE goes are not handed to the host yet. An IDE that quits
+  leaves its agent running idle, detached, until the next IDE replaces or
+  (from phase 4) attaches to it.
 
