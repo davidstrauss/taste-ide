@@ -245,6 +245,11 @@ pub fn effect(tool: &str) -> Effect {
         "task_list" | "task_output" => Effect::Read,
         // Waits, and reads where tasks and commands stand: nothing moves.
         "wait" => Effect::Read,
+        // Keeps the environment's VM running past the agent's turn, at
+        // most the shutdown policy's ceiling; ended by its release or its
+        // own end. Spends the VM's committed memory for that long, and
+        // nothing else.
+        "keep_awake" | "keep_awake_release" => Effect::Write,
         "task_stop" => Effect::Write,
         "task_run" => Effect::Destructive,
         // The removal (i-0022). A clone can be the only copy of an agent's
@@ -352,7 +357,14 @@ pub fn is_ide_tool(tool: &str) -> bool {
 pub fn asks_nobody(tool: &str) -> bool {
     matches!(
         tool,
-        "devcontainer_reload" | "environment_reinstantiate_request" | "environment_reinstantiate"
+        "devcontainer_reload"
+            | "environment_reinstantiate_request"
+            | "environment_reinstantiate"
+            // A VM kept up, at most the shutdown policy's ceiling, and its
+            // release: the agent host answers their card yes when nobody
+            // is attached, so the IDE does the same when someone is.
+            | "keep_awake"
+            | "keep_awake_release"
     )
 }
 

@@ -3077,8 +3077,12 @@ is shouted, but nothing runs either. The rows say what is missing, and
   presence is judged by). On the live test's guest a spinning container
   read 994 per mille and the same guest at rest 5. The IDE's `task`
   wrapper writes a marker for
-  every run while it runs; an agent's turn and an agent-asked keep-awake
-  lease are to write theirs. No marker holds a VM past the eight hours.
+  every run while it runs; the agent host writes one for each agent's turn
+  while it runs, and one for each keep-awake lease an agent takes with
+  `keep_awake` (at most eight hours, ended by `keep_awake_release` or its
+  own end), answered by the host itself so it works with no IDE attached
+  (docs/spikes/agent-continuity.md, "Phase 3, as built"). No marker holds
+  a VM past the eight hours.
   Every time is read off `/proc/uptime`, which no change of the wall
   clock moves, and the state is in `/run`, so a boot starts it over. What
   the guest found is in `/run/taste-idle/state` every minute, the markers'

@@ -289,7 +289,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 30;
+pub const GUIDANCE_REVISION: u32 = 31;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -425,7 +425,10 @@ fn compose_guidance(env: &EnvironmentId, memory: Option<&str>) -> String {
              longest to wait. It returns as soon as one of them finishes, when the time is \
              up, or at once when the user sends you a message — a sleep hears none of \
              these. To check on something every few minutes, call wait again with the \
-             same set: each return says where everything it watched stands.\n\n\
+             same set: each return says where everything it watched stands. Your \
+             environment's VM keeps running after the user closes the IDE while your turn \
+             or a `task` run goes on; for other work that must outlast your turn, call \
+             keep_awake, and keep_awake_release when it is done.\n\n\
              DEVCONTAINER. .devcontainer/ stays usable by VS Code and Codespaces, and \
              holds only what building and running the project needs, and nothing else \
              only an editor reads. Leave what is already there as it is, editor \
@@ -2277,6 +2280,39 @@ impl McpServer {
                 }
             }),
         ));
+        // Answered by the container's agent host, which terminates the
+        // agent's MCP connection, so they work with no IDE attached
+        // (docs/spikes/agent-continuity.md); listed here, where the
+        // agent learns its tools.
+        tools.push(tool(
+            taste_core::agent_host::KEEP_AWAKE_TOOL,
+            &format!(
+                "Keep this environment's VM running after the user closes the IDE, for work \
+                 that goes on after your turn ends, such as a background build or a long \
+                 test run. Your turns and `task` runs already keep it up while they run. \
+                 Lasts `minutes` (at most {}) or until keep_awake_release. Returns a lease id.",
+                taste_core::busy::LEASE_MAX_MINUTES
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string", "description": "a few words on what keeps running, shown to the user" },
+                    "minutes": { "type": "integer", "minimum": 1, "description": "how long to keep it up" }
+                },
+                "required": ["reason", "minutes"]
+            }),
+        ));
+        tools.push(tool(
+            taste_core::agent_host::RELEASE_TOOL,
+            "End a keep_awake lease once its work is done: the one named, or every lease \
+             in this environment when `lease` is left out.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "lease": { "type": "string", "description": "the lease id keep_awake returned" }
+                }
+            }),
+        ));
         tools.push(tool(
             "task_output",
             "A task's last run in this environment: its state and the last `lines` of its \
@@ -3887,6 +3923,17 @@ impl McpServer {
                 Ok(report)
             }
             "wait" => self.wait_tool(env, &args).await,
+            // The agent host answers these before they reach the IDE; a
+            // call that arrives here came by no host, so there is no VM
+            // behind it to keep up.
+            name if name == taste_core::agent_host::KEEP_AWAKE_TOOL
+                || name == taste_core::agent_host::RELEASE_TOOL =>
+            {
+                Ok(json!({
+                    "kept": false,
+                    "why": "This connection does not come through an environment's container, so there is no VM here to keep running.",
+                }))
+            }
             "task_output" => {
                 let name = args["name"]
                     .as_str()
@@ -6093,8 +6140,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "34a65349b6837f7e60db1ff20f55d0eba41b650398ab69bb28f6b5149134feea";
-        const AT_REVISION: u32 = 30;
+            "1f8e337ea236849ac66bca92e3ac4874ec0126d85ef35f66f30e3607c4af5452";
+        const AT_REVISION: u32 = 31;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"
@@ -7534,6 +7581,47 @@ mod tests {
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
         let status: Value = serde_json::from_str(text).unwrap();
         assert_eq!(status["pending_config_changes"], false);
+    }
+
+    /// The lease tools are listed, typed, and asked by nobody; the agent
+    /// host answers them, so one that reaches the IDE came by no host, and
+    /// is told there is no VM behind it rather than refused.
+    #[tokio::test]
+    async fn the_lease_tools_are_listed_and_answered_by_the_host() {
+        use taste_core::agent_host::{KEEP_AWAKE_TOOL, RELEASE_TOOL};
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, _workspace) = start_test_server(dir.path()).await;
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        let list = roundtrip(
+            &mut stream,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let named = |name: &str| tools.iter().find(|t| t["name"] == name).cloned();
+        let keep = named(KEEP_AWAKE_TOOL).expect("keep_awake is listed");
+        assert_eq!(
+            keep["inputSchema"]["required"],
+            json!(["reason", "minutes"])
+        );
+        assert!(keep["description"]
+            .as_str()
+            .unwrap()
+            .contains(&taste_core::busy::LEASE_MAX_MINUTES.to_string()));
+        assert!(named(RELEASE_TOOL).is_some());
+        for tool in [KEEP_AWAKE_TOOL, RELEASE_TOOL] {
+            assert!(
+                crate::is_ide_tool(tool) && crate::asks_nobody(tool),
+                "{tool}"
+            );
+        }
+        let here = call_tool(
+            &mut stream,
+            KEEP_AWAKE_TOOL,
+            json!({"reason": "x", "minutes": 5}),
+        )
+        .await;
+        assert_eq!(here["kept"], false, "{here}");
     }
 
     async fn call_tool(stream: &mut UnixStream, name: &str, arguments: Value) -> Value {

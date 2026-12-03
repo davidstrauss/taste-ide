@@ -377,7 +377,7 @@ pub fn meet(host: &HostHello) -> Meeting {
 /// would notice; a host of any other version is replaced once nothing
 /// uses it ([`meet`]). The hello itself, `{"v":…}` both ways, and the
 /// retire it can carry are fixed forever, so any IDE can ask any host.
-pub const HOST_PROTOCOL: u32 = 2;
+pub const HOST_PROTOCOL: u32 = 3;
 
 /// How long the host holds a connection opened while no IDE is attached,
 /// before closing it: long enough to ride out a quick restart or a dropped
@@ -463,6 +463,10 @@ const opt = (name, dflt) => {
   const a = args.find((x) => x.startsWith(name + ':'));
   return a ? Number(a.slice(name.length + 1)) : dflt;
 };
+const sopt = (name, dflt) => {
+  const a = args.find((x) => x.startsWith(name + ':'));
+  return a ? a.slice(name.length + 1) : dflt;
+};
 const HOLD = opt('hold', 10000);
 const CAP = opt('journal', 32 * 1024 * 1024);
 const ACP = 4, CONTROL = 5;
@@ -473,6 +477,9 @@ const fail = (m) => {
 };
 fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 fs.chmodSync(dir, 0o700);
+// A fault of its own is said where the bridge reads it, not lost with a
+// detached exec's output.
+process.on('uncaughtException', (e) => fail('the agent host failed: ' + (e && e.stack || e)));
 
 const header = (id, kind, len) => {
   const h = Buffer.alloc(9);
@@ -584,7 +591,7 @@ const jsonrpc = (code) => (c) => {
   clients.add(conn);
   c.on('data', lines((l) => {
     const m = parse(l);
-    if (!m) return;
+    if (!m || answerHere(conn, m)) return;
     if (current) relay(conn, m); else wait(conn, m);
   }));
   const gone = () => {
@@ -666,6 +673,140 @@ const upShut = (up) => {
   if (up.conn.ups.get(up.att) === up) up.conn.ups.delete(up.att);
 };
 
+// --- busy markers (`taste_core::busy`): what keeps the VM up ------------
+// One file each, `<until> <reason>`, until on the boot clock: an agent's
+// turn while it runs, refreshed, and a keep-awake lease until its end.
+const BUSY = sopt('busy', '@BUSYDIR@');
+const TTL = @BUSYTTL@, REFRESH = @BUSYREFRESH@ * 1000, LEASE_MAX = @LEASEMAX@;
+const TURN = '@TURNPREFIX@', LEASE = '@LEASEPREFIX@';
+const uptime = () => Math.floor(require('os').uptime());
+const clean = (r) => String(r).replace(/\s+/g, ' ').replace(/[^A-Za-z0-9 ._:\/@()-]/g, '').trim().slice(0, @REASONMAX@);
+const mark = (name, until, reason) => {
+  try {
+    if (!fs.existsSync(BUSY)) {
+      fs.mkdirSync(BUSY, { recursive: true });
+      // Anyone's to mark in, as /tmp is.
+      fs.chmodSync(BUSY, 0o1777);
+    }
+    fs.writeFileSync(path.join(BUSY, name), until + ' ' + clean(reason) + '\n');
+  } catch (e) {}
+};
+const unmark = (name) => { try { fs.unlinkSync(path.join(BUSY, name)); } catch (e) {} };
+const promptStart = (m) => ((m.params && m.params.prompt) || [])
+  .filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join(' ');
+const turnMark = (a) => { if (a.turn) mark(TURN + a.name, uptime() + TTL, a.turn.reason); };
+const turnBegin = (a) => {
+  turnMark(a);
+  if (!a.busy) a.busy = setInterval(() => turnMark(a), REFRESH);
+};
+const turnEnd = (a) => {
+  if (a.busy) { clearInterval(a.busy); a.busy = null; }
+  unmark(TURN + a.name);
+};
+
+// Keep-awake leases: taken and released by the agent through its MCP
+// connection, answered here so they work with no IDE attached, and
+// journaled for the IDE that comes back (`leases.journal`, numbered).
+const leasePath = path.join(dir, 'leases.journal');
+const leases = new Map(); // id -> { lease, reason, since, until, timer }
+let leaseNext = 1, entryNext = 1, entries = [];
+const ENTRIES_KEPT = 1000;
+const journalLease = (op, l, extra) => {
+  const e = Object.assign({ n: entryNext++, at: Date.now(), op, lease: l.lease, attached: !!current }, extra || {});
+  entries.push(e);
+  if (entries.length > ENTRIES_KEPT) entries = entries.slice(-ENTRIES_KEPT);
+  try { fs.appendFileSync(leasePath, JSON.stringify(e) + '\n', { mode: 0o600 }); } catch (err) {}
+};
+const leaseArm = (l) => {
+  clearTimeout(l.timer);
+  l.timer = setTimeout(() => leaseEnd(l.lease, 'expire'), Math.max(0, l.until - Date.now()));
+};
+const leaseEnd = (id, op) => {
+  const l = leases.get(id);
+  if (!l) return false;
+  clearTimeout(l.timer);
+  leases.delete(id);
+  unmark(LEASE + id);
+  journalLease(op, l);
+  return true;
+};
+const keepAwake = (a) => {
+  const reason = clean(a && a.reason);
+  let minutes = Math.floor(Number(a && a.minutes));
+  if (!reason) return { error: 'keep_awake needs `reason`: a few words on what keeps running.' };
+  if (!(minutes >= 1)) return { error: 'keep_awake needs `minutes`: a whole number from 1 to ' + LEASE_MAX + '.' };
+  const capped = minutes > LEASE_MAX;
+  if (capped) minutes = LEASE_MAX;
+  const since = Date.now();
+  const l = { lease: 'k' + leaseNext++, reason, since, until: since + minutes * 60000, timer: null };
+  leases.set(l.lease, l);
+  mark(LEASE + l.lease, uptime() + minutes * 60, 'keep-awake: ' + reason);
+  leaseArm(l);
+  journalLease('keep', l, { reason, minutes, until: l.until });
+  const out = { lease: l.lease, minutes, until: hhmm(l.until) };
+  if (capped) out.capped = LEASE_MAX + ' minutes is the most a lease lasts.';
+  out.next = 'Call @RELEASETOOL@ with this lease when the work is done.';
+  return out;
+};
+const release = (a) => {
+  const id = a && typeof a.lease === 'string' && a.lease ? a.lease : null;
+  if (id && !leases.has(id)) return { released: [], held: [...leases.keys()], note: 'No lease ' + JSON.stringify(id) + ' is held; it may have run out.' };
+  const ids = id ? [id] : [...leases.keys()];
+  for (const k of ids) leaseEnd(k, 'release');
+  return { released: ids, held: [...leases.keys()] };
+};
+const leaseView = (l) => ({ lease: l.lease, reason: l.reason, since: l.since, until: l.until });
+// The journal read back at start: leases a host before this one granted
+// carry on, their markers written again on this boot's clock; a marker no
+// lease or agent of this host's stands behind is removed.
+const restoreLeases = () => {
+  let text = '';
+  try { text = fs.readFileSync(leasePath, 'utf8'); } catch (e) {}
+  const all = [];
+  for (const line of text.split('\n')) {
+    const e = parse(line);
+    if (!e || typeof e.lease !== 'string') continue;
+    all.push(e);
+    entryNext = Math.max(entryNext, (Number(e.n) || 0) + 1);
+    leaseNext = Math.max(leaseNext, (Number(String(e.lease).slice(1)) || 0) + 1);
+    if (e.op === 'keep') leases.set(e.lease, { lease: e.lease, reason: e.reason || '', since: e.at, until: Number(e.until) || 0, timer: null });
+    else leases.delete(e.lease);
+  }
+  entries = all.slice(-ENTRIES_KEPT);
+  if (all.length > 2 * ENTRIES_KEPT) {
+    try { fs.writeFileSync(leasePath, entries.map((e) => JSON.stringify(e) + '\n').join(''), { mode: 0o600 }); } catch (e) {}
+  }
+  for (const l of [...leases.values()]) {
+    if (l.until <= Date.now()) { leaseEnd(l.lease, 'expire'); continue; }
+    mark(LEASE + l.lease, uptime() + Math.ceil((l.until - Date.now()) / 1000), 'keep-awake: ' + l.reason);
+    leaseArm(l);
+  }
+  try {
+    for (const f of fs.readdirSync(BUSY)) {
+      if (f.startsWith(TURN) || (f.startsWith(LEASE) && !leases.has(f.slice(LEASE.length)))) unmark(f);
+    }
+  } catch (e) {}
+};
+// A `tools/call` of the two lease tools, answered here whoever is attached.
+const answerHere = (conn, m) => {
+  if (!isRequest(m) || m.method !== 'tools/call' || !m.params) return false;
+  const name = m.params.name, a = m.params.arguments || {};
+  let out;
+  if (name === '@KEEPTOOL@') out = keepAwake(a);
+  else if (name === '@RELEASETOOL@') out = release(a);
+  else return false;
+  const result = { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }], isError: out.error !== undefined };
+  try { conn.c.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\n'); } catch (e) {}
+  return true;
+};
+// Its own permission card answered yes when nobody is there to see it, as
+// the IDE answers it when someone is (`taste_mcp::asks_nobody`).
+const leaseTool = (m) => {
+  const t = m.params && m.params.toolCall;
+  const title = t && String(t.title || '').trim().toLowerCase();
+  return title === 'mcp__taste-ide__@KEEPTOOL@' || title === 'mcp__taste-ide__@RELEASETOOL@';
+};
+
 // --- agents: started, numbered, journaled, and attached to -------------
 let starts = 0;
 const control = (att, id) => {
@@ -675,6 +816,11 @@ const control = (att, id) => {
 };
 const tell = (k, ev) => writeLine(k.att, k.id, ev);
 const order = (k, r) => {
+  if (r && r.op === 'leases') {
+    const after = Math.max(0, Number(r.after) || 0);
+    tell(k, { ev: 'leases', active: [...leases.values()].map(leaseView), entries: entries.filter((e) => e.n > after) });
+    return;
+  }
   if (!r || typeof r.agent !== 'string' || !/^[a-z0-9-]{1,40}$/.test(r.agent)) return;
   const a = agents.get(r.agent);
   if (r.op === 'status') {
@@ -711,6 +857,7 @@ const start = (k, r) => {
     bytes: 0, fd: null, init: null, initSent: false, initWaiters: [], sessions: new Map(), turn: null,
     lastEnd: null, out: new Map(), nextId: 1, pending: new Map(), answered: new Set(), acp: null,
     away: Date.now(), queue: [], ready: false, err: '', gone: null, then: null, stopping: false,
+    busy: null,
   };
   try {
     const jdir = path.join(dir, 'agents');
@@ -752,6 +899,7 @@ const ended = (a, code, signal) => {
   if (a.gone) return;
   a.gone = { code: code === null || code === undefined ? null : code, signal: signal || null, stderr: a.err };
   a.turn = null;
+  turnEnd(a);
   for (const p of a.pending.values()) clearTimeout(p.timer);
   if (a.acp) {
     const ch = a.acp;
@@ -805,7 +953,8 @@ const endOf = (session, m) => ({ session: session || '', result: m.result === un
 const unattended = (m, since) => {
   if (m.method === 'session/request_permission') {
     const opts = (m.params && m.params.options) || [];
-    const o = opts.find((x) => x.kind === 'reject_once') || opts.find((x) => String(x.kind).startsWith('reject'));
+    const o = leaseTool(m) ? opts.find((x) => x.kind === 'allow_once')
+      : opts.find((x) => x.kind === 'reject_once') || opts.find((x) => String(x.kind).startsWith('reject'));
     return { result: { outcome: o ? { outcome: 'selected', optionId: o.optionId } : { outcome: 'cancelled' } } };
   }
   if (m.method === 'elicitation/create') return { result: { action: 'cancel' } };
@@ -831,7 +980,7 @@ const learn = (a, o, m, e) => {
   } else if ((o.method === 'session/load' || o.method === 'session/resume') && r && p.sessionId) {
     a.sessions.set(p.sessionId, { modes: r.modes || null, config: r.configOptions || null });
   } else if (o.method === 'session/prompt') {
-    if (a.turn && a.turn.hostId === o.hostId) a.turn = null;
+    if (a.turn && a.turn.hostId === o.hostId) { a.turn = null; turnEnd(a); }
     a.lastEnd = { seq: e.seq, since: o.since, session: p.sessionId || '' };
   } else if (o.method === 'session/set_mode' && !m.error) {
     const s = a.sessions.get(p.sessionId);
@@ -884,7 +1033,11 @@ const fromIde = (a, ch, l) => {
     const o = { acp: ch, id: m.id, method: m.method, params: m.params, hostId: hid, since: Date.now() };
     a.out.set(hid, o);
     if (m.method === 'initialize') a.initSent = true;
-    if (m.method === 'session/prompt') a.turn = { since: o.since, session: (m.params && m.params.sessionId) || '', hostId: hid };
+    if (m.method === 'session/prompt') {
+      a.turn = { since: o.since, session: (m.params && m.params.sessionId) || '', hostId: hid,
+        reason: 'agent turn: ' + promptStart(m) };
+      turnBegin(a);
+    }
     toAgent(a, Object.assign({}, m, { id: hid }));
   } else if (isResponse(m)) {
     const k = key(m.id), p = a.pending.get(k);
@@ -1029,9 +1182,10 @@ const listen = (spec) => new Promise((resolve) => {
   srv.listen(p, () => { fs.chmodSync(p, 0o600); resolve(); });
 });
 
-// Its agents go with it.
+// Its agents go with it, and their turns' markers; a lease outlives it,
+// for the host after it to carry on.
 process.on('SIGTERM', () => {
-  for (const a of agents.values()) { try { process.kill(-a.proc.pid, 'SIGTERM'); } catch (e) {} }
+  for (const a of agents.values()) { turnEnd(a); try { process.kill(-a.proc.pid, 'SIGTERM'); } catch (e) {} }
   process.exit(0);
 });
 
@@ -1049,6 +1203,7 @@ server.on('error', (e) => {
 });
 server.on('listening', () => {
   fs.chmodSync(attachPath, 0o600);
+  restoreLeases();
   ready = Promise.all(specs.map(listen)).then(() => { try { fs.unlinkSync(errPath); } catch (e) {} });
 });
 server.listen(attachPath);
@@ -1155,7 +1310,7 @@ fn host_argv(env: &EnvironmentId, node: &str, hold: Duration, version: u32) -> V
     taste_core::oom::protected(vec![
         node.into(),
         "-e".into(),
-        HOST.replace("@VERSION@", &version.to_string()),
+        host_program(version),
         environment::container_channel_dir(env)
             .display()
             .to_string(),
@@ -1166,6 +1321,22 @@ fn host_argv(env: &EnvironmentId, node: &str, hold: Duration, version: u32) -> V
         format!("{}:tasks.sock", Service::Tasks.code()),
         format!("hold:{}", hold.as_millis()),
     ])
+}
+
+/// The host's program at protocol `version`, its constants filled in.
+fn host_program(version: u32) -> String {
+    use taste_core::agent_host::{KEEP_AWAKE_TOOL, RELEASE_TOOL};
+    use taste_core::busy;
+    HOST.replace("@VERSION@", &version.to_string())
+        .replace("@BUSYDIR@", busy::CONTAINER_DIR)
+        .replace("@BUSYTTL@", &busy::TTL_SECS.to_string())
+        .replace("@BUSYREFRESH@", &busy::REFRESH_SECS.to_string())
+        .replace("@LEASEMAX@", &busy::LEASE_MAX_MINUTES.to_string())
+        .replace("@REASONMAX@", &busy::REASON_MAX.to_string())
+        .replace("@TURNPREFIX@", busy::TURN_PREFIX)
+        .replace("@LEASEPREFIX@", busy::LEASE_PREFIX)
+        .replace("@KEEPTOOL@", KEEP_AWAKE_TOOL)
+        .replace("@RELEASETOOL@", RELEASE_TOOL)
 }
 
 /// The bridge's argv: the host's attach socket, and the files the IDE
@@ -2514,9 +2685,17 @@ mod tests {
     }
 
     /// A host that holds a connection for less than a second, so a test
-    /// can watch the hold run out.
+    /// can watch the hold run out, and writes its busy markers into
+    /// [`test_busy`] rather than the machine's `/tmp/taste-busy`.
     fn quick_host(env: &EnvironmentId, node: &str) -> Vec<String> {
-        host_argv(env, node, Duration::from_millis(800), HOST_PROTOCOL)
+        let mut argv = host_argv(env, node, Duration::from_millis(800), HOST_PROTOCOL);
+        argv.push(format!("busy:{}", test_busy(env).display()));
+        argv
+    }
+
+    /// Where a [`quick_host`] writes its busy markers.
+    fn test_busy(env: &EnvironmentId) -> std::path::PathBuf {
+        environment::container_channel_dir(env).join("busy")
     }
 
     fn fresh(name: &str) -> EnvironmentId {
@@ -2579,6 +2758,236 @@ mod tests {
             eprintln!("{}", String::from_utf8_lossy(&out.stderr));
         }
         out.status.success()
+    }
+
+    /// The boot clock, as the host reads it and the guest compares with.
+    fn boot_secs() -> u64 {
+        std::fs::read_to_string("/proc/uptime")
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// A busy marker's `until` and reason, if it is there.
+    fn marker(env: &EnvironmentId, name: &str) -> Option<(u64, String)> {
+        let line = std::fs::read_to_string(test_busy(env).join(name)).ok()?;
+        let (until, reason) = line.trim_end().split_once(' ')?;
+        Some((until.parse().ok()?, reason.to_string()))
+    }
+
+    /// One lease tool call on an MCP connection, as the agent makes it, and
+    /// what the tool said.
+    async fn lease_call(
+        agent: &mut tokio::net::UnixStream,
+        id: u64,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        say(
+            agent,
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}),
+        )
+        .await;
+        let answer = heard(agent).await.expect("an answer");
+        assert_eq!(answer["id"], id, "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let mut said: serde_json::Value = serde_json::from_str(text).unwrap();
+        said["isError"] = answer["result"]["isError"].clone();
+        said
+    }
+
+    /// What keeps a VM up, as the host writes it (`taste_core::busy`): a
+    /// marker while an agent's turn runs, its reason the prompt's start and
+    /// its until a refresh's length ahead on the boot clock, gone when the
+    /// turn ends; and a keep-awake lease, taken and released through the
+    /// agent's MCP connection with no IDE attached — answered by the host
+    /// itself — its marker until the lease's end, capped at the shutdown
+    /// policy's ceiling, journaled, and carried on by the host after this
+    /// one, which ends a lease the journal says ran out. A permission card
+    /// for a lease tool, asked with nobody there, is answered yes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_and_a_lease_keep_the_vm_up_with_nobody_attached() {
+        use taste_core::agent_host::{KEEP_AWAKE_TOOL, RELEASE_TOOL};
+        use taste_core::busy::{LEASE_MAX_MINUTES, LEASE_PREFIX, TTL_SECS, TURN_PREFIX};
+        if !node_here() {
+            println!("no node here — skipped");
+            return;
+        }
+        let env = fresh("lease");
+        let attach = || {
+            EnvChannel::start_via(
+                env.clone(),
+                &Launch::Here,
+                "node",
+                quick_host,
+                Echo::new("B"),
+            )
+        };
+        let a = attach().await.unwrap();
+        let pid = a.host_pid();
+        let mcp = a.paths().mcp.clone();
+        start_agent(&a, "chat").await;
+        let (mut acp, _) = attach_agent(&a, "chat", 0).await;
+        let session = begin(&mut acp).await;
+        let turn = format!("{TURN_PREFIX}chat");
+        assert!(marker(&env, &turn).is_none(), "no turn, no marker");
+        acp.send(prompt(3, &session, "/slow 6 150\nand more")).await;
+        acp.until(|l| text_of(l).is_some()).await;
+        let (until, reason) = marker(&env, &turn).expect("a marker while the turn runs");
+        assert_eq!(reason, "agent turn: /slow 6 150 and more");
+        let now = boot_secs();
+        assert!(
+            until > now && until <= now + TTL_SECS + 1,
+            "{until} against {now}"
+        );
+        acp.until(|l| l["msg"]["id"] == 3).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(marker(&env, &turn).is_none(), "gone at the turn's end");
+
+        // Nobody attached: a lease, through the agent's MCP connection,
+        // answered at once by the host — no `initialize` first.
+        drop(acp);
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let err = environment::container_channel_dir(&env).join("host.err");
+        assert!(running(pid), "{:?}", std::fs::read_to_string(&err));
+        let mut agent = tokio::net::UnixStream::connect(&mcp).await.unwrap();
+        let asked = std::time::Instant::now();
+        let kept = lease_call(
+            &mut agent,
+            1,
+            KEEP_AWAKE_TOOL,
+            serde_json::json!({"reason": "nightly build; then tests", "minutes": 100000}),
+        )
+        .await;
+        assert!(
+            asked.elapsed() < Duration::from_millis(500),
+            "answered by the host"
+        );
+        assert_eq!(kept["isError"], false, "{kept}");
+        assert_eq!(kept["lease"], "k1");
+        assert_eq!(kept["minutes"], LEASE_MAX_MINUTES, "capped: {kept}");
+        assert!(kept["capped"].is_string(), "{kept}");
+        let (until, reason) =
+            marker(&env, &format!("{LEASE_PREFIX}k1")).expect("the lease's marker");
+        assert_eq!(reason, "keep-awake: nightly build then tests");
+        let now = boot_secs();
+        assert!(until.abs_diff(now + LEASE_MAX_MINUTES * 60) <= 2, "{until}");
+        let refused = lease_call(&mut agent, 2, KEEP_AWAKE_TOOL, serde_json::json!({})).await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        let released = lease_call(&mut agent, 3, RELEASE_TOOL, serde_json::json!({})).await;
+        assert_eq!(
+            released["released"],
+            serde_json::json!(["k1"]),
+            "{released}"
+        );
+        assert!(marker(&env, &format!("{LEASE_PREFIX}k1")).is_none());
+        let k2 = lease_call(
+            &mut agent,
+            4,
+            KEEP_AWAKE_TOOL,
+            serde_json::json!({"reason": "soak", "minutes": 30}),
+        )
+        .await;
+        assert_eq!(k2["lease"], "k2");
+
+        // A host after this one carries the lease on, and ends one the
+        // journal says ran out while it was gone.
+        let journal = environment::container_channel_dir(&env).join("leases.journal");
+        {
+            use std::io::Write;
+            let past = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                - 1000;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&journal)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"n":9,"at":{past},"op":"keep","lease":"k7","reason":"old","minutes":1,"until":{past}}}"#
+            )
+            .unwrap();
+        }
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&journal).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(agent);
+        kill(pid);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let b = attach().await.unwrap();
+        assert_ne!(b.host_pid(), pid, "a new host");
+        assert!(
+            marker(&env, &format!("{LEASE_PREFIX}k2")).is_some(),
+            "carried on"
+        );
+        let mut control = Talk::open(&b, Service::Control).await;
+        control
+            .send(serde_json::json!({"op": "leases", "after": 0}))
+            .await;
+        let (_, leases) = control.until(|l| l["ev"] == "leases").await;
+        let leases: taste_core::agent_host::ControlEvent = serde_json::from_value(leases).unwrap();
+        let taste_core::agent_host::ControlEvent::Leases { active, entries } = leases else {
+            panic!("leases");
+        };
+        assert_eq!(active.len(), 1, "{active:?}");
+        assert_eq!(active[0].lease, "k2");
+        assert_eq!(active[0].reason, "soak");
+        let ops: Vec<(String, taste_core::agent_host::LeaseOp, bool)> = entries
+            .iter()
+            .map(|e| (e.lease.clone(), e.op, e.attached))
+            .collect();
+        use taste_core::agent_host::LeaseOp::{Expire, Keep, Release};
+        assert_eq!(
+            ops,
+            [
+                ("k1".to_string(), Keep, false),
+                ("k1".into(), Release, false),
+                ("k2".into(), Keep, false),
+                ("k7".into(), Keep, false),
+                ("k7".into(), Expire, false),
+            ]
+        );
+        assert_eq!(
+            entries.last().unwrap().n,
+            10,
+            "numbered on from the journal"
+        );
+        control
+            .send(serde_json::json!({"op": "leases", "after": 9}))
+            .await;
+        let (_, later) = control.until(|l| l["ev"] == "leases").await;
+        assert_eq!(later["entries"].as_array().unwrap().len(), 1, "{later}");
+
+        // A lease tool's permission card with nobody there: yes.
+        start_agent(&b, "chat").await;
+        let (mut acp, _) = attach_agent(&b, "chat", 0).await;
+        let session = begin(&mut acp).await;
+        acp.send(prompt(5, &session, "/ask mcp__taste-ide__keep_awake"))
+            .await;
+        let (_, asked) = acp
+            .until(|l| l["msg"]["method"] == "session/request_permission")
+            .await;
+        let have = asked["seq"].as_u64().unwrap();
+        drop(acp);
+        drop(control);
+        drop(b);
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        let c = attach().await.unwrap();
+        let (mut acp, _) = attach_agent(&c, "chat", have).await;
+        let (rest, _) = acp.until(|l| l.get("ended").is_some()).await;
+        let said = rest.iter().find_map(text_of).unwrap();
+        assert!(said.contains(r#""optionId":"allow""#), "{said}");
+        kill(c.host_pid());
+        let _ = std::fs::remove_dir_all(environment::container_channel_dir(&env));
     }
 
     /// The host's routing, with node where the tests run: started once and
@@ -3527,6 +3936,28 @@ mod tests {
         assert_eq!(
             environment::container_task_wrapper_dir(&env),
             dir.join("bin")
+        );
+    }
+
+    /// Every constant the host's program is given is filled in.
+    #[test]
+    fn the_host_program_has_no_placeholder_left() {
+        let program = host_program(HOST_PROTOCOL);
+        let left: Vec<&str> = program
+            .split('@')
+            .skip(1)
+            .step_by(2)
+            .filter(|word| word.chars().all(|c| c.is_ascii_uppercase()) && !word.is_empty())
+            .collect();
+        assert!(left.is_empty(), "unfilled: {left:?}");
+        assert!(program.contains(&format!(
+            "LEASE_MAX = {}",
+            taste_core::busy::LEASE_MAX_MINUTES
+        )));
+        assert_eq!(
+            crate::provision::DETACHED_CEILING.as_secs(),
+            taste_core::busy::LEASE_MAX_MINUTES * 60,
+            "a lease's cap is the shutdown policy's ceiling"
         );
     }
 

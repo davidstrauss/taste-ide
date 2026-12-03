@@ -62,6 +62,9 @@ pub enum ControlRequest {
     /// Stop agent `agent` if `epoch` is the one running, and say
     /// [`ControlEvent::Stopped`] either way.
     Stop { agent: String, epoch: String },
+    /// The keep-awake leases: those in force, and the journal's entries
+    /// numbered above `after` ([`ControlEvent::Leases`]).
+    Leases { after: u64 },
 }
 
 /// What the host says on a control stream.
@@ -100,6 +103,13 @@ pub enum ControlEvent {
     Stopped {
         agent: String,
     },
+    /// The answer to [`ControlRequest::Leases`].
+    Leases {
+        /// The leases in force now, oldest first.
+        active: Vec<Lease>,
+        /// What happened to leases, numbered from 1, above the `after` asked.
+        entries: Vec<LeaseEntry>,
+    },
     /// Said to every control stream when an agent's process ends.
     Exited {
         agent: String,
@@ -111,6 +121,61 @@ pub enum ControlEvent {
         #[serde(default)]
         stderr: String,
     },
+}
+
+/// The tool an agent keeps its VM running with past its turn: listed by
+/// the IDE's MCP server and answered by the agent host, which terminates
+/// the agent's MCP connection, so it works with no IDE attached.
+pub const KEEP_AWAKE_TOOL: &str = "keep_awake";
+
+/// The tool that ends a [`KEEP_AWAKE_TOOL`] lease, answered the same way.
+pub const RELEASE_TOOL: &str = "keep_awake_release";
+
+/// A keep-awake lease in force: a busy marker
+/// (`taste_core::busy::LEASE_PREFIX`) an agent asked the host for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    /// `k1`, `k2`, … — the host's own numbering, kept across its restarts.
+    pub lease: String,
+    pub reason: String,
+    /// When it was taken and when it ends, Unix milliseconds.
+    pub since: u64,
+    pub until: u64,
+}
+
+/// One line of the host's lease journal (`leases.journal` in the channel's
+/// directory): what an IDE that comes back shows of the stretch it missed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseEntry {
+    /// From 1, in order.
+    pub n: u64,
+    /// When, Unix milliseconds.
+    pub at: u64,
+    pub op: LeaseOp,
+    pub lease: String,
+    /// Set on `keep`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Set on `keep`: the minutes granted, after the cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u64>,
+    /// Set on `keep`: when it ends, Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    /// Whether an IDE was attached when it happened.
+    #[serde(default)]
+    pub attached: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseOp {
+    /// Taken.
+    Keep,
+    /// Ended by the agent.
+    Release,
+    /// Ran out.
+    Expire,
 }
 
 /// The first line an IDE writes on an ACP stream.
@@ -290,6 +355,22 @@ mod tests {
         assert!(answer.turn.is_none());
         let refused: AttachReply = serde_json::from_str(r#"{"refused":"no agent"}"#).unwrap();
         assert_eq!(refused, AttachReply::Refused("no agent".into()));
+        assert_eq!(
+            serde_json::to_string(&ControlRequest::Leases { after: 3 }).unwrap(),
+            r#"{"op":"leases","after":3}"#
+        );
+        let leases: ControlEvent = serde_json::from_str(
+            r#"{"ev":"leases","active":[{"lease":"k2","reason":"build","since":1,"until":2}],
+               "entries":[{"n":4,"at":1,"op":"keep","lease":"k2","reason":"build","minutes":30,
+               "until":2},{"n":5,"at":3,"op":"expire","lease":"k1"}]}"#,
+        )
+        .unwrap();
+        let ControlEvent::Leases { active, entries } = leases else {
+            panic!("leases");
+        };
+        assert_eq!(active[0].lease, "k2");
+        assert_eq!(entries[1].op, LeaseOp::Expire);
+        assert!(!entries[1].attached);
         let envelope: Envelope =
             serde_json::from_str(r#"{"seq":4,"msg":{"jsonrpc":"2.0","method":"x"}}"#).unwrap();
         assert_eq!(envelope.seq, Some(4));

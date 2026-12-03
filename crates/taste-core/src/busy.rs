@@ -32,10 +32,11 @@
 //! guest itself. Neither holds a VM up past the ceiling after the IDE left;
 //! markers bend only the quiet rule.
 //!
-//! Writers today: the IDE's `task` wrapper, for every run it reports
-//! (`taste_devcontainer::channel`). Writers to come, in the work on agents
-//! that live through an IDE restart: the agent host during a turn, and a
-//! keep-awake lease an agent asks for, with an `until` of its own.
+//! Writers: the IDE's `task` wrapper, for every run it reports, and the
+//! agent host (`taste_devcontainer::channel`), for each agent's turn while
+//! it runs ([`TURN_PREFIX`]) and for each keep-awake lease an agent asks
+//! for ([`LEASE_PREFIX`]), whose `until` is the lease's own end rather than
+//! a refreshed one, at most [`LEASE_MAX_MINUTES`] ahead.
 
 /// Where a container's markers are, inside it.
 pub const CONTAINER_DIR: &str = "/tmp/taste-busy";
@@ -52,6 +53,20 @@ pub const REFRESH_SECS: u64 = 60;
 
 /// The longest reason the guest keeps.
 pub const REASON_MAX: usize = 80;
+
+/// The longest keep-awake lease an agent may take, in minutes: the
+/// shutdown policy's ceiling after the IDE left
+/// (`taste_devcontainer::provision::DETACHED_CEILING`, eight hours), past
+/// which no marker holds a VM up anyway.
+pub const LEASE_MAX_MINUTES: u64 = 8 * 60;
+
+/// The start of an agent turn's marker's name: the agent host writes
+/// `<TURN_PREFIX><agent name>` while that agent's turn runs.
+pub const TURN_PREFIX: &str = "agent-turn-";
+
+/// The start of a keep-awake lease's marker's name:
+/// `<LEASE_PREFIX><lease id>`.
+pub const LEASE_PREFIX: &str = "keep-awake-";
 
 /// A marker's line: fresh until `until` on the boot clock, for `reason`.
 pub fn marker_line(until: u64, reason: &str) -> String {

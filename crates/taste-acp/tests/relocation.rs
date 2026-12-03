@@ -1027,6 +1027,19 @@ async fn a_hosted_agents_turn_outlives_its_attachment() {
         "the turn went on while nothing was attached: {journaled} journaled, {} recorded",
         have.seq
     );
+    // ...and kept its VM up meanwhile: the turn's busy marker, its reason
+    // the prompt's start (`taste_core::busy`).
+    let turn_marker = format!(
+        "{}/{}chat",
+        taste_core::busy::CONTAINER_DIR,
+        taste_core::busy::TURN_PREFIX
+    );
+    let marked = podman_ok(&["exec", &env.container, "cat", &turn_marker]);
+    println!("the turn's marker, nothing attached: {}", marked.trim());
+    assert!(
+        marked.trim().ends_with(" agent turn: /slow 12 300"),
+        "{marked}"
+    );
 
     let second_channel = attach().await.expect("attached again");
     assert_eq!(second_channel.host_pid(), host_pid, "the same host");
@@ -1101,10 +1114,61 @@ async fn a_hosted_agents_turn_outlives_its_attachment() {
         1,
         "initialized once"
     );
+    let gone = self::podman(&["exec", &env.container, "test", "-e", &turn_marker]);
+    assert!(
+        !gone.status.success(),
+        "the turn's marker went with the turn"
+    );
     second.stop();
     loop {
         if let SessionEvent::Closed(_) = next_event(&second).await {
             break;
         }
     }
+
+    // A keep-awake lease with no IDE attached: asked on the agent's MCP
+    // socket, answered by the host, its marker written, and gone again on
+    // its release.
+    let mcp = second_channel.paths().mcp.display().to_string();
+    drop(second);
+    drop(second_channel);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let lease = |tool: &str, args: &str| {
+        let line = podman_ok(&[
+            "exec",
+            &env.container,
+            "node",
+            "-e",
+            LEASE_CALL,
+            &mcp,
+            tool,
+            args,
+        ]);
+        let answer: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str::<serde_json::Value>(text).unwrap()
+    };
+    let kept = lease(
+        taste_core::agent_host::KEEP_AWAKE_TOOL,
+        r#"{"reason":"live soak","minutes":20}"#,
+    );
+    println!("keep_awake with nothing attached: {kept}");
+    let lease_marker = format!(
+        "{}/{}{}",
+        taste_core::busy::CONTAINER_DIR,
+        taste_core::busy::LEASE_PREFIX,
+        kept["lease"].as_str().unwrap()
+    );
+    let marked = podman_ok(&["exec", &env.container, "cat", &lease_marker]);
+    assert!(
+        marked.trim().ends_with(" keep-awake: live soak"),
+        "{marked}"
+    );
+    let released = lease(taste_core::agent_host::RELEASE_TOOL, "{}");
+    assert_eq!(released["released"][0], kept["lease"], "{released}");
+    let gone = self::podman(&["exec", &env.container, "test", "-e", &lease_marker]);
+    assert!(!gone.status.success(), "released, its marker gone");
 }
+
+/// One MCP tool call on the host's MCP socket, run in the container.
+const LEASE_CALL: &str = include_str!("../../taste-devcontainer/tests/fixtures/lease-call.js");

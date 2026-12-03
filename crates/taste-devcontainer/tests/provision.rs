@@ -1006,6 +1006,16 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         journal.lines().count() as u64 > have.seq,
         "the turn went on in the container with nothing attached"
     );
+    // ...keeping its VM up meanwhile: the turn's busy marker, which the
+    // guest's idle power-off reads (`taste_core::busy`).
+    let turn_marker = format!(
+        "{}/{}chat",
+        taste_core::busy::CONTAINER_DIR,
+        taste_core::busy::TURN_PREFIX
+    );
+    let (_, marked, _) = in_container(format!("cat {turn_marker}")).await;
+    eprintln!("the turn's marker, nothing attached: {marked}");
+    assert!(marked.ends_with(" agent turn: /slow 12 300"), "{marked}");
     let second_channel = attach().await.expect("attached again for the agent");
     assert_eq!(second_channel.host_pid(), host_pid, "the same host");
     let second = agent(
@@ -1076,14 +1086,55 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         "hosted turn: {} updates, recorded once across the detach",
         seqs.len()
     );
+    let (still, _, _) = in_container(format!("test -e {turn_marker}")).await;
+    assert!(!still, "the turn's marker went with the turn");
     second.stop();
     loop {
         if let taste_acp::SessionEvent::Closed(_) = next(&second).await {
             break;
         }
     }
+    let mcp = second_channel.paths().mcp.display().to_string();
     drop(second);
     drop(second_channel);
+
+    // A keep-awake lease with no IDE attached: asked on the agent's MCP
+    // socket in the VM's container, answered by the host, its marker
+    // written, and gone on its release.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let lease = |tool: &str, args: &str| {
+        let script = format!(
+            "exec {node} -e {} {mcp} {tool} {}",
+            shell_quote(include_str!("fixtures/lease-call.js")),
+            shell_quote(args)
+        );
+        let in_container = &in_container;
+        async move {
+            let (ok, line, why) = in_container(script).await;
+            assert!(ok, "{why}");
+            let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str::<serde_json::Value>(text).unwrap()
+        }
+    };
+    let kept = lease(
+        taste_core::agent_host::KEEP_AWAKE_TOOL,
+        r#"{"reason":"live soak","minutes":20}"#,
+    )
+    .await;
+    eprintln!("keep_awake with nothing attached: {kept}");
+    let lease_marker = format!(
+        "{}/{}{}",
+        taste_core::busy::CONTAINER_DIR,
+        taste_core::busy::LEASE_PREFIX,
+        kept["lease"].as_str().unwrap()
+    );
+    let (_, marked, _) = in_container(format!("cat {lease_marker}")).await;
+    assert!(marked.ends_with(" keep-awake: live soak"), "{marked}");
+    let released = lease(taste_core::agent_host::RELEASE_TOOL, "{}").await;
+    assert_eq!(released["released"][0], kept["lease"], "{released}");
+    let (still, _, _) = in_container(format!("test -e {lease_marker}")).await;
+    assert!(!still, "released, its marker gone");
 
     // A close brings the environment's work here: a commit made over
     // there is in its peer, and work in progress in a snapshot, within the

@@ -167,8 +167,10 @@ Each passes the gate.
    replay, the attach path, and the sequence number in the record. Live: a
    turn lived across a detach, its record equal to the same turn lived
    attached (see "Phase 2, as built").
-3. Busy markers, `keep_awake`, and the guest directory mounted into the
-   container. Live: the marker exists during a turn.
+3. **Done (2026-12-02).** Busy markers and `keep_awake`. Live: the marker
+   exists during a turn, and a lease taken with no IDE attached writes its
+   own (see "Phase 3, as built"; no guest directory is mounted, since the
+   guest reads a container's markers where they are).
 4. The window-free core extracted from `taste-app`, and placeholders
    persisted. No change in behaviour.
 5. `taste-keep`, its unit, the handover, the event queue, window-bound
@@ -338,3 +340,61 @@ numbers (`taste_core::chatarchive`). What matters for the phases after it:
   leaves its agent running idle, detached, until the next IDE replaces or
   (from phase 4) attaches to it.
 
+## Phase 3, as built
+
+The host (`channel.rs` `HOST`, `HOST_PROTOCOL` 3), the marker format
+(`taste_core::busy`), the lease wire (`taste_core::agent_host`: `Lease`,
+`LeaseEntry`, `ControlRequest::Leases`), and the tools' listing
+(`taste-mcp`). What matters for the phases after it:
+
+- **No mount.** The guest's idle power-off already reads
+  `/tmp/taste-busy` inside every running container through
+  `/proc/<pid>/root` (`provision::GUEST_IDLE_OFF_SCRIPT`), so the host
+  writes there, as the task wrapper does, and nothing of the guest's is
+  bound into a repo-built container.
+- **A turn's marker** is `agent-turn-<agent>`: written when the host
+  relays a `session/prompt` (its reason `agent turn: ` and the prompt's
+  text, cleaned and cut to 80 characters as the guest keeps it), rewritten
+  every minute with an until two and a half minutes ahead on the boot
+  clock, and removed when that prompt's response comes back, when the
+  agent exits, and when the host is sent SIGTERM. A host removes every
+  turn marker it finds at its start, since no agent of its own runs yet.
+  Requests kept for the user write nothing: a turn whose permission was
+  declined goes on, and its marker with it, and a turn that ended keeps
+  nothing up.
+- **Leases** are the host's own: a `tools/call` of `keep_awake` or
+  `keep_awake_release` on the agent's MCP connection is answered by the
+  host before it would be relayed or held, attached or not, with no
+  `initialize` needed. `keep_awake {reason, minutes}` (minutes at most
+  `busy::LEASE_MAX_MINUTES`, 480, the guest's `DETACHED_CEILING`, which a
+  test holds equal) writes `keep-awake-<id>` (`k1`, `k2`, …) with the
+  lease's end as its until, arms a timer for that end, and answers `{lease,
+  minutes, until, capped?, next}`; `keep_awake_release {lease?}` ends one
+  or all. Ids and entries number on across host restarts.
+- **The lease journal** is `leases.journal` in the channel's directory
+  (0600): one line per `keep`, `release`, or `expire`, numbered (`n`), with
+  when, the reason, minutes and end on a keep, and whether an IDE was
+  attached. The control stream's `{"op":"leases","after":N}` answers the
+  leases in force and the entries above `N`, which is what phase 6 draws
+  (an act per entry since the IDE last looked, the amber mark from
+  `active`). A host reads the journal back at its start: a lease still in
+  force has its marker written again on this boot's clock and its timer
+  armed, one that ran out meanwhile is journaled as expired, and a lease
+  marker no lease stands behind is removed. The last thousand entries are
+  kept in memory, and the file is rewritten to them past two thousand.
+- **Permission**: both tools are `Write`, and `taste_mcp::asks_nobody`, so
+  the chat answers their card yes; the host answers it yes too when nobody
+  is attached (a `session/request_permission` titled
+  `mcp__taste-ide__keep_awake` or `…keep_awake_release`), which is what
+  makes a lease work with no IDE — any other card is still declined once.
+  A call that reaches the IDE's own server came by no host, and is told
+  there is no VM behind it.
+- **Guidance** (revision 31) says turns and task runs keep the VM up and
+  names `keep_awake` for work that outlasts a turn.
+- **Live**, 2026-12-02. `taste-acp`'s `tests/relocation.rs` against host
+  podman (SELinux enforcing): the turn's marker present in the container
+  while nothing was attached (`269307 agent turn: /slow 12 300`) and gone
+  after the turn; `keep_awake` on the agent's MCP socket with the IDE
+  detached answered by the host (`k1`, 20 minutes), its marker written, and
+  removed by `keep_awake_release`. `tests/provision.rs` does the same in a
+  VM's container.

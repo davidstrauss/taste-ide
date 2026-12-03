@@ -6,7 +6,8 @@
 //
 // Prompts it understands (anything else is echoed back as one chunk):
 //   /slow N MS     N chunks, MS apart ("part 0 ", "part 1 ", …)
-//   /ask           a permission request, then a chunk with the outcome
+//   /ask [TITLE]   a permission request (its call titled TITLE, else
+//                  "rm -rf build"), then a chunk with the outcome
 //   /question      a form elicitation, then a chunk with the answer
 //   /read PATH     fs/read_text_file, then a chunk with the result
 const readline = require('readline');
@@ -36,10 +37,11 @@ const turn = async (id, p) => {
       await sleep(ms);
     }
   } else if (words[0] === '/ask') {
-    update(sid, { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'rm -rf build', kind: 'execute', status: 'pending' });
+    const title = words.slice(1).join(' ') || 'rm -rf build';
+    update(sid, { sessionUpdate: 'tool_call', toolCallId: 't1', title, kind: 'execute', status: 'pending' });
     const r = await ask('session/request_permission', {
       sessionId: sid,
-      toolCall: { toolCallId: 't1', title: 'rm -rf build' },
+      toolCall: { toolCallId: 't1', title },
       options: [
         { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
         { optionId: 'always', name: 'Always', kind: 'allow_always' },
