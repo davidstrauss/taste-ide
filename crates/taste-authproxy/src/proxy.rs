@@ -352,6 +352,9 @@ struct ProxyState {
     /// fail the way a fresh RNG read can.
     seed: [u8; 32],
     counter: AtomicU64,
+    /// Where the placeholders issued are kept for the next process
+    /// ([`Handle::keep_placeholders`]); `None` keeps them in memory alone.
+    kept: Mutex<Option<Arc<Keeping>>>,
     unauthenticated: AtomicU64,
     unrecognized: AtomicU64,
 }
@@ -361,11 +364,108 @@ struct ProxyState {
 struct Issued {
     env: String,
     route: Route,
+    /// Its place in the order of minting, across processes.
+    n: u64,
+}
+
+/// The file the placeholders are kept in (`crate::placeholders`), read
+/// into memory once and written after every change.
+struct Keeping {
+    path: PathBuf,
+    /// Whether the file has been read in. Taken before `tokens`.
+    loaded: Mutex<bool>,
+    /// Changes made to `tokens` since this proxy started, counted under
+    /// its lock, so a write can tell whether a later one has landed.
+    generation: AtomicU64,
+    /// The generation last written. Taken alone.
+    written: Mutex<u64>,
 }
 
 impl ProxyState {
     fn issued_for(&self, token: &str) -> Option<Issued> {
+        self.load_kept();
         self.tokens.lock().ok()?.get(token).cloned()
+    }
+
+    fn keeping(&self) -> Option<Arc<Keeping>> {
+        self.kept.lock().ok()?.clone()
+    }
+
+    /// Read the kept placeholders into memory, once: what a proxy before
+    /// this one issued is honoured as if this one had.
+    fn load_kept(&self) {
+        let Some(keeping) = self.keeping() else {
+            return;
+        };
+        let Ok(mut loaded) = keeping.loaded.lock() else {
+            return;
+        };
+        if *loaded {
+            return;
+        }
+        let file = crate::placeholders::load(&keeping.path);
+        if let Ok(mut tokens) = self.tokens.lock() {
+            for kept in file {
+                self.counter.fetch_max(kept.n + 1, Ordering::Relaxed);
+                tokens.entry(kept.token).or_insert(Issued {
+                    env: kept.env,
+                    route: kept.route,
+                    n: kept.n,
+                });
+            }
+        }
+        *loaded = true;
+    }
+
+    /// Write the placeholders to their file, unless a write of a later
+    /// state has already landed.
+    fn write_kept(&self) {
+        let Some(keeping) = self.keeping() else {
+            return;
+        };
+        self.load_kept();
+        let Some((generation, all)) = self.tokens.lock().ok().map(|tokens| {
+            (
+                keeping.generation.load(Ordering::SeqCst),
+                tokens
+                    .iter()
+                    .map(|(token, issued)| crate::placeholders::Kept {
+                        token: token.clone(),
+                        env: issued.env.clone(),
+                        route: issued.route,
+                        n: issued.n,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }) else {
+            return;
+        };
+        let Ok(mut written) = keeping.written.lock() else {
+            return;
+        };
+        if generation <= *written {
+            return;
+        }
+        match crate::placeholders::store(&keeping.path, crate::placeholders::pruned(all)) {
+            Ok(()) => *written = generation,
+            Err(e) => tracing::warn!("keeping the auth proxy's placeholders: {e:#}"),
+        }
+    }
+
+    /// A change to `tokens` was made: written off the caller's thread when
+    /// it has a runtime, since a spawn composes its placeholder from the
+    /// GTK thread.
+    fn kept_changed(self: &Arc<Self>) {
+        if self.keeping().is_none() {
+            return;
+        }
+        let state = self.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || state.write_kept());
+            }
+            Err(_) => state.write_kept(),
+        }
     }
 
     fn notify(&self, env: Option<&str>, key: Option<&str>, text: String) {
@@ -688,11 +788,28 @@ impl Handle {
     /// honours: what decides whether an agent still running under its
     /// container's host, started with it, can be attached to and spend.
     pub fn honours(&self, token: &str) -> bool {
-        self.state
-            .tokens
-            .lock()
-            .map(|tokens| tokens.contains_key(token))
-            .unwrap_or(false)
+        self.state.issued_for(token).is_some()
+    }
+
+    /// Keep the placeholders this proxy issues in `path`
+    /// (`crate::placeholders`), and honour those kept there by a proxy
+    /// before it: so a placeholder outlives this process, for an agent
+    /// still running under its container's host when the next IDE, or the
+    /// keeper, comes. The file is read in off this thread when there is a
+    /// runtime, and by the first look at a placeholder otherwise.
+    pub fn keep_placeholders(&self, path: PathBuf) {
+        if let Ok(mut slot) = self.state.kept.lock() {
+            *slot = Some(Arc::new(Keeping {
+                path,
+                loaded: Mutex::new(false),
+                generation: AtomicU64::new(0),
+                written: Mutex::new(0),
+            }));
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let state = self.state.clone();
+            runtime.spawn_blocking(move || state.load_kept());
+        }
     }
 
     pub fn issue_placeholder(&self, env_id: &str) -> String {
@@ -722,15 +839,21 @@ impl Handle {
             .collect::<Vec<_>>()
             .concat();
         let token = format!("{PLACEHOLDER_PREFIX}{token}");
+        let keeping = self.state.keeping();
         if let Ok(mut tokens) = self.state.tokens.lock() {
             tokens.insert(
                 token.clone(),
                 Issued {
                     env: env_id.to_string(),
                     route,
+                    n: counter,
                 },
             );
+            if let Some(keeping) = &keeping {
+                keeping.generation.fetch_add(1, Ordering::SeqCst);
+            }
         }
+        self.state.kept_changed();
         token
     }
 
@@ -739,9 +862,15 @@ impl Handle {
     /// routes go with them, because a route is a placeholder's and nothing
     /// else's: a later chat of the same name mints its own.
     pub fn revoke(&self, env_id: &str) {
+        self.state.load_kept();
+        let keeping = self.state.keeping();
         if let Ok(mut tokens) = self.state.tokens.lock() {
             tokens.retain(|_, issued| issued.env != env_id);
+            if let Some(keeping) = &keeping {
+                keeping.generation.fetch_add(1, Ordering::SeqCst);
+            }
         }
+        self.state.kept_changed();
     }
 
     /// Where sentences about waking a custom endpoint go
@@ -1088,6 +1217,7 @@ impl AuthProxy {
             notice: Mutex::new(None),
             seed,
             counter: AtomicU64::new(0),
+            kept: Mutex::new(None),
             unauthenticated: AtomicU64::new(0),
             unrecognized: AtomicU64::new(0),
         });
@@ -1466,7 +1596,10 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Prox
             "no credential presented to the taste-ide auth proxy",
         );
     };
-    let Some(Issued { env: env_id, route }) = state.issued_for(&presented) else {
+    let Some(Issued {
+        env: env_id, route, ..
+    }) = state.issued_for(&presented)
+    else {
         // Deliberately before anything else: an unknown token costs the
         // user nothing, reaches no network, and reveals nothing about
         // whether a credential is even configured.

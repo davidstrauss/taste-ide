@@ -3871,6 +3871,7 @@ dependencies = [
  "taste-mcp",
  "taste-models",
  "taste-semantic",
+ "taste-serve",
  "taste-voice",
  "tempfile",
  "tokio",
@@ -4120,6 +4121,22 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-mutex",
+]
+
+[[package]]
+name = "taste-serve"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "taste-acp",
+ "taste-core",
+ "taste-devcontainer",
+ "taste-flatpak",
+ "taste-git",
+ "taste-mcp",
+ "taste-semantic",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

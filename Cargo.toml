@@ -9,6 +9,7 @@ members = [
     "crates/taste-flatpak",
     "crates/taste-fleetlink",
     "crates/taste-mcp",
+    "crates/taste-serve",
     "crates/taste-voice",
     "crates/taste-models",
     "crates/taste-gcp",
@@ -37,6 +38,7 @@ taste-devcontainer = { path = "crates/taste-devcontainer" }
 taste-flatpak = { path = "crates/taste-flatpak" }
 taste-fleetlink = { path = "crates/taste-fleetlink" }
 taste-mcp = { path = "crates/taste-mcp" }
+taste-serve = { path = "crates/taste-serve" }
 taste-voice = { path = "crates/taste-voice" }
 taste-models = { path = "crates/taste-models" }
 taste-gcp = { path = "crates/taste-gcp" }

@@ -35,7 +35,6 @@ mod doc_source;
 mod doc_text;
 mod editor;
 mod elicit;
-mod env_channel;
 mod environments;
 mod file_drag;
 mod file_icons;
@@ -1583,7 +1582,7 @@ fn open_workspace(app: &adw::Application, root: std::path::PathBuf) {
     // proxy reads a file keyed by the folder being opened and falls back
     // to no machine-wide one, so opening a second project authenticates
     // nothing (`taste_authproxy::credentials`).
-    taste_acp::authproxy::start(runtime::runtime().handle(), &root);
+    taste_serve::start_auth_proxy(runtime::runtime().handle(), &root);
     let window = window::build_window(app, root);
     window.present();
 }

@@ -692,6 +692,65 @@ async fn revoking_an_environment_forgets_where_it_was_pointed() {
     );
 }
 
+/// Placeholders outlive the proxy that issued them: kept in the project's
+/// state, a proxy after it honours them — the same environment, the same
+/// route, and the real credential swapped in for a request bearing one —
+/// and one it revoked stays revoked. A proxy that keeps none forgets them,
+/// as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placeholder_outlives_the_proxy_that_issued_it() {
+    let upstream = start_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state/placeholders.json");
+    let first = AuthProxy::spawn(upstream.uri(), Arc::new(StaticKey::api_key("real"))).unwrap();
+    first.keep_placeholders(path.clone());
+    let chat = first.issue_placeholder("i-0001");
+    let custom = first.issue_placeholder_for("i-0001", Route::Custom);
+    let gone = first.issue_placeholder("i-0002");
+    first.revoke("i-0002");
+    // Written off the caller's thread: wait for the file to say so.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if text.contains(&custom) && !text.contains(&gone) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{text}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the file is its owner's alone");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("real"), "no credential in it: {text}");
+    }
+    drop(first);
+
+    let second = AuthProxy::spawn(upstream.uri(), Arc::new(StaticKey::api_key("real"))).unwrap();
+    assert!(!second.honours(&chat), "nothing kept, nothing honoured");
+    second.keep_placeholders(path.clone());
+    assert!(second.honours(&chat));
+    assert_eq!(second.route_of(&custom), Some(Route::Custom));
+    assert!(!second.honours(&gone), "revoked stays revoked");
+    let response = get(&second, "/v1/messages", Some(&chat)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        upstream.last().header("x-api-key"),
+        Some("real"),
+        "the kept placeholder spends as it did"
+    );
+    // Its own placeholders join them in the file.
+    let new = second.issue_placeholder("i-0001");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !std::fs::read_to_string(&path).unwrap().contains(&new) {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(&chat) && text.contains(&new), "{text}");
+}
+
 #[tokio::test]
 async fn compression_is_declined_so_spend_stays_countable() {
     // The client offers gzip; the proxy must not let that offer reach the

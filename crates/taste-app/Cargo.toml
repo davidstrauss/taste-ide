@@ -17,6 +17,7 @@ taste-devcontainer.workspace = true
 taste-flatpak.workspace = true
 taste-fleetlink.workspace = true
 taste-mcp.workspace = true
+taste-serve.workspace = true
 taste-voice.workspace = true
 taste-models.workspace = true
 taste-gcp.workspace = true

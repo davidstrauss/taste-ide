@@ -171,8 +171,10 @@ Each passes the gate.
    exists during a turn, and a lease taken with no IDE attached writes its
    own (see "Phase 3, as built"; no guest directory is mounted, since the
    guest reads a container's markers where they are).
-4. The window-free core extracted from `taste-app`, and placeholders
-   persisted. No change in behaviour.
+4. **Done (2026-12-02).** The window-free core extracted from
+   `taste-app` (`taste-serve`), and placeholders persisted. Live: a chat
+   attaches to its running agent across a real IDE-process restart (see
+   "Phase 4, as built").
 5. `taste-keep`, its unit, the handover, the event queue, window-bound
    holds, and kept requests. Live: the IDE killed mid-turn, the turn
    finishing through the keeper, and a fresh IDE draining the queue.
@@ -398,3 +400,62 @@ The host (`channel.rs` `HOST`, `HOST_PROTOCOL` 3), the marker format
   detached answered by the host (`k1`, 20 minutes), its marker written, and
   removed by `keep_awake_release`. `tests/provision.rs` does the same in a
   VM's container.
+
+## Phase 4, as built
+
+- **`taste-serve`**, a crate with no GTK: `start_auth_proxy` (the
+  proxy's one start, as `open_workspace` made it), `Core::assemble` (the
+  registry, the private repositories' sweep, the logs on disk for the
+  supervising process, packaging, the MCP server and its `serve_all`, and
+  the semantic index, in the order the window made them), and
+  `Core::serve_channels` (the channel services, moved whole from
+  `taste-app`'s `env_channel.rs` to `taste_serve::channel`). The window
+  calls them where it assembled these itself, and sets the git fetcher,
+  which uses the user's keys and can ask for a touch, on `core.server`
+  between the two, as before. The design's "`startup.rs`" was the wrong
+  name: that file is the startup page, all GTK; what the keeper needs was
+  in `window.rs` and `main.rs`. Nothing else moved: the tool calls the
+  design calls window-bound reach the window through what the window sets
+  on the server, so the keeper (phase 5) runs `Core` and leaves them
+  unset, which is the refusal path phase 5 adds.
+- **Placeholders** (`taste_authproxy::placeholders`): `placeholders.json`
+  beside `anthropic.json` in the workspace's state, mode 0600 from its
+  first byte, written by rename. It holds `{token, env, route, n}` per
+  placeholder — never the credential — the newest sixteen per
+  environment. The proxy reads it in once (off the caller's thread at
+  start, or at the first look at a placeholder, whichever comes first),
+  honouring what an earlier proxy issued with the environment and route it
+  was issued for; writes it after every issue and revoke, off the caller's
+  thread when there is a runtime (a spawn composes its placeholder from the
+  GTK thread), and never lets an older state overwrite a newer one. A
+  revoked placeholder stays revoked. Seeds stay per process: a placeholder
+  is unguessable either way, and nothing derives from the seed after
+  minting.
+- **What it grants** is what it granted in memory: spending through this
+  project's proxy, attributed to its environment, on its route, reachable
+  only on the proxy's loopback port or through that environment's
+  channel. The file is on the host side, in the user's state directory,
+  which no container mounts.
+- **The effect phase 2 predicted is real**: `attachable` needed no change.
+  Live, 2026-12-02, `taste-acp`'s `tests/relocation.rs`
+  `an_agent_is_attached_to_across_an_ide_restart`, against host podman
+  under SELinux enforcing: a first IDE-side process (its own proxy,
+  channel, and session) started the deterministic agent as Claude Code is
+  started — a placeholder in its environment — ran a turn, and was killed
+  with SIGKILL, its whole process group, three updates into the next. A
+  fresh process found the same agent process (same epoch and pid) still in
+  its turn, its proxy honouring the placeholder the first had issued
+  though the start's fingerprint differed by it, and attached: `Ready
+  {restored, !replayed}`, `TurnRunning`, the rest of the turn, no second
+  `initialize` in the journal, and the record both turns' twelve numbers
+  each, once, 3.2 s after the kill.
+- **Phase 5 needs**: a `taste-keep` entry point that takes the instance
+  lock's place (or waits on it), runs `start_auth_proxy` and
+  `Core::assemble` with `keep_logs`, and `serve_channels`, and attaches the
+  workspace's running environments' channels (the supervisor's reconcile
+  does that today only on the way to bringing them up; the keeper must
+  attach to what runs and start nothing); window-bound tools refused with
+  the hold-then-"No IDE is attached" answer rather than each tool's
+  "nobody to ask" path; the event queue; and the unit. Until then, a
+  detached agent's model calls still fail after the hold, and an agent left
+  idle by a closed IDE is attached to by the next.

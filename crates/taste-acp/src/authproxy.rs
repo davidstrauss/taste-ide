@@ -157,6 +157,13 @@ pub fn start(
                         taste_authproxy::custom::discover(workspace_root).map(std::sync::Arc::new),
                     );
                     handle.warm_custom_upstream();
+                    // The placeholders it issues kept in this project's
+                    // state, so an agent still running under its
+                    // container's host when the next IDE comes spends,
+                    // and is attached to, with the one it was started
+                    // with (`taste_authproxy::placeholders`).
+                    handle
+                        .keep_placeholders(taste_authproxy::placeholders::path_for(workspace_root));
                     Some(handle)
                 }
                 Err(e) => {
@@ -184,10 +191,10 @@ pub fn handle() -> Option<&'static Handle> {
     PROXY.get().and_then(|proxy| proxy.as_ref())
 }
 
-/// Whether this process's proxy honours placeholder `token` — one it issued
-/// and has not forgotten. An agent started with a placeholder the proxy
-/// does not know (another IDE process's) cannot spend, so it is not
-/// attached to.
+/// Whether this process's proxy honours placeholder `token` — one it, or a
+/// proxy before it for this project, issued and has not revoked
+/// (`taste_authproxy::placeholders`). An agent started with a placeholder
+/// the proxy does not know cannot spend, so it is not attached to.
 pub fn honours(token: &str) -> bool {
     handle().is_some_and(|handle| handle.honours(token))
 }

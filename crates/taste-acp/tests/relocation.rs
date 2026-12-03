@@ -227,10 +227,10 @@ async fn mock_upstream() -> String {
 }
 
 /// What the IDE serves down the channel, which in the IDE is
-/// `taste_app::env_channel::IdeChannelServices`. Reproduced here rather
-/// than imported because the app crate links GTK and this test must not:
-/// the routing it stands in for is four lines, and the servers on the far
-/// side of it are the real ones.
+/// `taste_serve::channel::IdeChannelServices`. Reproduced here rather
+/// than imported because `taste-serve` depends on this crate: the routing
+/// it stands in for is four lines, and the servers on the far side of it
+/// are the real ones.
 struct TestServices {
     mcp: Arc<taste_mcp::McpServer>,
     proxy: taste_authproxy::Handle,
@@ -1172,3 +1172,351 @@ async fn a_hosted_agents_turn_outlives_its_attachment() {
 
 /// One MCP tool call on the host's MCP socket, run in the container.
 const LEASE_CALL: &str = include_str!("../../taste-devcontainer/tests/fixtures/lease-call.js");
+
+/// The env var that tells this test binary, run again by
+/// [`an_agent_is_attached_to_across_an_ide_restart`], which half of the IDE
+/// it is: `first` or `second`.
+const RESTART_ROLE: &str = "TASTE_RESTART_ROLE";
+
+/// An agent outlives the IDE process that started it, and the next IDE
+/// process attaches to it (docs/spikes/agent-continuity.md, phase 4): the
+/// first half — a process of its own, its own auth proxy, channel, and
+/// session — starts the agent under the container's host as Claude Code is
+/// started, with a placeholder in its environment, runs a turn, and is
+/// killed with SIGKILL, its whole process group, partway into the next
+/// turn. The second half, a fresh process, finds the same agent process
+/// running, its placeholder honoured by its own proxy because the first
+/// one kept it in the project's state, attaches without initializing it
+/// or resuming the conversation, takes the turn over, and the record ends
+/// up the turn lived attached, each update once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: needs podman and the devcontainer image on this machine"]
+async fn an_agent_is_attached_to_across_an_ide_restart() {
+    if let Ok(role) = std::env::var(RESTART_ROLE) {
+        return restart_half(&role).await;
+    }
+    println!("SELinux: {}", selinux_mode());
+    let repo: PathBuf = std::env::var("TASTE_TEST_REPO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .canonicalize()
+        .unwrap();
+    let env = TestEnvironment::start(&repo);
+    let state = tempfile::tempdir().unwrap();
+    let half = |role: &str, info: &str| {
+        use std::os::unix::process::CommandExt;
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "an_agent_is_attached_to_across_an_ide_restart",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RESTART_ROLE, role)
+            .env("TASTE_RESTART_CONTAINER", &env.container)
+            .env("TASTE_RESTART_VOLUME", &env.volume)
+            .env("TASTE_RESTART_INFO", info)
+            .env("TASTE_TEST_REPO", &repo)
+            // The project's state, placeholders included, is the test's.
+            .env("XDG_STATE_HOME", state.path())
+            // No credential reaches either proxy, and nothing it might
+            // forward leaves this machine.
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("TASTE_ANTHROPIC_CREDENTIALS")
+            .env_remove("TASTE_AUTH_PROXY")
+            .env("TASTE_AUTH_PROXY_UPSTREAM", "http://127.0.0.1:9")
+            .stdout(std::process::Stdio::piped())
+            .process_group(0);
+        command.spawn().unwrap()
+    };
+
+    let mut first = half("first", "");
+    let ready = {
+        use std::io::BufRead;
+        let stdout = first.stdout.take().unwrap();
+        let mut lines = std::io::BufReader::new(stdout).lines();
+        loop {
+            let line = lines
+                .next()
+                .expect("the first half said it was ready")
+                .unwrap();
+            println!("first: {line}");
+            // After the harness's own "test … ... ", on the same line.
+            if let Some((_, info)) = line.split_once("RESTART-READY ") {
+                break info.to_string();
+            }
+        }
+    };
+    // The IDE's side gone entirely, as a crash or a kill leaves it: its
+    // process, its channel's bridge, and its agent's attachment.
+    let killed = std::time::Instant::now();
+    let status = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", first.id())])
+        .status()
+        .unwrap();
+    assert!(status.success(), "the first half's process group killed");
+    let _ = first.wait();
+
+    let second = half("second", &ready);
+    let out = second.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    for line in said.lines() {
+        println!("second: {line}");
+    }
+    println!(
+        "the second half was done {:.1?} after the first was killed",
+        killed.elapsed()
+    );
+    assert!(out.status.success(), "the second half failed");
+    assert!(said.contains("RESTART-ATTACHED"), "{said}");
+}
+
+/// One half of [`an_agent_is_attached_to_across_an_ide_restart`].
+async fn restart_half(role: &str) {
+    let repo = PathBuf::from(std::env::var("TASTE_TEST_REPO").unwrap());
+    let container = std::env::var("TASTE_RESTART_CONTAINER").unwrap();
+    let volume = std::env::var("TASTE_RESTART_VOLUME").unwrap();
+    let state = PathBuf::from(std::env::var("XDG_STATE_HOME").unwrap());
+    let environment = EnvironmentId::parse("restart").unwrap();
+    let archive = taste_core::chatarchive::ChatArchive::at(state.join("chats"));
+    struct Nothing;
+    impl ChannelServices for Nothing {
+        fn serves(&self, _: Service) -> bool {
+            true
+        }
+        fn accept(&self, _: &EnvironmentId, _: Service, _: ChannelStream) {}
+    }
+    // This process's proxy, as an IDE's: what it issued before is kept in
+    // the project's state, and read back here.
+    assert!(
+        taste_acp::authproxy::start(&tokio::runtime::Handle::current(), &repo).is_some(),
+        "the auth proxy"
+    );
+    let channel = EnvChannel::start(
+        environment.clone(),
+        &container,
+        None,
+        "node",
+        &substrate(),
+        Arc::new(Nothing),
+    )
+    .await
+    .expect("the channel");
+    let spawn = |restore: Option<taste_acp::Restore>| {
+        // Claude Code's id, so its start carries a placeholder as Claude
+        // Code's does; the deterministic agent's command.
+        let spec = AgentSpec::new(
+            taste_acp::CLAUDE_CODE,
+            "Claude Code",
+            "node",
+            &["-e", NODE_AGENT],
+            &[],
+        );
+        AgentClient::spawn(
+            spec,
+            repo.clone(),
+            taste_core::files::Files::Local,
+            repo.clone(),
+            None,
+            None,
+            AgentHome {
+                environment: "restart".into(),
+                volume: volume.clone(),
+            },
+            Some(Relocation {
+                podman: substrate().target().clone(),
+                container: container.clone(),
+                user: None,
+                mcp_socket: channel.paths().mcp.clone(),
+                auth: None,
+                node_bin: None,
+                task_dir: None,
+                task_wrapper: None,
+                host: Some(taste_acp::HostAgent {
+                    link: channel.link(),
+                    name: "chat".into(),
+                }),
+            }),
+            None,
+            false,
+            restore,
+            None,
+        )
+        .expect("spawning the hosted agent")
+    };
+    let keep = |update: &SessionUpdate, numbered| {
+        archive
+            .append_all(
+                &environment,
+                vec![taste_core::chatarchive::Entry {
+                    update: serde_json::to_value(update).unwrap(),
+                    seq: numbered,
+                }],
+            )
+            .unwrap();
+    };
+    let status = || async {
+        let stream = channel.open_stream(Service::Control).await.unwrap();
+        let (read, mut write) = tokio::io::split(stream);
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        write
+            .write_all(b"{\"op\":\"status\",\"agent\":\"chat\"}\n")
+            .await
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+
+    if role == "first" {
+        let client = spawn(None);
+        let SessionEvent::Ready { session_id, .. } = next_event(&client).await else {
+            panic!("ready first");
+        };
+        let mut lived = Vec::new();
+        client.prompt("/slow 12 10").unwrap();
+        loop {
+            match next_event(&client).await {
+                SessionEvent::Update(update, numbered) => {
+                    keep(&update, numbered);
+                    lived.extend(chunk_text(&update));
+                }
+                SessionEvent::TurnEnded { .. } => break,
+                SessionEvent::Closed(e) => panic!("closed: {e:?}"),
+                _ => {}
+            }
+        }
+        client.prompt("/slow 12 300").unwrap();
+        let mut said = Vec::new();
+        while said.len() < 3 {
+            if let SessionEvent::Update(update, numbered) = next_event(&client).await {
+                keep(&update, numbered);
+                said.extend(chunk_text(&update));
+            }
+        }
+        let status = status().await;
+        assert!(
+            status["token"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("sk-ant-taste-")),
+            "started with a placeholder: {status}"
+        );
+        let info = serde_json::json!({
+            "session": session_id.to_string(), "lived": lived, "said": said,
+            "host": channel.host_pid(), "epoch": status["epoch"], "pid": status["pid"],
+        });
+        println!("RESTART-READY {info}");
+        // Killed here, by the test, as a crashed IDE is.
+        std::future::pending::<()>().await;
+        return;
+    }
+
+    let info: serde_json::Value =
+        serde_json::from_str(&std::env::var("TASTE_RESTART_INFO").unwrap()).unwrap();
+    assert_eq!(
+        channel.host_pid() as u64,
+        info["host"].as_u64().unwrap(),
+        "the same host"
+    );
+    let before = status().await;
+    println!("found: {before}");
+    assert_eq!(before["running"], true);
+    assert_eq!(before["epoch"], info["epoch"], "the same agent process");
+    assert_eq!(before["turn"], true, "its turn still running");
+    let token = before["token"].as_str().unwrap();
+    assert!(
+        taste_acp::authproxy::honours(token),
+        "this process's proxy honours the placeholder the last one issued"
+    );
+    let have = archive
+        .recorded_seq(&environment)
+        .expect("numbers recorded");
+    let client = spawn(Some(taste_acp::Restore {
+        session: serde_json::from_value(info["session"].clone()).unwrap(),
+        history_here: true,
+        have: Some(have.clone()),
+    }));
+    let SessionEvent::Ready {
+        session_id,
+        restored,
+        replayed,
+        ..
+    } = next_event(&client).await
+    else {
+        panic!("ready first");
+    };
+    assert_eq!(session_id.to_string(), info["session"].as_str().unwrap());
+    assert!(restored && !replayed, "attached, not resumed");
+    assert!(matches!(
+        next_event(&client).await,
+        SessionEvent::TurnRunning { .. }
+    ));
+    let mut said: Vec<String> = serde_json::from_value(info["said"].clone()).unwrap();
+    loop {
+        match next_event(&client).await {
+            SessionEvent::Update(update, numbered) => {
+                assert!(numbered.as_ref().unwrap().seq > have.seq);
+                keep(&update, numbered);
+                said.extend(chunk_text(&update));
+            }
+            SessionEvent::TurnEnded { .. } => break,
+            SessionEvent::Closed(e) => panic!("closed: {e:?}"),
+            _ => {}
+        }
+    }
+    let lived: Vec<String> = serde_json::from_value(info["lived"].clone()).unwrap();
+    assert_eq!(
+        said, lived,
+        "the turn across the restart, as lived attached"
+    );
+    let after = status().await;
+    assert_eq!(after["epoch"], info["epoch"], "attached to, never replaced");
+    assert_eq!(after["pid"], info["pid"]);
+    let seqs: Vec<u64> = archive
+        .load(&environment)
+        .updates
+        .iter()
+        .filter_map(|r| r.seq)
+        .collect();
+    // Each turn's twelve in a row, the first turn's end (a response, not
+    // an update) the one number between them.
+    let first = seqs[0];
+    assert_eq!(
+        seqs,
+        (first..first + 12)
+            .chain(first + 13..first + 25)
+            .collect::<Vec<_>>(),
+        "both turns recorded once each, none missing"
+    );
+    let journal = podman_ok(&[
+        "exec",
+        &container,
+        "cat",
+        &taste_core::environment::container_channel_dir(&environment)
+            .join("agents/chat.journal")
+            .display()
+            .to_string(),
+    ]);
+    assert_eq!(
+        journal
+            .lines()
+            .filter(|l| l.contains(r#""method":"initialize""#))
+            .count(),
+        1,
+        "initialized once, by the first half"
+    );
+    client.stop();
+    loop {
+        if let SessionEvent::Closed(_) = next_event(&client).await {
+            break;
+        }
+    }
+    println!("RESTART-ATTACHED");
+}

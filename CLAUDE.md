@@ -738,14 +738,20 @@ to.
   force in all of them (ARCHITECTURE → Permissions).
 - `crates/taste-acp` — ACP client, agent registry, SDK escape hatch.
 - `crates/taste-authproxy` — loopback proxy holding the Anthropic
-  credential; agents get a placeholder. On by default
-  (`TASTE_AUTH_PROXY=0` opts out); also serves a unix socket, which is how
-  a relocated agent reaches it from inside its container.
+  credential; agents get a placeholder, kept in the project's state
+  (`placeholders.json`, 0600, no credential in it) so the next IDE and the
+  keeper honour it. On by default (`TASTE_AUTH_PROXY=0` opts out); a
+  relocated agent reaches it through its environment channel.
 - `crates/taste-git` — status/stage/commit/push (libgit2).
 - `crates/taste-devcontainer` — config discovery/hashing, podman lifecycle,
   and the substrate: which podman (a VM of the workspace's pool, or a
   remote connection) those containers actually run on — never the host's.
 - `crates/taste-mcp` — IDE MCP server (unix socket).
+- `crates/taste-serve` — what a workspace serves its environments with no
+  window: the auth proxy's start, the registry, the MCP server, the
+  semantic index, and the environment channels' IDE side (`channel.rs`).
+  The window calls it, and so will the headless keeper
+  (docs/spikes/agent-continuity.md, phase 4); no GTK.
 - `crates/taste-models` — the pinned local models: one fetcher, digest
   checked, for the speech and embedding models.
 - `crates/taste-semantic` — search by meaning: a per-checkout index kept

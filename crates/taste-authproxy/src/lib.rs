@@ -80,6 +80,7 @@
 pub mod credentials;
 pub mod custom;
 pub mod models;
+pub mod placeholders;
 pub mod proxy;
 pub mod quota;
 pub mod sse;

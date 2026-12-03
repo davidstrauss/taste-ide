@@ -2,9 +2,10 @@
 //!
 //! `taste-devcontainer` opens the channel and demultiplexes it, but it
 //! deliberately knows nothing about what rides on it — it depends on
-//! neither the MCP server nor the auth proxy, and should not. This is the
-//! one crate that can see both, so this is where the two ends are tied
-//! together, in the smallest amount of code that can do it.
+//! neither the MCP server nor the auth proxy, and should not. This crate
+//! sees both, and has no window, so this is where the two ends are tied
+//! together, in the smallest amount of code that can do it, for the window
+//! and the headless keeper alike.
 //!
 //! The whole of the routing is: a connection tagged `Mcp` goes to this
 //! workspace's MCP server as the environment the channel belongs to, a
@@ -216,13 +217,20 @@ mod tests {
     use taste_core::tasks::{RunState, TaskBoard};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
     /// A reported run lands on the task board as the GUI's own do: running
     /// on its start, its output as lines (a line split across reports kept
     /// whole), and its exit as the light; the board's stop goes back down
     /// the connection for the wrapper to act on.
     #[test]
     fn a_reported_run_is_on_the_board_and_its_stop_goes_back() {
-        crate::runtime::runtime().block_on(async {
+        runtime().block_on(async {
             let board = TaskBoard::new(taste_core::EventBus::new());
             let env = EnvironmentId::primary();
             let (ide, mut wrapper) = tokio::io::duplex(64 * 1024);
@@ -267,7 +275,7 @@ mod tests {
     /// failed run saying so, not one running for ever.
     #[test]
     fn a_report_cut_off_ends_the_run() {
-        crate::runtime::runtime().block_on(async {
+        runtime().block_on(async {
             let board = TaskBoard::new(taste_core::EventBus::new());
             let env = EnvironmentId::primary();
             let (ide, mut wrapper) = tokio::io::duplex(4096);
@@ -287,7 +295,7 @@ mod tests {
     /// the end of what it printed meanwhile, and says it is one found.
     #[test]
     fn a_resumed_run_is_running_with_what_it_printed() {
-        crate::runtime::runtime().block_on(async {
+        runtime().block_on(async {
             let board = TaskBoard::new(taste_core::EventBus::new());
             let env = EnvironmentId::primary();
             let (ide, mut wrapper) = tokio::io::duplex(4096);
@@ -311,7 +319,7 @@ mod tests {
     /// run — but never over a run the board already has, which is newer.
     #[test]
     fn an_ended_run_is_shown_unless_the_board_knows_better() {
-        crate::runtime::runtime().block_on(async {
+        runtime().block_on(async {
             let board = TaskBoard::new(taste_core::EventBus::new());
             let env = EnvironmentId::primary();
             let report = |name: &str, code: i32| {

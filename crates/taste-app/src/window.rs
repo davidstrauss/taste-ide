@@ -11,8 +11,6 @@ use gtk::glib;
 use taste_core::event::FlatpakStateEvent;
 use taste_core::{Event, Workspace};
 use taste_devcontainer::EnvironmentRegistry;
-use taste_flatpak::Packager;
-use taste_mcp::McpServer;
 
 use crate::chats::Chats;
 use crate::console::Console;
@@ -133,46 +131,23 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     // VM on the GTK thread — up to twenty seconds of frozen window — and
     // there is nothing to resolve it *for* yet: environments are lazy, so
     // no container exists to be in the wrong place.
-    let environments = EnvironmentRegistry::new(
+    // The window-free core (`taste_serve::Core`): the registry, the
+    // private repositories' sweep, the logs on disk for the window that
+    // supervises (never a probe's, which leaves no footprint), packaging,
+    // the one MCP server every environment's socket is served by, and the
+    // index it answers meaning from — the same code the headless keeper
+    // runs.
+    let core = taste_serve::Core::assemble(
         root.clone(),
-        workspace.events.clone(),
-        workspace.exec.clone(),
+        workspace.clone(),
+        runtime().handle(),
+        supervising && !probe_mode,
     );
-    // Private repositories nothing needs any more — their folder gone, or
-    // given a .git of its own (taste_git::private) — are swept once per
-    // launch, off the main thread.
-    runtime().spawn_blocking(|| {
-        for dir in taste_git::private::sweep() {
-            tracing::info!("removed the unused private repository {}", dir.display());
-        }
-    });
-    // Its environments' logs kept on disk, where the questions asked after
-    // the window has closed can be answered — only by the window that
-    // supervises, and never by a probe, which leaves no footprint.
-    if supervising && !probe_mode {
-        environments.keep_logs_on_disk();
-    }
+    let environments = core.environments.clone();
     let supervisor = environments.primary();
     let primary_env = supervisor.id().clone();
-
-    // Flatpak packaging: build/install/launch is a first-class, USER-
-    // triggered task (agents get read-only status/logs over MCP).
-    let packager = Packager::new(root.clone(), workspace.events.clone());
-
-    // One MCP socket per environment, all served by this one server: the
-    // socket an agent connects on is the environment it is in. Binding
-    // follows the registry, so environments restored from their clones get
-    // sockets as they are picked back up, and destroyed ones lose theirs.
-    let server = McpServer::new(environments.clone(), packager.clone(), workspace.clone());
-    runtime().spawn(server.clone().serve_all());
-
-    // Search by meaning (`taste-semantic`), for the agents' one question
-    // grep cannot answer. The server answers `ide_semantic_search` from it;
-    // the keeper builds the primary checkout's index in the background and
-    // keeps it current, fetching the pinned model first if this machine
-    // has never had it.
-    let semantic = taste_semantic::Semantic::new(&root);
-    server.set_semantic(semantic.clone());
+    let server = core.server.clone();
+    let semantic = core.semantic.clone();
 
     // ...and the same server, plus the auth proxy, on the other route in:
     // the environment channels. An agent relocated into a devcontainer
@@ -218,10 +193,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         share_fetched.clone(),
         workspace.events.clone(),
     ));
-    environments.set_channel_services(crate::env_channel::IdeChannelServices::new(
-        server,
-        workspace.tasks.clone(),
-    ));
+    core.serve_channels();
 
     // Agents reach the MCP server through our own binary's bridge mode.
     // The socket half is per environment, so the command is composed at
