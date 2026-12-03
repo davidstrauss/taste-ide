@@ -396,8 +396,9 @@ exec \"@NODE@\" \"@DIR@/task-report.js\" \"@DIR@/tasks.sock\" \"$@\"\n";
 /// the IDE, and tells the IDE the run began and how it ended. A run is a
 /// task named or the default; `--list`, `--version`, and the like pass
 /// straight through unreported. Nothing it says to the IDE decides how the
-/// task runs: with the IDE gone, the task runs the same. The IDE's stop is
-/// a `stop` line back, and the task is sent SIGTERM.
+/// task runs: with the IDE gone, the task runs the same — and keeps its VM
+/// up while it does, with a busy marker (`taste_core::busy`). The IDE's
+/// stop is a `stop` line back, and the task is sent SIGTERM.
 ///
 /// Each run is journaled in the container (`taste_core::tasks::JOURNAL_DIR`):
 /// what it was, its output, and how it ended. A connection that drops — the
@@ -411,6 +412,9 @@ fn task_reporter() -> String {
         .replace("@JOURNAL@", taste_core::tasks::JOURNAL_DIR)
         .replace("@TASKDIR@", taste_core::tasks::IDE_TASK_DIR)
         .replace("@TASKVERSION@", taste_core::tasks::IDE_TASK_VERSION)
+        .replace("@BUSYDIR@", taste_core::busy::CONTAINER_DIR)
+        .replace("@BUSYTTL@", &taste_core::busy::TTL_SECS.to_string())
+        .replace("@BUSYREFRESH@", &taste_core::busy::REFRESH_SECS.to_string())
 }
 
 const TASK_REPORTER: &str = r#"'use strict';
@@ -576,6 +580,26 @@ const keep = (d) => {
     }
   } catch (e) {}
 };
+// The run keeps its VM up once the IDE has gone, for as long as it runs
+// (`taste_core::busy`): a marker of `<until> <reason>`, until on the boot
+// clock, refreshed while it runs and removed when it ends, so a run cut
+// off holds nothing up past its until.
+const BUSY = process.env.TASTE_TASK_BUSY || '@BUSYDIR@', busyFile = path.join(BUSY, 'task-' + mark);
+const busy = () => {
+  try {
+    if (!fs.existsSync(BUSY)) {
+      fs.mkdirSync(BUSY, { recursive: true });
+      // Anyone's to mark in, as /tmp is.
+      fs.chmodSync(BUSY, 0o1777);
+    }
+    const until = Math.floor(require('os').uptime()) + @BUSYTTL@;
+    fs.writeFileSync(busyFile, until + ' task ' + name + ' (' + origin + ')\n');
+  } catch (e) {}
+};
+busy();
+const busyTimer = setInterval(busy, @BUSYREFRESH@ * 1000);
+busyTimer.unref();
+const unbusy = () => { clearInterval(busyTimer); try { fs.unlinkSync(busyFile); } catch (e) {} };
 const send = (o) => { if (conn) { try { conn.write(JSON.stringify(o) + '\n'); } catch (e) {} } };
 // The IDE's end of the run, kept or found again: a connection dropped —
 // the IDE closed, its channel restarted — is tried again every two
@@ -620,6 +644,7 @@ process.on('SIGINT', () => { if (!interactive) child.kill('SIGINT'); });
 for (const sig of ['SIGTERM', 'SIGHUP']) process.on(sig, () => child.kill(sig));
 const finish = (code) => {
   ended = true;
+  unbusy();
   try { fs.writeFileSync(path.join(dir, 'exit'), JSON.stringify({ code, ended: Date.now() })); } catch (e) {}
   send({ ev: 'exit', code });
 };
@@ -1007,6 +1032,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let journal = dir.path().join("journal");
+        let busy = dir.path().join("busy");
         let sock = dir.path().join("tasks.sock");
         let reporter = dir.path().join("task-report.js");
         std::fs::write(&reporter, task_reporter()).unwrap();
@@ -1029,12 +1055,21 @@ mod tests {
                 .arg(&sock)
                 .args(args)
                 .env("TASTE_TASK_JOURNAL", &journal)
+                .env("TASTE_TASK_BUSY", &busy)
                 .env("TASTE_TASK_ORIGIN", "board")
                 .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             command
+        };
+        let markers = || -> Vec<String> {
+            std::fs::read_dir(&busy)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| std::fs::read_to_string(entry.path()).unwrap_or_default())
+                .collect()
         };
         let read_event = |reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>| {
             let mut line = String::new();
@@ -1056,6 +1091,20 @@ mod tests {
         let start = read_event(&mut conn);
         assert_eq!(start["ev"], "start");
         assert_eq!(start["origin"], "board");
+        // While it runs, it keeps its VM up (`taste_core::busy`): one
+        // marker, fresh past the boot clock's now.
+        let marked = markers();
+        assert_eq!(marked.len(), 1, "{marked:?}");
+        let (until, reason) = marked[0].trim_end().split_once(' ').unwrap();
+        let uptime: f64 = std::fs::read_to_string("/proc/uptime")
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(until.parse::<f64>().unwrap() > uptime, "{marked:?}");
+        assert_eq!(reason, "task dev (board)");
         // ...and gone, while the task is still printing.
         drop(conn);
         drop(first);
@@ -1076,6 +1125,7 @@ mod tests {
         assert_eq!(exit["ev"], "exit", "{exit}");
         assert_eq!(exit["code"], 0);
         assert!(run.wait().unwrap().success());
+        assert!(markers().is_empty(), "an ended run holds nothing up");
         drop(conn);
 
         // A later start of the channel: how its last run ended.
