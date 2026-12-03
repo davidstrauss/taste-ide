@@ -759,7 +759,9 @@ impl ProxyState {
 pub struct Handle {
     addr: SocketAddr,
     state: Arc<ProxyState>,
-    _accept: Arc<AbortOnDrop>,
+    /// The loopback port's accept loop; `None` for a proxy with no port
+    /// ([`AuthProxy::spawn_streams_only`]).
+    _accept: Option<Arc<AbortOnDrop>>,
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -771,7 +773,9 @@ impl Drop for AbortOnDrop {
 }
 
 impl Handle {
-    /// What to put in `ANTHROPIC_BASE_URL`.
+    /// What to put in `ANTHROPIC_BASE_URL`. A proxy with no port
+    /// ([`AuthProxy::spawn_streams_only`]) names port 0, which nothing
+    /// answers on.
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
@@ -1178,17 +1182,39 @@ impl AuthProxy {
     /// is synchronous so the port is known before this returns — the caller
     /// is composing an agent's environment and cannot wait.
     pub fn spawn(upstream: Uri, credentials: Arc<dyn CredentialSource>) -> Result<Handle> {
-        anyhow::ensure!(
-            upstream.authority().is_some(),
-            "auth proxy upstream {upstream} has no host"
-        );
-
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
             .context("binding the auth proxy's loopback port")?;
         listener
             .set_nonblocking(true)
             .context("auth proxy listener")?;
-        let addr = listener.local_addr().context("auth proxy listener")?;
+        Self::spawn_on(upstream, credentials, Some(listener))
+    }
+
+    /// A proxy with no port at all, served only through
+    /// [`Handle::serve_stream`] — the environment channels' streams. The
+    /// keeper's (`taste_serve::keeper`): it starts no agent, so nothing
+    /// needs a base URL, and the credential it holds is reachable only down
+    /// a channel an environment's placeholder came through.
+    pub fn spawn_streams_only(
+        upstream: Uri,
+        credentials: Arc<dyn CredentialSource>,
+    ) -> Result<Handle> {
+        Self::spawn_on(upstream, credentials, None)
+    }
+
+    fn spawn_on(
+        upstream: Uri,
+        credentials: Arc<dyn CredentialSource>,
+        listener: Option<std::net::TcpListener>,
+    ) -> Result<Handle> {
+        anyhow::ensure!(
+            upstream.authority().is_some(),
+            "auth proxy upstream {upstream} has no host"
+        );
+        let addr = match &listener {
+            Some(listener) => listener.local_addr().context("auth proxy listener")?,
+            None => SocketAddr::from(([127, 0, 0, 1], 0)),
+        };
 
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).context("seeding the auth proxy's placeholder tokens")?;
@@ -1222,6 +1248,13 @@ impl AuthProxy {
             unrecognized: AtomicU64::new(0),
         });
 
+        let Some(listener) = listener else {
+            return Ok(Handle {
+                addr,
+                state,
+                _accept: None,
+            });
+        };
         let accept_state = state.clone();
         let accept = tokio::spawn(async move {
             let listener = match tokio::net::TcpListener::from_std(listener) {
@@ -1251,7 +1284,7 @@ impl AuthProxy {
         Ok(Handle {
             addr,
             state,
-            _accept: Arc::new(AbortOnDrop(accept)),
+            _accept: Some(Arc::new(AbortOnDrop(accept))),
         })
     }
 }

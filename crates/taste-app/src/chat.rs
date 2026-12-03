@@ -2605,7 +2605,7 @@ const LAUNCH_NOTE: &str = "launch";
 
 /// The name a chat's agent runs under in its container's agent host: one
 /// chat per environment, so one name.
-const HOSTED_AGENT: &str = "chat";
+const HOSTED_AGENT: &str = taste_core::agent_host::CHAT_AGENT;
 
 /// "Get a token"'s tooltip while it can run.
 const GET_TOKEN_TOOLTIP: &str = "Runs the agent's own sign-in (claude setup-token) in a console \
@@ -4737,6 +4737,18 @@ impl ChatPane {
             .map(|(_, session)| session.clone());
         self.reset_session(false);
         self.ensure_client(resume);
+    }
+
+    /// Hand the messages waiting behind the turn to the agent's host, which
+    /// sends them after the turn in this window's place — what a closing
+    /// window does before the keeper takes the agent over
+    /// (docs/spikes/agent-continuity.md). `None` when there is no session
+    /// under a host; the future says how many prompts the host then holds.
+    pub fn hand_over_waiting(
+        &self,
+    ) -> Option<impl std::future::Future<Output = usize> + Send + 'static> {
+        let session = self.session_info.borrow().as_ref()?.1.clone();
+        self.client.borrow().as_ref()?.hand_over_waiting(session)
     }
 
     /// A line from the IDE in the transcript: what it did to this chat, or

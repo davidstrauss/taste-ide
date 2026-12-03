@@ -648,6 +648,20 @@ impl Chats {
 
     // --- the chats --------------------------------------------------------
 
+    /// Every chat's messages waiting behind its turn, handed to its agent's
+    /// host (`ChatPane::hand_over_waiting`): the futures that say how many
+    /// prompts each host then holds.
+    pub fn hand_over_waiting(
+        &self,
+    ) -> Vec<std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send>>> {
+        self.chats
+            .borrow()
+            .iter()
+            .filter_map(|chat| chat.pane.hand_over_waiting())
+            .map(|handing| Box::pin(handing) as std::pin::Pin<Box<_>>)
+            .collect()
+    }
+
     pub fn pane_for(&self, env: &EnvironmentId) -> Option<Rc<ChatPane>> {
         self.chats
             .borrow()

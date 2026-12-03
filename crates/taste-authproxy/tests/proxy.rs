@@ -1323,6 +1323,22 @@ async fn the_stream_door_serves_the_same_proxy() {
     assert_eq!(spend.input_tokens, 11);
 }
 
+/// A proxy with no port — the keeper's — serves the stream door alone:
+/// its base URL names port 0, and the same request is answered down a
+/// stream as on a proxy with both doors.
+#[tokio::test]
+async fn a_proxy_with_no_port_serves_its_streams() {
+    let upstream = start_upstream().await;
+    let handle =
+        AuthProxy::spawn_streams_only(upstream.uri(), Arc::new(StaticKey::api_key("real-api-key")))
+            .unwrap();
+    assert_eq!(handle.addr().port(), 0);
+    let placeholder = handle.issue_placeholder("review");
+    let response = get_over_stream(&handle, "/v1/messages", Some(&placeholder)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(upstream.last().header("x-api-key"), Some("real-api-key"));
+}
+
 #[tokio::test]
 async fn the_stream_door_refuses_what_loopback_refuses() {
     let upstream = start_upstream().await;

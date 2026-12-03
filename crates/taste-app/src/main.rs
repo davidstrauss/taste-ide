@@ -236,6 +236,22 @@ fn main() -> glib::ExitCode {
             .with(AppLogLayer)
             .init();
     }
+    // The keeper: this binary as `taste-keep <folder>` (its Flatpak
+    // command) or `taste-ide --keep <folder>`, serving the folder's agents
+    // while no window is open (`taste_serve::keeper`). No GTK, and its log
+    // is the journal's, through stderr.
+    let keeper = std::path::Path::new(args.first().map(String::as_str).unwrap_or_default())
+        .file_name()
+        .is_some_and(|name| name == "taste-keep");
+    if let Some(root) = match () {
+        () if keeper => args.get(1),
+        () if args.get(1).map(String::as_str) == Some("--keep") => args.get(2),
+        () => None,
+    } {
+        let root = std::path::PathBuf::from(root);
+        let root = root.canonicalize().unwrap_or(root);
+        return glib::ExitCode::from(taste_serve::keeper::main(root) as u8);
+    }
     // ...and a third, on disk, for the questions asked after the window
     // has closed. Not from a probe, which leaves no footprint.
     if std::env::var("TASTE_PROBE_CHECK").is_err() {
@@ -1582,9 +1598,35 @@ fn open_workspace(app: &adw::Application, root: std::path::PathBuf) {
     // proxy reads a file keyed by the folder being opened and falls back
     // to no machine-wide one, so opening a second project authenticates
     // nothing (`taste_authproxy::credentials`).
-    taste_serve::start_auth_proxy(runtime::runtime().handle(), &root);
-    let window = window::build_window(app, root);
-    window.present();
+    //
+    // A keeper serving this folder while no window was open
+    // (`taste_serve::keeper`) is asked to stand down first: it lets the
+    // folder's lock go at once, so this window supervises, and drains
+    // while this window attaches — its agents' next requests come here.
+    // Off this thread, the application held meanwhile; a probe leaves
+    // every keeper alone.
+    if std::env::var("TASTE_PROBE_CHECK").is_ok() {
+        taste_serve::start_auth_proxy(runtime::runtime().handle(), &root);
+        window::build_window(app, root).present();
+        return;
+    }
+    let hold = app.hold();
+    let app = app.clone();
+    glib::spawn_future_local(async move {
+        let asked = root.clone();
+        let stood = runtime::runtime()
+            .spawn_blocking(move || {
+                taste_serve::keeper::stand_down(&asked, std::time::Duration::from_secs(15))
+            })
+            .await
+            .unwrap_or_default();
+        if !stood.is_empty() {
+            tracing::info!("asked the keeper to stand down: {}", stood.join(", "));
+        }
+        taste_serve::start_auth_proxy(runtime::runtime().handle(), &root);
+        window::build_window(&app, root).present();
+        drop(hold);
+    });
 }
 
 /// The title bar's new-window button and Ctrl+O: another window, at

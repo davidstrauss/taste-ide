@@ -26,4 +26,12 @@ tracing-mutex.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# The live keeper test (tests/keeper.rs) stands up a mock model API, and
+# serves the proxy down its channels as the IDE does.
+taste-authproxy.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 

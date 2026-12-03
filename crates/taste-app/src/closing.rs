@@ -48,19 +48,25 @@ pub enum Step {
     /// hands the environments over for the IDE's absence, so what the user
     /// has seen is here first.
     Environments,
+    /// The agents handed to the keeper, which serves them while no window
+    /// is open (`taste_serve::keeper`): the messages waiting behind their
+    /// turns given to their hosts, the folder's lock let go, and the
+    /// keeper waited for until it says it is serving.
+    Handover,
     /// The VMs looked at, and each whose work is all on this machine
     /// recorded as synced at IDE exit (`taste_devcontainer::disposable`).
     Mark,
 }
 
 impl Step {
-    pub const ALL: [Step; 7] = [
+    pub const ALL: [Step; 8] = [
         Step::Save,
         Step::StopVms,
         Step::Move,
         Step::Snapshot,
         Step::Sync,
         Step::Environments,
+        Step::Handover,
         Step::Mark,
     ];
 
@@ -72,6 +78,7 @@ impl Step {
             Step::Snapshot => "Keep Personal's uncommitted work",
             Step::Sync => "Bring your folder up to date",
             Step::Environments => "Bring the environments' work here",
+            Step::Handover => "Keep the agents working without the window",
             Step::Mark => "Record which VMs are synced at exit",
         }
     }
@@ -280,7 +287,8 @@ mod tests {
     fn the_environments_come_home_after_personal_and_before_the_record() {
         let at = |step: Step| Step::ALL.iter().position(|s| *s == step).unwrap();
         assert!(at(Step::Sync) < at(Step::Environments));
-        assert!(at(Step::Environments) < at(Step::Mark));
+        assert!(at(Step::Environments) < at(Step::Handover));
+        assert!(at(Step::Handover) < at(Step::Mark));
         assert_eq!(Step::ALL.last(), Some(&Step::Mark));
     }
 

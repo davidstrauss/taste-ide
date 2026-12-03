@@ -5413,6 +5413,43 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         chats.start(persisted.chats());
     }
 
+    // The keeper (docs/spikes/agent-continuity.md, phase 5): what it kept
+    // while no window was open is applied here, once — shortly, as the
+    // chats come up, and again once the keepers from before this window
+    // have drained and gone — and a keeper is started to stand by for this
+    // window's crash, waiting on the folder's lock until then. Each entry
+    // lands in its environment's transcript as a note, or the app log for
+    // an environment with no chat here; phase 6 draws them as cards.
+    if supervising && !probe_mode {
+        let standing_by = root.clone();
+        let (root, chats) = (root.clone(), chats.clone());
+        glib::spawn_future_local(async move {
+            glib::timeout_future(std::time::Duration::from_secs(5)).await;
+            apply_kept(&root, &chats).await;
+            let before = root.clone();
+            let gone = crate::runtime::runtime()
+                .spawn_blocking(move || {
+                    let mine = format!("-{}-", std::process::id());
+                    let old: Vec<String> = taste_serve::keeper::units(&before)
+                        .into_iter()
+                        .filter(|unit| !unit.contains(&mine))
+                        .collect();
+                    taste_serve::keeper::wait_gone(&old, std::time::Duration::from_secs(11 * 60))
+                })
+                .await
+                .unwrap_or(false);
+            if !gone {
+                tracing::warn!("a keeper from before this window did not go in eleven minutes");
+            }
+            apply_kept(&root, &chats).await;
+        });
+        crate::runtime::runtime().spawn_blocking(move || {
+            if let Err(e) = taste_serve::keeper::stand_by(&standing_by) {
+                tracing::warn!("no keeper stands by for this window: {e}");
+            }
+        });
+    }
+
     // Persist on close: open files come from the shared IDE state, the
     // chats from the chat column. The conversations themselves live with
     // the agent (session/load); we keep only the handles.
@@ -5457,6 +5494,10 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 ]);
                 page.finish(Step::Environments, &line);
                 page.finish(
+                    Step::Handover,
+                    "The keeper has 2 agents, with 1 message to send after its turn",
+                );
+                page.finish(
                     Step::Mark,
                     "Synced at exit: everything on their 2 VMs is on this machine",
                 );
@@ -5471,7 +5512,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         let workspace = workspace.clone();
         let chats = chats.clone();
         let root = root.clone();
-        let supervision = supervision;
+        // Taken out at the handover, which lets the folder's lock go for
+        // the keeper (`taste_serve::keeper`) before the window is gone.
+        let supervision = Rc::new(RefCell::new(supervision));
         // The folder is the checkout's mirror (taste_git::mirror), so the
         // last edits reach it before the window goes: the first close
         // request waits for one snapshot and sync — bounded, so a VM that
@@ -5505,13 +5548,16 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 return glib::Propagation::Stop;
             }
             // What the save needs from this thread, taken now.
-            let granted = supervision.as_ref().is_none_or(|s| s.is_granted());
+            let granted = supervision.borrow().as_ref().is_none_or(|s| s.is_granted());
+            let supervision_for_handover = supervision.clone();
+            let chats_for_handover = chats.clone();
             let open = workspace.ide.open_files();
             let checkout = workspace.checkout_path();
             let chats_now = chats.snapshot();
             let (tabs, chat_count) = (open.len(), chats_now.len());
             let root = root.clone();
             let root_for_mark = root.clone();
+            let root_for_handover = root.clone();
             let supervisor = primary_for_close.clone();
             let remote = !supervisor.checkout().is_local();
             let window = window.clone();
@@ -5808,10 +5854,68 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         page.finish(Step::Environments, &line);
                     }
                 }
-                // ── Here, once everything the user has seen is here: the
-                // handover of the environments to the IDE's absence
-                // (docs/spikes/agent-continuity.md), which must come after
-                // the syncs above and before the record below.
+                // Here, once everything the user has seen is here: the
+                // environments' agents handed over to the IDE's absence
+                // (docs/spikes/agent-continuity.md, phase 5) — after the
+                // syncs above and before the record below. The messages
+                // waiting behind each turn go to its host, which sends them
+                // after it; the folder's lock is let go; and the keeper —
+                // the one standing by, or one started now — takes it,
+                // attaches, and says it is serving. Only a window that
+                // supervises, over a checkout in a VM, has agents to hand
+                // over; Close Now skips it, and the agents work on alone,
+                // as they would after a crash with no keeper.
+                if granted && remote && !skip.get() {
+                    page.begin(Step::Handover, None);
+                    let handing = chats_for_handover.hand_over_waiting();
+                    let handed: usize = crate::runtime::runtime()
+                        .spawn(async move {
+                            let mut held = 0;
+                            for one in handing {
+                                held +=
+                                    tokio::time::timeout(std::time::Duration::from_secs(5), one)
+                                        .await
+                                        .unwrap_or(0);
+                            }
+                            held
+                        })
+                        .await
+                        .unwrap_or(0);
+                    drop(supervision_for_handover.borrow_mut().take());
+                    let root = root_for_handover.clone();
+                    let keeper = crate::runtime::runtime()
+                        .spawn_blocking(move || {
+                            taste_serve::keeper::hand_over(
+                                &root,
+                                std::time::Duration::from_secs(20),
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    lap("handover");
+                    let waiting = match handed {
+                        0 => String::new(),
+                        1 => ", with 1 message to send after its turn".to_string(),
+                        n => format!(", with {n} messages to send after their turns"),
+                    };
+                    match keeper {
+                        Ok(hello) => page.finish(
+                            Step::Handover,
+                            &format!(
+                                "The keeper has {} agent{}{waiting}",
+                                hello.attached,
+                                if hello.attached == 1 { "" } else { "s" }
+                            ),
+                        ),
+                        Err(why) => {
+                            tracing::warn!("handing the agents to the keeper: {why}");
+                            page.fail(
+                                Step::Handover,
+                                "No keeper took over — the agents work on alone",
+                            );
+                        }
+                    }
+                }
 
                 // Last, with the folder and the peers as up to date as they
                 // get: each VM is looked at, and one whose work is all on
@@ -5873,6 +5977,44 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     }
 
     window
+}
+
+/// Apply what the keeper kept while no window was open
+/// (`taste_serve::queue`), each entry once: read off this thread, shown on
+/// it, and marked applied off it again.
+async fn apply_kept(root: &std::path::Path, chats: &Rc<crate::chats::Chats>) {
+    let queue = taste_serve::queue::Queue::for_workspace(root);
+    let reading = queue.clone();
+    let pending = crate::runtime::runtime()
+        .spawn_blocking(move || reading.pending())
+        .await;
+    let pending = match pending {
+        Ok(Ok(pending)) => pending,
+        Ok(Err(e)) => {
+            tracing::warn!("reading what the keeper kept: {e}");
+            return;
+        }
+        Err(_) => return,
+    };
+    let Some(last) = pending.last().map(|entry| entry.n) else {
+        return;
+    };
+    for entry in &pending {
+        let line = entry.describe();
+        let pane = taste_core::EnvironmentId::parse(&entry.env)
+            .ok()
+            .and_then(|env| chats.pane_for(&env));
+        match pane {
+            Some(pane) => pane.note(&line),
+            None => taste_core::app_log::push("info", "keeper", &format!("{}: {line}", entry.env)),
+        }
+    }
+    let marked = crate::runtime::runtime()
+        .spawn_blocking(move || queue.mark_applied(last))
+        .await;
+    if let Ok(Err(e)) = marked {
+        tracing::warn!("marking what the keeper kept as applied: {e}");
+    }
 }
 
 /// A widget's minimum width, which is the unit the responsive ladder's

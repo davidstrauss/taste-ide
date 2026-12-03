@@ -4120,6 +4120,83 @@ impl EnvironmentRegistry {
         Ok(())
     }
 
+    /// The environments whose containers already run, picked up as they
+    /// are, for a client that only attaches to what runs — the keeper
+    /// (docs/spikes/agent-continuity.md, phase 5). Nothing is booted,
+    /// placed, synced, built, or started: only the workspace's VMs already
+    /// up on this host are looked at, each registered with its files
+    /// service, and each environment whose checkout is in one adopts its
+    /// own running container by label ([`Supervisor::recheck`]). A cloud
+    /// host is not looked at. The environments found running, in no
+    /// particular order.
+    pub async fn attach_running(self: &Arc<Self>) -> Vec<EnvironmentId> {
+        self.restore_from_disk();
+        let pool = self.pool();
+        let vms = match pool.vms().await {
+            Ok(vms) => vms,
+            Err(e) => {
+                tracing::warn!("the workspace's VMs could not be listed: {e:#}");
+                return Vec::new();
+            }
+        };
+        let pinned = Placement::read(&environment::env_dir(
+            &self.workspace_root,
+            &EnvironmentId::primary(),
+        ));
+        let mut running = Vec::new();
+        for vm in vms.iter().filter(|vm| vm.state.is_up() && !vm.is_cloud()) {
+            let facts = match pool.facts(vm).await {
+                Ok(facts) => facts,
+                Err(e) => {
+                    tracing::warn!("VM {}: {e:#}", vm.domain);
+                    continue;
+                }
+            };
+            let substrate = self.register_vm(vm, facts);
+            if let Some(placement) = pinned.as_ref().filter(|p| p.vm == vm.domain) {
+                let primary = self.primary();
+                primary.set_checkout(Checkout::Remote {
+                    vm: vm.domain.clone(),
+                    path: placement.path.clone(),
+                });
+                primary.set_substrate(substrate.clone());
+            }
+            let registry = self.clone();
+            let held = vm.clone();
+            let keeper = match tokio::task::spawn_blocking(move || registry.keeper_for(&held)).await
+            {
+                Ok(Ok(keeper)) => keeper,
+                Ok(Err(e)) => {
+                    tracing::warn!("VM {}: its files service: {e:#}", vm.domain);
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!("VM {}: {e}", vm.domain);
+                    continue;
+                }
+            };
+            for supervisor in self.list() {
+                if supervisor.checkout().vm() != Some(vm.domain.as_str()) {
+                    continue;
+                }
+                supervisor.set_keeper(keeper.clone());
+                let checking = supervisor.clone();
+                match tokio::task::spawn_blocking(move || checking.recheck()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!("environment {}: {e:#}", supervisor.id()),
+                    Err(e) => tracing::warn!("environment {}: {e}", supervisor.id()),
+                }
+                if matches!(
+                    supervisor.state(),
+                    crate::supervisor::SupervisorState::Running { .. }
+                ) {
+                    running.push(supervisor.id().clone());
+                }
+            }
+        }
+        running
+    }
+
     /// Environments whose clone directory survived a restart. The directory
     /// is the inventory of record — a state file that disagreed with the
     /// disk would be a second source of truth about what exists.

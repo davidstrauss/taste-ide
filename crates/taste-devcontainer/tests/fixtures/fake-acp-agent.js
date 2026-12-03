@@ -10,9 +10,16 @@
 //                  "rm -rf build"), then a chunk with the outcome
 //   /question      a form elicitation, then a chunk with the answer
 //   /read PATH     fs/read_text_file, then a chunk with the result
+//   /model         a request to the model API at $ANTHROPIC_BASE_URL with
+//                  $ANTHROPIC_AUTH_TOKEN, then a chunk with what came back
+//   /mcp TOOL      a call of TOOL on the session's MCP server, then a chunk
+//                  with its result
+//   /script A; B   each of the above in turn, in one turn ("slow 3 100;
+//                  model; ask rm -rf build")
 const readline = require('readline');
 let nextId = 1000, sessions = 0, cancelled = false;
 const waits = new Map();
+const servers = new Map(); // session id -> its mcpServers
 const out = (m) => process.stdout.write(JSON.stringify(Object.assign({ jsonrpc: '2.0' }, m)) + '\n');
 const update = (sessionId, u) => out({ method: 'session/update', params: { sessionId, update: u } });
 const chunk = (sid, text) => update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
@@ -25,12 +32,75 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const said = (r) => JSON.stringify(r.result !== undefined ? r.result : r.error);
 const modes = (current) => ({ currentModeId: current, availableModes: [
   { id: 'default', name: 'Default' }, { id: 'plan', name: 'Plan' }] });
+const model = () => new Promise((resolve) => {
+  const http = require('http');
+  const base = process.env.ANTHROPIC_BASE_URL || 'http://127.0.0.1:9';
+  const body = JSON.stringify({ model: 'test', max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] });
+  const req = http.request(base + '/v1/messages', { method: 'POST', headers: {
+    'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
+    authorization: 'Bearer ' + (process.env.ANTHROPIC_AUTH_TOKEN || '') } }, (res) => {
+    let got = '';
+    res.on('data', (d) => { got += d; });
+    res.on('end', () => resolve(res.statusCode + ' ' + got));
+  });
+  req.on('error', (e) => resolve('error ' + e.message));
+  req.end(body);
+});
+const mcp = (sid, tool) => new Promise((resolve) => {
+  const server = (servers.get(sid) || [])[0];
+  if (!server) { resolve('no MCP server'); return; }
+  const cp = require('child_process');
+  const env = Object.assign({}, process.env);
+  for (const e of server.env || []) env[e.name] = e.value;
+  const child = cp.spawn(server.command, server.args || [], { env, stdio: ['pipe', 'pipe', 'inherit'] });
+  const lines = readline.createInterface({ input: child.stdout });
+  const send = (m) => child.stdin.write(JSON.stringify(Object.assign({ jsonrpc: '2.0' }, m)) + '\n');
+  lines.on('line', (l) => {
+    let m;
+    try { m = JSON.parse(l); } catch (e) { return; }
+    if (m.id === 1) {
+      send({ method: 'notifications/initialized' });
+      send({ id: 2, method: 'tools/call', params: { name: tool, arguments: {} } });
+    } else if (m.id === 2) {
+      resolve(JSON.stringify(m.result !== undefined ? m.result : m.error));
+      child.kill();
+    }
+  });
+  child.on('error', (e) => resolve('error ' + e.message));
+  send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {},
+    clientInfo: { name: 'fake', version: '1' } } });
+});
+const step = async (sid, text) => {
+  const words = text.trim().split(/\s+/);
+  if (words[0] === 'model' || words[0] === '/model') {
+    chunk(sid, 'model: ' + await model());
+    return true;
+  }
+  if (words[0] === 'mcp' || words[0] === '/mcp') {
+    chunk(sid, 'mcp: ' + await mcp(sid, words[1] || 'tools/list'));
+    return true;
+  }
+  return false;
+};
 const turn = async (id, p) => {
   const sid = p.sessionId;
   const text = (p.prompt || []).filter((b) => b.type === 'text').map((b) => b.text).join(' ').trim();
-  const words = text.split(/\s+/);
   cancelled = false;
-  if (words[0] === '/slow') {
+  if (text.startsWith('/script ')) {
+    for (const one of text.slice(8).split(';')) {
+      if (cancelled) break;
+      await act(sid, '/' + one.trim());
+    }
+  } else {
+    await act(sid, text);
+  }
+  out({ id, result: { stopReason: cancelled ? 'cancelled' : 'end_turn' } });
+};
+const act = async (sid, text) => {
+  const words = text.split(/\s+/);
+  if (await step(sid, text)) {
+    return;
+  } else if (words[0] === '/slow') {
     const n = Number(words[1]) || 5, ms = Number(words[2]) || 200;
     for (let i = 0; i < n && !cancelled; i++) {
       chunk(sid, 'part ' + i + ' ');
@@ -61,7 +131,6 @@ const turn = async (id, p) => {
   } else {
     chunk(sid, 'echo: ' + text);
   }
-  out({ id, result: { stopReason: cancelled ? 'cancelled' : 'end_turn' } });
 };
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (l) => {
@@ -78,9 +147,12 @@ rl.on('line', (l) => {
       out({ id: m.id, result: { protocolVersion: 1, authMethods: [],
         agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } });
       break;
-    case 'session/new':
-      out({ id: m.id, result: { sessionId: 'fake-' + process.pid + '-' + (++sessions), modes: modes('default') } });
+    case 'session/new': {
+      const sessionId = 'fake-' + process.pid + '-' + (++sessions);
+      servers.set(sessionId, p.mcpServers || []);
+      out({ id: m.id, result: { sessionId, modes: modes('default') } });
       break;
+    }
     case 'session/load':
     case 'session/resume':
       out({ id: m.id, result: { modes: modes('default') } });

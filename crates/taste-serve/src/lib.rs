@@ -22,6 +22,7 @@ use taste_mcp::McpServer;
 
 pub mod channel;
 pub mod keep;
+pub mod keeper;
 pub mod permission;
 pub mod queue;
 
@@ -66,6 +67,31 @@ impl Core {
         runtime: &tokio::runtime::Handle,
         keep_logs: bool,
     ) -> Self {
+        Self::assemble_as(root, workspace, runtime, keep_logs, true)
+    }
+
+    /// [`Self::assemble`] for the keeper (`keeper`): its logs kept, and
+    /// nothing a window's absence does not need. No MCP socket is bound on
+    /// this host — an agent outside a container has an IDE's or none, and
+    /// a keeper's socket left live would be taken by the returning window
+    /// for its own (`McpServer::serve`) and go with the keeper — and no
+    /// index is built: the keeper's agents reach it through their
+    /// channels, and a search by meaning waits for a window.
+    pub fn assemble_headless(
+        root: PathBuf,
+        workspace: Workspace,
+        runtime: &tokio::runtime::Handle,
+    ) -> Self {
+        Self::assemble_as(root, workspace, runtime, true, false)
+    }
+
+    fn assemble_as(
+        root: PathBuf,
+        workspace: Workspace,
+        runtime: &tokio::runtime::Handle,
+        keep_logs: bool,
+        windowed: bool,
+    ) -> Self {
         let environments = EnvironmentRegistry::new(
             root.clone(),
             workspace.events.clone(),
@@ -91,13 +117,17 @@ impl Core {
         // their clones get sockets as they are picked back up, and
         // destroyed ones lose theirs.
         let server = McpServer::new(environments.clone(), packager.clone(), workspace.clone());
-        runtime.spawn(server.clone().serve_all());
+        if windowed {
+            runtime.spawn(server.clone().serve_all());
+        }
         // Search by meaning (`taste-semantic`), for the agents' one
         // question grep cannot answer: the index of the primary checkout,
         // built in the background and kept current, fetching the pinned
         // model first if this machine has never had it.
         let semantic = taste_semantic::Semantic::new(&root);
-        server.set_semantic(semantic.clone());
+        if windowed {
+            server.set_semantic(semantic.clone());
+        }
         Self {
             workspace,
             environments,

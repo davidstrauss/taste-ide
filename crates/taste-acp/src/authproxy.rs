@@ -114,6 +114,26 @@ pub fn start(
     rt: &tokio::runtime::Handle,
     workspace_root: &std::path::Path,
 ) -> Option<&'static Handle> {
+    start_with(rt, workspace_root, true)
+}
+
+/// [`start`] with no port: the proxy is served only down the environment
+/// channels' streams (`AuthProxy::spawn_streams_only`). The keeper's
+/// (`taste_serve::keeper`), which starts no agent and so needs no base URL
+/// (David, 2026-12-02: credentials stay with a client, reached only
+/// through the channels).
+pub fn start_streams_only(
+    rt: &tokio::runtime::Handle,
+    workspace_root: &std::path::Path,
+) -> Option<&'static Handle> {
+    start_with(rt, workspace_root, false)
+}
+
+fn start_with(
+    rt: &tokio::runtime::Handle,
+    workspace_root: &std::path::Path,
+    port: bool,
+) -> Option<&'static Handle> {
     PROXY
         .get_or_init(|| {
             // Off means off: nothing binds, and `serves` tells the channel
@@ -132,9 +152,19 @@ pub fn start(
                 }
             };
             let _guard = rt.enter();
-            match AuthProxy::spawn(upstream, Arc::new(IdeCredentials::new(workspace_root))) {
+            let credentials = Arc::new(IdeCredentials::new(workspace_root));
+            let spawned = if port {
+                AuthProxy::spawn(upstream, credentials)
+            } else {
+                AuthProxy::spawn_streams_only(upstream, credentials)
+            };
+            match spawned {
                 Ok(handle) => {
-                    tracing::info!("auth proxy listening on {}", handle.addr());
+                    if port {
+                        tracing::info!("auth proxy listening on {}", handle.addr());
+                    } else {
+                        tracing::info!("auth proxy serving the channels' streams only");
+                    }
                     // What the account can run, for the picker row below
                     // (`top_tier_picker_row`): the cache answers the first
                     // spawn, the API the ones after — and both land off

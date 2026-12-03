@@ -377,7 +377,7 @@ pub fn meet(host: &HostHello) -> Meeting {
 /// would notice; a host of any other version is replaced once nothing
 /// uses it ([`meet`]). The hello itself, `{"v":…}` both ways, and the
 /// retire it can carry are fixed forever, so any IDE can ask any host.
-pub const HOST_PROTOCOL: u32 = 4;
+pub const HOST_PROTOCOL: u32 = 5;
 
 /// How long the host holds a connection opened while no IDE is attached,
 /// before closing it: long enough to ride out a quick restart or a dropped
@@ -502,13 +502,16 @@ const send = (att, id, kind, payload) => att.sock.write(Buffer.concat([header(id
 const atts = new Set();   // every live attachment
 let current = null;       // the newest that said hello: where new work goes
 let away = Date.now();    // since when no IDE has been attached
-const chans = new Map();  // channel id -> { att, data(payload), close(byIde), raw? }
 let next = 1;
 const held = [];          // raw connections opened while no IDE was attached
 const clients = new Set(); // JSON-RPC connections, which outlive attachments
 const agents = new Map(); // name -> the agent running under that name
 const ctls = new Set();   // control streams
-const openCount = () => [...chans.values()].filter((c) => c.raw).length + held.length + clients.size + agents.size;
+// Each attachment's channels are its own (`att.chans`, id -> { att, data(payload),
+// close(byIde), raw? }): the ids an IDE opens are numbered by that IDE, so two
+// attached at once — a keeper draining while a window takes over — use the same.
+const rawCount = () => { let n = 0; for (const a of atts) for (const c of a.chans.values()) if (c.raw) n++; return n; };
+const openCount = () => rawCount() + held.length + clients.size + agents.size;
 const turning = () => [...agents.values()].some((a) => a.turn);
 const hello = (att, extra) => send(att, 0, 3, Buffer.from(JSON.stringify(Object.assign(
   { v: VERSION, pid: process.pid, open: openCount(), agents: agents.size, turn: turning() }, extra || {}))));
@@ -532,14 +535,13 @@ const lines = (onLine) => {
 const parse = (l) => {
   try { const m = JSON.parse(l); return m && typeof m === 'object' && !Array.isArray(m) ? m : null; } catch (e) { return null; }
 };
-const own = (att, id, ch) => { chans.set(id, Object.assign({ att }, ch)); att.open.add(id); };
+const own = (att, id, ch) => { att.chans.set(id, Object.assign({ att }, ch)); };
 const shut = (att, id) => {
-  if (!chans.delete(id)) return;
-  att.open.delete(id);
+  if (!att.chans.delete(id)) return;
   if (atts.has(att)) send(att, id, 2, Buffer.alloc(0));
 };
 const writeLine = (att, id, obj) => {
-  if (!atts.has(att) || !chans.has(id)) return;
+  if (!atts.has(att) || !att.chans.has(id)) return;
   const b = Buffer.from(JSON.stringify(obj) + '\n');
   for (let i = 0; i < b.length; i += MAX) send(att, id, 1, b.subarray(i, Math.min(i + MAX, b.length)));
 };
@@ -562,7 +564,7 @@ const route = (code, c) => {
   });
   send(att, id, 0, Buffer.from([code]));
   c.on('data', (d) => {
-    if (!atts.has(att) || !chans.has(id)) return;
+    if (!atts.has(att) || !att.chans.has(id)) return;
     for (let i = 0; i < d.length; i += MAX) {
       if (!send(att, id, 1, d.subarray(i, Math.min(i + MAX, d.length)))) { c.pause(); att.paused.push(c); }
     }
@@ -639,7 +641,7 @@ const relay = (conn, m) => {
   if (isResponse(m)) {
     const up = conn.asked.get(key(m.id));
     conn.asked.delete(key(m.id));
-    if (up && chans.has(up.id)) writeLine(up.att, up.id, m);
+    if (up && up.att.chans.has(up.id)) writeLine(up.att, up.id, m);
     return;
   }
   if (m.method === 'notifications/cancelled' && m.params) {
@@ -1153,7 +1155,7 @@ const detachAgent = (ch) => {
   }
 };
 const opened = (att, id, code) => {
-  if (id < 0x80000000 || chans.has(id)) return;
+  if (id < 0x80000000 || att.chans.has(id)) return;
   if (code === CONTROL) control(att, id);
   else if (code === ACP) acp(att, id);
   else send(att, id, 2, Buffer.alloc(0));
@@ -1192,7 +1194,7 @@ const said = (att, payload) => {
 
 let ready = null;
 const attach = (sock) => {
-  const att = { sock, open: new Set(), paused: [] };
+  const att = { sock, chans: new Map(), paused: [] };
   atts.add(att);
   sock.on('error', () => {});
   sock.on('drain', () => { while (att.paused.length) att.paused.pop().resume(); });
@@ -1207,21 +1209,18 @@ const attach = (sock) => {
       buf = buf.subarray(9 + len);
       if (kind === 3) { said(att, payload); continue; }
       if (kind === 0) { opened(att, id, payload[0]); continue; }
-      const ch = chans.get(id);
-      if (!ch || ch.att !== att) continue;
+      const ch = att.chans.get(id);
+      if (!ch) continue;
       if (kind === 1) ch.data(payload);
-      else if (kind === 2) { chans.delete(id); att.open.delete(id); ch.close(true); }
+      else if (kind === 2) { att.chans.delete(id); ch.close(true); }
     }
   });
   sock.on('close', () => {
     atts.delete(att);
     if (current === att) { current = null; away = Date.now(); }
-    for (const id of [...att.open]) {
-      const ch = chans.get(id);
-      chans.delete(id);
-      if (ch) ch.close(false);
-    }
-    att.open.clear();
+    const open = [...att.chans.values()];
+    att.chans.clear();
+    for (const ch of open) ch.close(false);
   });
   ready.then(() => { if (!sock.destroyed) hello(att); });
 };
@@ -3494,6 +3493,50 @@ mod tests {
         let said = rest.iter().find_map(text_of).unwrap();
         assert!(said.contains(r#""optionId":"allow""#), "{said}");
         assert!(have > 0);
+        kill(pid);
+        let _ = std::fs::remove_dir_all(environment::container_channel_dir(&env));
+    }
+
+    /// Two clients attached at once each number their streams from the
+    /// same start, and each stream is answered on its own: the host keeps
+    /// a client's streams apart from another's, so neither's open is taken
+    /// for one already open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_attached_at_once_may_number_their_streams_alike() {
+        if !node_here() {
+            println!("no node here — skipped");
+            return;
+        }
+        let env = fresh("alike");
+        let start = |echo: Arc<Echo>| {
+            EnvChannel::start_via(env.clone(), &Launch::Here, "node", quick_host, echo)
+        };
+        let status = serde_json::json!({"op": "status", "agent": "chat"});
+        let a = start(Echo::new("A")).await.unwrap();
+        let pid = a.host_pid();
+        let mut first = Vec::new();
+        for _ in 0..4 {
+            let mut talk = Talk::open(&a, Service::Control).await;
+            talk.send(status.clone()).await;
+            talk.until(|l| l["ev"] == "status").await;
+            first.push(talk);
+        }
+        // Another client attached while the first still is — a keeper
+        // draining while a window takes over — numbers its streams from
+        // the same start; each is its own all the same.
+        let b = start(Echo::new("B")).await.unwrap();
+        assert_eq!(b.host_pid(), pid);
+        let mut second = Vec::new();
+        for _ in 0..4 {
+            let mut talk = Talk::open(&b, Service::Control).await;
+            talk.send(status.clone()).await;
+            talk.until(|l| l["ev"] == "status").await;
+            second.push(talk);
+        }
+        for talk in first.iter_mut().chain(second.iter_mut()) {
+            talk.send(status.clone()).await;
+            talk.until(|l| l["ev"] == "status").await;
+        }
         kill(pid);
         let _ = std::fs::remove_dir_all(environment::container_channel_dir(&env));
     }

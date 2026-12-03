@@ -16,7 +16,8 @@
 //! Its end is one of two. Every attachment over and none for
 //! [`Timing::idle`]: it exits. Or a newer client is taking over
 //! ([`Keep::drain`]): it stops taking anything new and exits once nothing
-//! it serves is in flight, or after [`Timing::drain`] whatever is.
+//! it serves is in flight and every agent it had is the newer client's,
+//! or after [`Timing::drain`] whatever is.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -425,7 +426,10 @@ impl Keep {
         }
         let began = Instant::now();
         loop {
-            if in_flight() == 0 {
+            // Done once nothing is in flight and every agent it had is
+            // another client's: until then a turn still leans on it — its
+            // next model request would wait on nobody.
+            if in_flight() == 0 && self.attached() == 0 {
                 return Ending::Drained;
             }
             if began.elapsed() >= self.timing.drain {

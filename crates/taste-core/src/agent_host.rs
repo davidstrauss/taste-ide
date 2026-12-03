@@ -338,6 +338,11 @@ impl Exited {
     }
 }
 
+/// The name an environment's chat agent runs under in its container's
+/// agent host: one per environment, so the IDE and the keeper find the
+/// same agent.
+pub const CHAT_AGENT: &str = "chat";
+
 /// The `_meta` key a session update's host sequence number rides under, on
 /// its way from the session's line pump to its notification handler.
 pub const SEQ_META: &str = "tasteSeq";

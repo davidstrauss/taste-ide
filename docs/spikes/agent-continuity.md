@@ -175,9 +175,10 @@ Each passes the gate.
    `taste-app` (`taste-serve`), and placeholders persisted. Live: a chat
    attaches to its running agent across a real IDE-process restart (see
    "Phase 4, as built").
-5. `taste-keep`, its unit, the handover, the event queue, window-bound
-   holds, and kept requests. Live: the IDE killed mid-turn, the turn
-   finishing through the keeper, and a fresh IDE draining the queue.
+5. **Done (2026-12-02).** `taste-keep`, its unit, the handover, the event
+   queue, window-bound holds, and kept requests. Live: the IDE killed
+   mid-turn, the turn finishing through the keeper, and a fresh IDE
+   draining the queue (see "Phase 5, as built").
 6. The chat's Reattaching state, the stretch note, and kept cards, looked
    at in probes.
 7. CLAUDE.md, ARCHITECTURE, and ENVIRONMENTS → Relocation.
@@ -459,3 +460,159 @@ The host (`channel.rs` `HOST`, `HOST_PROTOCOL` 3), the marker format
   "nobody to ask" path; the event queue; and the unit. Until then, a
   detached agent's model calls still fail after the hold, and an agent left
   idle by a closed IDE is attached to by the next.
+
+## Phase 5, as built
+
+Credentials stay in the IDE or another client, never in a VM (remote.md,
+David, 2026-12-02), so the keeper is a headless client on this host, and
+the parts that do not care where they run — the queue, the holds, the
+kept requests — are `taste_serve` code that assumes no host.
+
+- **The entry point** is the IDE's own binary: `main.rs` reads its name
+  (`taste-keep <folder>`, a symlink the Flatpak manifest makes, so
+  `flatpak run --command=taste-keep`) or `--keep <folder>` before any GTK
+  starts, and runs `taste_serve::keeper::main`.
+- **The process** (`taste_serve::keeper`) waits on the folder's instance
+  lock, saying `waiting` in its hello (`<key>.keeper` beside the lock: its
+  pid, its phase, and how many agents it has). Holding it, it starts the
+  proxy **with no port** (`authproxy::start_streams_only`, over
+  `AuthProxy::spawn_streams_only`: model access only down the channels'
+  streams), opens the workspace with its standing answers,
+  `Core::assemble_headless` (logs kept; no MCP socket bound on this host,
+  since a returning IDE's `McpServer::serve` would find it answering and
+  share it; no semantic index), `serve_channels`, and
+  `EnvironmentRegistry::attach_running`, which restores the registry from
+  disk, registers each running VM of the pool (cloud hosts skipped), gives
+  the primary its remote checkout from its placement, and rechecks each
+  supervisor, keeping those whose container runs. It starts no container
+  and no agent. Each running environment with a chat entry becomes a
+  `keep::Target`, and `Keep::attach` attaches to its agent as an
+  attach-only session (`Restore::attach_only`), which never starts one.
+- **What it serves** (`taste_serve::keep`): the agent's `fs/*`, its
+  permission requests and questions, and its MCP calls through the
+  server it is given, put in detached mode (`taste_mcp::Detached`). A
+  permission request is read by `taste_serve::permission::settle`, the
+  same function the chat pane now answers with: reads where the agent
+  runs, tools that ask nobody, the project's standing answers, edits in a
+  mode that runs them unasked, and the chat's auto-approve are answered
+  at once. Anything else is held `Timing::hold` (10 s), then answered
+  once with the adapter's reject option (cancel, for a question), and
+  kept. The agent learns why on its next IDE tool call, as a second text
+  item: "A permission request (“rm -rf build”) was answered “Reject”
+  because no IDE is attached. The user is shown it when an IDE returns."
+  A window-bound or supervisor-bound call is held the same 10 s and then
+  answered with `taste_mcp::not_attached` ("No IDE is attached (since
+  03:50 UTC). It may return at any time, or not for a long while.
+  Fundamental tools still work. This request was not run."). It never
+  says the IDE is restarting.
+- **The queue** (`taste_serve::queue`): `queue.jsonl` in the workspace's
+  state, numbered from 1, appended under an advisory lock on
+  `queue.lock`; `queue.applied` is the high-water mark, written whole and
+  renamed into place, and the log is emptied once everything in it is
+  applied, the numbers carrying on. The keeper writes `refused`, `kept`
+  (permission or question, with what was asked and answered), `wrote`,
+  and `memory` entries. Act cards never arise (the keeper is not the
+  coordinator), keep-awake leases are already in the host's journal, and
+  spend is in the proxy's counters, so none of those three is queued.
+- **Units**: `taste-keep-<workspace key>-<hash of the state
+  directory>-<pid>-<n>`, so a test's scratch state never meets the
+  user's keepers. Started with `systemd-run --user --collect -p
+  KillMode=mixed -p TimeoutStopSec=660` (through `flatpak-spawn --host`
+  inside the Flatpak), carrying the XDG homes, `PATH`, `RUST_LOG`, and
+  the proxy's own settings, never a credential. They are found with
+  `systemctl --user list-units --state=active,activating,deactivating`
+  on the folder's prefix. Whether one outlives a logout is the user's
+  lingering setting, which nothing reads or changes.
+- **The standby**: every supervising window starts one at launch
+  (`keeper::stand_by`, off the main thread), which waits on the lock. A
+  crash frees the flock and the standby serves.
+- **The handover on close**: after "Bring the environments' work here",
+  a new step, "Keep the agents working without the window" (shown only
+  when the folder mirrors a checkout in a VM; Close Now skips it), hands
+  each chat's messages waiting behind its turn to its host
+  (`ChatPane::hand_over_waiting`: text alone, up to the first with an
+  attachment, which stays; the host's `after` sends them once the turn
+  ends), lets the lock go, and runs `keeper::hand_over`, which starts a
+  keeper if none stands by and waits up to 20 s for it to say `serving`.
+  Its line names how many agents the keeper has, or says "No keeper took
+  over — the agents work on alone".
+- **The handover on return**: `open_workspace`, before building the
+  window and off the main thread, runs `keeper::stand_down`:
+  `systemctl --user stop --no-block` on the folder's units, then a wait of
+  at most 15 s for the lock to be free. The design had the new IDE take
+  the lock first; the keeper holds it, so a stop comes first, and the
+  keeper lets the lock go on SIGTERM before anything else. It then
+  drains (`Keep::drain`), taking nothing new and ending once nothing it
+  serves is in flight (the proxy's requests for its environments, and
+  the server's tool calls) and every agent it had has been taken over by
+  the new IDE (the host's `superseded`), or after `Timing::drain`
+  (10 min). A keeper with no attachments left exits after
+  `Timing::idle` (5 min).
+- **The window applies the queue** (`window.rs`'s `apply_kept`) twice:
+  five seconds in, as the chats come up, and again once every keeper from
+  before this window has gone (`keeper::wait_gone`, up to eleven
+  minutes), since a draining keeper may still append. Each entry is a
+  transcript note in its environment's chat, or an app-log line when no
+  chat there is open, and the mark is advanced past the last; phase 6
+  draws them as cards. A chat whose agent another client took over says
+  so ("another client has this agent now") and does not reconnect.
+- **Two faults the live run found**, both fixed:
+  - The agent host kept one map of channels for every attachment, keyed
+    by stream id. Stream ids an IDE opens are numbered per process from
+    the same start, so a returning IDE's attach collided with a stream
+    of the draining keeper's and was dropped unanswered ("the agent host
+    did not answer an attach within 20s"). The map is per attachment now
+    (`HOST_PROTOCOL` 5), and
+    `two_attached_at_once_may_number_their_streams_alike` fails without
+    it.
+  - `wait_gone` asked `systemctl is-active`, which calls a unit still
+    draining (`deactivating`) not active, so it said a draining keeper was
+    gone. It lists units by state now, as `units` does.
+- **Live, 2026-12-02**, `taste-serve`'s `tests/keeper.rs`
+  `an_ide_killed_mid_turn_is_kept_for_and_the_next_one_applies_what_was_kept`
+  (ignored: it needs host podman and the user's systemd; run the test
+  binary on the host with `--ignored`, `TASTE_TEST_SCRATCH` under
+  `target/`), against host podman under SELinux enforcing, with a mock
+  upstream and a project credential in the scratch state. A first IDE
+  process started the deterministic agent on a scripted turn (output,
+  a model request, a command's permission, a window-bound tool, more
+  output); a keeper stood by as a real transient user unit; the IDE was
+  killed with SIGKILL, its whole process group, five updates in. The
+  keeper was serving 0.31 s after the kill; the model request reached the
+  upstream once, through the keeper's portless proxy, with the project's
+  credential; the permission was declined and kept 13.5 s after the kill
+  and the window tool refused and queued at 23.7 s, each after its 10 s
+  hold; the turn finished. A second IDE process stood the unit down and
+  had the lock 10 ms after asking, attached from its record's number, saw
+  the whole turn (fifteen parts, none twice, the refusal's words with no
+  "restart" in them), and drained exactly the two entries, once, a second
+  drain finding none. The keeper's unit was gone about a second later,
+  its exit `Served(Drained)`.
+- **Not done, or found wrong in the design**:
+  - The keeper serves the agent's `fs/*` requests; the design forgot
+    them, and without them a turn's first file read fails.
+  - The drain must wait for the agents to be taken over, not only for
+    what is in flight, or a keeper exits between two requests of a turn
+    the new IDE has not attached to yet.
+  - Cloud hosts are skipped by `attach_running`; their agents are left
+    alone while no window is open, as before.
+  - `keeper_for(vm)` may start a VM's files service, which is the one
+    thing the keeper starts.
+  - A chat's relocation is built twice, in `chat.rs` and in
+    `keeper::target_for`; they must agree, and nothing checks that yet.
+  - The standby is started for every supervising window, a local one
+    included, where it waits on the lock for nothing.
+  - Whether `flatpak run` passes SIGTERM to the keeper inside its
+    sandbox is unverified: under the Flatpak a stop may wait the unit's
+    whole 660 s before `KillMode=mixed` kills it.
+  - The keeper's report of a stretch (when it served, and how long) is
+    only its journal; the stretch note needs it written down.
+- **Phase 6 needs**: kept entries as cards (`queue::Event::Kept` has
+  what was asked and answered; answering one sends a new prompt), and the
+  notes `apply_kept` adds made part of the record rather than meta rows
+  that a restore does not draw; the Reattaching state; a turn the host
+  began (a handed-over message, sent by `after`) shown as running to a
+  chat attached when it began — an IDE attaching later learns of it from
+  the attach answer, but one already attached gets the user's message and
+  then the turn's updates, with no `TurnRunning` and no `TurnEnded`; and
+  the stretch note, from the queue's times and the keeper's.

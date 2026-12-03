@@ -55,6 +55,7 @@
                 "cargo --offline fetch --manifest-path Cargo.toml",
                 "cargo --offline build --release --workspace",
                 "install -Dm755 target/release/taste-ide /app/bin/taste-ide",
+                "ln -sf taste-ide /app/bin/taste-keep",
                 "install -Dm755 target/release/taste-embed /app/bin/taste-embed",
                 "install -Dm755 target/release/taste-transcribe /app/bin/taste-transcribe",
                 "install -Dm755 target/release/taste-diagram /app/bin/taste-diagram",
