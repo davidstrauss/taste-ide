@@ -350,6 +350,7 @@ async fn a_new_session_attaches_without_initializing_and_records_only_what_it_mi
             session: session_id.clone(),
             history_here: true,
             have: Some(have.clone()),
+            attach_only: false,
         }),
     );
     let SessionEvent::Ready {

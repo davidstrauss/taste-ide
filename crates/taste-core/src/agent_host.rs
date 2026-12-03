@@ -65,6 +65,15 @@ pub enum ControlRequest {
     /// The keep-awake leases: those in force, and the journal's entries
     /// numbered above `after` ([`ControlEvent::Leases`]).
     Leases { after: u64 },
+    /// A prompt for agent `agent`'s session `session`, sent by the host
+    /// itself once no turn runs — at once if none does: what an IDE that
+    /// is going away hands over of the messages waiting behind a turn
+    /// ([`ControlEvent::After`]). `prompt` is ACP content blocks.
+    After {
+        agent: String,
+        session: String,
+        prompt: Vec<serde_json::Value>,
+    },
 }
 
 /// What the host says on a control stream.
@@ -109,6 +118,12 @@ pub enum ControlEvent {
         active: Vec<Lease>,
         /// What happened to leases, numbered from 1, above the `after` asked.
         entries: Vec<LeaseEntry>,
+    },
+    /// The answer to [`ControlRequest::After`]: how many prompts now wait
+    /// for the host to send them.
+    After {
+        agent: String,
+        queued: usize,
     },
     /// Said to every control stream when an agent's process ends.
     Exited {
@@ -260,6 +275,25 @@ pub struct Envelope {
     /// The agent's process ended; the stream ends after this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exited: Option<Exited>,
+    /// A prompt the host sent the agent itself ([`ControlRequest::After`]):
+    /// a turn begins that no attachment asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompted: Option<Prompted>,
+    /// Another attachment took this agent's ACP over; the stream ends after
+    /// this, and is not to be attached again by the one it ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub superseded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Prompted {
+    pub session: String,
+    /// ACP content blocks, as sent.
+    #[serde(default)]
+    pub prompt: Vec<serde_json::Value>,
+    /// When the host sent it, Unix milliseconds.
+    #[serde(default)]
+    pub since: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -375,6 +409,24 @@ mod tests {
             serde_json::from_str(r#"{"seq":4,"msg":{"jsonrpc":"2.0","method":"x"}}"#).unwrap();
         assert_eq!(envelope.seq, Some(4));
         assert!(!envelope.again);
+        assert!(!envelope.superseded);
+        let after = ControlRequest::After {
+            agent: "chat".into(),
+            session: "s".into(),
+            prompt: vec![serde_json::json!({"type": "text", "text": "hi"})],
+        };
+        assert_eq!(
+            serde_json::to_value(&after).unwrap(),
+            serde_json::json!({"op": "after", "agent": "chat", "session": "s",
+                "prompt": [{"type": "text", "text": "hi"}]})
+        );
+        let prompted: Envelope = serde_json::from_str(
+            r#"{"seq":7,"prompted":{"session":"s","prompt":[{"type":"text","text":"hi"}],"since":5}}"#,
+        )
+        .unwrap();
+        assert_eq!(prompted.prompted.unwrap().since, 5);
+        let superseded: Envelope = serde_json::from_str(r#"{"superseded":true}"#).unwrap();
+        assert!(superseded.superseded);
         assert_eq!(
             Exited {
                 code: Some(127),

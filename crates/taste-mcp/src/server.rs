@@ -203,6 +203,83 @@ pub struct McpServer {
     /// each turn had a dozen stacked, each a turn of its own when it ended
     /// (hetchy, 2026-11-24).
     background_waits: Mutex<std::collections::BTreeSet<(EnvironmentId, String)>>,
+    /// Set when the server runs with no IDE attached, in the headless
+    /// keeper ([`McpServer::set_detached`]).
+    detached: Mutex<Option<Arc<Detached>>>,
+    /// Tool calls being answered now, every environment's: what the keeper
+    /// waits on before it exits.
+    calls_in_flight: std::sync::atomic::AtomicUsize,
+}
+
+/// The server as the headless keeper runs it, while no IDE is attached
+/// (docs/spikes/agent-continuity.md, phase 5): the window-free tools work as
+/// ever, with the disk as the truth; a tool that needs the window or the
+/// supervisor ([`crate::Reach`]) is held for `hold`, to ride out a quick
+/// restart, and then refused with what is known and nothing more — or,
+/// once a newer client is taking over (`draining`), handed back to the
+/// agent host, which gives it to that client. What the IDE would have seen
+/// goes to `sink`.
+pub struct Detached {
+    /// Since when no IDE has been attached.
+    pub since: std::time::SystemTime,
+    pub hold: std::time::Duration,
+    /// True once a newer client is taking the agents over.
+    pub draining: tokio::sync::watch::Receiver<bool>,
+    pub sink: Arc<dyn DetachedSink>,
+}
+
+/// Where a detached server puts what the IDE would otherwise have seen,
+/// for the IDE that comes back.
+pub trait DetachedSink: Send + Sync {
+    /// A call that needed the window was refused.
+    fn refused(&self, env: &EnvironmentId, tool: &str);
+    /// A file was written through the IDE's tools.
+    fn wrote(&self, env: &EnvironmentId, path: &str);
+    /// The project's memory was changed (`memory_save`, `memory_delete`).
+    fn memory(&self, env: &EnvironmentId, tool: &str, name: &str);
+    /// What `env`'s agent has not been told yet of the requests kept for
+    /// the user meanwhile: said on the end of its next tool result, which
+    /// is how it learns why a permission was declined.
+    fn take_notes(&self, env: &EnvironmentId) -> Vec<String>;
+}
+
+/// What a call that needs the window is told while no IDE is attached:
+/// what is known, and nothing more (David, 2026-12-02: "All you know is
+/// that it went away, perhaps briefly, perhaps not").
+pub fn not_attached(since: std::time::SystemTime) -> String {
+    format!(
+        "No IDE is attached (since {}). It may return at any time, or not for a long while. \
+         Fundamental tools still work. This request was not run.",
+        hhmm_utc(since)
+    )
+}
+
+/// `HH:MM UTC`, as the agent host says a time.
+pub fn hhmm_utc(at: std::time::SystemTime) -> String {
+    let secs = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!("{:02}:{:02} UTC", (secs / 3600) % 24, (secs / 60) % 60)
+}
+
+/// The error code a call handed back to the agent host carries: not an
+/// answer, but "give this to the newer client" (`data.reroute`).
+const REROUTE_CODE: i64 = -32001;
+
+/// Counts a tool call for as long as it is being answered.
+struct InFlight<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> InFlight<'a> {
+    fn enter(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// What a `git_fetch` came to, as the app's fetcher reports it.
@@ -246,7 +323,110 @@ impl McpServer {
             tasks: Tasks::default(),
             bounds: Mutex::default(),
             background_waits: Mutex::default(),
+            detached: Mutex::new(None),
+            calls_in_flight: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Run with no IDE attached ([`Detached`]): the headless keeper's.
+    pub fn set_detached(&self, detached: Detached) {
+        *self.detached.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(detached));
+    }
+
+    /// Tool calls being answered now.
+    pub fn calls_in_flight(&self) -> usize {
+        self.calls_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn detached(&self) -> Option<Arc<Detached>> {
+        self.detached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// A call that needs the window, while no IDE is attached: held for the
+    /// hold, then refused and kept for the user — or handed back to the
+    /// agent host for the newer client once one is taking over. `None` for
+    /// a call to answer here.
+    async fn detached_gate(
+        &self,
+        env: &EnvironmentId,
+        params: &Value,
+        id: &Value,
+    ) -> Option<Response> {
+        let detached = self.detached()?;
+        let name = params["name"].as_str().unwrap_or_default();
+        if crate::protocol::reach(name) == crate::Reach::Free {
+            return None;
+        }
+        let mut draining = detached.draining.clone();
+        let handed = *draining.borrow()
+            || tokio::time::timeout(detached.hold, draining.wait_for(|d| *d))
+                .await
+                .is_ok_and(|r| r.is_ok());
+        if handed {
+            return Some(Response::err_with(
+                id.clone(),
+                REROUTE_CODE,
+                "a newer client is taking over; the agent host gives it this call",
+                json!({ "reroute": true }),
+            ));
+        }
+        detached.sink.refused(env, name);
+        let result = tool_result(
+            &json!({
+                "error": not_attached(detached.since),
+                "kept": "the user is shown this call when an IDE returns",
+            }),
+            true,
+        );
+        Some(Response::ok(id.clone(), self.detached_notes(env, result)))
+    }
+
+    /// What a detached server tells the agent on the end of a result: the
+    /// requests kept for the user since it was last told.
+    fn detached_notes(&self, env: &EnvironmentId, mut result: Value) -> Value {
+        let Some(detached) = self.detached() else {
+            return result;
+        };
+        let notes = detached.sink.take_notes(env);
+        if notes.is_empty() {
+            return result;
+        }
+        if let Some(content) = result["content"].as_array_mut() {
+            for note in notes {
+                content.push(json!({ "type": "text", "text": note }));
+            }
+        }
+        result
+    }
+
+    /// After a call a detached server answered: a file written or the
+    /// memory changed is said to the sink, for the IDE that comes back.
+    fn detached_effects(&self, env: &EnvironmentId, params: &Value, result: &Value) {
+        let Some(detached) = self.detached() else {
+            return;
+        };
+        if result["isError"].as_bool() == Some(true) {
+            return;
+        }
+        let name = params["name"].as_str().unwrap_or_default();
+        let args = &params["arguments"];
+        match name {
+            "ide_edit_file" | "ide_write_file" => {
+                if let Some(path) = args["path"].as_str() {
+                    detached.sink.wrote(env, path);
+                }
+            }
+            "memory_save" | "memory_delete" => {
+                detached
+                    .sink
+                    .memory(env, name, args["name"].as_str().unwrap_or_default());
+            }
+            _ => {}
+        }
     }
 
     /// How `git_fetch` fetches ([`GitFetcher`]).
@@ -1414,7 +1594,13 @@ impl McpServer {
                 Response::ok(id, listed)
             }
             "tools/call" => {
+                let _in_flight = InFlight::enter(&self.calls_in_flight);
+                if let Some(answer) = self.detached_gate(env, &params, &id).await {
+                    return answer;
+                }
                 let result = self.tool_call_result(env, tools, &params).await;
+                self.detached_effects(env, &params, &result);
+                let result = self.detached_notes(env, result);
                 Response::ok(id, self.nudged(env, result))
             }
             "tasks/get" | "tasks/update" | "tasks/cancel" => {
@@ -6599,6 +6785,12 @@ mod tests {
                 crate::protocol::is_ide_tool(name),
                 "{name} is served but does not read as one of ours"
             );
+            // ...and says whether it needs the window, which is what it
+            // does while no IDE is attached.
+            assert!(
+                crate::protocol::reach_named(name).is_some(),
+                "{name} does not say whether it needs the window (protocol::reach_named)"
+            );
         }
 
         let by_name = |want: &str| -> Value {
@@ -7622,6 +7814,104 @@ mod tests {
         )
         .await;
         assert_eq!(here["kept"], false, "{here}");
+    }
+
+    /// A server with no IDE attached (the keeper's): a call that needs the
+    /// window is held, then refused with what is known and kept for the
+    /// user; a window-free call runs as ever, and a write through it is
+    /// told to the sink; the requests kept meanwhile ride on the end of the
+    /// agent's next result, once; and once a newer client is taking over,
+    /// a held call is handed back for it rather than refused.
+    #[tokio::test]
+    async fn with_no_ide_attached_a_window_call_is_held_then_refused_and_kept() {
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<String>>, Mutex<Vec<String>>);
+        impl DetachedSink for Sink {
+            fn refused(&self, env: &EnvironmentId, tool: &str) {
+                self.0.lock().unwrap().push(format!("refused {env} {tool}"));
+            }
+            fn wrote(&self, env: &EnvironmentId, path: &str) {
+                self.0.lock().unwrap().push(format!("wrote {env} {path}"));
+            }
+            fn memory(&self, env: &EnvironmentId, tool: &str, name: &str) {
+                self.0.lock().unwrap().push(format!("{tool} {env} {name}"));
+            }
+            fn take_notes(&self, _env: &EnvironmentId) -> Vec<String> {
+                std::mem::take(&mut *self.1.lock().unwrap())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git2::Repository::init(root).unwrap();
+        let (server, _workspace, _environments) = build_test_server(root);
+        let sink = Arc::new(Sink::default());
+        let (drain, draining) = tokio::sync::watch::channel(false);
+        let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs(14 * 3600 + 2 * 60);
+        server.set_detached(Detached {
+            since,
+            hold: std::time::Duration::from_millis(300),
+            draining,
+            sink: sink.clone(),
+        });
+        let socket = serve_on(&server, EnvironmentId::primary(), root.join("mcp.sock")).await;
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+
+        let asked = std::time::Instant::now();
+        let refused = roundtrip(
+            &mut stream,
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                   "params": {"name": "ide_open_files", "arguments": {}}}),
+        )
+        .await;
+        assert!(
+            asked.elapsed() >= std::time::Duration::from_millis(300),
+            "held"
+        );
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        let said: Value =
+            serde_json::from_str(refused["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            said["error"],
+            "No IDE is attached (since 14:02 UTC). It may return at any time, or not for a \
+             long while. Fundamental tools still work. This request was not run."
+        );
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec!["refused primary ide_open_files"]
+        );
+
+        sink.1
+            .lock()
+            .unwrap()
+            .push("kept for the user: a permission for `rm -rf build`, declined once".into());
+        std::fs::write(root.join("a.txt"), "x\n").unwrap();
+        let read = roundtrip(
+            &mut stream,
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                   "params": {"name": "ide_write_file",
+                              "arguments": {"path": "b.txt", "content": "y\n"}}}),
+        )
+        .await;
+        let content = read["result"]["content"].as_array().unwrap();
+        assert!(
+            content.last().unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("kept for the user"),
+            "{read}"
+        );
+        assert!(sink.1.lock().unwrap().is_empty(), "said once");
+
+        drain.send(true).unwrap();
+        let handed = roundtrip(
+            &mut stream,
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                   "params": {"name": "ide_selection", "arguments": {}}}),
+        )
+        .await;
+        assert_eq!(handed["error"]["data"]["reroute"], true, "{handed}");
+        assert_eq!(server.calls_in_flight(), 0);
     }
 
     async fn call_tool(stream: &mut UnixStream, name: &str, arguments: Value) -> Value {

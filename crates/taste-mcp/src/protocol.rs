@@ -266,6 +266,96 @@ pub fn effect(tool: &str) -> Effect {
     }
 }
 
+/// Where a tool's work needs to be done, which is what decides what it does
+/// while no IDE is attached and the headless keeper serves the agent
+/// (docs/spikes/agent-continuity.md, phase 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// Done with no window: the disk is the truth, and the keeper runs it.
+    Free,
+    /// Needs the window — what the user has open, sees, or holds the keys
+    /// to. Held about ten seconds, then refused, while no IDE is attached.
+    Window,
+    /// The supervisor's acts on the fleet, which the IDE does in front of
+    /// the user. Treated as [`Reach::Window`].
+    Supervisor,
+}
+
+/// Each tool's [`Reach`], `None` for a tool not named here — which the
+/// tool-list test refuses, so the fallback [`reach`] takes is never what
+/// actually runs.
+pub fn reach_named(tool: &str) -> Option<Reach> {
+    Some(match tool {
+        "ide_open_files"
+        | "ide_selection"
+        | "ide_open_file"
+        | "ide_screenshot"
+        | "ide_widget_geometry"
+        | "ide_app_log"
+        | "ide_permission_log"
+        | "ide_port_check"
+        | "suggest_replies"
+        // The user's keys, and a touch they may be asked for.
+        | "git_fetch" => Reach::Window,
+        "devcontainer_reload"
+        | "environment_create"
+        | "environment_destroy"
+        | "environment_move"
+        | "environment_reinstantiate"
+        | "environment_reinstantiate_request"
+        | "publish"
+        | "update_from_main"
+        | "review_merge"
+        | "chat_send" => Reach::Supervisor,
+        "environment"
+        | "devcontainer_status"
+        | "devcontainer_resources"
+        | "devcontainer_logs"
+        | "ide_environment"
+        | "flatpak_status"
+        | "flatpak_logs"
+        | "ide_git_status"
+        | "ide_find"
+        | "ide_search"
+        | "ide_semantic_search"
+        | "ide_list_files"
+        | "ide_references"
+        | "ide_write_policy"
+        | "ide_conventions"
+        | "ide_guide"
+        | "ide_read_file"
+        | "ide_edit_file"
+        | "ide_write_file"
+        | "ide_exec"
+        | "ide_exec_output"
+        | "ide_exec_kill"
+        | "memory_list"
+        | "memory_read"
+        | "memory_save"
+        | "memory_delete"
+        | "task_list"
+        | "task_output"
+        | "task_run"
+        | "task_stop"
+        | "wait"
+        | "chat_status"
+        | "chat_transcript_tail"
+        | "environment_list"
+        // Answered by the agent host, attached or not.
+        | "keep_awake"
+        | "keep_awake_release" => Reach::Free,
+        tool if tool == taste_core::nudge::TAKE_TOOL => Reach::Free,
+        _ => return None,
+    })
+}
+
+/// [`reach_named`], with a tool nobody classified held and refused like a
+/// window's: the direction a mistake has to fall, since a tool that needs
+/// the window and runs without one answers from nothing.
+pub fn reach(tool: &str) -> Reach {
+    reach_named(tool).unwrap_or(Reach::Window)
+}
+
 /// The tools that must reach the USER, whatever the client's permission
 /// mode says.
 ///

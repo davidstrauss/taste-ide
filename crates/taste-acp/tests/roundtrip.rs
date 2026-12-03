@@ -42,6 +42,7 @@ async fn full_session_roundtrip() {
             SessionEvent::TurnCancelled => "TurnCancelled".to_string(),
             SessionEvent::QueuedWithdrawn { ids } => format!("QueuedWithdrawn({ids:?})"),
             SessionEvent::QueuedTaken { ids } => format!("QueuedTaken({ids:?})"),
+            SessionEvent::QueuedHandedOver { ids } => format!("QueuedHandedOver({ids:?})"),
             SessionEvent::Ready { .. } => unreachable!(),
             SessionEvent::Permission { .. } => "Permission".to_string(),
             SessionEvent::Elicitation { .. } => "Elicitation".to_string(),
@@ -319,6 +320,7 @@ async fn a_session_with_its_history_here_resumes_without_a_replay() {
             session: "sess-1".into(),
             history_here: true,
             have: None,
+            attach_only: false,
         },
     );
     loop {

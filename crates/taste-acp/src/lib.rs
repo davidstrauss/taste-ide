@@ -35,6 +35,7 @@ pub mod session;
 pub mod terminal;
 
 pub use aim::AgentAim;
+pub use hosted::SUPERSEDED;
 pub use registry::{builtin_agents, AgentSpec, CLAUDE_CODE, CLAUDE_CODE_CUSTOM};
 pub use relocate::{AuthForward, HostAgent, HostedStart, Relocation};
 pub use session::{

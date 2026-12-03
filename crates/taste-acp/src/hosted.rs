@@ -23,7 +23,13 @@
 //!   it), a request the agent is still waiting on is asked again and
 //!   dropped here if the chat already holds it, and one the host answered
 //!   meanwhile is withdrawn from the chat. Only when the host cannot be
-//!   reached, or no longer runs this agent, does the session end.
+//!   reached, or no longer runs this agent, does the session end — or when
+//!   another client took the agent over (`superseded`), which this one does
+//!   not fight for.
+//! - **A turn the host began itself** (a prompt handed over by an IDE that
+//!   went, `prompted`) reaches the chat as the user's message, numbered; a
+//!   prompt the session sends while it runs waits here for its end, so the
+//!   agent is never sent a prompt in the middle of one.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -56,6 +62,7 @@ pub(crate) struct HostedSession {
 }
 
 /// What the client keeps: enough to stop its agent on purpose.
+#[derive(Clone)]
 pub(crate) struct HostedHandle {
     host: HostAgent,
     epoch: Arc<Mutex<Option<String>>>,
@@ -94,6 +101,32 @@ impl HostedHandle {
                 Err(_) => tracing::info!("stopping agent {}: no answer within 8s", host.name),
             }
         });
+    }
+}
+
+impl HostedHandle {
+    /// Hand the host a prompt for `session`, which it sends itself once no
+    /// turn runs ([`ControlRequest::After`]): how many it then holds.
+    pub async fn after(
+        &self,
+        session: String,
+        prompt: Vec<serde_json::Value>,
+    ) -> Result<usize, String> {
+        let mut control = Control::open(&self.host).await?;
+        control
+            .send(&ControlRequest::After {
+                agent: self.host.name.clone(),
+                session,
+                prompt,
+            })
+            .await?;
+        match control
+            .until(|ev| matches!(ev, ControlEvent::After { agent, .. } if *agent == self.host.name))
+            .await?
+        {
+            ControlEvent::After { queued, .. } => Ok(queued),
+            _ => unreachable!("until took only this"),
+        }
     }
 }
 
@@ -230,7 +263,8 @@ impl Stream {
 /// Whether the agent running under the host is the one to attach to, and
 /// with which number: running, on the conversation being restored, and
 /// started as this start would start it — or differing only in a
-/// placeholder this IDE's proxy still honours. The number is the
+/// placeholder this IDE's proxy still honours, or however it was started
+/// for a client that only attaches. The number is the
 /// restore's when it is this agent process's, and 0 otherwise: everything
 /// this process said is then new to the chat.
 fn attachable(
@@ -259,7 +293,10 @@ fn attachable(
         && token
             .as_deref()
             .is_none_or(|token| Some(token) == start.token() || crate::authproxy::honours(token));
-    if !(same || honoured) {
+    // A client that only keeps what runs — the keeper — attaches to the
+    // conversation's agent however it was started: it starts nothing, so
+    // there is no start of its own to compare.
+    if !(same || honoured || restore.attach_only) {
         return None;
     }
     let have = restore
@@ -291,6 +328,13 @@ async fn setup(
     let attached = found.is_some();
     let (epoch, have) = match found {
         Some(found) => found,
+        // Attach or nothing: a client that only keeps what runs starts
+        // nothing of its own.
+        None if restore.is_some_and(|r| r.attach_only) => {
+            return Err(
+                "no agent of this conversation runs in this container; nothing was started".into(),
+            );
+        }
         None => {
             control
                 .send(&ControlRequest::Start {
@@ -401,6 +445,12 @@ struct State {
     /// Those the host answered itself meanwhile: the session's own answer
     /// goes nowhere.
     answered: HashSet<String>,
+    /// Turns the host began itself (`prompted`) that nothing here waits
+    /// on, not yet ended.
+    host_turns: usize,
+    /// The session's prompts sent while such a turn runs, sent when it
+    /// ends.
+    held: Vec<String>,
     to_lib: futures::channel::mpsc::UnboundedSender<std::io::Result<String>>,
 }
 
@@ -408,6 +458,8 @@ enum Heard {
     Fine,
     /// The agent exited: the session ends with this.
     Exited(String),
+    /// Another client took the agent over.
+    Superseded,
 }
 
 impl State {
@@ -425,6 +477,9 @@ impl State {
         };
         if let Some(exited) = envelope.exited {
             return Heard::Exited(exited.describe());
+        }
+        if envelope.superseded {
+            return Heard::Superseded;
         }
         if let Some(seq) = envelope.seq {
             if !envelope.again {
@@ -453,6 +508,36 @@ impl State {
         }
         if let Some(ended) = envelope.ended {
             self.end_turn(ended);
+            return Heard::Fine;
+        }
+        if let Some(prompted) = envelope.prompted {
+            if self.prompt.is_none() && self.await_turn.is_none() {
+                self.host_turns += 1;
+            }
+            let text = prompted
+                .prompt
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let mut params = serde_json::json!({
+                "sessionId": prompted.session,
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": { "type": "text", "text": text },
+                },
+            });
+            if let Some(seq) = envelope.seq {
+                params["_meta"] = serde_json::json!({
+                    SEQ_META: seq,
+                    EPOCH_META: self.epoch.clone(),
+                });
+            }
+            self.give(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": params,
+            }));
             return Heard::Fine;
         }
         let Some(mut msg) = envelope.msg else {
@@ -490,7 +575,12 @@ impl State {
     /// A turn's end, answered to whatever waits on it.
     fn end_turn(&mut self, ended: Ended) {
         let Some(id) = self.prompt.take().or_else(|| self.await_turn.take()) else {
-            self.ended = Some(ended);
+            if self.host_turns > 0 {
+                // A turn the host began, which nothing here waited on.
+                self.host_turns -= 1;
+            } else {
+                self.ended = Some(ended);
+            }
             return;
         };
         self.out.remove(&id_key(&id));
@@ -516,6 +606,9 @@ impl State {
             let id = msg["id"].clone();
             let method = msg["method"].as_str().unwrap_or_default().to_string();
             if method == AWAIT_TURN {
+                // A wait on the turn running: one the host began is now
+                // waited on, so its end answers this rather than counting.
+                self.host_turns = self.host_turns.saturating_sub(1);
                 self.await_turn = Some(id);
                 if let Some(ended) = self.ended.take() {
                     self.end_turn(ended);
@@ -523,6 +616,12 @@ impl State {
                 return None;
             }
             if method == "session/prompt" {
+                if self.host_turns > 0 {
+                    // The agent is in a turn the host began: this one
+                    // follows it.
+                    self.held.push(line);
+                    return None;
+                }
                 self.prompt = Some(id.clone());
             }
             self.out.insert(id_key(&id), (id, method));
@@ -580,6 +679,10 @@ impl State {
     }
 }
 
+/// Why a session ends when another client took its agent over: the IDE
+/// that came back, from the keeper that held the agent meanwhile.
+pub const SUPERSEDED: &str = "another client attached to this agent and has it now";
+
 #[allow(clippy::too_many_arguments)]
 async fn pump(
     host: HostAgent,
@@ -610,6 +713,8 @@ async fn pump(
         ended: None,
         asked: HashSet::new(),
         answered: HashSet::new(),
+        host_turns: 0,
+        held: Vec::new(),
         to_lib,
     };
     if ready.send(Ok(hosting)).is_err() || go.await.is_err() {
@@ -627,9 +732,26 @@ async fn pump(
         tokio::select! {
             line = stream.lines.next_line() => match line {
                 Ok(Some(line)) => {
-                    if let Heard::Exited(message) = state.heard(&line) {
-                        end(&state, message);
-                        return;
+                    match state.heard(&line) {
+                        Heard::Fine => {}
+                        Heard::Exited(message) => {
+                            end(&state, message);
+                            return;
+                        }
+                        Heard::Superseded => {
+                            end(&state, SUPERSEDED.into());
+                            return;
+                        }
+                    }
+                    // A turn the host began has ended: what the session
+                    // sent meanwhile goes now.
+                    if state.host_turns == 0 && !state.held.is_empty() {
+                        for line in std::mem::take(&mut state.held) {
+                            if let Some(mut line) = state.said(line) {
+                                line.push('\n');
+                                let _ = stream.write.write_all(line.as_bytes()).await;
+                            }
+                        }
                     }
                 }
                 // The attachment went, and the agent did not: attach again
@@ -693,6 +815,8 @@ mod tests {
                 ended: None,
                 asked: HashSet::new(),
                 answered: HashSet::new(),
+                host_turns: 0,
+                held: Vec::new(),
                 to_lib,
             },
             rx,
@@ -765,6 +889,48 @@ mod tests {
         let given = drain(&mut rx);
         assert_eq!(given[0]["id"], 9);
         assert_eq!(given[0]["result"]["stopReason"], "cancelled");
+    }
+
+    /// A turn the host began with a prompt handed over to it reaches the
+    /// session as the user's message, numbered; a prompt the session sends
+    /// while it runs is held until its end, which nothing here waited on.
+    #[test]
+    fn a_turn_the_host_began_is_shown_and_followed() {
+        let (mut state, mut rx) = state();
+        state.heard(
+            r#"{"seq":3,"prompted":{"session":"s","prompt":[{"type":"text","text":"one"},{"type":"text","text":"two"}],"since":1}}"#,
+        );
+        let given = drain(&mut rx);
+        assert_eq!(
+            given[0]["params"]["update"]["sessionUpdate"],
+            "user_message_chunk"
+        );
+        assert_eq!(
+            given[0]["params"]["update"]["content"]["text"],
+            "one\n\ntwo"
+        );
+        assert_eq!(given[0]["params"]["_meta"][SEQ_META], 3);
+        assert!(state
+            .said(r#"{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{}}"#.into())
+            .is_none());
+        assert_eq!(state.held.len(), 1);
+        state.heard(r#"{"seq":4,"ended":{"session":"s","result":{"stopReason":"end_turn"}}}"#);
+        assert!(drain(&mut rx).is_empty(), "nobody waited on that end");
+        assert_eq!(state.host_turns, 0);
+        assert!(state.ended.is_none());
+        let line = state.held.pop().unwrap();
+        assert!(state.said(line).is_some(), "sent once the turn is over");
+        assert!(state.prompt.is_some());
+
+        // Attached during one: a wait on the turn takes it over.
+        state.prompt = None;
+        state.heard(r#"{"seq":5,"prompted":{"session":"s","prompt":[],"since":2}}"#);
+        drain(&mut rx);
+        let asked = format!(r#"{{"jsonrpc":"2.0","id":9,"method":"{AWAIT_TURN}","params":{{}}}}"#);
+        assert!(state.said(asked).is_none());
+        state.heard(r#"{"seq":6,"ended":{"session":"s","result":{"stopReason":"end_turn"}}}"#);
+        assert_eq!(drain(&mut rx)[0]["id"], 9);
+        assert_eq!(state.host_turns, 0);
     }
 
     /// A request the agent waits on, asked again after an attach, is not
@@ -875,6 +1041,7 @@ mod tests {
                 epoch: epoch.into(),
                 seq,
             }),
+            attach_only: false,
         };
         assert_eq!(
             attachable(
@@ -907,6 +1074,20 @@ mod tests {
         other.argv.push("--flag".into());
         assert_eq!(
             attachable(&status(&other, &["s1"]), &start, Some(&restore(None))),
+            None
+        );
+        // A client that only attaches takes the conversation's agent however
+        // it was started — and still only that conversation's.
+        let only = Restore {
+            attach_only: true,
+            ..restore(None)
+        };
+        assert_eq!(
+            attachable(&status(&other, &["s1"]), &start, Some(&only)),
+            Some(("e1".into(), 0))
+        );
+        assert_eq!(
+            attachable(&status(&other, &["s2"]), &start, Some(&only)),
             None
         );
         let stopped = ControlEvent::Status {

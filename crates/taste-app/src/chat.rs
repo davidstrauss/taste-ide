@@ -29,15 +29,15 @@ use gtk::glib;
 
 use crate::chatdoc::Document;
 use crate::composer::{decode_image_later, image_thumbnail};
-use taste_acp::session::{
-    allow_option, card_options, first_allow_outcome, kind_allows, kind_stands, option_of_kind,
-    outcome_for, reject_option,
-};
+use taste_acp::session::{card_options, kind_allows, kind_stands, option_of_kind, outcome_for};
 use taste_acp::{builtin_agents, AgentAim, AgentClient, SessionEvent};
 use taste_core::environment::EnvironmentId;
 use taste_core::quota::{describe_age, describe_countdown};
 use taste_core::Workspace;
 use taste_devcontainer::EnvironmentRegistry;
+use taste_serve::permission::{
+    call_key, is_ide_edit_title, mcp_tool_name, request_key, standing_tool,
+};
 
 use crate::hover::FullTextOnHover;
 use agent_client_protocol::schema::v1::{
@@ -9929,6 +9929,7 @@ impl ChatPane {
             history_here: self.stash_session.borrow().as_deref() == Some(session.as_str()),
             session,
             have: self.recorded_seq.borrow().clone(),
+            attach_only: false,
         });
         let agents = builtin_agents();
         let index = (self.agent_picker.selected() as usize).min(agents.len() - 1);
@@ -10237,6 +10238,13 @@ impl ChatPane {
             SessionEvent::QueuedDropped { count } => self.withdraw_queued(count),
             SessionEvent::QueuedWithdrawn { ids } => self.withdraw_prompts(&ids),
             SessionEvent::QueuedTaken { ids } => self.taken_within_turn(&ids),
+            // Handed to the agent's host as the window closes, which sends
+            // them after the turn: nothing of this window's is left to do.
+            SessionEvent::QueuedHandedOver { ids } => tracing::info!(
+                "chat {}: {} waiting message(s) handed to the agent host",
+                self.environment,
+                ids.len()
+            ),
             // The turn's own work in the IDE ends with it, at once, rather
             // than when its agent gets round to abandoning each call: a
             // tool call in flight answers that it was stopped, and the
@@ -10480,6 +10488,7 @@ impl ChatPane {
                 self.meta_row(&format!("setting failed: {message}"));
             }
             SessionEvent::Closed(error) => {
+                let superseded = error.as_deref() == Some(taste_acp::SUPERSEDED);
                 self.end_nudge();
                 tracing::info!(
                     "chat {}: connection closed ({})",
@@ -10526,6 +10535,12 @@ impl ChatPane {
                     } else {
                         self.note(CONTAINER_STOPPED_NOTE);
                     }
+                } else if superseded {
+                    // Another client attached to the agent and has it: the
+                    // keeper, as this window closes. Nothing failed, and
+                    // nothing here takes the agent back unasked — the two
+                    // would take it from each other in turn.
+                    self.note("another client has this agent now");
                 } else if let Some(e) = error {
                     self.notify(crate::notify::Moment::AgentDisconnected {
                         chat: self.notify_chat(),
@@ -10619,6 +10634,10 @@ impl ChatPane {
                     self.container_wait.set(ContainerWait::Parked);
                     self.set_status("");
                     self.sync_revive_bar();
+                } else if superseded {
+                    // Attached again when the chat is next brought up.
+                    *self.pending_restore.borrow_mut() = resume;
+                    self.set_status("");
                 } else {
                     self.schedule_reconnect(resume);
                 }
@@ -15485,6 +15504,10 @@ impl ChatPane {
         }
         let title = permission_title(&request);
         let note = single_line(&title, 120);
+        // What is answered without asking anyone, read the same way the
+        // keeper reads it while no window is open (`taste_serve::
+        // permission::settle`), in order:
+        //
         // Reading where it runs is never refused (David, 2026-10-03: "We
         // should never deny 'read where it is running'"): it carries
         // nothing of the user's, it is how an agent orients itself, and a
@@ -15492,138 +15515,124 @@ impl ChatPane {
         // before the standing answers and before any card, so neither a
         // standing no nor a question the user has not reached can turn it
         // down (`taste_mcp::never_refused`).
-        if let Some(tool) = standing_tool(&request).filter(|t| taste_mcp::never_refused(t)) {
-            if let Some(option) = allow_option(&request.options) {
-                let _ = reply.send(outcome_for(option));
-                self.workspace.ide.record_permission(
-                    &note,
-                    "approved",
-                    &format!("{tool} reads where the agent runs, which is never refused"),
-                );
-                return;
-            }
-        }
-        // The project has already settled this one. Checked FIRST,
-        // before the skip-all-prompts override and before the card:
-        // a standing answer is the user's own decision about this
-        // exact tool, and a specific instruction outranks a blanket
-        // one — which matters in the direction that counts, since a
-        // standing NO must not be overridden by a switch that says
-        // yes to everything.
         //
-        // It answers with the one-shot option, exactly as the
-        // override does. The standing answer is the IDE's, and
-        // approving a call is not rewriting the agent's own policy.
-        // A tool whose whole effect lands in the VM and is reported
-        // when it ends asks nobody: the IDE answers yes before any
-        // card, and says so in the transcript
-        // (`taste_mcp::asks_nobody`).
-        if let Some(tool) = standing_tool(&request).filter(|t| taste_mcp::asks_nobody(t)) {
-            if let Some(option) = allow_option(&request.options) {
-                let _ = reply.send(outcome_for(option));
-                self.note_permission(
-                    request.tool_call.tool_call_id.to_string(),
-                    "changes-allow-symbolic",
-                    format!(
-                        "Allowed “{}” — {tool} runs in the VM and reports when it ends",
-                        option.name
-                    ),
-                );
-                self.workspace.ide.record_permission(
-                    &note,
-                    "approved",
-                    &format!("{tool} asks nobody: its effect is in the VM and it is reported"),
-                );
-                return;
-            }
-        }
-        if let Some((tool, answer)) = self.settled_answer(&request) {
-            let taken = match answer {
-                taste_core::StandingAnswer::Allow => allow_option(&request.options),
-                taste_core::StandingAnswer::Deny => reject_option(&request.options),
-            };
-            // An agent that offered no way to say it gets the card
-            // instead: a policy is not a reason to answer a
-            // question nobody asked.
-            if let Some(option) = taken {
-                let allowed = matches!(answer, taste_core::StandingAnswer::Allow);
-                let _ = reply.send(outcome_for(option));
-                self.note_permission(
-                    request.tool_call.tool_call_id.to_string(),
-                    if allowed {
-                        "changes-allow-symbolic"
-                    } else {
-                        "changes-prevent-symbolic"
-                    },
-                    format!(
-                        "{} “{}” — this project's standing answer for {tool}",
-                        if allowed { "Allowed" } else { "Refused" },
-                        option.name
-                    ),
-                );
-                self.workspace.ide.record_permission(
-                    &note,
-                    if allowed { "approved" } else { "denied" },
-                    &format!(
-                        "this project's standing answer for {tool}; given on a \
-                         permission card and revocable in the chat's settings"
-                    ),
-                );
-                return;
-            }
-        }
+        // A tool whose whole effect lands in the VM and is reported when
+        // it ends asks nobody: the IDE answers yes before any card, and
+        // says so in the transcript (`taste_mcp::asks_nobody`).
+        //
+        // Then the project's standing answer, before the skip-all-prompts
+        // override and before the card: a standing answer is the user's
+        // own decision about this exact tool, and a specific instruction
+        // outranks a blanket one — which matters in the direction that
+        // counts, since a standing NO must not be overridden by a switch
+        // that says yes to everything. It answers with the one-shot
+        // option, exactly as the override does: the standing answer is
+        // the IDE's, and approving a call is not rewriting the agent's own
+        // policy. An agent that offered no way to say it gets the card
+        // instead: a policy is not a reason to answer a question nobody
+        // asked.
+        //
         // An edit through the IDE's tools runs unasked wherever Claude
         // Code's own edits do — accepting edits, auto, or bypassing — as
         // its Edit did before these tools stood in for it.
-        let edit = request
-            .tool_call
-            .fields
-            .title
-            .as_deref()
-            .is_some_and(is_ide_edit_title);
-        if edit && self.edits_run_unasked() {
-            if let Some(option) = allow_option(&request.options) {
-                let _ = reply.send(outcome_for(option));
-                self.note_permission(
-                    request.tool_call.tool_call_id.to_string(),
-                    "changes-allow-symbolic",
-                    format!(
-                        "Allowed “{}” — edits run without asking in this mode",
-                        option.name
-                    ),
-                );
-                self.workspace.ide.record_permission(
-                    &note,
-                    "approved",
-                    "an edit, in a permission mode where edits run without asking",
-                );
-                return;
+        //
+        // Auto-approve only when there is something to approve WITH. A
+        // request carrying no allow option is a real question, and
+        // answering it by taking whatever came first is how a refusal came
+        // to be announced as an approval.
+        let settled = taste_serve::permission::settle(
+            &request,
+            &self.workspace.standing,
+            self.edits_run_unasked(),
+            self.auto_approve(),
+        )
+        .map(|(why, option)| (why, option.clone()));
+        if let Some((why, option)) = settled {
+            use taste_serve::permission::Settled;
+            let _ = reply.send(outcome_for(&option));
+            let call = request.tool_call.tool_call_id.to_string();
+            match why {
+                Settled::NeverRefused { tool } => {
+                    self.workspace.ide.record_permission(
+                        &note,
+                        "approved",
+                        &format!("{tool} reads where the agent runs, which is never refused"),
+                    );
+                }
+                Settled::AsksNobody { tool } => {
+                    self.note_permission(
+                        call,
+                        "changes-allow-symbolic",
+                        format!(
+                            "Allowed “{}” — {tool} runs in the VM and reports when it ends",
+                            option.name
+                        ),
+                    );
+                    self.workspace.ide.record_permission(
+                        &note,
+                        "approved",
+                        &format!("{tool} asks nobody: its effect is in the VM and it is reported"),
+                    );
+                }
+                Settled::Standing { tool, answer } => {
+                    let allowed = matches!(answer, taste_core::StandingAnswer::Allow);
+                    self.note_permission(
+                        call,
+                        if allowed {
+                            "changes-allow-symbolic"
+                        } else {
+                            "changes-prevent-symbolic"
+                        },
+                        format!(
+                            "{} “{}” — this project's standing answer for {tool}",
+                            if allowed { "Allowed" } else { "Refused" },
+                            option.name
+                        ),
+                    );
+                    self.workspace.ide.record_permission(
+                        &note,
+                        if allowed { "approved" } else { "denied" },
+                        &format!(
+                            "this project's standing answer for {tool}; given on a \
+                             permission card and revocable in the chat's settings"
+                        ),
+                    );
+                }
+                Settled::EditUnasked => {
+                    self.note_permission(
+                        call,
+                        "changes-allow-symbolic",
+                        format!(
+                            "Allowed “{}” — edits run without asking in this mode",
+                            option.name
+                        ),
+                    );
+                    self.workspace.ide.record_permission(
+                        &note,
+                        "approved",
+                        "an edit, in a permission mode where edits run without asking",
+                    );
+                }
+                Settled::AutoApprove => {
+                    // Name the option that was taken — "approved" was a
+                    // claim about intent, and intent is not what the agent
+                    // got.
+                    let name = &option.name;
+                    self.note_permission(
+                        call,
+                        "changes-allow-symbolic",
+                        format!("Auto-approved “{name}”"),
+                    );
+                    self.workspace.ide.record_permission(
+                        &note,
+                        "approved",
+                        &format!("auto-approve is on; took the “{name}” option"),
+                    );
+                }
             }
+            return;
         }
-        // Auto-approve only when there is something to approve
-        // WITH. A request carrying no allow option is a real
-        // question, and answering it by taking whatever came first
-        // is how a refusal came to be announced as an approval.
-        let automatic = self
-            .auto_approve()
-            .then(|| allow_option(&request.options).map(|o| o.name.clone()))
-            .flatten();
-        if let Some(name) = automatic {
-            let _ = reply.send(first_allow_outcome(&request));
-            // Name the option that was taken — "approved" was a
-            // claim about intent, and intent is not what the agent
-            // got.
-            self.note_permission(
-                request.tool_call.tool_call_id.to_string(),
-                "changes-allow-symbolic",
-                format!("Auto-approved “{name}”"),
-            );
-            self.workspace.ide.record_permission(
-                &note,
-                "approved",
-                &format!("auto-approve is on; took the “{name}” option"),
-            );
-        } else {
+        {
             // The call's own step goes amber while the question is
             // open: the timeline says where the turn stopped.
             self.mark_waiting(&request.tool_call.tool_call_id.to_string(), true);
@@ -16279,35 +16288,6 @@ impl ChatPane {
         self.next_permission();
     }
 
-    /// What this project has already said about the tool this request is
-    /// about, if anything.
-    ///
-    /// The rule that `remember_standing` enforces when the answer is given
-    /// is enforced again here, when it is used. The book is IDE-owned state
-    /// under `$XDG_STATE_HOME` and the only way into it is a permission
-    /// card, but a state file is bytes on disk — hand-edited, half-written,
-    /// or written by a build with other ideas — and a standing yes to a
-    /// tool that runs code is the one entry that must never be honoured
-    /// because it turned up in a file. Same spirit as
-    /// `WorkspaceState::settle_chats`: re-establish the invariant on state
-    /// that came from outside this process, rather than assume it of a
-    /// file.
-    fn settled_answer(
-        &self,
-        request: &RequestPermissionRequest,
-    ) -> Option<(String, taste_core::StandingAnswer)> {
-        let tool = standing_tool(request)?;
-        let answer = self.workspace.standing.answer(&tool)?;
-        if answer == taste_core::StandingAnswer::Allow && !taste_mcp::may_stand(&tool) {
-            tracing::warn!(
-                "the workspace state names a standing allow for {tool}, which runs code \
-                 — asking instead"
-            );
-            return None;
-        }
-        Some((tool, answer))
-    }
-
     /// Keep the user's standing answer for the project, and say so.
     /// Returns the tool it was kept for, or `None` when nothing was.
     ///
@@ -16426,11 +16406,6 @@ impl ChatPane {
     }
 }
 
-/// Whether a call's title is one of the IDE's edit tools.
-fn is_ide_edit_title(title: &str) -> bool {
-    mcp_tool_name(title).is_some_and(|tool| tool == "ide_edit_file" || tool == "ide_write_file")
-}
-
 /// An edit made through the IDE's own tools (`ide_edit_file`,
 /// `ide_write_file`), shaped as the edit Claude Code's own tools reported:
 /// its diff, and the file — so the transcript draws a diff and the
@@ -16487,43 +16462,6 @@ fn checkout_path(path: &str) -> String {
         (Some(env), Some(rel)) => format!("{rel} · {env}"),
         _ => path.to_string(),
     }
-}
-
-/// The tool a standing answer about this request would be about, or `None`
-/// when there is no grain the IDE can honestly key one on.
-///
-/// Only the IDE's own MCP tools qualify. A standing answer is a judgement
-/// about what a tool DOES, and `taste_mcp`'s effect table is that
-/// judgement for this server's tools alone; the IDE has no business ruling
-/// on GitHub's. An agent's own built-in tools do not qualify either, and
-/// that is not an oversight: a `Bash` call's title is the command, not a
-/// tool identity, so the only stable key it offers is the whole command
-/// line — which is the agent's own grain to keep, and it does keep it.
-///
-/// [`mcp_tool_name`] does the reading, in whichever dress the adapter gave
-/// the call, because a second parser for the same thing is how the first
-/// one drifts.
-///
-/// A call the adapter typed `Execute` is its shell, whatever its title
-/// says: a bare title is read as a tool name, so a command that happened
-/// to be called `devcontainer_reload` would otherwise take that tool's
-/// standing answer, or pass as one that asks nobody (review, 2026-09-23).
-fn standing_tool(request: &RequestPermissionRequest) -> Option<String> {
-    if request.tool_call.fields.kind == Some(ToolKind::Execute) {
-        return None;
-    }
-    mcp_tool_name(&request_key(request)?).filter(|name| taste_mcp::is_ide_tool(name))
-}
-
-/// What a permission question's call is told apart by (`call_key`): the
-/// name it carries, or the one `ChatPane::on_permission` filled in from
-/// the call's step, before its title.
-fn request_key(request: &RequestPermissionRequest) -> Option<String> {
-    let fields = &request.tool_call.fields;
-    let title = fields.title.as_deref().unwrap_or_default();
-    Some(call_key(fields.name.as_deref(), title))
-        .filter(|key| !key.is_empty())
-        .map(str::to_string)
 }
 
 /// The line under the answers saying what a standing one would bind — or
@@ -16649,55 +16587,6 @@ enum ActKind {
     /// `environment_reinstantiate` — a move to a VM on the current guest
     /// release, or a rebuild on updated packages, approved.
     Migrated,
-}
-
-/// What a call is told apart by: its programmatic name when the agent sent
-/// one, its title when it did not.
-///
-/// ACP made a tool call's `name` stable on 2026-09-17, beside the title
-/// that is for people. A title is whatever the adapter chose to say — the
-/// IDE rewrites an edit's to "Edit <file>" itself — and a shell command
-/// may be titled anything at all, so a title that reads as one of the
-/// IDE's tools is a guess. A name is what the agent called: Claude Code's
-/// `mcp__taste-ide__chat_send` for ours, `Bash` or `Read` for its own,
-/// which no tool of ours is. Every reader of a call's identity
-/// ([`mcp_tool_name`] and what is built on it) takes this rather than the
-/// title, so an agent that names its calls is read by name throughout, and
-/// one that does not is read as before.
-fn call_key<'a>(name: Option<&'a str>, title: &'a str) -> &'a str {
-    name.filter(|name| !name.trim().is_empty()).unwrap_or(title)
-}
-
-/// The IDE tool this title IS, if it is one — in whichever dress the agent
-/// gives an MCP call: Claude Code's `mcp__taste-ide__chat_send`,
-/// Copilot's `taste-ide-chat_send`, a bare `chat_send`, Gemini's
-/// `chat_send (taste-ide MCP Server)`.
-///
-/// "Is", not "mentions": a grep titled "Searching for
-/// 'issue_create|mcp-bridge'" wore the Filed glyph and headlined itself
-/// "Filing ·" (David, 2026-09-07).
-fn mcp_tool_name(title: &str) -> Option<String> {
-    let lowered = title.trim().to_ascii_lowercase();
-    let (rest, prefixed) = [
-        "mcp__taste-ide__",
-        "taste-ide__",
-        "taste-ide-",
-        "taste-ide:",
-    ]
-    .iter()
-    .find_map(|prefix| lowered.strip_prefix(prefix))
-    .map_or((lowered.as_str(), false), |rest| (rest, true));
-    let name_len = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(rest.len());
-    let (name, tail) = rest.split_at(name_len);
-    // Nothing may follow the identifier unless the prefix already said
-    // whose tool it is, or the tail is a parenthetical naming the server.
-    let tail = tail.trim_start();
-    if !tail.is_empty() && !prefixed && !(tail.starts_with('(') && tail.contains("taste")) {
-        return None;
-    }
-    (!name.is_empty()).then(|| name.to_string())
 }
 
 fn act_kind(title: &str) -> Option<ActKind> {
@@ -17943,6 +17832,9 @@ fn session_event_label(event: &SessionEvent) -> String {
         }
         SessionEvent::QueuedTaken { ids } => {
             format!("{} queued messages taken within the turn", ids.len())
+        }
+        SessionEvent::QueuedHandedOver { ids } => {
+            format!("{} queued messages handed to the agent host", ids.len())
         }
         SessionEvent::Permission { .. } => "a permission request".into(),
         SessionEvent::Elicitation { .. } => "questions".into(),

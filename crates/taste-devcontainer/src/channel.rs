@@ -377,7 +377,7 @@ pub fn meet(host: &HostHello) -> Meeting {
 /// would notice; a host of any other version is replaced once nothing
 /// uses it ([`meet`]). The hello itself, `{"v":…}` both ways, and the
 /// retire it can carry are fixed forever, so any IDE can ask any host.
-pub const HOST_PROTOCOL: u32 = 3;
+pub const HOST_PROTOCOL: u32 = 4;
 
 /// How long the host holds a connection opened while no IDE is attached,
 /// before closing it: long enough to ride out a quick restart or a dropped
@@ -435,7 +435,18 @@ pub const HOLD: Duration = Duration::from_secs(10);
 /// starting is held until it has. A request the agent makes while no IDE
 /// is attached waits [`HOLD`], then a permission is declined once, a
 /// question cancelled, and anything else refused as unrun — each noted in
-/// the journal as kept, for the IDE that comes back.
+/// the journal as kept, for the IDE that comes back. An ACP stream opened
+/// while another has the agent takes it over, and the one it displaced is
+/// told `superseded` before it ends, so its client does not attach again
+/// (the headless keeper and the IDE that returns, docs/spikes/
+/// agent-continuity.md, phase 5). A control stream's `after` hands the host
+/// a prompt to send itself once no turn runs — the messages waiting behind
+/// a turn when an IDE goes — journaled as `prompted` so whoever attaches
+/// sees that turn begin.
+///
+/// An MCP answer whose error says `"data":{"reroute":true}` is not the
+/// agent's: the attachment that had the request is going and hands it on,
+/// to the newest attachment, or to the hold when there is none newer.
 ///
 /// An attachment's first frame is the host's hello (`{"v","pid","open",
 /// "agents","turn"}`); the IDE answers with its own (`{"v"}`), and the host
@@ -637,14 +648,14 @@ const relay = (conn, m) => {
     }
   }
   const up = conn.ups.get(current) || upOpen(conn, current);
-  if (isRequest(m)) up.inflight.add(key(m.id));
+  if (isRequest(m)) up.inflight.set(key(m.id), m);
   writeLine(up.att, up.id, m);
   if (m.method === 'initialize' && isRequest(m)) conn.init = m;
   if (m.method === 'notifications/initialized') conn.initialized = true;
 };
 const upOpen = (conn, att) => {
   const id = next++;
-  const up = { conn, att, id, inflight: new Set() };
+  const up = { conn, att, id, inflight: new Map() };
   own(att, id, { data: lines((l) => fromServer(up, l)), close: () => upGone(up) });
   conn.ups.set(att, up);
   send(att, id, 0, Buffer.from([conn.code]));
@@ -658,14 +669,25 @@ const fromServer = (up, l) => {
   const conn = up.conn, m = parse(l);
   if (m && m.method === undefined && m.id === INIT) return;
   if (m && isRequest(m)) conn.asked.set(key(m.id), up);
-  else if (m && isResponse(m)) up.inflight.delete(key(m.id));
+  else if (m && isResponse(m)) {
+    const asked = up.inflight.get(key(m.id));
+    up.inflight.delete(key(m.id));
+    // Handed on by the attachment it reached — a client going away that
+    // cannot answer it and knows a newer one may: to the newest
+    // attachment, or held for one.
+    if (asked && m.error && m.error.data && m.error.data.reroute === true) {
+      if (current && current !== up.att) relay(conn, asked); else wait(conn, asked);
+      if (up.att !== current && up.inflight.size === 0) upShut(up);
+      return;
+    }
+  }
   try { conn.c.write(l + '\n'); } catch (e) {}
   if (up.att !== current && up.inflight.size === 0) upShut(up);
 };
 const upGone = (up) => {
   const conn = up.conn;
   if (conn.ups.get(up.att) === up) conn.ups.delete(up.att);
-  for (const k of up.inflight) refuse(conn, JSON.parse(k), cut(Date.now()));
+  for (const k of up.inflight.keys()) refuse(conn, JSON.parse(k), cut(Date.now()));
   up.inflight.clear();
 };
 const upShut = (up) => {
@@ -823,6 +845,12 @@ const order = (k, r) => {
   }
   if (!r || typeof r.agent !== 'string' || !/^[a-z0-9-]{1,40}$/.test(r.agent)) return;
   const a = agents.get(r.agent);
+  if (r.op === 'after') {
+    const ok = a && !a.gone && typeof r.session === 'string' && Array.isArray(r.prompt) && r.prompt.length;
+    if (ok) { a.after.push({ session: r.session, prompt: r.prompt }); afterNext(a); }
+    tell(k, { ev: 'after', agent: r.agent, queued: a ? a.after.length : 0 });
+    return;
+  }
   if (r.op === 'status') {
     tell(k, a ? { ev: 'status', agent: r.agent, running: true, epoch: a.epoch, pid: a.pid,
       fingerprint: a.fingerprint, stable: a.stable, token: a.token, sessions: [...a.sessions.keys()],
@@ -857,7 +885,7 @@ const start = (k, r) => {
     bytes: 0, fd: null, init: null, initSent: false, initWaiters: [], sessions: new Map(), turn: null,
     lastEnd: null, out: new Map(), nextId: 1, pending: new Map(), answered: new Set(), acp: null,
     away: Date.now(), queue: [], ready: false, err: '', gone: null, then: null, stopping: false,
-    busy: null,
+    busy: null, after: [],
   };
   try {
     const jdir = path.join(dir, 'agents');
@@ -969,6 +997,23 @@ const keep = (a, k) => {
   toAgent(a, Object.assign({ jsonrpc: '2.0', id: p.m.id }, answer));
   record(a, 'kept', { method: p.m.method, id: p.m.id, params: p.m.params === undefined ? null : p.m.params, answer });
 };
+// A prompt an IDE handed over as it went (`after`), sent by the host itself
+// once no turn runs: journaled as `prompted` so whoever attaches sees the
+// turn begin, its end answered as any turn's whose prompt came from
+// elsewhere.
+const afterNext = (a) => {
+  if (a.turn || a.gone || !a.after.length) return;
+  const p = a.after.shift();
+  const hid = a.nextId++, since = Date.now();
+  const params = { sessionId: p.session, prompt: p.prompt };
+  const m = { jsonrpc: '2.0', id: hid, method: 'session/prompt', params };
+  a.out.set(hid, { acp: null, id: null, method: 'session/prompt', params, hostId: hid, since });
+  a.turn = { since, session: p.session, hostId: hid, reason: 'agent turn: ' + promptStart(m) };
+  turnBegin(a);
+  const e = record(a, 'prompted', { session: p.session, prompt: p.prompt, since });
+  deliver(a, { seq: e.seq, prompted: e.m });
+  toAgent(a, m);
+};
 const learn = (a, o, m, e) => {
   const r = m.result, p = o.params || {};
   if (o.method === 'initialize') {
@@ -1018,6 +1063,7 @@ const fromAgent = (a, l) => {
     learn(a, o, m, e);
     if (o.acp === a.acp && a.acp) deliver(a, { seq: e.seq, msg: Object.assign({}, m, { id: o.id }) });
     else if (o.method === 'session/prompt') deliver(a, { seq: e.seq, ended: endOf(o.params && o.params.sessionId, m) });
+    if (o.method === 'session/prompt') afterNext(a);
   }
 };
 const fromIde = (a, ch, l) => {
@@ -1066,7 +1112,14 @@ const attachAgent = (ch, r) => {
     shut(ch.att, ch.id);
     return;
   }
-  if (a.acp) { const old = a.acp; a.acp = null; shut(old.att, old.id); }
+  if (a.acp) {
+    // Taken over: the stream it had is told so, and ends, and the client
+    // on it does not attach again.
+    const old = a.acp;
+    a.acp = null;
+    writeLine(old.att, old.id, { superseded: true });
+    shut(old.att, old.id);
+  }
   ch.agent = a;
   a.acp = ch;
   const have = Math.max(0, Number(r.have) || 0);
@@ -1080,6 +1133,7 @@ const attachAgent = (ch, r) => {
     if (e.seq <= have) continue;
     if (e.kind === 'note') deliver(a, { seq: e.seq, msg: e.m });
     else if (e.kind === 'kept') deliver(a, { seq: e.seq, kept: e.m });
+    else if (e.kind === 'prompted') deliver(a, { seq: e.seq, prompted: e.m });
     else if (e.kind === 'resp' && e.method === 'session/prompt') deliver(a, { seq: e.seq, ended: endOf(e.session, e.m) });
   }
   for (const p of a.pending.values()) {
@@ -2600,7 +2654,7 @@ mod tests {
 
     /// The IDE's end of a channel, small enough to read: an MCP server that
     /// answers every request with which attachment it is (`slow` after
-    /// 600ms) and counts the `initialize`s it is given, the auth proxy's
+    /// 600ms, and `reroute` handed on by attachment A) and counts the `initialize`s it is given, the auth proxy's
     /// 401, and the task reports kept.
     struct Echo {
         label: &'static str,
@@ -2643,10 +2697,19 @@ mod tests {
                             if method == "initialize" {
                                 *inits.lock().unwrap() += 1;
                             }
-                            let reply = serde_json::json!({
-                                "jsonrpc": "2.0", "id": id,
-                                "result": { "by": label, "method": method },
-                            });
+                            let reply = if method == "reroute" && label == "A" {
+                                // A client going away, handing it on.
+                                serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "error": { "code": -32001, "message": "going",
+                                        "data": { "reroute": true } },
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "result": { "by": label, "method": method },
+                                })
+                            };
                             if method == "slow" {
                                 let write = write.clone();
                                 tokio::spawn(async move {
@@ -3431,6 +3494,74 @@ mod tests {
         let said = rest.iter().find_map(text_of).unwrap();
         assert!(said.contains(r#""optionId":"allow""#), "{said}");
         assert!(have > 0);
+        kill(pid);
+        let _ = std::fs::remove_dir_all(environment::container_channel_dir(&env));
+    }
+
+    /// A second client takes an agent over: the stream the first had is
+    /// told it was superseded and ends. A prompt handed to the host while a
+    /// turn ran is sent by the host once the turn ends, and the client
+    /// that has the agent sees it begin as `prompted` and end as any turn
+    /// does. An MCP request the first client hands back (`reroute`) waits
+    /// for the next attachment and is answered there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_takes_over_and_gets_what_the_one_before_handed_on() {
+        if !node_here() {
+            println!("no node here — skipped");
+            return;
+        }
+        let env = fresh("over");
+        let start = |echo: Arc<Echo>| {
+            EnvChannel::start_via(env.clone(), &Launch::Here, "node", quick_host, echo)
+        };
+        let a = start(Echo::new("A")).await.unwrap();
+        let pid = a.host_pid();
+        start_agent(&a, "chat").await;
+        let (mut first, _) = attach_agent(&a, "chat", 0).await;
+        let session = begin(&mut first).await;
+        first.send(prompt(3, &session, "/slow 6 150")).await;
+        first.until(|l| text_of(l).is_some()).await;
+
+        let mut control = Talk::open(&a, Service::Control).await;
+        control
+            .send(
+                serde_json::json!({"op": "after", "agent": "chat", "session": session,
+                "prompt": [{"type": "text", "text": "handed"}]}),
+            )
+            .await;
+        let (_, after) = control.until(|l| l["ev"] == "after").await;
+        assert_eq!(after["queued"], 1, "{after}");
+
+        let mut agent = tokio::net::UnixStream::connect(&a.paths().mcp)
+            .await
+            .unwrap();
+        say(&mut agent, request(1, "initialize")).await;
+        assert_eq!(heard(&mut agent).await.unwrap()["result"]["by"], "A");
+        say(&mut agent, request(2, "reroute")).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let b = start(Echo::new("B")).await.unwrap();
+        assert_eq!(b.host_pid(), pid);
+        let answer = heard(&mut agent).await.unwrap();
+        assert_eq!(answer["id"], 2);
+        assert_eq!(answer["result"]["by"], "B", "handed on: {answer}");
+
+        let (mut second, _) = attach_agent(&b, "chat", 0).await;
+        let (_, told) = first.until(|l| l.get("superseded").is_some()).await;
+        assert_eq!(told["superseded"], true);
+        assert!(first.next().await.is_none(), "the first stream ends");
+
+        let (_, prompted) = second.until(|l| l.get("prompted").is_some()).await;
+        assert_eq!(prompted["prompted"]["session"], session.as_str());
+        assert_eq!(prompted["prompted"]["prompt"][0]["text"], "handed");
+        let (rest, end) = second.until(|l| l.get("ended").is_some()).await;
+        assert_eq!(
+            rest.iter().find_map(text_of).as_deref(),
+            Some("echo: handed"),
+            "{rest:?}"
+        );
+        assert_eq!(end["ended"]["result"]["stopReason"], "end_turn");
+        assert!(end["seq"].as_u64() > prompted["seq"].as_u64());
         kill(pid);
         let _ = std::fs::remove_dir_all(environment::container_channel_dir(&env));
     }

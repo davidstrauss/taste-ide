@@ -97,6 +97,7 @@ fn describe(event: &SessionEvent) -> String {
         SessionEvent::TurnCancelled => "TurnCancelled".into(),
         SessionEvent::QueuedWithdrawn { ids } => format!("QueuedWithdrawn({ids:?})"),
         SessionEvent::QueuedTaken { ids } => format!("QueuedTaken({ids:?})"),
+        SessionEvent::QueuedHandedOver { ids } => format!("QueuedHandedOver({ids:?})"),
         SessionEvent::Permission { .. } => "Permission".into(),
         SessionEvent::Elicitation { .. } => "Elicitation".into(),
         SessionEvent::Withdrawn => "Withdrawn".into(),

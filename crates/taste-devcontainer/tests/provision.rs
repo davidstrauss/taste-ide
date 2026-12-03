@@ -1024,6 +1024,7 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
             session: session_id.clone(),
             history_here: true,
             have: Some(have.clone()),
+            attach_only: false,
         }),
     );
     let taste_acp::SessionEvent::Ready {

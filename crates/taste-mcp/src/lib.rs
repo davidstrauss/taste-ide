@@ -21,8 +21,8 @@ mod server;
 mod tasks;
 
 pub use server::{
-    guidance, guidance_without_memory, socket_path, stdio_bridge, GitFetchOutcome, GitFetcher,
-    McpServer, GUIDANCE_REVISION,
+    guidance, guidance_without_memory, hhmm_utc, not_attached, socket_path, stdio_bridge, Detached,
+    DetachedSink, GitFetchOutcome, GitFetcher, McpServer, GUIDANCE_REVISION,
 };
 
 /// What the chat pane needs from the tool table to decide whether a
@@ -31,4 +31,4 @@ pub use server::{
 /// it. Two functions rather than the module, because the rest of it is
 /// this server's own business (see `protocol::effect`, which is the
 /// judgement these two are derived from).
-pub use protocol::{asks_nobody, is_ide_tool, may_stand, never_refused};
+pub use protocol::{asks_nobody, is_ide_tool, may_stand, never_refused, reach, Reach};

@@ -72,6 +72,12 @@ pub enum Command {
     /// queue, so they are not sent again after it
     /// ([`SessionEvent::QueuedTaken`]). Empty when no turn is running.
     TakeWaiting(tokio::sync::oneshot::Sender<TakenMessages>),
+    /// Take the messages waiting behind the turn as one prompt, as they
+    /// would have gone after it, for the agent host to send in the IDE's
+    /// place ([`AgentClient::hand_over_waiting`]): text alone, up to the
+    /// first that carries a picture or a file, which stays
+    /// ([`SessionEvent::QueuedHandedOver`]). `None` when nothing waits.
+    HandOver(tokio::sync::oneshot::Sender<Option<Vec<ContentBlock>>>),
     Authenticate(AuthMethodId),
     SetMode(SessionModeId),
     SetConfigOption(SessionConfigId, SessionConfigValueId),
@@ -148,6 +154,10 @@ pub enum SessionEvent {
     /// agent to read within it ([`Command::TakeWaiting`]), and will not be
     /// sent after it.
     QueuedTaken { ids: Vec<String> },
+    /// These prompts, by their ids, were handed to the agent's host, which
+    /// sends them after the turn in the IDE's place
+    /// ([`Command::HandOver`]): not sent from here.
+    QueuedHandedOver { ids: Vec<String> },
     /// `session/cancel` went to the agent for the turn in flight — the
     /// user's Stop, Ctrl+Stop, or a message fast-forwarded past it — so the
     /// IDE ends that turn's own work too: its environment's IDE tool calls
@@ -231,6 +241,11 @@ pub struct Restore {
     pub session: String,
     pub history_here: bool,
     pub have: Option<taste_core::chatarchive::Numbered>,
+    /// Attach to the agent running this conversation under its host, or
+    /// end: never start one, resume, or load. The headless keeper's, which
+    /// keeps what runs and starts nothing (docs/spikes/agent-continuity.md,
+    /// phase 5).
+    pub attach_only: bool,
 }
 
 impl From<String> for Restore {
@@ -239,6 +254,7 @@ impl From<String> for Restore {
             session,
             history_here: false,
             have: None,
+            attach_only: false,
         }
     }
 }
@@ -288,6 +304,36 @@ impl AgentClient {
         let (reply, taken) = tokio::sync::oneshot::channel();
         self.send(Command::TakeWaiting(reply))?;
         Ok(taken)
+    }
+
+    /// Hand the messages waiting behind the turn to the agent's host, which
+    /// sends them as one prompt after the turn — what an IDE that is going
+    /// away does with them (docs/spikes/agent-continuity.md). `None` for an
+    /// agent no host runs; the future says how many prompts the host then
+    /// holds, 0 when nothing waited or the host could not be told.
+    pub fn hand_over_waiting(
+        &self,
+        session: String,
+    ) -> Option<impl std::future::Future<Output = usize> + Send + 'static> {
+        let hosted = self.hosted.clone()?;
+        let (reply, taken) = tokio::sync::oneshot::channel();
+        self.send(Command::HandOver(reply)).ok()?;
+        Some(async move {
+            let Ok(Some(blocks)) = taken.await else {
+                return 0;
+            };
+            let prompt: Vec<serde_json::Value> = blocks
+                .iter()
+                .filter_map(|block| serde_json::to_value(block).ok())
+                .collect();
+            match hosted.after(session, prompt).await {
+                Ok(queued) => queued,
+                Err(e) => {
+                    tracing::warn!("handing the waiting messages to the agent host: {e}");
+                    0
+                }
+            }
+        })
     }
 
     /// Drop the prompt `id` from behind the turn, if it is still waiting.
@@ -1664,6 +1710,39 @@ fn take_waiting(queued: &mut std::collections::VecDeque<Command>) -> TakenMessag
     taken
 }
 
+/// The prompts waiting at the front of `queued` that the agent host can
+/// send in the IDE's place, as one prompt as [`join_waiting`] makes it, and
+/// their ids: those that waited behind the turn, text alone, up to the first
+/// that does not — which stays, and everything behind it.
+fn hand_over(
+    queued: &mut std::collections::VecDeque<Command>,
+) -> (Option<Vec<ContentBlock>>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut ids = Vec::new();
+    while let Some(Command::Prompt {
+        blocks,
+        queued: Some(_),
+        ..
+    }) = queued.front()
+    {
+        if !blocks.iter().all(|b| matches!(b, ContentBlock::Text(_))) {
+            break;
+        }
+        let Some(Command::Prompt {
+            blocks,
+            queued: Some(written),
+            id,
+        }) = queued.pop_front()
+        else {
+            break;
+        };
+        out.push(ContentBlock::Text(TextContent::new(written.note())));
+        out.extend(blocks);
+        ids.extend(id);
+    }
+    ((!out.is_empty()).then_some(out), ids)
+}
+
 /// The post-setup command loop, shared by fresh, restored, and attached
 /// sessions. Commands arriving while a turn is in flight are queued (Cancel
 /// excepted), never dropped, and run in the order they came: a prompt typed
@@ -1766,6 +1845,9 @@ async fn serve_commands(
             Command::Cancel | Command::CancelAll | Command::Withdraw(_) | Command::Expedite(_) => {}
             Command::TakeWaiting(reply) => {
                 let _ = reply.send(Vec::new());
+            }
+            Command::HandOver(reply) => {
+                let _ = reply.send(None);
             }
             // Control commands are never fatal: a rejected mode or config
             // change must not tear down a healthy conversation.
@@ -1931,6 +2013,13 @@ async fn drive_turn(
                         let _ = event_tx.send(SessionEvent::QueuedTaken { ids }).await;
                     }
                     let _ = reply.send(taken);
+                }
+                Ok(Command::HandOver(reply)) => {
+                    let (prompt, ids) = hand_over(queued);
+                    if !ids.is_empty() {
+                        let _ = event_tx.send(SessionEvent::QueuedHandedOver { ids }).await;
+                    }
+                    let _ = reply.send(prompt);
                 }
                 Ok(Command::Withdraw(id)) => {
                     let before = queued.len();

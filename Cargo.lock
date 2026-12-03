@@ -4127,6 +4127,8 @@ dependencies = [
 name = "taste-serve"
 version = "0.1.0"
 dependencies = [
+ "agent-client-protocol",
+ "serde",
  "serde_json",
  "taste-acp",
  "taste-core",
@@ -4135,8 +4137,10 @@ dependencies = [
  "taste-git",
  "taste-mcp",
  "taste-semantic",
+ "tempfile",
  "tokio",
  "tracing",
+ "tracing-mutex",
 ]
 
 [[package]]

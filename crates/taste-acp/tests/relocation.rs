@@ -1049,6 +1049,7 @@ async fn a_hosted_agents_turn_outlives_its_attachment() {
             session: session_id.clone(),
             history_here: true,
             have: Some(have.clone()),
+            attach_only: false,
         }),
     );
     let SessionEvent::Ready {
@@ -1442,6 +1443,7 @@ async fn restart_half(role: &str) {
         session: serde_json::from_value(info["session"].clone()).unwrap(),
         history_here: true,
         have: Some(have.clone()),
+        attach_only: false,
     }));
     let SessionEvent::Ready {
         session_id,

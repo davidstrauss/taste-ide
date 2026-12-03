@@ -21,6 +21,9 @@ use taste_flatpak::Packager;
 use taste_mcp::McpServer;
 
 pub mod channel;
+pub mod keep;
+pub mod permission;
+pub mod queue;
 
 /// Start the workspace's auth proxy, once per process, on `runtime`, for
 /// the project at `root`: before anything can ask about it, since almost
