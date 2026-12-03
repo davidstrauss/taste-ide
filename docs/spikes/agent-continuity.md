@@ -158,9 +158,11 @@ listener. Nothing new crosses the host boundary.
 
 Each passes the gate.
 
-1. The agent host owns the channel's sockets, and attach replaces the
-   helper's exec. Live: drop the attachment and re-attach; the agent's MCP
-   connection survives.
+1. **Done (2026-12-02).** The agent host owns the channel's sockets, and
+   attach replaces the helper's exec. Live: drop the attachment and
+   re-attach; the round trips work again through the same host. (The
+   agent's MCP connection does not survive the drop yet: see "Phase 1, as
+   built".)
 2. The agent runs under the host: the journal, replay, the attach path,
    and the sequence number in the record. Live: a turn lived across a
    detach, its record equal to the same turn lived attached.
@@ -174,3 +176,66 @@ Each passes the gate.
 6. The chat's Reattaching state, the stretch note, and kept cards, looked
    at in probes.
 7. CLAUDE.md, ARCHITECTURE, and ENVIRONMENTS → Relocation.
+
+## Phase 1, as built
+
+`taste-devcontainer` `channel.rs`, which the module's own doc explains;
+what matters for the phases after it:
+
+- **The host** is `HOST`, a node program run on the IDE's node (or the
+  image's, as before) with `podman exec -d [--user U] <container> sh -c
+  PROTECT … node -e HOST <dir> 1:mcp.sock 2:auth.sock 3:tasks.sock
+  hold:10000`, out of the OOM killer's way like the helper was. Its
+  directory is the channel's, `/tmp/taste-ide-<env>` (0700); its attach
+  socket is `attach.sock` there (0600).
+- **Its lock is the attach socket.** It binds that first: a socket file
+  that answers is a host already running, and the newcomer exits; one that
+  refuses is a dead host's, and is replaced. That is race-free for the
+  sequential case only, which is what the IDE does (the supervisor's
+  channel lock serializes starts per environment, and the instance lock
+  allows one IDE); node has no `flock`, and an abstract socket would need a
+  node recent enough to bind one, which the image's fallback node may not
+  be.
+- **Attach** is `podman exec -i … node -e BRIDGE <dir>/attach.sock w:…`:
+  the bridge writes the task reporter and the `task` wrapper (so they are
+  always the attached IDE's, whoever started the host) and pipes its stdio
+  to the socket. No host there is `taste-ide agent host absent` and exit 3,
+  with whatever the last host to fail wrote to `host.err` (a detached
+  exec's output goes nowhere); the IDE then starts one and dials again.
+- **The hello**, frame kind 3 on channel 0: the host's `{"v","pid","open"}`;
+  the IDE's `{"v"}`; and the host's `{"…","attached":true}` before anything
+  else is routed. That acknowledgment was not in the first cut and is not
+  optional: without it `EnvChannel::start` returned while the host still
+  routed to the previous attachment, and the routing test failed one run
+  in two. `{"v","retire":true}` asks a host to go; it exits if `open` is 0
+  and answers `refused` otherwise. `HOST_PROTOCOL` is 1; `meet` attaches to
+  1, replaces anything else when idle, and refuses (with the count) when
+  not. Service codes 4 and 5 are reserved for `Acp` and `Control`, and not
+  yet defined.
+- **Routing**: newest attached wins new connections; a connection stays on
+  the attachment it started on, and **ends with it** — so in phase 1 an
+  attachment's drop still cuts the agent's MCP connection, as it did when
+  the helper died. The phase-1 line above once said that connection
+  survives; it cannot until the host terminates MCP itself (phase 2), since
+  a connection moved mid-stream to a new attachment could split a JSON line
+  between two IDEs' servers, and an HTTP one an SSE response. Phase 2 owns
+  it. While nothing is attached, a new connection waits `HOLD` (10 s),
+  unread, for an attachment, and is then closed. The task reporter's
+  `--taste-announce` runs at every attach rather than at the host's start.
+- **Live** (`tests/provision.rs`, on a test VM, 2026-12-02): the host
+  started and attached in 0.7 s, the reach probe's MCP and auth round trips
+  went through it, the attachment was dropped by killing its `podman exec
+  -i`, and a new one made in 0.11 s, the round trips working again through
+  the same host pid. The killed bridge **leaves the container** — conmon
+  closes its stdin when the client goes — so a dropped attachment is not
+  left behind for the host to route to. `taste-acp`'s `tests/relocation.rs`
+  (a real agent's MCP bridge, auth forwarder, and terminals, against host
+  podman under SELinux enforcing) passes through the host too.
+- **Phase 2 needs to know**: the host is where the agent process goes, and
+  its `open` count is what "in use" means for a replacement — the agent's
+  own connections will keep a host from being retired, so version skew
+  needs the turn-end restart the design describes. The attach bridge
+  survives as is; ACP and control would ride it as two more service codes
+  that the IDE, not the container, opens — the first frames the IDE sends
+  `Open` for, which the framing's comments say never happens today.
+

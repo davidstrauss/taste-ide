@@ -140,6 +140,57 @@ async fn podman_in(vm: &Vm, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// One argument for a shell, whatever it holds.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The IDE's end of the channel, as small as the reach probe allows: the
+/// MCP `ping`'s id echoed back in a result, and the auth proxy's 401 for a
+/// request with no credential — each the answer
+/// [`taste_devcontainer::channel::REACH_PROBE`] waits for.
+struct ReachServices;
+
+impl taste_devcontainer::ChannelServices for ReachServices {
+    fn serves(&self, _: taste_devcontainer::Service) -> bool {
+        true
+    }
+
+    fn accept(
+        &self,
+        _: &EnvironmentId,
+        service: taste_devcontainer::Service,
+        stream: taste_devcontainer::ChannelStream,
+    ) {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (read, mut write) = tokio::io::split(stream);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let reply = match service {
+                    taste_devcontainer::Service::Mcp => {
+                        let id = line
+                            .split("\"id\":")
+                            .nth(1)
+                            .and_then(|rest| rest.split(&[',', '}'][..]).next())
+                            .unwrap_or("null")
+                            .trim()
+                            .to_string();
+                        format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}\n")
+                    }
+                    taste_devcontainer::Service::Auth if line.is_empty() => {
+                        "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_string()
+                    }
+                    _ => continue,
+                };
+                if write.write_all(reply.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
 /// The whole lifecycle, once, against the machine this runs on.
 #[tokio::test]
 #[ignore = "live: needs TASTE_PROVISION_TESTS=1 (KVM, systemd-vmspawn, network, boots a VM)"]
@@ -729,6 +780,116 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         containers.contains(&format!("-{}", env_id)),
         "the environment's container is in the VM's podman: {containers}"
     );
+
+    // The agent host (docs/spikes/agent-continuity.md, phase 1): started in
+    // the environment's container with `podman exec -d`, attached to through
+    // a bridge, and carrying an MCP and an auth round trip — the IDE's own
+    // reach probe, run in the container as the hosting probe runs it; then
+    // the attachment dropped, its exec killed, as a closed IDE's is, and a
+    // new one made, the round trips working again, and the host the same
+    // process throughout.
+    let (deployed, _) = tokio::task::spawn_blocking({
+        let root = root.to_path_buf();
+        move || taste_devcontainer::agentnode::ensure_in_vm(vm.ssh, &root)
+    })
+    .await
+    .unwrap()
+    .expect("the agent's node is in the VM");
+    let exec = placed.exec().clone();
+    let in_container = |script: String| {
+        let exec = exec.clone();
+        async move {
+            let spec = exec.resolve("sh", &["-c", &script], false);
+            let out = tokio::process::Command::new(&spec.program)
+                .args(&spec.args)
+                .output()
+                .await
+                .unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            )
+        }
+    };
+    let (ours, bin, said) = in_container(taste_devcontainer::agentnode::PROBE.to_string()).await;
+    assert!(
+        ours,
+        "the IDE's node ({deployed}) runs in the container: {said}"
+    );
+    let node = format!("{bin}/node");
+    let container = placed.container_name();
+    let user = placed.container_user();
+    let services = Arc::new(ReachServices);
+    let substrate = placed.substrate();
+    let attach = || {
+        taste_devcontainer::EnvChannel::start(
+            env_id.clone(),
+            &container,
+            user.as_deref(),
+            &node,
+            &substrate,
+            services.clone(),
+        )
+    };
+    let reach = |channel: &taste_devcontainer::EnvChannel| {
+        in_container(format!(
+            "exec {node} -e {} {} {}",
+            shell_quote(taste_devcontainer::channel::REACH_PROBE),
+            channel.paths().mcp.display(),
+            channel.paths().auth.display()
+        ))
+    };
+    // Who runs in the container that is the IDE's: hosts and bridges, by
+    // what their scripts say.
+    let census = || async {
+        let (_, cmdlines, _) = in_container(
+            "for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null; echo; done"
+                .to_string(),
+        )
+        .await;
+        let hosts = cmdlines
+            .lines()
+            .filter(|l| l.contains("const VERSION ="))
+            .count();
+        let bridges = cmdlines
+            .lines()
+            .filter(|l| l.contains("process.stdin.pipe(c)"))
+            .count();
+        (hosts, bridges)
+    };
+    let attaching = std::time::Instant::now();
+    let first = attach().await.expect("the agent host started and attached");
+    let host_pid = first.host_pid();
+    eprintln!(
+        "agent host pid {host_pid} in the container, attached in {:.1?}",
+        attaching.elapsed()
+    );
+    let (reached, said, why) = reach(&first).await;
+    assert!(reached, "MCP and auth through the host: {said} {why}");
+    assert_eq!(census().await, (1, 1), "one host, one bridge");
+    // Dropped: its exec killed. The host stays.
+    drop(first);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after_drop = census().await;
+    eprintln!("after the attachment was dropped: (hosts, bridges) = {after_drop:?}");
+    // The bridge goes with its client (conmon closes its stdin), so the
+    // host is not left an attachment nobody reads.
+    assert_eq!(
+        after_drop,
+        (1, 0),
+        "the host outlived its attachment, alone"
+    );
+    let reattaching = std::time::Instant::now();
+    let second = attach().await.expect("attached again");
+    eprintln!("attached again in {:.1?}", reattaching.elapsed());
+    assert_eq!(second.host_pid(), host_pid, "the same host, not a new one");
+    let (reached, said, why) = reach(&second).await;
+    assert!(reached, "the round trips work again: {said} {why}");
+    let (hosts, bridges) = census().await;
+    eprintln!("re-attached: {hosts} host(s), {bridges} bridge(s)");
+    assert_eq!((hosts, bridges), (1, 1), "one host, one bridge");
+    drop(second);
 
     // A close brings the environment's work here: a commit made over
     // there is in its peer, and work in progress in a snapshot, within the

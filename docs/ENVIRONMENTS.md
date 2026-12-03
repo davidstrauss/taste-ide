@@ -454,10 +454,13 @@ denial is about the listener's domain, not the file's label. Two things
 itself, and the unconfined IDE may dial a socket a container bound.
 
 So the endpoints moved inside. Per environment with a container up, the IDE
-runs one **channel helper** — `podman exec -i <container> node -e …` — which
-binds `/tmp/taste-ide-<env>/mcp.sock` and `.../auth.sock` in the container
-and multiplexes every connection it accepts over its own stdio back to the
-IDE. The agent's MCP stdio bridge and its auth forwarder dial those, which
+starts one **agent host** — `podman exec -d <container> node -e …`, so it
+lives under the container's conmon and outlives the IDE — which binds
+`/tmp/taste-ide-<env>/mcp.sock` and `.../auth.sock` in the container, and
+attaches to it through a bridge — `podman exec -i <container> node -e …`,
+dialling the host's `attach.sock` from inside — whose stdio carries every
+connection the host accepts back to the IDE (until 2026-12-02 one helper
+did both, and died with the IDE; docs/spikes/agent-continuity.md). The agent's MCP stdio bridge and its auth forwarder dial those, which
 is container-to-container and permitted. On the IDE side each demultiplexed
 connection is handed to `McpServer::serve_stream` or
 `AuthProxy::serve_stream` — the same servers, a different door.
@@ -476,7 +479,13 @@ token. One exec per *environment* pays it once per container.
 
 The framing is nine bytes — `u32` channel, `u8` kind, `u32` length — with
 open/data/close, backpressure honoured in both directions, and a **closed
-set of two service codes**. `Open` only ever travels container→IDE.
+set of service codes** (MCP, auth, tasks). `Open` only ever travels
+container→IDE. A hello on channel 0 opens each attachment: the host's
+protocol version, its pid, and how many connections it carries, answered
+by the IDE's, which the host acknowledges before routing anything to it;
+the newest attachment takes new connections, one in flight stays on the
+attachment it started on, and one made while none is attached waits ten
+seconds for one.
 
 **Identity is unchanged, and unchanged by construction.** "The socket is the
 identity" generalizes to "the channel is": the IDE attaches the environment
@@ -2969,7 +2978,7 @@ is shouted, but nothing runs either. The rows say what is missing, and
   processes lower themselves to the floor the kernel allows an
   unprivileged process — 100, which systemd writes for `user@.service` —
   before they exec: the agent and its auth forwarder (and so the MCP
-  bridge it starts), the channel helper, and the keeper. In a 4 GiB
+  bridge it starts), the agent host, and the keeper. In a 4 GiB
   container that is 3.6 GiB of difference, so the agent is chosen over
   the work only when the agent is what filled it. A VM that predates this
   gets the drop-in at bring-up, its podman service restarted then, before

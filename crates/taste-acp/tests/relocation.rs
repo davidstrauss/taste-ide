@@ -15,7 +15,7 @@
 //!   on both sides,
 //! - its git carries the agent policy,
 //! - the IDE's **MCP tools answer it** — through the bridge, the channel's
-//!   in-container socket, the helper, and the demux — and answer *as its
+//!   in-container socket, the agent host, the attach bridge, and the demux — and answer *as its
 //!   environment*,
 //! - and an API call at `ANTHROPIC_BASE_URL` reaches the IDE's auth proxy
 //!   and gets the real credential swapped in, moving that environment's
@@ -82,7 +82,7 @@ fn substrate() -> Arc<Substrate> {
 }
 
 /// The image to start the stand-in environment from. The repo's own
-/// devcontainer image by default: it has node (the channel helper, the auth
+/// devcontainer image by default: it has node (the agent host, the auth
 /// forwarder, the MCP bridge and, in real life, the adapter) and python3
 /// (this fake agent).
 fn image() -> String {
@@ -563,8 +563,8 @@ async fn a_relocated_agent_runs_beside_its_files() {
 ///
 /// Every hop is real: the agent spawns the node bridge the client
 /// registered, the bridge dials a unix socket in the container, that socket
-/// was bound by the channel helper the IDE `podman exec`'d in, the bytes
-/// come back over that exec's stdio, the IDE demultiplexes them and hands
+/// was bound by the agent host the IDE `podman exec -d`'d in, the bytes
+/// come back over the stdio of the bridge it attached through, the IDE demultiplexes them and hands
 /// the connection to the MCP server. Nothing here is mounted from the host,
 /// and nothing is exempted from SELinux.
 ///
@@ -585,12 +585,14 @@ async fn the_ides_tools_answer_a_relocated_agent() {
     // wire: it is which channel the bytes arrived on, which is which
     // container the IDE exec'd into — the same unforgeable-by-construction
     // identity the per-environment socket gave.
+    // Compactly or pretty-printed, as the tool's answer happens to be.
+    let compact: String = answer.split_whitespace().collect();
     assert!(
-        answer.contains(&format!("\"id\":\"{}\"", live.environment)),
+        compact.contains(&format!("\"id\":\"{}\"", live.environment)),
         "ide_environment did not name this environment: {answer}"
     );
     assert!(
-        answer.contains("\"primary\":false"),
+        compact.contains("\"primary\":false"),
         "the environment fell back to the primary instead of routing: {answer}"
     );
     // A tool that names a checkout means this environment's clone, which is
@@ -722,9 +724,10 @@ async fn a_relocated_agent_runs_a_command_through_a_client_served_terminal() {
     // 5. The agent's git policy rides on the terminal, as it does on every
     //    other agent-triggered spawn.
     let policy = live.ask("/term printenv GIT_CONFIG_COUNT").await;
+    let count = taste_core::policy::agent_git_config().len().to_string();
     assert!(
-        policy.contains('5'),
-        "the git policy did not ride along: {policy}"
+        policy.trim_end().ends_with(&count),
+        "the git policy did not ride along ({count} entries): {policy}"
     );
 }
 

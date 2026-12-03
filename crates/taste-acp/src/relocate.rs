@@ -840,8 +840,8 @@ mod tests {
     /// the values: a host path here would be a socket the unconfined IDE
     /// bound, which a `container_t` process is refused `connectto` on — the
     /// EACCES that made relocation impossible on every SELinux-enforcing
-    /// host. Both endpoints are bound by the container's own channel helper
-    /// instead.
+    /// host. Both endpoints are bound by the container's own agent host
+    /// instead (`taste_devcontainer::channel`).
     #[test]
     fn everything_a_relocated_agent_dials_is_inside_the_container() {
         let env = taste_core::environment::EnvironmentId::parse("review").unwrap();

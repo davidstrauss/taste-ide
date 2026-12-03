@@ -564,7 +564,7 @@ pub fn fleet_socket_path(workspace_root: &Path) -> PathBuf {
 /// Where an environment's channel endpoints live **inside** its container.
 ///
 /// Not a host path and never mounted from one: the sockets under here are
-/// bound by the channel helper the IDE `podman exec`s into the container,
+/// bound by the agent host the IDE `podman exec`s into the container,
 /// and dialled by the agent running beside it. Both ends are the container's
 /// own processes, which is the whole point — an SELinux-enforcing host
 /// refuses a confined container `connectto` on a socket the unconfined IDE
@@ -598,6 +598,15 @@ pub fn container_mcp_socket(env: &EnvironmentId) -> PathBuf {
 /// loopback `ANTHROPIC_BASE_URL` the adapter expects.
 pub fn container_auth_socket(env: &EnvironmentId) -> PathBuf {
     container_channel_dir(env).join("auth.sock")
+}
+
+/// The agent host's attach socket, inside the container
+/// (`taste_devcontainer::channel`): what an IDE's bridge dials to attach.
+/// Its own (0600, in the channel's 0700 directory), so only the
+/// container's user — the agent's, and whoever `podman exec`s as it —
+/// can dial it.
+pub fn container_attach_socket(env: &EnvironmentId) -> PathBuf {
+    container_channel_dir(env).join("attach.sock")
 }
 
 /// Build-context staging directory name for one environment. Per

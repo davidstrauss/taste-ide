@@ -403,9 +403,10 @@ Host (Flatpak sandbox)                      ← the boundary is HERE
     ├── taste-authproxy         (loopback, + channels)
     └── environment registry    (one supervisor per environment)
           └── podman (rootless, via flatpak-spawn --host when sandboxed)
-                ├── channel helper  ← `podman exec -i node`, one per env
+                ├── agent host      ← `podman exec -d node`, one per env
                 │     · binds /tmp/taste-ide-<env>/{mcp,auth}.sock IN HERE
-                │     · muxes every connection over its own stdio to the IDE
+                │     · outlives the IDE; the IDE attaches through a bridge
+                │       (`podman exec -i node`) whose stdio carries the mux
                 └── devcontainer   ← terminals, builds, AND the agent
                       └── agent subprocess (e.g. claude-code-acp)
                             · the workspace is right there
@@ -2085,7 +2086,7 @@ NoConfig → ConfigDetected → Building → Starting → Running
   | Agent home volume | `taste-env-<workspace-key>-<env>-home` |
   | Repo-declared volume | `taste-env-<workspace-key>-<env>-cfg-<declared>` |
   | MCP socket | `<container>-mcp.sock` (one per environment) |
-  | Channel endpoints | `/tmp/taste-ide-<env>/{mcp,auth}.sock` — **inside** that environment's container, bound by its channel helper, never mounted from the host |
+  | Channel endpoints | `/tmp/taste-ide-<env>/{mcp,auth}.sock` — **inside** that environment's container, bound by its agent host, never mounted from the host |
   | Build staging dir | `<container>` |
 
   Containers and images carry `taste.workspace=<key>` and

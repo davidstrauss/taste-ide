@@ -627,11 +627,11 @@ pub struct Supervisor {
     /// rebuilt from nothing, rather than building it again. Consumed by
     /// that start.
     reuse_image: AtomicBool,
-    /// This environment's live channel to its container, if it has one. The
-    /// helper on the far end binds the sockets a relocated agent dials, so
+    /// This environment's live attachment to its container's agent host,
+    /// if it has one. The host binds the sockets a relocated agent dials, so
     /// this is what makes relocation reachable at all — see
-    /// [`crate::channel`]. Keyed to the container's life: dropped whenever
-    /// the container goes, because the helper goes with it.
+    /// [`crate::channel`]. Dropped whenever the container goes, because the
+    /// host goes with it.
     channel: tokio::sync::Mutex<Option<Arc<EnvChannel>>>,
     /// What the IDE serves down that channel. Injected, because the MCP
     /// server and the auth proxy live in crates this one does not (and must
@@ -3226,7 +3226,7 @@ impl Supervisor {
     /// - **The IDE's sockets, actually reachable.** Mounting them is not
     ///   the same as reaching them, and the difference is not theoretical:
     ///   the endpoints are inside the container now (see [`crate::channel`]
-    ///   for why the direction had to invert), but "the helper bound them"
+    ///   for why the direction had to invert), but "the host bound them"
     ///   is not "a client gets an answer through them". So the container is
     ///   asked to dial each one and get a real reply out of the IDE — an
     ///   MCP response, an HTTP response from the proxy. Anything less would
@@ -3405,13 +3405,15 @@ impl Supervisor {
         *self.channel_services.lock().unwrap() = Some(services);
     }
 
-    /// This environment's live channel, started if it is not up (or not up
-    /// any more — a helper dies with its container, and with a `podman
-    /// restart` that leaves the container's name pointing somewhere new).
+    /// This environment's live channel, attached if it is not (or not any
+    /// more — a bridge dies with its container, with a `podman restart`
+    /// that leaves the container's name pointing somewhere new, and with
+    /// its agent host). The host is started first if it is not running,
+    /// and found running otherwise: it outlives every IDE that attaches.
     ///
-    /// One helper per environment, shared by everything in the container:
-    /// the exec costs ~190 ms, which is a price to pay once per container
-    /// and never per connection.
+    /// One attachment per environment, shared by everything in the
+    /// container: the exec costs ~190 ms, which is a price to pay once per
+    /// container and never per connection.
     pub async fn ensure_channel(&self) -> Result<Arc<EnvChannel>> {
         let SupervisorState::Running { .. } = self.state() else {
             bail!("environment {} has no container running", self.env.id);
@@ -3464,7 +3466,7 @@ impl Supervisor {
     /// IDE's pinned node by its path when the probe found it running there
     /// — it is on no PATH, since it is mounted rather than installed — and
     /// the image's `node` otherwise. The agent is told the same thing
-    /// through `agent_node_bin`; the channel helper and its reach probe are
+    /// through `agent_node_bin`; the agent host, its bridge, and the reach probe are
     /// node programs too, and asked the image's PATH alone they failed in
     /// every image without a node of its own.
     fn node_program(&self) -> String {
@@ -3523,10 +3525,11 @@ impl Supervisor {
     fn forget_agent_hosting(&self) {
         *self.hosting.lock().unwrap() = AgentHosting::Unknown;
         *self.agent_node.lock().unwrap() = None;
-        // The helper lives in the container; a container that is gone (or
-        // about to be) is not one to keep an address for. Dropping it kills
-        // the exec and every connection riding it, which is what a relocated
-        // agent's death already looks like from the IDE side.
+        // The agent host lives in the container; a container that is gone
+        // (or about to be) is not one to keep an address for. Dropping the
+        // attachment kills its bridge, and the host closes every connection
+        // that started on it, which is what a relocated agent's death
+        // already looks like from the IDE side.
         if let Ok(mut channel) = self.channel.try_lock() {
             *channel = None;
         }
@@ -4204,7 +4207,7 @@ impl Supervisor {
         // succeeded, the file was readable, and `connect(2)` returned EACCES
         // because a `container_t` process may not `connectto` a socket the
         // unconfined IDE bound. The direction is inverted now — the IDE
-        // execs a helper that binds those endpoints *inside* the container
+        // execs a host that binds those endpoints *inside* the container
         // (see `crate::channel`) — so the repo's own container is handed one
         // host path and one only: its checkout.
         //
@@ -8536,7 +8539,7 @@ mod tests {
     }
 
     /// Relocation needs somewhere to point an agent, and there is nowhere
-    /// until a container is up and its helper has bound. Guessing an
+    /// until a container is up and its agent host has bound. Guessing an
     /// address here would produce the failure this whole batch exists to
     /// remove: an agent that starts fine and has no tools.
     /// A connection to a relayed port is held for the activation hook,

@@ -44,8 +44,8 @@ const MAX_TASK_NAME: usize = 200;
 ///
 /// A run the wrapper went on with while no IDE was listening comes back as
 /// `resume`, with the end of its output, and carries on as a `start` does;
-/// one that ended meanwhile is a single `ended`, from the channel helper at
-/// its start, with the end of its output and its exit code.
+/// one that ended meanwhile is a single `ended`, from the agent host as the
+/// IDE attaches, with the end of its output and its exit code.
 async fn serve_task_report(
     board: taste_core::tasks::TaskBoard,
     env: EnvironmentId,
