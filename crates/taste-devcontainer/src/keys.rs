@@ -371,8 +371,8 @@ impl Keys {
     }
 
     /// [`Self::ssh_argv`]'s arguments to `ssh`, for a script that already
-    /// runs on the host — the deferred shutdown's sleeper — and so needs no
-    /// way out of the sandbox.
+    /// runs on the host — a disposable marker's re-check, which the close's
+    /// watcher runs — and so needs no way out of the sandbox.
     pub fn ssh_args<I, S>(&self, addr: SshAddr, remote: I) -> Vec<String>
     where
         I: IntoIterator<Item = S>,

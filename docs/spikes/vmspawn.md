@@ -371,3 +371,43 @@ fixed the same day:
   heaviest glyph on the row, said nothing of a VM, and read as one more of
   the transport buttons at the row's end. The VM's glyph stays, with an
   amber pause on its screen.
+
+## After: the VMs outlive the window (2026-12-02)
+
+David, the same day: "Can we make envs degrade gracefully if the IDE
+detaches? … let things continue running while the IDE is detached. For
+cloud VMs, I'd like to let them run for at least a week on their own";
+and "I explicitly want to allow an agent to continue working and builds
+to continue running through an IDE restart." So the deferred shutdown of
+the reviews above no longer powers anything off on its own clock, and the
+guest decides:
+
+- **The guest's idle power-off is the policy, in one place**, however the
+  IDE left (`provision::GUEST_IDLE_OFF_SCRIPT`). Once the IDE has gone (no
+  client on podman's socket, or no ssh session on a cloud host), a VM here
+  powers off after thirty minutes quiet, counted from the later of the IDE
+  leaving and the last busy minute, or eight hours after the IDE left; a
+  cloud host a week after, busy or not. Quiet is no fresh busy marker
+  (`taste_core::busy`: `<until> <reason>`, until on the boot clock, under
+  `/tmp/taste-busy/` in a container or `/run/taste-busy/` in the guest,
+  read as `core` through `/proc/<pid>/root`) and, failing one, `core`'s
+  user manager's cgroup under a twentieth of a CPU for the minute. Its
+  state is `/run/taste-idle/state`, which the launch sweep reads.
+- **The deferred shutdown is a watcher.** Its timer fires every minute; its
+  service asks each of the workspace's marked guests whether it is due,
+  and re-checks and powers off one that is, and the guest gives it three
+  minutes before powering itself off. A marker whose re-check never ran
+  is not honoured, and a VM met running more than two minutes after its
+  close does not come back clean (`disposable::CLEAN_RETURN_WINDOW`).
+- **The launch sweep** stops another project's unowned VM only when its
+  guest says it is past its time, quiet, or says nothing, and names on
+  its startup step the ones it left at work.
+
+Measured on the live test's VM: a command started as `ide_exec` starts one
+(an attached `podman exec` through the forwarded socket) and one started
+detached, as a task is, both go on once their client is killed, the first
+printing throughout without stalling. What stays for the work on agents
+that outlive the IDE: the agent's own process (started with its stdin
+attached, which ends with its client), the agent host's marker during a
+turn and the keep-awake lease, and an `ide_exec` job's output and handle
+for the next IDE.

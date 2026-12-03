@@ -1187,19 +1187,29 @@ impl EnvironmentRegistry {
     }
 
     /// Stop every running Taste VM that no IDE owns (`Pool::unowned_vms`)
-    /// — run at the top of every reconcile, before this workspace asks the
-    /// host for room. When the host had no room for one more VM, the
-    /// ones just stopped are waited for, up to a minute, so the bring-up
-    /// that follows finds the room they held. Said in the app log and on
-    /// the startup page's own step, which names the projects by folder
-    /// (`conclude_sweep`) — never in a toast as well, since the page
-    /// already draws the step (David, 2026-10-22: "I don't need a toast
-    /// for stopping other VMs when it's an explicit step in the spinup
-    /// panel"). Returns those folders' names.
-    async fn stop_unowned_vms(&self, pool: &crate::pool::Pool) -> Vec<String> {
+    /// and that is not still at work — run at the top of every reconcile,
+    /// before this workspace asks the host for room. A VM runs on after its
+    /// window closes, for as long as its guest's idle power-off allows
+    /// (`provision::GUEST_IDLE_OFF_SCRIPT`), so each is asked first
+    /// (`VmSession::detached_status`): one working — a busy marker, or its
+    /// containers busy in the last couple of minutes — and not past its
+    /// time is left running, and said, with what keeps it, since it may be
+    /// what this project's VM is refused room for (David, 2026-12-02: "let
+    /// things continue running while the IDE is detached"). The rest are
+    /// stopped, a marked one's re-check run first, as its window's watcher
+    /// would have (`disposable::run_recheck`). When the host had no room
+    /// for one more VM, the ones just stopped are waited for, up to a
+    /// minute, so the bring-up that follows finds the room they held. Said
+    /// in the app log and on the startup page's own step, which names the
+    /// projects by folder (`conclude_sweep`) — never in a toast as well,
+    /// since the page already draws the step (David, 2026-10-22: "I don't
+    /// need a toast for stopping other VMs when it's an explicit step in
+    /// the spinup panel"). Returns the folders stopped, and those kept with
+    /// why.
+    async fn stop_unowned_vms(&self, pool: &crate::pool::Pool) -> (Vec<String>, Vec<String>) {
         let unowned = match pool.unowned_vms().await {
             Ok(unowned) if !unowned.is_empty() => unowned,
-            _ => return Vec::new(),
+            _ => return (Vec::new(), Vec::new()),
         };
         // A step of the operation the banner's bar draws, ahead of the
         // VM's boot (David, 2026-09-22: "Shutting down unsupervised VMs
@@ -1211,14 +1221,40 @@ impl EnvironmentRegistry {
             Err(crate::pool::PoolError::AtCapacity { .. })
         );
         let mut stopped = Vec::new();
+        let mut kept = Vec::new();
         for vm in &unowned {
+            let status = pool.session().detached_status(vm).await;
+            match crate::provision::sweep_verdict(status.as_ref()) {
+                crate::provision::SweepVerdict::Keep(why) => {
+                    let name = project_names(std::slice::from_ref(vm)).remove(0);
+                    tracing::info!("{}: kept running for {name}: {why}", vm.domain);
+                    kept.push(format!("{name}: {why}"));
+                    continue;
+                }
+                crate::provision::SweepVerdict::Stop(why) => {
+                    tracing::info!("{}: stopping, no window owns it: {why}", vm.domain);
+                }
+            }
+            crate::disposable::run_recheck(&vm.domain).await;
             match pool.session().stop(vm).await {
                 Ok(()) => stopped.push(vm.clone()),
                 Err(e) => tracing::warn!("stopping unowned VM {}: {e:#}", vm.domain),
             }
         }
+        if !kept.is_empty() {
+            taste_core::app_log::push(
+                "info",
+                "substrate",
+                &format!(
+                    "Left {} of other projects running, still at work with no IDE window open \
+                     ({})",
+                    vms_words(kept.len()),
+                    kept.join("; ")
+                ),
+            );
+        }
         if stopped.is_empty() {
-            return Vec::new();
+            return (Vec::new(), kept);
         }
         let names = project_names(&stopped);
         taste_core::app_log::push(
@@ -1244,7 +1280,7 @@ impl EnvironmentRegistry {
                 }
             }
         }
-        names
+        (names, kept)
     }
 
     /// What a startup step came to, for the startup page's row: said once
@@ -1256,18 +1292,30 @@ impl EnvironmentRegistry {
             .publish(Event::StartupConcluded { stage, summary });
     }
 
-    /// The sweep's conclusion: how many VMs it stopped, and the memory
-    /// the room check now sees for this IDE's VMs.
-    async fn conclude_sweep(&self, pool: &crate::pool::Pool, stopped: &[String]) {
-        let stopped = match stopped.len() {
-            0 => "No unused VMs were running.".to_string(),
-            n => format!(
+    /// The sweep's conclusion: how many VMs it stopped, those it left at
+    /// work and why, and the memory the room check now sees for this IDE's
+    /// VMs.
+    async fn conclude_sweep(&self, pool: &crate::pool::Pool, stopped: &[String], kept: &[String]) {
+        let mut stopped = match (stopped.len(), kept.len()) {
+            (0, 0) => "No unused VMs were running.".to_string(),
+            (0, _) => String::new(),
+            (n, _) => format!(
                 "Stopped {} unused {} ({}).",
                 n,
                 vms_noun(n),
                 stopped.join(", ")
             ),
         };
+        if !kept.is_empty() {
+            if !stopped.is_empty() {
+                stopped.push(' ');
+            }
+            stopped.push_str(&format!(
+                "Left {} at work ({}).",
+                vms_words(kept.len()),
+                kept.join("; ")
+            ));
+        }
         let summary = match pool.memory_room().await {
             Ok(room) => format!("{stopped} {}", room_words(&room)),
             Err(_) => stopped,
@@ -3330,10 +3378,10 @@ impl EnvironmentRegistry {
         // and two reconciles placing the same checkouts would be two of
         // everything.
         let _one_at_a_time = self.reconciling.lock().await;
-        // The last window's deferred shutdown first, before any VM's state
-        // is read: cancelled while it waits, and waited out once it has
-        // gone out, so no guest it is powering off is taken for a running
-        // one (`VmSession::settle_deferred_shutdown`). Every bring-up asks
+        // The last window's watcher first, before any VM's state is read:
+        // stopped while it waits, and waited out while it is at work, so
+        // no guest it is powering off is taken for a running one
+        // (`VmSession::settle_deferred_shutdown`). Every bring-up asks
         // again, for the paths that come here without a reconcile. Not
         // from a probe, which provisions nothing and must not cancel the
         // real window's shutdown of the folder it opened.
@@ -3430,7 +3478,7 @@ impl EnvironmentRegistry {
         // announcement — the banner read "stopping other projects' VMs"
         // over a guest already booting when the order was the other way
         // (David, 2026-09-22).
-        let stopped = self.stop_unowned_vms(&pool).await;
+        let (stopped, kept) = self.stop_unowned_vms(&pool).await;
         // And the images no VM is built on any more, at every launch: an
         // old release's base outlived its last VM, a gigabyte and a half,
         // because nothing that removes a VM pruned (2026-12-02).
@@ -3445,7 +3493,7 @@ impl EnvironmentRegistry {
                 freed >> 20
             );
         }
-        self.conclude_sweep(&pool, &stopped).await;
+        self.conclude_sweep(&pool, &stopped, &kept).await;
         // The guest image is this machine's already: its step is done now,
         // before the VM boots on it.
         if !fetching {

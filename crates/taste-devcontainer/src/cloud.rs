@@ -25,11 +25,15 @@
 //! keyless service account, never as a machine-wide login.
 //!
 //! **Cost.** A host bills while it runs and keeps only its disk while
-//! stopped. It stops by itself: the guest's idle timer powers it off once
-//! no ssh session has been open for five minutes, which a GCE instance
-//! takes as a stop, and the registry stops one that holds no running
-//! container (`EnvironmentRegistry::stop_idle_cloud_hosts`). It starts
-//! again when an environment in it is started.
+//! stopped. While the IDE is attached, the registry stops one that has
+//! held no running container for ten minutes
+//! (`EnvironmentRegistry::stop_idle_cloud_hosts`). Once the IDE has gone —
+//! no ssh session open — what runs in it carries on, and the guest's idle
+//! power-off stops it a week later, busy or not
+//! (`provision::CLOUD_DETACHED_CEILING`; David, 2026-12-02: "For cloud VMs,
+//! I'd like to let them run for at least a week on their own"), which a GCE
+//! instance takes as a stop. It starts again when an environment in it is
+//! started.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

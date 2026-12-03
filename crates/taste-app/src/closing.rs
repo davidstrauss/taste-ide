@@ -3,8 +3,9 @@
 //! sync/cloud status to take over the entire window to show remaining
 //! work before shutdown").
 //!
-//! A close is not instant: the tabs and chats are saved, the VMs are told
-//! to stop after a grace, Personal's uncommitted work is snapshotted, and
+//! A close is not instant: the tabs and chats are saved, the VMs are left
+//! to finish their work and stop by themselves, Personal's uncommitted
+//! work is snapshotted, and
 //! the folder is brought up to date with it — bounded, so a VM that does
 //! not answer cannot hold the window open (`window.rs`). That used to
 //! happen behind a window that simply did not close for a while. Now the
@@ -31,7 +32,8 @@ use crate::startup::{Status, StepRow};
 pub enum Step {
     /// The open tabs and the chats, written to the workspace's state.
     Save,
-    /// The workspace's VMs told to stop once the grace is up.
+    /// The workspace's VMs left to their guests, which stop once the IDE
+    /// has been gone a while, with a watcher for the marked ones.
     StopVms,
     /// A move to another VM under way, let finish: cut off, it carries on
     /// at the next launch, but its environment is down until then.
@@ -58,7 +60,7 @@ impl Step {
     fn title(self) -> &'static str {
         match self {
             Step::Save => "Save your tabs and chats",
-            Step::StopVms => "Schedule the VMs to stop",
+            Step::StopVms => "Leave the VMs to finish their work",
             Step::Move => "Finish moving to the new VM",
             Step::Snapshot => "Keep Personal's uncommitted work",
             Step::Sync => "Bring your folder up to date",

@@ -238,8 +238,15 @@ removals emptied stayed in the checkout until 096b680 (P11).
   folder lacks, and from then until the IDE is back, the folder is the
   only side anyone works on. That is true from the moment the IDE closes,
   not from when the VM powers off, so the VM's state on return does not
-  enter into it: one shut down and one met still running inside the
-  deferred shutdown's grace (the common relaunch) are the same case. Keyed
+  enter into it: one shut down and one met still running within two
+  minutes of the close (the common relaunch) are the same case. Since
+  2026-12-02 a VM runs on after its close while anything in it works,
+  so "nobody works on Personal" holds only until something the close left
+  running could have written there: a VM comes back clean when its
+  re-check confirmed the marker as it went down, with its containers
+  stopped, or within those two minutes, and otherwise keeps the ordinary
+  rules, where nothing is overwritten unasked
+  (`disposable::CLEAN_RETURN_WINDOW`). Keyed
   to the power-off, the rule once skipped that relaunch, and a re-cloned
   folder stood as a divergence, with a commit made in Personal on the old
   history and uncounted by ↑ (2026-10-27; David: "The local copy is

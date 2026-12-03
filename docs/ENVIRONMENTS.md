@@ -3040,24 +3040,74 @@ is shouted, but nothing runs either. The rows say what is missing, and
   `Supervisor::reconcile_container_presence` asks whether the container
   an environment believes in still exists and reports the environment
   *down* rather than phantom-running.
-- **The VMs stop with the window — two minutes after it, and on their
-  own when the window never says so.** The window leaves one transient
-  timer of the user's behind per workspace (`systemd-run --user
-  --on-active=`, `VmSession::shutdown_deferred`) whose service, after a
-  grace (`CLOSE_SHUTDOWN_GRACE`), lists the workspace's running VM units
-  and powers each off through `machinectl --user` — the list is taken
-  when it fires, so a VM the registry never registered is stopped too —
-  and a relaunch inside the grace stops the timer and finds the VMs up; before, a relaunch met a VM half-way down and paid
-  for the whole shutdown and the boot after it (David, 2026-09-22: "A
-  ton of time gets wasted waiting on this"). The guest carries a dead
-  man's switch as well: a timer that powers it off once the IDE has not
-  used it for five minutes — no client on podman's socket here, where
-  every podman connection rides the one forward that lives as long as
-  the VM, and no ssh session on port 22 on a cloud host — the IDE holding
-  one for as long as it lives (the keeper's exec), so a crash, a kill, or
-  a logout that ran no close handler
-  still ends in a stopped VM ("How can we ensure the VMs shut down when
-  closing the IDE"). The guest stops in seconds: its credentials set systemd's
+- **The VMs outlive the window, and stop by themselves** (David,
+  2026-12-02: "let things continue running while the IDE is detached";
+  "I explicitly want to allow an agent to continue working and builds to
+  continue running through an IDE restart"). However the IDE left —
+  closed, crashed, killed, logged out of — what runs in its VMs goes on,
+  and each guest decides when it goes, from a timer of its own every
+  minute (`provision::GUEST_IDLE_OFF_SCRIPT`). The IDE is there while it
+  holds a podman connection open — a client on podman's socket here,
+  where every podman connection rides the one forward that lives as long
+  as the VM, and an ssh session on port 22 on a cloud host — and while it
+  is, nothing powers off. Once it has gone, a VM on this machine powers
+  off when its containers have been **quiet for thirty minutes** since
+  the IDE left (`DETACHED_QUIET_OFF`), or **eight hours** after it left
+  whatever is running (`DETACHED_CEILING`); a cloud host **a week** after
+  it left, busy or not (`CLOUD_DETACHED_CEILING`). Quiet is two things:
+  no fresh **busy marker** — a file of `<until> <reason>` under
+  `/tmp/taste-busy/` in any running container or `/run/taste-busy/` in
+  the guest, `until` on the boot clock, so a writer that crashed holds
+  nothing up past it (`taste_core::busy`; David: "Can we also ask the
+  agent?") — and, failing one, the containers under `core`'s user manager
+  using less than a twentieth of a CPU over the minute, read from that
+  cgroup's `cpu.stat`, which counts every container, its conmon, and
+  podman's service, and what a container that exited used too (not the
+  load average, which counts the guest's housekeeping and moves by whole
+  processes; not `podman stats`, which would ask the service the IDE's
+  presence is judged by). On the live test's guest a spinning container
+  read 994 per mille and the same guest at rest 5. The IDE's `task`
+  wrapper writes a marker for
+  every run while it runs; an agent's turn and an agent-asked keep-awake
+  lease are to write theirs. No marker holds a VM past the eight hours.
+  Every time is read off `/proc/uptime`, which no change of the wall
+  clock moves, and the state is in `/run`, so a boot starts it over. What
+  the guest found is in `/run/taste-idle/state` every minute, the markers'
+  reasons with it (`provision::DetachedStatus`). The window leaves one
+  transient timer of the user's behind per workspace
+  (`VmSession::shutdown_deferred`), a watcher for the one thing a guest
+  cannot do for itself: a VM its close marked disposable is re-checked
+  with its containers stopped as it goes down (below), so each minute it
+  asks the workspace's marked guests whether they are due, re-checks one
+  that is, and powers it off; a guest waits three minutes for that
+  (`GUEST_DUE_GRACE`) before it powers itself off. A relaunch stops the
+  watcher and finds the VMs up. Until 2026-12-02 the window powered its
+  VMs off two minutes after the close, and the guest itself five minutes
+  after the IDE, which ended whatever an agent or a build had going; that
+  grace was there so a relaunch did not cost a whole shutdown and a boot
+  (David, 2026-09-22: "A ton of time gets wasted waiting on this"), which
+  quiet counting from the IDE leaving still gives. A launch's sweep of
+  other projects' VMs that no window owns (`stop_unowned_vms`) asks each
+  guest first and stops only one that is past its time, quiet — no marker,
+  and no busy minute in the last two and a half — or silent, saying on its
+  startup step which it left at work and why; one it stops has its
+  re-check run first.
+
+  **What survives the IDE, measured** on a throwaway VM (the live
+  provisioning test): a command started as `ide_exec` starts one — an
+  attached `podman exec` through the forwarded socket, its output piped
+  to the IDE — goes on in the container once its client is killed, and
+  keeps printing without blocking (a loop printing ten kilobytes every
+  fifth of a second wrote 31 lines of its log by the kill and 82 ten
+  seconds later); one started as a task is (`podman exec
+  -d`, through the wrapper) does too, and the wrapper journals its output
+  for the next IDE (`taste_core::tasks::JOURNAL_DIR`). What the next IDE
+  does not have yet is an `ide_exec` job's output past the moment its
+  client died, nor a way to find the job again: its job registry is
+  in-process. The step after is to run those jobs the way tasks run —
+  detached, journaled in the container, and adopted by the next IDE.
+
+  The guest stops in seconds: its credentials set systemd's
   stop timeouts to ten seconds per unit and fifteen for the user manager;
   a VM that predates any of this gets the files over ssh at bring-up.
   Reconcile starts the VMs again next launch, and a guest that goes down
@@ -3126,13 +3176,17 @@ is shouted, but nothing runs either. The rows say what is missing, and
   `<domain>.recheck` beside that. The look once stopped every container
   first, so nothing could write after it, and a relaunch inside the
   shutdown's grace found the jobs an agent had left running killed (a
-  mail restore, twice). Now the deferred shutdown's service runs the
-  re-check just before it shuts the VM down: the same look, with the
+  mail restore, twice). Now the close's watcher runs the re-check once
+  the guest says it is due to power off: the same look, with the
   containers stopped then, when that costs nothing, and the marker taken
-  back unless the report is byte for byte the one the close saw. A
-  relaunch stops the shutdown's timer and its service, re-check included,
-  and finds the containers up — or, when the timer has already fired,
-  waits for the shutdown to finish and starts the VMs it powered off
+  back unless the report is byte for byte the one the close saw. Since
+  the VMs run on after the close (above), a marker whose re-check has not
+  run is not honoured: a guest that powered itself off with no watcher to
+  ask — the user logged out first — may hold what the work it kept
+  running wrote, so its disk stays until the project is opened and closed
+  again. A relaunch stops the watcher and its service, re-check included,
+  and finds the containers up — or, when the watcher is at work, waits
+  for it to finish and starts the VMs it powered off
   (`VmSession::settle_deferred_shutdown`). Ignored files, volumes, and images are not counted: they are derived,
   and an environment is its refs plus its config. The marker is withdrawn
   before the VM is used again, in `VmSession::bring_up`, the one
@@ -3959,8 +4013,11 @@ environment, migrate it."
   start of an environment in one does (`Supervisor::set_waker` →
   `EnvironmentRegistry::wake_vm_of`). The registry stops a host that has
   held no running container for ten minutes
-  (`stop_idle_cloud_hosts`), and the guest's own idle timer powers it off
-  five minutes after the IDE is gone, which GCE takes as a stop.
+  (`stop_idle_cloud_hosts`) while the IDE is attached; once it has gone,
+  what runs in the host carries on, and the guest's own idle power-off
+  stops it a week later, busy or not (`CLOUD_DETACHED_CEILING`; David,
+  2026-12-02: "For cloud VMs, I'd like to let them run for at least a
+  week on their own"), which GCE takes as a stop.
 - **Moving is relocation.** `EnvironmentRegistry::move_to(env, host)` is
   `relocate_inner` aimed at the other kind: a fresh snapshot, the
   container stopped, its volumes carried (the agent's home and every one

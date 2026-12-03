@@ -69,6 +69,19 @@ fn window_title(root: &Path) -> String {
 /// nothing to do is done sooner, and never shows it.
 const CLOSE_PAGE_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// What the closing page says of the VMs a close leaves running: their
+/// work goes on, and they stop by themselves
+/// (`taste_devcontainer::provision::GUEST_IDLE_OFF_SCRIPT`).
+fn vms_left_words() -> String {
+    use taste_devcontainer::provision::{DETACHED_CEILING, DETACHED_QUIET_OFF};
+    format!(
+        "What is running in them carries on; they stop once it has been quiet for {} minutes, \
+         or {} hours from now",
+        DETACHED_QUIET_OFF.as_secs() / 60,
+        DETACHED_CEILING.as_secs() / 3600
+    )
+}
+
 /// The longest a close waits for a move under way to finish.
 const MOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
@@ -5453,10 +5466,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 page.begin(Step::Move, Some("primary: bringing up the VM it moves to"));
             }
             page.finish(Step::Save, "4 tabs and 2 chats saved");
-            page.finish(
-                Step::StopVms,
-                "They stop in 2 minutes, unless this project opens again before then",
-            );
+            page.finish(Step::StopVms, &vms_left_words());
             page.finish(Step::Snapshot, "Kept as a snapshot of Personal");
             // `=done`: the close at its last line, the VMs marked — the
             // longest thing the page says.
@@ -5599,21 +5609,20 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                     if !granted {
                         return None;
                     }
-                    // The workspace's VMs stop with its window: their memory
-                    // is committed for as long as they run, and nothing in
-                    // them is lost to a warm boot next launch — after a
-                    // grace, which a relaunch inside it cancels
-                    // (`shutdown_deferred`), so closing and reopening does
-                    // not cost a shutdown and a boot. One timer of the
-                    // user's for the workspace, which lists its VMs itself
-                    // when it fires.
+                    // The workspace's VMs do not stop with its window:
+                    // what an agent or a build has going goes on, and each
+                    // guest powers itself off once the IDE has been gone a
+                    // while — half an hour quiet, eight hours at most
+                    // (`provision::GUEST_IDLE_OFF_SCRIPT`). What is set
+                    // here is the watcher that re-checks a VM marked
+                    // disposable as its guest goes down
+                    // (`shutdown_deferred`), which a relaunch stops. One
+                    // timer of the user's for the workspace, which lists
+                    // its VMs itself each time.
                     let vms = taste_devcontainer::VmSession::new()
-                        .shutdown_deferred(
-                            &root,
-                            taste_devcontainer::provision::CLOSE_SHUTDOWN_GRACE,
-                        )
+                        .shutdown_deferred(&root)
                         .map_err(|e| {
-                            tracing::warn!("deferring the workspace's VM shutdown: {e}");
+                            tracing::warn!("setting the workspace's VMs' watcher: {e}");
                             format!("{e:#}")
                         });
                     // Update in place: fields owned elsewhere survive
@@ -5666,15 +5675,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                             Err(why) => page.fail(Step::Save, &why),
                         }
                         match vms {
-                            Ok(()) => page.finish(
-                                Step::StopVms,
-                                &format!(
-                                    "They stop in {} minutes, unless this project opens again \
-                                     before then",
-                                    taste_devcontainer::provision::CLOSE_SHUTDOWN_GRACE.as_secs()
-                                        / 60
-                                ),
-                            ),
+                            Ok(()) => page.finish(Step::StopVms, &vms_left_words()),
                             Err(why) => page.fail(Step::StopVms, &why),
                         }
                     }

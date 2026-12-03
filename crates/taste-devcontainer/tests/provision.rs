@@ -730,6 +730,197 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         "the environment's container is in the VM's podman: {containers}"
     );
 
+    // Work outlives the IDE's connection: a command started the way
+    // `ide_exec` starts one (an attached `podman exec`, its output piped
+    // here), and one the way a task starts (`podman exec -d`), go on in the
+    // container once the client that started them is gone, the first
+    // printing all the while — what a build does — with nobody reading.
+    let exec = placed.exec().clone();
+    let alive = |file: &'static str| {
+        let exec = exec.clone();
+        async move {
+            let spec = exec.resolve("sh", &["-c", &format!("wc -l < {file}")], false);
+            let out = tokio::process::Command::new(&spec.program)
+                .args(&spec.args)
+                .output()
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0)
+        }
+    };
+    let attached = exec.resolve_for_agent(
+        "sh",
+        &[
+            "-c",
+            "while :; do seq 1 2000; date +%s >> /tmp/alive-attached; sleep 0.2; done",
+        ],
+    );
+    let mut client = tokio::process::Command::new(&attached.program)
+        .args(&attached.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    // Read, as the job registry reads it, until the client dies.
+    for stream in [
+        Box::new(client.stdout.take().unwrap()) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+        Box::new(client.stderr.take().unwrap()),
+    ] {
+        tokio::spawn(async move {
+            let mut stream = stream;
+            let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+        });
+    }
+    let detached = exec.resolve_detached(
+        "sh",
+        &[
+            "-c",
+            "while :; do date +%s >> /tmp/alive-detached; sleep 0.2; done",
+        ],
+        false,
+        &[],
+    );
+    let started = tokio::process::Command::new(&detached.program)
+        .args(&detached.args)
+        .output()
+        .await
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The client killed, as a crashed IDE's is.
+    client.start_kill().unwrap();
+    let _ = client.wait().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (attached_then, detached_then) = (
+        alive("/tmp/alive-attached").await,
+        alive("/tmp/alive-detached").await,
+    );
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let (attached_now, detached_now) = (
+        alive("/tmp/alive-attached").await,
+        alive("/tmp/alive-detached").await,
+    );
+    eprintln!(
+        "after its client was killed: the attached exec wrote {attached_then} then \
+         {attached_now} lines, the detached one {detached_then} then {detached_now}"
+    );
+    assert!(
+        detached_now > detached_then,
+        "a detached exec stopped with its client"
+    );
+    assert!(
+        attached_now > attached_then,
+        "an attached exec stopped with its client, or stalled on its output"
+    );
+
+    // The guest's idle power-off, run by hand with its own timer held, and
+    // the IDE taken to be gone (`ss` that finds nobody): busy containers
+    // and fresh markers, one in the guest and one in a container, hold it
+    // up and are named in its state, which the launch sweep reads and
+    // keeps the VM running for; with the markers gone and the containers
+    // quiet, it is due. Windows shortened, and a grace no test outlasts,
+    // so nothing is powered off.
+    in_guest(&["sudo", "systemctl", "stop", "taste-idle-off.timer"]);
+    let spin = exec.resolve_detached("sh", &["-c", "while :; do :; done"], false, &[]);
+    let spun = tokio::process::Command::new(&spin.program)
+        .args(&spin.args)
+        .output()
+        .await
+        .unwrap();
+    assert!(spun.status.success(), "{spun:?}");
+    let marked = exec.resolve(
+        "sh",
+        &[
+            "-c",
+            "mkdir -p /tmp/taste-busy && echo \"$(( $(cut -d. -f1 /proc/uptime) + 600 )) \
+             live build\" > /tmp/taste-busy/live",
+        ],
+        false,
+    );
+    assert!(tokio::process::Command::new(&marked.program)
+        .args(&marked.args)
+        .status()
+        .await
+        .unwrap()
+        .success());
+    in_guest(&[
+        "sudo sh -c 'mkdir -p /run/taste-busy && echo \"$(( $(cut -d. -f1 /proc/uptime) + 600 )) \
+         live guest\" > /run/taste-busy/live'",
+    ]);
+    let idle_off = format!(
+        "mkdir -p /tmp/nobody && printf '#!/bin/sh\\nexit 0\\n' > /tmp/nobody/ss && \
+         chmod +x /tmp/nobody/ss && sudo env PATH=/tmp/nobody:/usr/sbin:/usr/bin \
+         TASTE_IDLE_QUIET=10 TASTE_IDLE_GRACE=100000 {}",
+        provision::GUEST_IDLE_OFF_SCRIPT_PATH
+    );
+    in_guest(&[&idle_off]);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    in_guest(&[&idle_off]);
+    let busy = session
+        .detached_status(&vm)
+        .await
+        .expect("the guest says how it stands");
+    eprintln!("the guest, busy: {busy:?}");
+    assert!(!busy.ide_here && !busy.due, "{busy:?}");
+    assert!(
+        busy.cpu >= provision::GUEST_BUSY_PERMILLE,
+        "a spinning container is busy: {busy:?}"
+    );
+    for want in ["live guest", "live build"] {
+        assert!(
+            busy.markers.iter().any(|m| m == want),
+            "{want} missing: {busy:?}"
+        );
+    }
+    assert!(matches!(
+        provision::sweep_verdict(Some(&busy)),
+        provision::SweepVerdict::Keep(_)
+    ));
+    // Quiet: the markers gone, everything started above stopped.
+    for spec in [&attached, &detached, &spin] {
+        let stop = spec.stopper.as_ref().unwrap().argv("KILL");
+        let _ = tokio::process::Command::new(&stop[0])
+            .args(&stop[1..])
+            .status()
+            .await;
+    }
+    let unmark = exec.resolve("rm", &["-f", "/tmp/taste-busy/live"], false);
+    let _ = tokio::process::Command::new(&unmark.program)
+        .args(&unmark.args)
+        .status()
+        .await;
+    in_guest(&["sudo", "rm", "-f", "/run/taste-busy/live"]);
+    // A look to start the quiet minute from, the spinning just stopped,
+    // and the next one twenty seconds of nothing later.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    in_guest(&[&idle_off]);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    in_guest(&[&idle_off]);
+    let quiet = session
+        .detached_status(&vm)
+        .await
+        .expect("the guest says how it stands");
+    eprintln!("the guest, quiet: {quiet:?}");
+    assert!(quiet.markers.is_empty(), "{quiet:?}");
+    assert!(
+        quiet.cpu < provision::GUEST_BUSY_PERMILLE,
+        "nothing runs: {quiet:?}"
+    );
+    assert!(quiet.due, "quiet past its (shortened) window: {quiet:?}");
+    assert!(matches!(
+        provision::sweep_verdict(Some(&quiet)),
+        provision::SweepVerdict::Stop(_)
+    ));
+    assert_eq!(session.state(&vm).await.unwrap(), VmState::Running);
+    in_guest(&["sudo", "rm", "-rf", "/run/taste-idle"]);
+    in_guest(&["sudo", "systemctl", "start", "taste-idle-off.timer"]);
+
     let destroyed = registry
         .destroy(&env_id)
         .await

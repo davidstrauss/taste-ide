@@ -124,38 +124,52 @@ pub use crate::keys::SshAddr;
 use crate::keys::{HostKey, Keys};
 use crate::sizing::Sizing;
 
-/// What a closed window's deferred shutdown runs when its timer fires
+/// What a closed window's watcher runs every time its timer fires
 /// ([`VmSession::shutdown_deferred`]), as `sh -c` with the workspace's VM
-/// prefix, the disks' directory, and how long the guests get, in seconds.
-/// Each of the workspace's running VMs is thawed — a frozen guest
-/// ([`VmSession::freeze`]) hears no power-off, and its vmspawn, in the same
-/// frozen cgroup, cannot pass one on — then its disposable marker's
-/// re-check is run when the close left one (`disposable::recheck_script`),
-/// the look again with the containers stopped, which only now costs
-/// nothing, and the guest is asked to power off. Then the guests are
-/// waited for, and any still up at the end is terminated: a guest that
-/// ignores the power-off — one qemu paused itself because the host's disk
-/// was full is the one that will — would otherwise hold its memory until
-/// the next launch, which is what the deferred shutdown exists to prevent.
-/// One line, as the transient unit's command it becomes is.
+/// prefix, the disks' directory, how long the guests it powers off get, in
+/// seconds, and its own timer's name. The guests decide when they go
+/// ([`GUEST_IDLE_OFF_SCRIPT`]); what the host adds is the one thing a
+/// guest cannot do for itself: a VM its window marked disposable at the
+/// close has a re-check beside its marker (`disposable::recheck_script`),
+/// the look again with its containers stopped, which only costs nothing
+/// once the VM is going down. So for each of the workspace's running VMs
+/// with a re-check, the guest is asked whether it is due to power off
+/// (the re-check's `due`); one that is has its re-check run and is asked
+/// to power off, and those are waited for, and any still up at the end
+/// thawed and terminated — a guest that ignores the power-off, one qemu
+/// paused because the host's disk was full, would otherwise hold its
+/// memory until the next launch. A VM without a re-check is left to its
+/// guest. With none of the workspace's VMs running, the timer stops
+/// itself. One line, as the transient unit's command it becomes is.
 pub const DEFERRED_SHUTDOWN_SCRIPT: &str =
     "up() { systemctl --user list-units --plain --no-legend \
      --state=active \"taste-vm-$1*.service\" | cut -d' ' -f1; }; \
-     for u in $(up \"$1\"); do m=${u#taste-vm-}; m=${m%.service}; \
-     systemctl --user thaw \"$u\" >/dev/null 2>&1; \
-     r=\"$2/$m.recheck\"; [ -f \"$r\" ] && timeout 60 sh \"$r\"; \
-     machinectl --user poweroff \"$m\" >/dev/null 2>&1; done; \
-     waited=0; while [ \"$waited\" -lt \"$3\" ] && [ -n \"$(up \"$1\")\" ]; do \
-     sleep 1; waited=$((waited + 1)); done; \
-     for u in $(up \"$1\"); do m=${u#taste-vm-}; m=${m%.service}; \
+     running=$(up \"$1\"); \
+     if [ -z \"$running\" ]; then systemctl --user stop \"$4\" >/dev/null 2>&1; exit 0; fi; \
+     off=; for u in $running; do m=${u#taste-vm-}; m=${m%.service}; \
+     r=\"$2/$m.recheck\"; [ -f \"$r\" ] || continue; \
+     timeout 30 sh \"$r\" due || continue; \
+     timeout 60 sh \"$r\"; \
+     machinectl --user poweroff \"$m\" >/dev/null 2>&1; off=\"$off $u\"; done; \
+     [ -n \"$off\" ] || exit 0; \
+     waited=0; while [ \"$waited\" -lt \"$3\" ]; do still=; \
+     for u in $off; do systemctl --user is-active --quiet \"$u\" && still=1; done; \
+     [ -n \"$still\" ] || break; sleep 1; waited=$((waited + 1)); done; \
+     for u in $off; do systemctl --user is-active --quiet \"$u\" || continue; \
+     m=${u#taste-vm-}; m=${m%.service}; systemctl --user thaw \"$u\" >/dev/null 2>&1; \
      machinectl --user terminate \"$m\" >/dev/null 2>&1 || \
      systemctl --user stop \"$u\" >/dev/null 2>&1; done; true";
 
-/// How long the guests of a closed window get to power off before its
-/// deferred shutdown terminates them ([`DEFERRED_SHUTDOWN_SCRIPT`]): every
-/// unit in a guest stops in ten seconds ([`GUEST_STOP_DROPINS`]), so a
-/// minute is a guest that is not going to.
+/// How long the guests a closed window's watcher powered off get before
+/// it terminates them ([`DEFERRED_SHUTDOWN_SCRIPT`]): every unit in a guest
+/// stops in ten seconds ([`GUEST_STOP_DROPINS`]), so a minute is a guest
+/// that is not going to.
 pub const DEFERRED_POWER_OFF_WAIT: Duration = Duration::from_secs(60);
+
+/// How often a closed window's watcher asks its workspace's marked guests
+/// whether they are due to power off ([`DEFERRED_SHUTDOWN_SCRIPT`]), well
+/// inside the [`GUEST_DUE_GRACE`] they give it.
+pub const DETACHED_WATCH_EVERY: Duration = Duration::from_secs(60);
 
 /// How long a bring-up waits for a deferred shutdown that went out as it
 /// began ([`VmSession::settle_deferred_shutdown`]): the shutdown's own
@@ -387,24 +401,23 @@ pub fn podman_unit(name: &str) -> String {
     format!("taste-podman-{name}.service")
 }
 
-/// The `systemd-run` arguments of a workspace's deferred shutdown
-/// ([`VmSession::shutdown_deferred`]): a transient timer `grace` from now,
-/// and the service it starts running [`DEFERRED_SHUTDOWN_SCRIPT`].
-fn shutdown_timer_argv(workspace_root: &Path, grace: Duration) -> Vec<String> {
+/// The `systemd-run` arguments of a closed window's watcher
+/// ([`VmSession::shutdown_deferred`]): a transient timer firing every
+/// [`DETACHED_WATCH_EVERY`], and the service it starts running
+/// [`DEFERRED_SHUTDOWN_SCRIPT`].
+fn shutdown_timer_argv(workspace_root: &Path) -> Vec<String> {
+    let unit = shutdown_unit(workspace_root);
+    let every = DETACHED_WATCH_EVERY.as_secs().max(1);
     vec![
         "--user".to_string(),
-        format!("--unit={}", shutdown_unit(workspace_root)),
+        format!("--unit={unit}"),
         "--collect".into(),
         "--expand-environment=no".into(),
-        format!("--on-active={}", grace.as_secs().max(1)),
+        format!("--on-active={every}"),
+        format!("--timer-property=OnUnitActiveSec={every}"),
         "--timer-property=AccuracySec=1s".into(),
-        // Gone once it has fired, so a timer still loaded is one still
-        // waiting: a transient timer otherwise stays `active (elapsed)`,
-        // and a relaunch read that as a shutdown it could still cancel
-        // while the power-off was going out.
-        "--timer-property=RemainAfterElapse=no".into(),
         format!(
-            "--description=taste-ide: power off {}'s VMs",
+            "--description=taste-ide: power off {}'s VMs when their guests say so",
             workspace_root.display()
         ),
         "--".into(),
@@ -415,6 +428,7 @@ fn shutdown_timer_argv(workspace_root: &Path, grace: Duration) -> Vec<String> {
         vm_prefix(workspace_root),
         disks_dir().display().to_string(),
         DEFERRED_POWER_OFF_WAIT.as_secs().to_string(),
+        format!("{unit}.timer"),
     ]
 }
 
@@ -844,39 +858,349 @@ pub const GUEST_PODMAN_OOM: (&str, &str) = (
     "[Service]\nOOMScoreAdjust=1000\n",
 );
 
-/// The guest's dead man's switch: a timer that powers the VM off once the
-/// IDE has not used it for a while. The IDE holds a connection for as long
-/// as it lives — the keeper's `podman exec` — so that is the liveness
-/// signal, and a window that ended without running its close handler (a
-/// crash, a kill, a logout) still costs the host its VM's memory for
-/// minutes rather than for good (David, 2026-09-22: "How can we ensure the
-/// VMs shut down when closing the IDE"). On this machine podman's
-/// connections reach the guest through one ssh that lives as long as the
-/// VM (`podman_forward_argv`), so it is a client of podman's own socket
-/// that counts, not a session; on a cloud host, where podman runs over
-/// ssh, a session on port 22 is one. Written by a new VM's credentials, and into one that predates it
-/// at bring-up ([`VmSession::tune_guest`]).
+/// The guest's idle power-off: a timer, every minute, that decides
+/// whether the VM may go, and powers it off when it may.
+///
+/// **While the IDE is here, never.** The IDE holds a connection for as
+/// long as it lives — the keeper's `podman exec` — so that is the sign of
+/// it. On this machine podman's connections reach the guest through one
+/// ssh that lives as long as the VM (`podman_forward_argv`), so it is a
+/// client of podman's own socket that counts, not a session; on a cloud
+/// host, where podman runs over ssh, a session on port 22 is one.
+///
+/// **Once it has gone, the work in the VM goes on**, however the IDE left
+/// — closed, crashed, killed, logged out of (David, 2026-12-02: "let
+/// things continue running while the IDE is detached"; "I explicitly want
+/// to allow an agent to continue working and builds to continue running
+/// through an IDE restart"). A VM on this machine powers off once its
+/// containers have been quiet for [`DETACHED_QUIET_OFF`] since the IDE
+/// left, or [`DETACHED_CEILING`] after it left whatever is running,
+/// whichever comes first; a cloud host [`CLOUD_DETACHED_CEILING`] after it
+/// left, busy or not ("For cloud VMs, I'd like to let them run for at
+/// least a week on their own"). A guest is a cloud host when its config
+/// says so ([`GUEST_CLOUD_FLAG`], written by [`cloud_ignition`] alone).
+///
+/// **Quiet** is two things. No fresh busy marker (`taste_core::busy`: a
+/// file of `<until> <reason>` under [`taste_core::busy::GUEST_DIR`] here,
+/// or [`taste_core::busy::CONTAINER_DIR`] in any running container, read
+/// as `core` through `/proc/<pid>/root`) — what knows it is working says
+/// so, an agent's turn or a task's run (David, 2026-12-02: "Can we also ask
+/// the agent?"). And, failing one, the containers using less than
+/// [`GUEST_BUSY_PERMILLE`] per mille of one CPU over the minute since the
+/// last look: the CPU time of `core`'s user manager, read from its cgroup's
+/// `cpu.stat`, which every container, its conmon, and podman's service sit
+/// under, and which counts what a container that has exited used too. Not
+/// the load average, which counts the guest's own housekeeping and
+/// processes waiting on the disk, and moves by whole processes rather than
+/// by how much they ran; not `podman stats`, which asks the service the
+/// IDE's presence is judged by. A build is hundreds of per mille, an idle
+/// agent or a `sleep infinity` none. Markers never hold a VM past the
+/// ceiling.
+///
+/// **Every time is read off `/proc/uptime`**, the boot clock, which a
+/// change of the wall clock does not move; a time in its state that this
+/// boot has not reached is forgotten. Its state is in `/run`, so a boot
+/// starts it over.
+///
+/// **A grace before the power-off** ([`GUEST_DUE_GRACE`]): a VM whose
+/// window marked it disposable at its close has a re-check to run before
+/// it goes down, with its containers stopped, which the host's watcher
+/// runs once the guest says it is due ([`VmSession::shutdown_deferred`]);
+/// the guest waits that long for it before it powers off by itself.
+///
+/// **What it found is in [`GUEST_IDLE_STATE`]** every minute, for the IDE
+/// to read — a launch's sweep of other projects' VMs stops only one that is
+/// quiet or past its time ([`DetachedStatus`]). Written by a new VM's
+/// credentials, and into one that predates it at bring-up
+/// ([`VmSession::tune_guest`]); a cloud host has it from its Ignition
+/// config.
 pub const GUEST_IDLE_OFF_SCRIPT_PATH: &str = "/usr/local/bin/taste-idle-off";
-pub const GUEST_IDLE_OFF_SCRIPT: &str = r#"#!/bin/sh
-# Power off when the IDE has not used this VM for a while: it keeps a
-# podman connection open for as long as it runs — a client of podman's
-# socket here, an ssh session on port 22 on a cloud host. Written by the
-# IDE (taste_devcontainer::provision); a change here is a change there.
-state=/run/taste-idle-since
-if ss -Htn state established '( sport = :22 )' | grep -q . \
-   || ss -Hx state connected src /run/user/1000/podman/podman.sock | grep -q .; then
-    rm -f "$state"
-    exit 0
+pub static GUEST_IDLE_OFF_SCRIPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    GUEST_IDLE_OFF_TEMPLATE
+        .replace("@QUIET@", &DETACHED_QUIET_OFF.as_secs().to_string())
+        .replace("@CEILING@", &DETACHED_CEILING.as_secs().to_string())
+        .replace(
+            "@CLOUD_CEILING@",
+            &CLOUD_DETACHED_CEILING.as_secs().to_string(),
+        )
+        .replace("@GRACE@", &GUEST_DUE_GRACE.as_secs().to_string())
+        .replace("@PERMILLE@", &GUEST_BUSY_PERMILLE.to_string())
+        .replace("@CLOUD_FLAG@", GUEST_CLOUD_FLAG)
+        .replace("@CGROUP@", GUEST_WORKLOAD_CGROUP)
+        .replace("@GUEST_BUSY@", taste_core::busy::GUEST_DIR)
+        .replace("@CONTAINER_BUSY@", taste_core::busy::CONTAINER_DIR)
+        .replace("@REASON_MAX@", &taste_core::busy::REASON_MAX.to_string())
+        .replace("@GUEST_USER@", GUEST_USER)
+        .replace("@SOCKET@", GUEST_PODMAN_SOCKET)
+        .replace("@STATE_DIR@", GUEST_IDLE_STATE_DIR)
+});
+
+/// How long a VM on this machine runs on once the IDE has left and its
+/// containers have gone quiet ([`GUEST_IDLE_OFF_SCRIPT`]). Quiet counts
+/// from the later of the IDE leaving and the last busy minute, so a
+/// relaunch of the IDE, however quiet the VM had been, finds it up.
+pub const DETACHED_QUIET_OFF: Duration = Duration::from_secs(30 * 60);
+
+/// How long a VM on this machine runs on after the IDE left, whatever is
+/// running in it ([`GUEST_IDLE_OFF_SCRIPT`]): a VM's memory is committed
+/// for as long as it runs, and a build or an agent left at work overnight
+/// is done by morning or is not going to be.
+pub const DETACHED_CEILING: Duration = Duration::from_secs(8 * 3600);
+
+/// How long a cloud host runs on after the IDE left, busy or not
+/// ([`GUEST_IDLE_OFF_SCRIPT`]). While the IDE is attached, one with no
+/// running container is stopped after ten minutes instead
+/// (`EnvironmentRegistry::CLOUD_IDLE_STOP`).
+pub const CLOUD_DETACHED_CEILING: Duration = Duration::from_secs(7 * 86_400);
+
+/// How long a guest that is due to power off waits before it does it
+/// itself: the host's watcher looks every minute, and runs a disposable
+/// marker's re-check before it powers the VM off ([`VmSession::shutdown_deferred`]).
+pub const GUEST_DUE_GRACE: Duration = Duration::from_secs(180);
+
+/// The containers' CPU, in per mille of one CPU over a minute, at and
+/// above which the minute was busy ([`GUEST_IDLE_OFF_SCRIPT`]): a twentieth
+/// of a CPU.
+pub const GUEST_BUSY_PERMILLE: u32 = 50;
+
+/// The cgroup every container in a guest runs under: `core`'s user
+/// manager, where rootless podman puts each container's scope and its
+/// conmon, and its own service.
+pub const GUEST_WORKLOAD_CGROUP: &str =
+    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service";
+
+/// The file that makes a guest a cloud host to its idle power-off,
+/// written by [`cloud_ignition`].
+pub const GUEST_CLOUD_FLAG: &str = "/etc/taste/cloud";
+
+/// Where the idle power-off keeps its state, in the guest.
+pub const GUEST_IDLE_STATE_DIR: &str = "/run/taste-idle";
+
+/// What the idle power-off found at its last look, for the IDE
+/// ([`DetachedStatus`]): `key=value` lines, times in seconds ago.
+pub const GUEST_IDLE_STATE: &str = "/run/taste-idle/state";
+
+/// What a guest's idle power-off said at its last look
+/// ([`GUEST_IDLE_STATE`]), read by the IDE over ssh
+/// ([`VmSession::detached_status`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DetachedStatus {
+    /// A cloud host, whose only rule is the week.
+    pub cloud: bool,
+    /// The IDE was here: a client of podman's socket, or an ssh session.
+    pub ide_here: bool,
+    /// How long ago the IDE left, in seconds; `None` while it is here.
+    pub left: Option<u64>,
+    /// How long ago the containers last had a busy minute or a fresh
+    /// marker, in seconds.
+    pub idle: u64,
+    /// The containers' CPU over the last minute, per mille of one CPU.
+    pub cpu: u32,
+    /// Past its time: it powers off within the grace, or has been told to.
+    pub due: bool,
+    /// When it powers off as things stand, in seconds from the look.
+    pub off_in: Option<u64>,
+    /// The fresh markers' reasons (`taste_core::busy`).
+    pub markers: Vec<String>,
+}
+
+impl DetachedStatus {
+    /// The state file's lines read; `None` when they are not the idle
+    /// power-off's (a guest from before it wrote them, or no answer).
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut status = Self::default();
+        let mut seen = false;
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let number = || value.trim().parse::<u64>().ok();
+            match key {
+                "where" => {
+                    seen = true;
+                    status.cloud = value == "cloud";
+                }
+                "ide" => status.ide_here = value == "here",
+                "left" => status.left = number(),
+                "idle" => status.idle = number().unwrap_or(0),
+                "cpu" => status.cpu = number().map_or(0, |n| n.min(u64::from(u32::MAX)) as u32),
+                "due" => status.due = value == "yes",
+                "off_in" => status.off_in = number(),
+                "marker" if !value.trim().is_empty() => status.markers.push(value.to_string()),
+                _ => {}
+            }
+        }
+        seen.then_some(status)
+    }
+
+    /// Whether anything in the VM is working now: a fresh marker, or a
+    /// busy minute within the last [`SWEEP_QUIET_AFTER`].
+    pub fn working(&self) -> bool {
+        !self.markers.is_empty() || self.idle < SWEEP_QUIET_AFTER.as_secs()
+    }
+
+    /// What is working, in words: the markers' reasons, or the CPU.
+    pub fn working_words(&self) -> String {
+        if !self.markers.is_empty() {
+            self.markers.join("; ")
+        } else if self.cpu >= GUEST_BUSY_PERMILLE {
+            format!(
+                "its containers are using {:.0}% of a CPU",
+                f64::from(self.cpu) / 10.0
+            )
+        } else {
+            "its containers were busy in the last few minutes".to_string()
+        }
+    }
+}
+
+/// How long without a busy minute a launch's sweep takes a VM's containers
+/// to be quiet: two of the guest's looks, so one quiet minute in a build
+/// does not count.
+pub const SWEEP_QUIET_AFTER: Duration = Duration::from_secs(150);
+
+/// What a launch's sweep of other projects' VMs does with one that no
+/// window owns (`EnvironmentRegistry::stop_unowned_vms`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepVerdict {
+    /// Stopped, and why.
+    Stop(String),
+    /// Left running: within its time after its IDE left, and working.
+    Keep(String),
+}
+
+/// The sweep's decision on an unowned VM from what its guest said: kept
+/// while it is working and not past its time, stopped otherwise — and
+/// stopped when it said nothing, a guest from before the idle power-off
+/// wrote its state, which powers off five minutes after the IDE in any
+/// case, or one that did not answer.
+pub fn sweep_verdict(status: Option<&DetachedStatus>) -> SweepVerdict {
+    let Some(status) = status else {
+        return SweepVerdict::Stop("it did not say whether anything in it is working".into());
+    };
+    if status.due {
+        return SweepVerdict::Stop("it is past its time".into());
+    }
+    if status.working() {
+        return SweepVerdict::Keep(status.working_words());
+    }
+    SweepVerdict::Stop("nothing in it is working".into())
+}
+
+const GUEST_IDLE_OFF_TEMPLATE: &str = r#"#!/bin/sh
+# The guest's idle power-off, every minute. Written by the IDE
+# (taste_devcontainer::provision::GUEST_IDLE_OFF_SCRIPT, which says why);
+# a change here is a change there.
+#
+# Never while the IDE is here: a client of podman's socket, or an ssh
+# session on port 22 on a cloud host. Once it has gone, a VM on the user's
+# machine powers off when its containers have been quiet for @QUIET@ s,
+# or @CEILING@ s after the IDE left; a cloud host @CLOUD_CEILING@ s after.
+# Quiet: no fresh busy marker ("<until> <reason>" files in @GUEST_BUSY@
+# here and @CONTAINER_BUSY@ in each running container, until on the boot
+# clock) and the containers under @GUEST_USER@'s manager under @PERMILLE@
+# per mille of a CPU. Every time is off /proc/uptime. What it found goes
+# to @STATE_DIR@/state.
+set -u
+root=${TASTE_IDLE_ROOT:-}
+quiet_after=${TASTE_IDLE_QUIET:-@QUIET@}
+ceiling=${TASTE_IDLE_CEILING:-@CEILING@}
+cloud_ceiling=${TASTE_IDLE_CLOUD_CEILING:-@CLOUD_CEILING@}
+grace=${TASTE_IDLE_GRACE:-@GRACE@}
+dir=$root@STATE_DIR@
+mkdir -p "$dir" || exit 0
+rm -f "$root/run/taste-idle-since"
+num() { case ${1:-} in ''|*[!0-9]*) return 1 ;; esac; }
+now=$(cut -d. -f1 "$root/proc/uptime" 2>/dev/null)
+num "$now" || exit 0
+# A time this boot has not reached is not this boot's, and is forgotten.
+past() { v=$(cat "$dir/$1" 2>/dev/null) && num "$v" && [ "$v" -le "$now" ] && echo "$v"; }
+where=local
+[ -f "$root@CLOUD_FLAG@" ] && where=cloud
+markers=$dir/markers.$$
+: > "$markers"
+trap 'rm -f "$markers"' EXIT
+say() {
+  {
+    echo "where=$where"
+    for line in "$@"; do echo "$line"; done
+    sed 's/^/marker=/' "$markers"
+  } > "$dir/state.part" && chmod 644 "$dir/state.part" && mv -f "$dir/state.part" "$dir/state"
+}
+
+# The containers' CPU since the last look, in per mille of one CPU.
+cpu=0
+usage=$(awk '$1 == "usage_usec" { print $2 }' "$root@CGROUP@/cpu.stat" 2>/dev/null)
+if num "$usage"; then
+  was= at=
+  { read -r was at < "$dir/cpu"; } 2>/dev/null
+  if num "$was" && num "$at" && [ "$at" -lt "$now" ] && [ "$usage" -ge "$was" ]; then
+    cpu=$(( (usage - was) / (now - at) / 1000 ))
+  fi
+  echo "$usage $now" > "$dir/cpu"
 fi
-now=$(date +%s)
-if [ ! -f "$state" ]; then
-    echo "$now" > "$state"
-    exit 0
+[ "$cpu" -ge @PERMILLE@ ] && echo "$now" > "$dir/busy"
+
+if ss -Htn state established '( sport = :22 )' 2>/dev/null | grep -q . \
+   || ss -Hx state connected src @SOCKET@ 2>/dev/null | grep -q .; then
+  rm -f "$dir/left" "$dir/due"
+  busy=$(past busy) || busy=0
+  say "ide=here" "cpu=$cpu" "idle=$((now - busy))" "due=no"
+  exit 0
 fi
-since=$(cat "$state")
-if [ $((now - since)) -ge 300 ]; then
-    logger -t taste-idle-off "the IDE has not used this VM for five minutes; powering off"
-    systemctl poweroff
+
+# The IDE is gone. What knows it is working says so: fresh markers, their
+# reasons cut to what a person reads.
+fresh() {
+  while read -r till reason; do
+    num "$till" && [ "$till" -gt "$now" ] || continue
+    printf '%s\n' "$reason" | tr -cd 'A-Za-z0-9 ._:/@()\n-' | cut -c1-@REASON_MAX@
+  done
+}
+for f in "$root@GUEST_BUSY@"/*; do
+  [ -f "$f" ] && [ ! -L "$f" ] && { head -n1 "$f"; echo; }
+done 2>/dev/null | fresh >> "$markers"
+# Each running container's, read as @GUEST_USER@, who runs them.
+runuser -u @GUEST_USER@ -- env XDG_RUNTIME_DIR=/run/user/1000 sh -c '
+  ids=$(podman ps -q) && [ -n "$ids" ] || exit 0
+  for pid in $(podman inspect --format "{{.State.Pid}}" $ids); do
+    for f in /proc/$pid/root@CONTAINER_BUSY@/*; do
+      [ -f "$f" ] && [ ! -L "$f" ] && { head -n1 "$f"; echo; }
+    done
+  done' 2>/dev/null | fresh >> "$markers"
+[ -s "$markers" ] && echo "$now" > "$dir/busy"
+
+left=$(past left) || { left=$now; echo "$now" > "$dir/left"; }
+busy=$(past busy) || busy=0
+since=$left
+[ "$busy" -gt "$since" ] && since=$busy
+away=$((now - left)) quiet=$((now - since)) idle=$((now - busy))
+due=no why=
+if [ "$where" = cloud ]; then
+  off_in=$((cloud_ceiling - away))
+  [ "$away" -ge "$cloud_ceiling" ] && due=yes why="the IDE has been gone $((away / 86400)) days"
+else
+  off_in=$((ceiling - away))
+  if [ ! -s "$markers" ] && [ $((quiet_after - quiet)) -lt "$off_in" ]; then
+    off_in=$((quiet_after - quiet))
+  fi
+  if [ "$away" -ge "$ceiling" ]; then
+    due=yes why="the IDE has been gone $((away / 3600)) hours"
+  elif [ ! -s "$markers" ] && [ "$quiet" -ge "$quiet_after" ]; then
+    due=yes why="nothing has run for $((quiet / 60)) minutes since the IDE left"
+  fi
+fi
+if [ "$due" = yes ]; then
+  due_at=$(past due) || { due_at=$now; echo "$now" > "$dir/due"; }
+  off_in=$((grace - (now - due_at)))
+  [ "$off_in" -lt 0 ] && off_in=0
+else
+  rm -f "$dir/due"
+fi
+say "ide=gone" "left=$away" "cpu=$cpu" "idle=$idle" "quiet=$quiet" "due=$due" "off_in=$off_in"
+if [ "$due" = yes ] && [ "$off_in" -eq 0 ]; then
+  logger -t taste-idle-off "$why; powering off"
+  systemctl poweroff
 fi
 "#;
 pub const GUEST_IDLE_OFF_SERVICE: &str = "[Unit]\nDescription=Power off when the IDE has been gone a while\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/taste-idle-off\n";
@@ -977,19 +1301,14 @@ pub const GUEST_MASKED_UNITS: [&str; 4] = [
     "raid-check.timer",
 ];
 
-/// How long a closed window's VM keeps running before its shutdown is
-/// sent: a relaunch inside this cancels it and finds the VM up
-/// (`VmSession::shutdown_deferred`, `settle_deferred_shutdown`),
-/// where before it found the VM half-way down and waited for the whole
-/// shutdown and the boot after it.
-pub const CLOSE_SHUTDOWN_GRACE: Duration = Duration::from_secs(120);
-
 /// A cloud host's Ignition config, handed to Compute Engine as the
 /// instance's `user-data` (`crate::cloud`). The one guest still configured
 /// by Ignition, because a cloud instance has no credential channel this
 /// release of Fedora CoreOS reads: no SMBIOS strings a project can set, and
 /// no `fw_cfg`. It says what [`guest_credentials`] says to a VM on this
-/// machine, and a test holds the two to the same files.
+/// machine, and a test holds the two to the same files — but for
+/// [`GUEST_CLOUD_FLAG`], which makes it a cloud host to its idle
+/// power-off.
 ///
 /// Deliberately small. Podman is already in FCOS, so what is said here is
 /// who may log in, what the machine is called, that `core` runs podman
@@ -1097,12 +1416,19 @@ pub fn cloud_ignition(spec: &GuestSpec) -> Result<String> {
             "contents": { "source": data_url(contents) },
         }));
     }
-    // ...and stops on its own when the IDE is gone (`GUEST_IDLE_OFF_*`).
+    // ...and stops on its own when the IDE is gone (`GUEST_IDLE_OFF_*`),
+    // as a cloud host does: a week after it left (`GUEST_CLOUD_FLAG`).
+    files.push(serde_json::json!({
+        "path": GUEST_CLOUD_FLAG,
+        "mode": 420,
+        "overwrite": true,
+        "contents": { "source": "data:," },
+    }));
     files.push(serde_json::json!({
         "path": GUEST_IDLE_OFF_SCRIPT_PATH,
         "mode": 493,
         "overwrite": true,
-        "contents": { "source": data_url(GUEST_IDLE_OFF_SCRIPT) },
+        "contents": { "source": data_url(&GUEST_IDLE_OFF_SCRIPT) },
     }));
     units.push(serde_json::json!({
         "name": "taste-idle-off.service",
@@ -1296,7 +1622,7 @@ fn guest_files(spec: &GuestSpec) -> Vec<(String, u32, String)> {
         ));
     }
     for (path, contents) in [
-        (GUEST_IDLE_OFF_SCRIPT_PATH, GUEST_IDLE_OFF_SCRIPT),
+        (GUEST_IDLE_OFF_SCRIPT_PATH, GUEST_IDLE_OFF_SCRIPT.as_str()),
         (GUEST_RECLAIM_SCRIPT_PATH, GUEST_RECLAIM_SCRIPT),
         (GUEST_PRUNE_SCRIPT_PATH, GUEST_PRUNE_SCRIPT),
     ] {
@@ -2985,21 +3311,23 @@ impl VmSession {
         Ok(stats)
     }
 
-    /// Power off every VM of this workspace after `grace`, from a transient
-    /// user timer that outlives this process — the window is closing — and
-    /// that a relaunch inside the grace stops ([`Self::settle_deferred_shutdown`])
-    /// to find the VMs up. A VM's memory is committed while it runs, so
-    /// they do stop; a relaunch within two minutes, the common case while
-    /// working on the IDE itself, no longer costs a whole shutdown and a
-    /// whole boot.
+    /// Leave this workspace's VMs to their guests, which power off once
+    /// the IDE has been gone a while ([`GUEST_IDLE_OFF_SCRIPT`]: half an
+    /// hour quiet, eight hours at most), with a watcher on the host for the
+    /// one thing a guest cannot do for itself — a VM the close marked
+    /// disposable is re-checked, its containers stopped, as it goes down
+    /// ([`DEFERRED_SHUTDOWN_SCRIPT`]). The watcher is a transient user timer
+    /// that outlives this process — the window is closing — and that a
+    /// relaunch stops ([`Self::settle_deferred_shutdown`]).
     ///
-    /// The service the timer starts lists the workspace's running VMs
-    /// itself when it fires, rather than being handed a list at close: a
-    /// VM the registry never registered this session, or one made after
-    /// the close began, is stopped all the same (David, 2026-09-22). One
-    /// timer per workspace, by its name. Blocking, briefly: the close runs
-    /// it off the GTK thread.
-    pub fn shutdown_deferred(&self, workspace_root: &Path, grace: Duration) -> std::io::Result<()> {
+    /// It powered every VM off two minutes after the close until
+    /// 2026-12-02, which ended whatever an agent or a build had going
+    /// (David: "let things continue running while the IDE is detached").
+    /// Its service lists the workspace's running VMs itself each time, so
+    /// a VM the registry never registered this session is watched all the
+    /// same. One timer per workspace, by its name. Blocking, briefly: the
+    /// close runs it off the GTK thread.
+    pub fn shutdown_deferred(&self, workspace_root: &Path) -> std::io::Result<()> {
         // One timer per workspace by construction, not only by the
         // caller's care: one already pending is stopped first, since its
         // name is taken while it is (2026-10-02's sleeper that stopped the
@@ -3008,7 +3336,7 @@ impl VmSession {
         let (program, args) = host_argv(
             self.sandboxed,
             "systemd-run",
-            shutdown_timer_argv(workspace_root, grace),
+            shutdown_timer_argv(workspace_root),
         );
         let status = std::process::Command::new(program)
             .args(args)
@@ -3018,7 +3346,7 @@ impl VmSession {
             .status()?;
         if !status.success() {
             return Err(std::io::Error::other(format!(
-                "systemd-run could not set the shutdown's timer ({status})"
+                "systemd-run could not set the watcher's timer ({status})"
             )));
         }
         Ok(())
@@ -3041,20 +3369,22 @@ impl VmSession {
             .status();
     }
 
-    /// The last window's deferred shutdown of this workspace's VMs, dealt
-    /// with before one of them is brought up — at the top of a reconcile,
-    /// and in every bring-up — and what it was:
+    /// The last window's watcher of this workspace's VMs
+    /// ([`Self::shutdown_deferred`]), dealt with before one of them is
+    /// brought up — at the top of a reconcile, and in every bring-up — and
+    /// what it was:
     ///
-    /// - **still waiting**: its timer stopped, so it never fires, and its
-    ///   service with it.
-    /// - **gone out**: its service is running, and has asked, or is about
-    ///   to ask, the workspace's guests to power off — a guest that heard it
-    ///   stays `active` until qemu exits, and would be taken for a running
-    ///   one. Waited for, up to [`FIRED_SHUTDOWN_WAIT`], so every guest it
-    ///   reached is down before anything starts it again; only then is a
-    ///   service still at it stopped. Not stopped at once: a re-check it
-    ///   is running (`disposable::recheck_script`) is half done, and which
-    ///   guests had the power-off would be anybody's guess.
+    /// - **waiting** between its looks: its timer stopped, so it never
+    ///   fires again, and its service with it.
+    /// - **at work**: its service is running — asking the guests whether
+    ///   they are due, which takes a second, or re-checking and powering
+    ///   one off, after which a guest that heard it stays `active` until
+    ///   qemu exits, and would be taken for a running one. Waited for, up
+    ///   to [`FIRED_SHUTDOWN_WAIT`], so every guest it reached is down
+    ///   before anything starts it again; only then is a service still at
+    ///   it stopped. Not stopped at once: a re-check it is running
+    ///   (`disposable::recheck_script`) is half done, and which guests had
+    ///   the power-off would be anybody's guess.
     /// - **nothing**.
     ///
     /// `domain` is the VM being brought up, for its log, or `None`.
@@ -3084,13 +3414,13 @@ impl VmSession {
         match read().await {
             DeferredShutdown::Cancelled => {
                 let _ = self.systemctl(&["stop", &timer, &service]).await;
-                say("a shutdown was pending from the last window; cancelled, its VMs stay up");
+                say("the last window's watcher of its VMs stopped; they are this window's again");
                 DeferredShutdown::Cancelled
             }
             DeferredShutdown::Fired => {
                 say(&format!(
-                    "the last window's shutdown went out as this one opened; waiting for it to \
-                     power its VMs off (up to {}s) before starting them again",
+                    "the last window's watcher was at work as this one opened; waiting for it \
+                     to finish (up to {}s) before starting its VMs again",
                     FIRED_SHUTDOWN_WAIT.as_secs()
                 ));
                 let deadline = Instant::now() + FIRED_SHUTDOWN_WAIT;
@@ -3102,6 +3432,32 @@ impl VmSession {
             }
             DeferredShutdown::Nothing => DeferredShutdown::Nothing,
         }
+    }
+
+    /// What `vm`'s guest said at its idle power-off's last look
+    /// ([`GUEST_IDLE_STATE`]), read over its ssh in at most ten seconds;
+    /// `None` when it did not answer, or said nothing the idle power-off
+    /// writes. Not a client of podman's socket, so asking is not taken for
+    /// the IDE being back.
+    pub async fn detached_status(&self, vm: &Vm) -> Option<DetachedStatus> {
+        let keys = Keys::for_workspace(&vm.workspace_root);
+        let (program, argv) = keys.ssh_argv(vm.ssh, ["cat", GUEST_IDLE_STATE]);
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new(&program)
+                .args(&argv)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        DetachedStatus::parse(&String::from_utf8_lossy(&output.stdout))
     }
 
     /// Bring a running VM up to what a new VM's credentials write — the
@@ -3976,7 +4332,7 @@ fn guest_tuning_script() -> String {
         .map(|(path, contents)| (path.to_string(), contents, "644"))
         .collect();
     for (path, contents) in [
-        (GUEST_IDLE_OFF_SCRIPT_PATH, GUEST_IDLE_OFF_SCRIPT),
+        (GUEST_IDLE_OFF_SCRIPT_PATH, GUEST_IDLE_OFF_SCRIPT.as_str()),
         (GUEST_RECLAIM_SCRIPT_PATH, GUEST_RECLAIM_SCRIPT),
         (GUEST_PRUNE_SCRIPT_PATH, GUEST_PRUNE_SCRIPT),
     ] {
@@ -4487,7 +4843,7 @@ mod tests {
         }
         assert_eq!(
             files[super::GUEST_IDLE_OFF_SCRIPT_PATH].argument,
-            super::GUEST_IDLE_OFF_SCRIPT
+            *super::GUEST_IDLE_OFF_SCRIPT
         );
         let wanted = &told["systemd.unit-dropin.multi-user.target~taste"].value;
         for (name, contents) in super::GUEST_UNITS {
@@ -5205,41 +5561,376 @@ mod tests {
         assert!(err.contains("left writable"), "{err}");
     }
 
-    /// A closed window's shutdown thaws each guest before asking it to
-    /// power off, waits for them, and terminates the one that did not go.
+    /// A closed window's watcher powers off only a marked VM whose guest
+    /// says it is due, its re-check run first; waits for it, and thaws and
+    /// terminates it when it does not go; leaves the rest to their guests;
+    /// and stops its own timer once none of the workspace's VMs runs.
     #[test]
-    fn a_deferred_shutdown_thaws_and_terminates_a_guest_that_stays() {
+    fn the_watcher_powers_off_only_a_marked_guest_that_is_due() {
         let dir = tempfile::tempdir().unwrap();
         let up = dir.path().join("up");
         let log = dir.path().join("log");
+        let disks = dir.path().join("disks");
+        std::fs::create_dir_all(&disks).unwrap();
         std::fs::write(
             &up,
-            "taste-vm-taste-ws-a.service\ntaste-vm-taste-ws-b.service\n",
+            "taste-vm-taste-ws-a.service\ntaste-vm-taste-ws-b.service\n\
+             taste-vm-taste-ws-c.service\n",
         )
         .unwrap();
-        // `a` goes when asked; `b` ignores the power-off, as a guest qemu
-        // paused does.
+        // `a` is due, and ignores the power-off, as a guest qemu paused
+        // does; `b` is marked and not due; `c` has no re-check at all.
+        std::fs::write(
+            disks.join("taste-ws-a.recheck"),
+            format!(
+                "[ \"${{1:-}}\" = due ] && exit 0\necho 'recheck a' >> '{log}'\nrm -f \"$0\"\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            disks.join("taste-ws-b.recheck"),
+            format!(
+                "[ \"${{1:-}}\" = due ] && exit 1\necho 'recheck b' >> '{log}'\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
         let stubs = format!(
             "systemctl() {{ case \"$*\" in *list-units*) cat '{up}';; \
+             *is-active*) grep -qx \"$4\" '{up}';; \
              *thaw*) echo \"thaw $3\" >> '{log}';; *) echo \"systemctl $*\" >> '{log}';; esac; }}\n\
-             machinectl() {{ echo \"$2 $3\" >> '{log}'; \
-             if [ \"$2 $3\" = 'poweroff taste-ws-a' ]; then grep -v ws-a '{up}' > '{up}.n'; mv '{up}.n' '{up}'; fi; }}\n\
+             machinectl() {{ echo \"$2 $3\" >> '{log}'; }}\n\
              sleep() {{ echo sleep >> '{log}'; }}\n",
             up = up.display(),
             log = log.display(),
         );
-        let (ok, _, err) = sh(
-            &format!("{stubs}{DEFERRED_SHUTDOWN_SCRIPT}"),
-            &["taste-shutdown", "taste-ws-", "/nonexistent", "3"],
-        );
+        let disks_arg = disks.display().to_string();
+        let args = [
+            "taste-shutdown",
+            "taste-ws-",
+            disks_arg.as_str(),
+            "3",
+            "taste-shutdown-ws.timer",
+        ];
+        let (ok, _, err) = sh(&format!("{stubs}{DEFERRED_SHUTDOWN_SCRIPT}"), &args);
         assert!(ok, "{err}");
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
-            "thaw taste-vm-taste-ws-a.service\npoweroff taste-ws-a\n\
-             thaw taste-vm-taste-ws-b.service\npoweroff taste-ws-b\n\
-             sleep\nsleep\nsleep\nterminate taste-ws-b\n"
+            "recheck a\npoweroff taste-ws-a\nsleep\nsleep\nsleep\n\
+             thaw taste-vm-taste-ws-a.service\nterminate taste-ws-a\n"
+        );
+        assert!(disks.join("taste-ws-b.recheck").exists());
+
+        // Nothing of the workspace's running: the watcher ends itself.
+        std::fs::write(&up, "").unwrap();
+        std::fs::write(&log, "").unwrap();
+        let (ok, _, err) = sh(&format!("{stubs}{DEFERRED_SHUTDOWN_SCRIPT}"), &args);
+        assert!(ok, "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "systemctl --user stop taste-shutdown-ws.timer\n"
         );
         assert!(!DEFERRED_SHUTDOWN_SCRIPT.contains('\n'), "one line");
+    }
+
+    /// A guest for the idle power-off to run in: a root of its own for
+    /// `/proc/uptime`, the workload's `cpu.stat`, `/run`, and `/etc`, and
+    /// stand-ins on `PATH` for `ss` (the IDE is here while `ide-here` is),
+    /// `runuser` (the containers' markers, from `container-markers`),
+    /// `logger`, `systemctl` (a power-off is written down, not done), and a
+    /// `date` far off, which nothing should read.
+    struct IdleGuest {
+        dir: tempfile::TempDir,
+    }
+
+    impl IdleGuest {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let stub = |name: &str, body: &str| {
+                let path = bin.join(name);
+                std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(
+                    &path,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o755),
+                )
+                .unwrap();
+            };
+            stub(
+                "ss",
+                "[ -f \"$TASTE_IDLE_ROOT/ide-here\" ] && echo conn; exit 0",
+            );
+            stub(
+                "runuser",
+                "cat \"$TASTE_IDLE_ROOT/container-markers\" 2>/dev/null; exit 0",
+            );
+            stub("logger", "echo \"$*\" >> \"$TASTE_IDLE_ROOT/said\"");
+            stub("systemctl", "echo \"$*\" >> \"$TASTE_IDLE_ROOT/powered\"");
+            stub("date", "echo 4102444800");
+            let guest = Self { dir };
+            std::fs::create_dir_all(guest.path(GUEST_WORKLOAD_CGROUP)).unwrap();
+            std::fs::create_dir_all(guest.path("/proc")).unwrap();
+            guest.cpu(0);
+            guest
+        }
+
+        fn path(&self, at: &str) -> PathBuf {
+            self.dir.path().join(at.trim_start_matches('/'))
+        }
+
+        fn ide(&self, here: bool) {
+            if here {
+                std::fs::write(self.path("ide-here"), "").unwrap();
+            } else {
+                let _ = std::fs::remove_file(self.path("ide-here"));
+            }
+        }
+
+        fn cpu(&self, usec: u64) {
+            std::fs::write(
+                self.path(&format!("{GUEST_WORKLOAD_CGROUP}/cpu.stat")),
+                format!("usage_usec {usec}\nuser_usec {usec}\nsystem_usec 0\n"),
+            )
+            .unwrap();
+        }
+
+        fn cloud(&self) {
+            std::fs::create_dir_all(self.path("/etc/taste")).unwrap();
+            std::fs::write(self.path(GUEST_CLOUD_FLAG), "").unwrap();
+        }
+
+        fn marker(&self, name: &str, line: &str) {
+            let dir = self.path(taste_core::busy::GUEST_DIR);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), line).unwrap();
+        }
+
+        fn container_markers(&self, lines: &str) {
+            std::fs::write(self.path("container-markers"), lines).unwrap();
+        }
+
+        /// One look at `uptime` seconds: what it said, and whether it
+        /// powered the guest off.
+        fn look(&self, uptime: u64) -> (DetachedStatus, bool) {
+            std::fs::write(self.path("/proc/uptime"), format!("{uptime}.42 9.00\n")).unwrap();
+            let _ = std::fs::remove_file(self.path("powered"));
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(GUEST_IDLE_OFF_SCRIPT.as_str())
+                .env("TASTE_IDLE_ROOT", self.dir.path())
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display()),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let state = std::fs::read_to_string(self.path(GUEST_IDLE_STATE)).unwrap();
+            let powered = std::fs::read_to_string(self.path("powered"))
+                .is_ok_and(|said| said.contains("poweroff"));
+            (
+                DetachedStatus::parse(&state).unwrap_or_else(|| panic!("{state}")),
+                powered,
+            )
+        }
+    }
+
+    const QUIET: u64 = DETACHED_QUIET_OFF.as_secs();
+    const CEILING: u64 = DETACHED_CEILING.as_secs();
+    const GRACE: u64 = GUEST_DUE_GRACE.as_secs();
+
+    /// While the IDE is here, the guest never goes, however long it has
+    /// been quiet; once it leaves, a guest whose containers stay quiet goes
+    /// half an hour later, after the grace the host's watcher has.
+    #[test]
+    fn a_quiet_guest_goes_half_an_hour_after_the_ide() {
+        let guest = IdleGuest::new();
+        guest.ide(true);
+        let (said, off) = guest.look(100);
+        assert!(said.ide_here && !said.due && !off, "{said:?}");
+        let (said, off) = guest.look(100 + 10 * CEILING);
+        assert!(said.ide_here && !said.due && !off, "{said:?}");
+
+        let left = 100 + 10 * CEILING + 60;
+        guest.ide(false);
+        let (said, off) = guest.look(left);
+        assert_eq!(said.left, Some(0));
+        assert!(!said.due && !off, "{said:?}");
+        assert_eq!(said.off_in, Some(QUIET));
+        let (said, off) = guest.look(left + QUIET - 60);
+        assert!(!said.due && !off, "{said:?}");
+        assert_eq!(said.off_in, Some(60));
+        let (said, off) = guest.look(left + QUIET);
+        assert!(
+            said.due && !off,
+            "due, and waiting for the watcher: {said:?}"
+        );
+        assert_eq!(said.off_in, Some(GRACE));
+        let (said, off) = guest.look(left + QUIET + GRACE);
+        assert!(said.due && off, "{said:?}");
+    }
+
+    /// A busy minute — the containers past a twentieth of a CPU — puts the
+    /// half hour back to the start, and a guest that has been quiet all
+    /// along still waits its half hour from the IDE leaving.
+    #[test]
+    fn busy_containers_hold_the_guest_up() {
+        let guest = IdleGuest::new();
+        guest.look(1000);
+        let (said, _) = guest.look(1060);
+        assert_eq!(said.cpu, 0);
+        assert_eq!(said.left, Some(60), "the IDE left at the first look");
+        // Half a CPU for the minute: busy.
+        guest.cpu(30_000_000);
+        let (said, _) = guest.look(1120);
+        assert_eq!(said.cpu, 500);
+        assert_eq!(said.idle, 0);
+        assert!(said.working(), "{said:?}");
+        assert_eq!(said.off_in, Some(QUIET));
+        // Quiet since: the half hour from the busy minute, not the IDE.
+        let (said, off) = guest.look(1120 + QUIET - 60);
+        assert!(!said.due && !off && !said.working(), "{said:?}");
+        let (said, _) = guest.look(1120 + QUIET);
+        assert!(said.due, "{said:?}");
+        // Busy again within the grace: not due any more.
+        guest.cpu(30_000_000 + 120_000_000);
+        let (said, off) = guest.look(1120 + QUIET + 60);
+        assert!(!said.due && !off, "{said:?}");
+        // Under the twentieth: not busy.
+        guest.cpu(30_000_000 + 120_000_000 + 2_000_000);
+        let (said, _) = guest.look(1120 + QUIET + 120);
+        assert_eq!(said.cpu, 33);
+        assert_eq!(said.idle, 60);
+    }
+
+    /// A fresh marker, in the guest or in a container, holds the guest up
+    /// however quiet its CPU, and says why; a stale one holds nothing; and
+    /// nothing holds it past the eight hours.
+    #[test]
+    fn markers_hold_the_guest_up_until_the_ceiling() {
+        let guest = IdleGuest::new();
+        guest.look(500);
+        let far = 500 + 2 * CEILING;
+        guest.marker("agent", &format!("{far} agent turn in primary\n"));
+        guest.container_markers(&format!(
+            "{far} task build (agent)\n{} stale task\n{far} bad;$(reboot)\n",
+            500 + 10
+        ));
+        let (said, off) = guest.look(500 + QUIET + GRACE + 60);
+        assert!(!said.due && !off, "{said:?}");
+        assert_eq!(
+            said.markers,
+            ["agent turn in primary", "task build (agent)", "bad(reboot)"]
+        );
+        assert!(said.working());
+        assert_eq!(
+            sweep_verdict(Some(&said)),
+            SweepVerdict::Keep("agent turn in primary; task build (agent); bad(reboot)".into())
+        );
+        assert_eq!(said.off_in, Some(CEILING - QUIET - GRACE - 60));
+        // At the ceiling, markers or not.
+        let (said, off) = guest.look(500 + CEILING);
+        assert!(said.due && !off, "{said:?}");
+        let (said, off) = guest.look(500 + CEILING + GRACE);
+        assert!(said.due && off, "{said:?}");
+        // A marker gone stale holds nothing.
+        let guest = IdleGuest::new();
+        guest.look(500);
+        guest.marker("agent", "600 agent turn\n");
+        let (said, _) = guest.look(550);
+        assert_eq!(said.markers, ["agent turn"]);
+        // ...counted quiet from the last look that found it fresh.
+        let (said, _) = guest.look(550 + QUIET);
+        assert!(said.markers.is_empty() && said.due, "{said:?}");
+    }
+
+    /// A cloud host's one rule is the week, however quiet it is.
+    #[test]
+    fn a_cloud_host_runs_a_week_after_the_ide() {
+        let guest = IdleGuest::new();
+        guest.cloud();
+        let (said, _) = guest.look(100);
+        assert!(said.cloud && !said.due, "{said:?}");
+        let week = CLOUD_DETACHED_CEILING.as_secs();
+        let (said, off) = guest.look(100 + 86_400);
+        assert!(!said.due && !off, "a quiet day is nothing: {said:?}");
+        assert_eq!(said.off_in, Some(week - 86_400));
+        let (said, off) = guest.look(100 + week);
+        assert!(said.due && !off, "{said:?}");
+        let (_, off) = guest.look(100 + week + GRACE);
+        assert!(off);
+    }
+
+    /// The boot clock is the only clock: a wall clock years ahead moves
+    /// nothing, a time in its state this boot has not reached is
+    /// forgotten rather than counted, and the IDE coming back clears what
+    /// its absence had counted.
+    #[test]
+    fn only_the_boot_clock_counts() {
+        let guest = IdleGuest::new();
+        // `date` says 2100 throughout (the stand-in): nothing reads it.
+        let (said, _) = guest.look(5000);
+        assert_eq!(said.off_in, Some(QUIET));
+        // A state from later than now — not this boot's — is forgotten.
+        std::fs::write(
+            guest.path(&format!("{GUEST_IDLE_STATE_DIR}/left")),
+            "999999",
+        )
+        .unwrap();
+        std::fs::write(
+            guest.path(&format!("{GUEST_IDLE_STATE_DIR}/busy")),
+            "999999",
+        )
+        .unwrap();
+        let (said, off) = guest.look(5060);
+        assert_eq!(said.left, Some(0), "{said:?}");
+        assert!(!said.due && !off);
+        // The IDE back, then gone again: counted from the second leaving.
+        guest.look(5000 + QUIET + GRACE);
+        guest.ide(true);
+        let (said, _) = guest.look(5000 + QUIET + GRACE + 60);
+        assert!(said.ide_here && said.left.is_none());
+        guest.ide(false);
+        let (said, off) = guest.look(5000 + QUIET + GRACE + 120);
+        assert_eq!(said.left, Some(0));
+        assert!(!said.due && !off);
+    }
+
+    /// The sweep's decision: kept while working within its time, stopped
+    /// when past it, quiet, or silent.
+    #[test]
+    fn the_sweep_stops_only_a_guest_that_is_quiet_or_past_its_time() {
+        let parse = |text: &str| DetachedStatus::parse(text).unwrap();
+        assert!(matches!(sweep_verdict(None), SweepVerdict::Stop(_)));
+        assert_eq!(
+            DetachedStatus::parse("ok\n"),
+            None,
+            "not the idle power-off's"
+        );
+        let busy = parse("where=local\nide=gone\nleft=600\ncpu=800\nidle=0\ndue=no\noff_in=1800\n");
+        assert_eq!(
+            sweep_verdict(Some(&busy)),
+            SweepVerdict::Keep("its containers are using 80% of a CPU".into())
+        );
+        let lately = parse("where=local\nide=gone\nleft=600\ncpu=3\nidle=60\ndue=no\n");
+        assert!(matches!(
+            sweep_verdict(Some(&lately)),
+            SweepVerdict::Keep(_)
+        ));
+        let quiet = parse("where=local\nide=gone\nleft=600\ncpu=3\nidle=600\ndue=no\n");
+        assert!(matches!(sweep_verdict(Some(&quiet)), SweepVerdict::Stop(_)));
+        let past = parse(
+            "where=local\nide=gone\nleft=30000\ncpu=900\nidle=0\ndue=yes\nmarker=agent turn\n",
+        );
+        assert!(matches!(sweep_verdict(Some(&past)), SweepVerdict::Stop(_)));
+        let marked = parse("where=local\nide=gone\nleft=600\ncpu=0\nidle=900\ndue=no\nmarker=x\n");
+        assert_eq!(sweep_verdict(Some(&marked)), SweepVerdict::Keep("x".into()));
     }
 
     /// The disk guard's reading of every VM unit: what each has written,
@@ -5269,12 +5960,13 @@ mod tests {
     #[test]
     fn a_workspaces_shutdown_is_a_timer_named_for_it() {
         let root = Path::new("/work/proj");
-        let argv = shutdown_timer_argv(root, Duration::from_secs(120));
+        let argv = shutdown_timer_argv(root);
         for want in [
             format!("--unit={}", shutdown_unit(root)),
-            "--on-active=120".into(),
-            // Gone when it fires, so a timer still there is still waiting.
-            "--timer-property=RemainAfterElapse=no".into(),
+            "--on-active=60".into(),
+            // Every minute, until it stops itself.
+            "--timer-property=OnUnitActiveSec=60".into(),
+            format!("{}.timer", shutdown_unit(root)),
         ] {
             assert!(argv.contains(&want), "{want} missing from {argv:?}");
         }
@@ -5849,6 +6541,12 @@ mod tests {
         for file in config["storage"]["files"].as_array().unwrap() {
             let path = file["path"].as_str().unwrap();
             let contents = decode(file["contents"]["source"].as_str().unwrap());
+            // The one thing a cloud host says that a VM here does not: that
+            // it is one, for its idle power-off's week.
+            if path == GUEST_CLOUD_FLAG {
+                assert!(!files.contains_key(path), "a VM here is not a cloud host");
+                continue;
+            }
             let line = &files[path];
             if line.kind == "f+^" {
                 assert_eq!(told[&line.argument].value, contents, "{path}");

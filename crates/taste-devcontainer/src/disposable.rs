@@ -47,12 +47,16 @@
 //! within the shutdown's grace — the common case — then found every job an
 //! agent had left running killed (2026-10-11: a mail restore, twice). So
 //! the close looks at the VM as it runs, marks it, and leaves beside the
-//! marker a re-check ([`recheck_script`]): the deferred shutdown's timer
-//! runs it just before it powers the VM off, which is when stopping the
-//! containers costs nothing, and it looks again with them stopped and takes
-//! the marker back when anything moved since. A relaunch cancels the
-//! timer and finds the containers up; a shutdown still marks only a VM
-//! that was quiet.
+//! marker a re-check ([`recheck_script`]): the close's watcher runs it once
+//! the guest says it is due to power off — its work done, or its hours up
+//! (`provision::GUEST_IDLE_OFF_SCRIPT`) — which is when stopping the
+//! containers costs nothing, and it looks again with them stopped and
+//! takes the marker back when anything moved since. Since 2026-12-02 the
+//! VM runs on after its close for as long as anything in it works, so the
+//! marker is honoured only once its re-check has run ([`still_disposable`]):
+//! a VM whose guest powered itself off with no watcher to ask may hold
+//! what that work wrote. A relaunch stops the watcher and finds the
+//! containers up.
 
 use std::path::{Path, PathBuf};
 
@@ -92,11 +96,13 @@ pub fn recheck_path(domain: &str) -> PathBuf {
     disks_dir().join(format!("{domain}.recheck"))
 }
 
-/// The VMs this process brought back into use still marked: their window's
-/// close found nothing on them this machine lacked. What differs from the
-/// folder on such a VM's return was done on this side, and wins
+/// The VMs this process brought back into use clean ([`returns_clean`]):
+/// their window's close found nothing on them this machine lacked, and
+/// nothing has run on them since that could have changed it. What differs
+/// from the folder on such a VM's return was done on this side, and wins
 /// (`peer::give_checkout_the_folder`) — whether the VM shut down in
-/// between or was met still running inside the deferred shutdown's grace.
+/// between, its re-check confirming the marker, or was met still running
+/// within [`CLEAN_RETURN_WINDOW`] of the close.
 /// The marker is a synchronization point: the close found Personal holding
 /// nothing the folder lacks, and while the IDE is gone the folder is the
 /// only side anyone works on. That holds from the close, not from the
@@ -109,10 +115,42 @@ pub fn recheck_path(domain: &str) -> PathBuf {
 static CLEAN_RETURNS: tracing_mutex::stdsync::Mutex<Vec<String>> =
     tracing_mutex::stdsync::Mutex::new(Vec::new());
 
-/// `vm` is being brought into use: remember whether it comes back marked.
-/// Asked before its marker is withdrawn, which the bring-up does next.
+/// How long after its window's close a VM met still running, its marker
+/// not yet confirmed by its re-check, still comes back clean: the
+/// relaunch the old two-minute shutdown's grace was for. Past it, what
+/// the close left running — a build, a task, an agent, which go on since
+/// 2026-12-02 — may have written to Personal since the look, so its return
+/// keeps the ordinary rules, where nothing is overwritten unasked.
+pub const CLEAN_RETURN_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether `vm` comes back clean as of `now` (seconds since the epoch):
+/// marked, and either confirmed — its re-check ran with its containers
+/// stopped as it went down, or it never had one — or met within
+/// [`CLEAN_RETURN_WINDOW`] of the close's look.
+fn returns_clean(vm: &Vm, now: u64) -> bool {
+    clean_by(
+        read_marker(vm).map(|marker| marker.marked_at),
+        recheck_path(&vm.domain).exists(),
+        now,
+    )
+}
+
+/// [`returns_clean`] from what it reads: when the marker was written, if
+/// there is one, and whether its re-check is still to run.
+fn clean_by(marked_at: Option<u64>, recheck_pending: bool, now: u64) -> bool {
+    marked_at.is_some_and(|marked_at| {
+        !recheck_pending || now.saturating_sub(marked_at) <= CLEAN_RETURN_WINDOW.as_secs()
+    })
+}
+
+/// `vm` is being brought into use: remember whether it comes back clean
+/// ([`returns_clean`]). Asked before its marker is withdrawn, which the
+/// bring-up does next.
 pub fn note_return(vm: &Vm) {
-    if is_marked(vm) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if returns_clean(vm, now) {
         let mut clean = CLEAN_RETURNS.lock().unwrap();
         if !clean.contains(&vm.domain) {
             clean.push(vm.domain.clone());
@@ -147,13 +185,14 @@ fn disk_inode(vm: &Vm) -> Option<u64> {
 
 /// Whether `vm` carries a marker that still describes its disk.
 pub fn is_marked(vm: &Vm) -> bool {
-    let Ok(text) = std::fs::read_to_string(marker_path(&vm.domain)) else {
-        return false;
-    };
-    let Ok(marker) = serde_json::from_str::<Marker>(&text) else {
-        return false;
-    };
-    marker.domain == vm.domain && Some(marker.disk_inode) == disk_inode(vm)
+    read_marker(vm).is_some()
+}
+
+/// `vm`'s marker, when it has one that still describes its disk.
+fn read_marker(vm: &Vm) -> Option<Marker> {
+    let text = std::fs::read_to_string(marker_path(&vm.domain)).ok()?;
+    let marker = serde_json::from_str::<Marker>(&text).ok()?;
+    (marker.domain == vm.domain && Some(marker.disk_inode) == disk_inode(vm)).then_some(marker)
 }
 
 fn write_marker(vm: &Vm, checkouts: Vec<String>) -> Result<()> {
@@ -254,12 +293,18 @@ echo END
     )
 }
 
-/// The re-check the deferred shutdown runs for a marked VM just before it
-/// shuts it down: the same look, with the containers stopped now, since the
-/// VM is going down; the marker taken back unless the report is the one the
-/// close's look saw (`digest`, the SHA-256 of its output). A guest that does
-/// not answer reports nothing, which is not that report either. It removes
-/// itself.
+/// The re-check the close's watcher runs for a marked VM just before it
+/// powers it off (`provision::DEFERRED_SHUTDOWN_SCRIPT`): the same look,
+/// with the containers stopped now, since the VM is going down; the marker
+/// taken back unless the report is the one the close's look saw (`digest`,
+/// the SHA-256 of its output). A guest that does not answer reports
+/// nothing, which is not that report either. It removes itself — and until
+/// it has, the marker is not honoured ([`still_disposable`]): a VM that
+/// went down without it, its guest powering itself off with no watcher to
+/// ask, may have been written to after the close's look, by the work the
+/// guest kept running. Run with `due`, it only asks the guest whether it is
+/// due to power off (`provision::GUEST_IDLE_STATE`), and says so by its
+/// exit.
 pub fn recheck_script(vm: &Vm, digest: &str) -> String {
     let keys = Keys::for_workspace(&vm.workspace_root);
     let quote = |arg: &str| format!("'{}'", arg.replace('\'', "'\\''"));
@@ -287,6 +332,10 @@ fn recheck_text(domain: &str, remote: &str, look: &str, digest: &str, marker: &P
     let quote = |arg: &str| format!("'{}'", arg.replace('\'', "'\\''"));
     format!(
         "# taste-ide: before {domain}'s deferred shutdown, confirm its disposable marker\n\
+         # (with `due`: only whether its guest is due to power off)\n\
+         if [ \"${{1:-}}\" = due ]; then\n\
+         echo 'cat {state}' | {remote} 2>/dev/null | grep -qx 'due=yes'; exit $?\n\
+         fi\n\
          got=$({remote} <<'TASTE_REPORT_EOF' | sha256sum | cut -d' ' -f1\n\
          {look}TASTE_REPORT_EOF\n\
          )\n\
@@ -294,6 +343,7 @@ fn recheck_text(domain: &str, remote: &str, look: &str, digest: &str, marker: &P
          rm -f \"$0\"\n",
         digest = quote(digest),
         marker = quote(&marker.display().to_string()),
+        state = crate::provision::GUEST_IDLE_STATE,
     )
 }
 
@@ -564,19 +614,54 @@ pub async fn mark_workspace_vms(workspace_root: &Path) -> Vec<(String, Result<Ve
     verdicts
 }
 
-/// A VM on this host that may be removed to make room: shut off, marked,
-/// and not owned by an IDE that is open — which could bring it up at any
-/// moment, and would withdraw the marker as it did.
+/// A VM on this host that may be removed to make room: shut off, marked
+/// with its re-check run, and not owned by an IDE that is open — which
+/// could bring it up at any moment, and would withdraw the marker as it
+/// did.
 fn may_clear(vm: &Vm) -> bool {
     vm.state == VmState::ShutOff && still_disposable(vm)
 }
 
-/// Whether `vm` carries its marker and no open window owns it, as of now:
+/// A marked VM's re-check, run now — before something other than the
+/// close's watcher stops it, as a launch's sweep of other projects' VMs
+/// does — so the marker is confirmed or taken back, as the watcher would
+/// have (`recheck_script`). Nothing when it has none. At most a minute.
+pub async fn run_recheck(domain: &str) {
+    let path = recheck_path(domain);
+    if !path.exists() {
+        return;
+    }
+    // On the host, as the watcher runs it: its ssh needs no way out of a
+    // sandbox.
+    let (program, args) = taste_core::podman::host_argv(
+        taste_core::podman::sandboxed(),
+        "sh",
+        [path.display().to_string()],
+    );
+    let ran = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        tokio::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await;
+    if !matches!(ran, Ok(Ok(status)) if status.success()) {
+        tracing::warn!("{domain}: its disposable marker's re-check did not finish");
+    }
+}
+
+/// Whether `vm` carries its marker, confirmed by its re-check, and no open
+/// window owns it, as of now:
 /// what a disposal asks again at the moment it removes the VM
 /// (`VmSession::dispose`), after [`may_clear`] chose it from a listing a
 /// while before.
 pub(crate) fn still_disposable(vm: &Vm) -> bool {
     is_marked(vm)
+        && !recheck_path(&vm.domain).exists()
         && !(!vm.workspace_root.as_os_str().is_empty()
             && taste_core::instance::held_elsewhere(&vm.workspace_root))
 }
@@ -987,6 +1072,21 @@ mod tests {
         assert!(!idle_past(&vm, day(7), |_| day(8)));
     }
 
+    /// A marked VM comes back clean once its re-check confirmed the
+    /// marker, or within the relaunch's two minutes of the close while it
+    /// is still to run; past that, what the close left running may have
+    /// written since, and it is not.
+    #[test]
+    fn a_vm_comes_back_clean_only_confirmed_or_soon() {
+        assert!(!clean_by(None, false, 1000));
+        assert!(clean_by(Some(10), false, 1_000_000), "confirmed");
+        assert!(clean_by(Some(1000), true, 1000 + 120), "the relaunch");
+        assert!(
+            !clean_by(Some(1000), true, 1000 + 121),
+            "hours of work since"
+        );
+    }
+
     #[test]
     fn a_report_cut_short_is_not_read_as_a_short_one() {
         assert!(parse_report("CHECKOUT primary\nOBJ abc\n").is_err());
@@ -1202,5 +1302,28 @@ mod tests {
         assert!(!run("false"), "no answer: the marker goes");
         std::fs::write(checkout.join("a.txt"), "two\n").unwrap();
         assert!(!run("sh -s"), "the checkout moved: the marker goes");
+
+        // `due` only asks the guest, by the state its idle power-off wrote,
+        // and leaves the marker and itself where they are.
+        let due = |remote: &str| {
+            std::fs::write(&marker, "").unwrap();
+            let script = dir.path().join("vm.recheck");
+            std::fs::write(&script, recheck_text("vm", remote, &look, &digest, &marker)).unwrap();
+            let said = std::process::Command::new("sh")
+                .arg(&script)
+                .arg("due")
+                .status()
+                .unwrap()
+                .success();
+            assert!(
+                script.exists() && marker.exists(),
+                "a question changes nothing"
+            );
+            said
+        };
+        let state = |lines: &str| format!("sh -c 'cat > /dev/null; printf \"{lines}\"'");
+        assert!(due(&state("where=local\\nide=gone\\ndue=yes\\n")));
+        assert!(!due(&state("where=local\\nide=gone\\ndue=no\\n")));
+        assert!(!due("false"), "no answer: not due");
     }
 }
