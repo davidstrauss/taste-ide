@@ -267,7 +267,42 @@ serves, for every environment in its VM:
   client sees, and the next prompt continues the conversation. So an agent
   keeps working with the window shut exactly while some client holding
   the credential is attached: the IDE's headless keeper on this machine,
-  or on another machine of the user's that stays on.
+  or on another machine of the user's that stays on, or an oracle (below).
+
+**A credential oracle beside the cloud hosts.** David, 2026-12-02: "I also
+wouldn't oppose deploying a credential proxy/oracle alongside cloud envs.
+The goal is isolation, not strictly localness." So what the credential
+needs is a home no agent's VM can reach into, not this machine in
+particular. An oracle is the auth proxy run as a service of its own in
+the project's cloud, and it is a client in this design's sense: it
+attaches to stations and offers model access, as the keeper does, and
+nothing else.
+
+- **Its own machine and identity.** A Cloud Run service (or a small VM),
+  never a process on a host that runs environments. The credential sits in
+  Secret Manager, readable only by the oracle's service account; the hosts'
+  service account cannot read it, so a container that broke out into a
+  host's guest still finds no credential there and no identity that can
+  fetch one.
+- **The same placeholders.** A client the user drives (the IDE) mints an
+  environment's placeholder and registers it with the oracle as it does
+  with its own proxy, so a placeholder means the same thing wherever it
+  is honoured, and revoking it at the IDE revokes it at the oracle at the
+  next sync.
+- **Reached by the station, not the container.** The station dials the
+  oracle; the container still reaches only the station. The guest's
+  egress rules gain one allowance, for the station's process and the
+  oracle's address alone, and the containers' rules stay as they are.
+- **What the proxy reads, it reports.** The quota headers, spend, and the
+  Plan gauge travel from the oracle to the stations and on to every
+  client, so moving the credential costs the IDE none of its gauges.
+- **It is the cloud's answer to "every client off".** With this machine off
+  and an oracle deployed, a cloud host's agents keep thinking for the
+  host's week, and a phone can prompt them.
+
+For VMs on this machine the keeper stays the oracle: it is isolated from
+every VM already, and a second one would add a moving part and no
+isolation.
 - **The window-free MCP tools** (agent-continuity's first kind), the same
   `taste_serve` code the window runs, with the disk as the truth.
 - **Requests that need the user**: kept and served to whichever client
@@ -328,9 +363,14 @@ territory, not this note's).
 ### What it costs
 
 - **Model access needs a credential-holding client attached.** With
-  every one of them off, a VM elsewhere still serves its record, kept
-  requests, and tools to a phone, but its agents cannot think: a prompt
-  sent from the phone waits for a client that can lend them model access.
+  every one of them off and no oracle deployed, a VM elsewhere still
+  serves its record, kept requests, and tools to a phone, but its agents
+  cannot think: a prompt sent from the phone waits for a client that can
+  lend them model access.
+- **An oracle is infrastructure in the user's project**: a service to
+  deploy, a secret to keep current when the credential is renewed, and
+  roles added to `gcp-setup.sh`'s custom role (with the test that holds
+  that list equal to the crate's).
 - **Shipping and updating the station** in every VM. The station is the
   IDE's own code, so its version follows the IDE's: a client newer than a
   station updates it when no turn is running, and supports stations one
@@ -349,10 +389,13 @@ Build toward Path B′, in an order that does not commit to it early:
   window-bound holds, the event queue as a numbered feed, and attach by
   sequence number. All of it lives in `taste_serve` and runs the same
   whether it ends up in a host-side keeper or a station in the VM.
-- **Settled (David, 2026-12-02):** credentials stay in the IDE or another
-  client, so the keeper is built as agent-continuity designs it, as the
-  headless client that holds the credential; stations, when they come,
-  forward model requests to it rather than holding anything.
+- **Settled (David, 2026-12-02):** the credential lives where no agent's
+  VM can reach it ("The goal is isolation, not strictly localness"): with
+  the IDE, the keeper, or another client on the user's machines, or an
+  oracle of its own beside the cloud hosts. Never in a VM that runs
+  environments, guest or container. The keeper is built as
+  agent-continuity designs it; stations, when they come, forward model
+  requests to whichever of these is attached.
 - **Path A** stays available as a per-project opt-in if a phone is wanted
   before B′ exists, with its larger exposure (a full account token in the
   container) said plainly where it is turned on.
