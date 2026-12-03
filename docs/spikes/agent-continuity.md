@@ -114,8 +114,12 @@ itself, works with no IDE and no keeper, capped by the shutdown policy's
 ceiling, and is shown on re-attach as an act and an amber mark on the
 environment's row.
 
-**Handover:** the IDE's close path starts the keeper and waits for its
-hello; after a crash, a standby keeper started at launch attaches when the
+**Handover:** first, the close brings back everything the user has seen:
+every environment's committed work fetched into its host-side peer and its
+uncommitted work snapshotted there, and the folder brought up to date with
+Personal (David, 2026-12-02: "at IDE exit, … all work the user has seen up
+to that point is synced back, especially committed work"); only then does
+the IDE's close path start the keeper and wait for its hello; after a crash, a standby keeper started at launch attaches when the
 instance lock frees. A new IDE takes the lock and attaches (newest wins),
 then stops the keeper, which drains for up to ten minutes and exits. A
 keeper whose attachments have all ended (its VMs stopped) exits after five
