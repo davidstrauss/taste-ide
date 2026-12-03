@@ -254,14 +254,20 @@ serves, for every environment in its VM:
   as the authority. Today the record is the IDE's, on this host; in this
   shape each client keeps a copy brought up to date by sequence number.
   Existing records are read once to seed it and never rewritten.
-- **Model access.** The auth proxy runs in the station, holding the
-  project's credential, and the agent still gets only a placeholder. The
-  credential moves from this host's process into the VM's guest. It stays
-  out of reach of the agent and of repository code, which are confined to
-  their container, but a container escape into the guest would now reach it.
-  That is the one boundary this shape weakens, and it is the price of model
-  access with this machine off; Path A has the same exposure, and worse,
-  since there the token is in the container.
+- **Model access, forwarded to a client.** The credential stays with
+  clients (David, 2026-12-02: "I want to keep credentials in the IDE or
+  other client"); no VM holds it, guest or container. The agent still
+  gets a placeholder and a base URL, which now lead to the station, and the
+  station forwards each model request to an attached client that offers
+  model access, which checks the placeholder, puts the credential on, and
+  streams the answer back: the auth proxy, unchanged, at the client's end
+  of the attachment. With no such client attached, a request is held (a
+  quick restart rides it out), then refused with the same honest words as
+  a window-bound tool, and the turn ends there; it is an event every
+  client sees, and the next prompt continues the conversation. So an agent
+  keeps working with the window shut exactly while some client holding
+  the credential is attached: the IDE's headless keeper on this machine,
+  or on another machine of the user's that stays on.
 - **The window-free MCP tools** (agent-continuity's first kind), the same
   `taste_serve` code the window runs, with the disk as the truth.
 - **Requests that need the user**: kept and served to whichever client
@@ -279,11 +285,15 @@ the record stays exactly-once without a "newest attachment wins" rule
 between clients.
 
 **What becomes of the keeper on this host** (agent-continuity phase 5).
-For VMs on this machine, the station does the keeper's job from inside the
-VM, so the host-side keeper is not needed for model access or tools. With
-this machine off, its VMs are off too, so nothing is lost. What stays
-host-side is the close's sync of the user's work into the peers, which
-already runs before the IDE exits.
+It becomes a headless client: the one that holds the credential and
+offers model access while no window does, exactly as agent-continuity
+designs it. The MCP tools, the record, and kept requests are the
+station's, so the keeper does not serve those once stations exist; until
+then it does, from the same `taste_serve` code. A phone is a client that
+offers no model access: a browser page is suspended in the background,
+which a stream of model output cannot ride, and a key in a page's storage
+is a key on a phone. What also stays host-side is the close's sync of the
+user's work into the peers, which already runs before the IDE exits.
 
 **The fleet view** is assembled by a client from every station it can
 reach. Each station reports its own environments. A phone reaches them
@@ -317,7 +327,10 @@ territory, not this note's).
 
 ### What it costs
 
-- **The credential in the guest**, as above.
+- **Model access needs a credential-holding client attached.** With
+  every one of them off, a VM elsewhere still serves its record, kept
+  requests, and tools to a phone, but its agents cannot think: a prompt
+  sent from the phone waits for a client that can lend them model access.
 - **Shipping and updating the station** in every VM. The station is the
   IDE's own code, so its version follows the IDE's: a client newer than a
   station updates it when no turn is running, and supports stations one
@@ -336,10 +349,10 @@ Build toward Path B′, in an order that does not commit to it early:
   window-bound holds, the event queue as a numbered feed, and attach by
   sequence number. All of it lives in `taste_serve` and runs the same
   whether it ends up in a host-side keeper or a station in the VM.
-- **David's decision before phase 5's placement:** whether the project's
-  credential may live in a VM's guest (Path B′) or must stay on this
-  machine (the keeper as agent-continuity designs it). Everything else in
-  B′ follows from that one answer.
+- **Settled (David, 2026-12-02):** credentials stay in the IDE or another
+  client, so the keeper is built as agent-continuity designs it, as the
+  headless client that holds the credential; stations, when they come,
+  forward model requests to it rather than holding anything.
 - **Path A** stays available as a per-project opt-in if a phone is wanted
   before B′ exists, with its larger exposure (a full account token in the
   container) said plainly where it is turned on.
