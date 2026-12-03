@@ -3883,8 +3883,9 @@ impl VmSession {
 
     /// `vm` removed to make room, or after long disuse, only if it may
     /// still go at the moment it goes — not as a snapshot taken a while
-    /// before judged it: shut off, carrying its disposable marker, and
-    /// held by no open window (`disposable::still_disposable`). A
+    /// before judged it: shut off, recorded as synced at its IDE's exit and
+    /// confirmed unchanged since, and held by no open window
+    /// (`disposable::still_clearable`). A
     /// bring-up in this process holds it off ([`BRINGING_UP`]), and one in
     /// another window does too, through the VM's use lock
     /// ([`use_lock_path`]), which a bring-up holds from the moment it
@@ -3898,7 +3899,7 @@ impl VmSession {
         let Some(_held) = crate::guest::try_lock_file(use_lock_path(&vm.domain)).await? else {
             return Ok(false);
         };
-        if self.state(vm).await? != VmState::ShutOff || !crate::disposable::still_disposable(vm) {
+        if self.state(vm).await? != VmState::ShutOff || !crate::disposable::still_clearable(vm) {
             return Ok(false);
         }
         self.remove(vm).await?;
@@ -3915,6 +3916,7 @@ impl VmSession {
             vm.disk_path(),
             vm.record_path(),
             crate::disposable::marker_path(&vm.domain),
+            crate::disposable::legacy_marker_path(&vm.domain),
             crate::disposable::recheck_path(&vm.domain),
             vm.serial_log_path(),
             use_lock_path(&vm.domain),

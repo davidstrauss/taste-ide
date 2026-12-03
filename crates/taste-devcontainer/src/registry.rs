@@ -4152,6 +4152,44 @@ impl EnvironmentRegistry {
 /// running with no window open, by the folder each VM's XML names.
 /// The projects VMs belong to, by folder name (the domain where a VM
 /// names no folder).
+/// `jobs` run at once on the blocking pool, each held to `bound`: what each
+/// came to, in `jobs`' order, one that ran past it said so — it goes on in
+/// the background, and nothing waits for it. What a close brings home from
+/// the environments with (`EnvironmentRegistry::bring_home_for_close`), so
+/// a VM that does not answer holds the close for `bound` at most, not for
+/// the sum of them.
+pub async fn bounded_each<F>(
+    jobs: Vec<(EnvironmentId, F)>,
+    bound: std::time::Duration,
+) -> Vec<(EnvironmentId, std::result::Result<(), String>)>
+where
+    F: FnOnce() -> anyhow::Result<()> + Send + 'static,
+{
+    // Every one started before any is waited for, so they run at once and
+    // the wait is the slowest's, held to `bound`.
+    let running: Vec<_> = jobs
+        .into_iter()
+        .map(|(id, job)| {
+            let work = tokio::spawn(tokio::time::timeout(
+                bound,
+                tokio::task::spawn_blocking(job),
+            ));
+            (id, work)
+        })
+        .collect();
+    let mut came = Vec::new();
+    for (id, work) in running {
+        let result = match work.await {
+            Ok(Ok(Ok(Ok(())))) => Ok(()),
+            Ok(Ok(Ok(Err(e)))) => Err(format!("{e:#}")),
+            Ok(Ok(Err(e))) | Err(e) => Err(format!("it stopped: {e}")),
+            Ok(Err(_)) => Err(format!("did not answer in {} s", bound.as_secs())),
+        };
+        came.push((id, result));
+    }
+    came
+}
+
 fn project_names(vms: &[Vm]) -> Vec<String> {
     vms.iter()
         .map(|vm| {
@@ -4919,6 +4957,49 @@ impl EnvironmentRegistry {
                 }
             }
         }
+    }
+
+    /// The agent environments a close brings their work home from: every
+    /// one that is up, its container running, so its checkout answers
+    /// (David, 2026-12-02: "at IDE exit, … all work the user has seen up to
+    /// that point is synced back, especially committed work"). Personal is
+    /// not among them: the close's own snapshot and folder sync are its.
+    pub fn up_for_close(&self) -> Vec<EnvironmentId> {
+        self.list()
+            .into_iter()
+            .filter(|s| {
+                !s.id().is_primary() && matches!(s.state(), SupervisorState::Running { .. })
+            })
+            .map(|s| s.id().clone())
+            .collect()
+    }
+
+    /// The close's bringing home of `envs`' work, each at most `bound`, all
+    /// at once — each its own checkout and its own peer, so nothing they do
+    /// meets: its commits fetched into its peer here, its branches and
+    /// `agents/<env>` with them (`crate::peer::PEER_REFSPECS`), and its
+    /// uncommitted work snapshotted into the peer, as Personal's is
+    /// (`Supervisor::snapshot_and_sync_blocking`). Nothing is stopped: the
+    /// environment, its container, and its agent go on. Each environment
+    /// with what it came to, in `envs`' order; one that did not answer in
+    /// `bound` is said so, and what it holds stays in its checkout.
+    pub async fn bring_home_for_close(
+        self: &Arc<Self>,
+        envs: Vec<EnvironmentId>,
+        bound: std::time::Duration,
+    ) -> Vec<(EnvironmentId, std::result::Result<(), String>)> {
+        let jobs = envs
+            .into_iter()
+            .map(|id| {
+                let supervisor = self.get(&id);
+                let job = move || match supervisor {
+                    Some(supervisor) => supervisor.snapshot_and_sync_blocking(),
+                    None => anyhow::bail!("it is gone"),
+                };
+                (id, job)
+            })
+            .collect();
+        bounded_each(jobs, bound).await
     }
 
     /// The environments being moved to another VM right now.
@@ -6688,6 +6769,48 @@ pub fn mint_environment_id(
 
 #[cfg(test)]
 mod tests {
+    /// A close's bringing home of the environments' work: all at once, so
+    /// the wait is the slowest one's, not their sum; one that does not
+    /// answer is held to the bound and said so, and does not hold the rest;
+    /// one that fails is named with why; and what each came to is in the
+    /// order asked.
+    #[tokio::test]
+    async fn the_close_brings_each_environment_home_at_once_and_bounded() {
+        let id = |slug: &str| super::EnvironmentId::parse(slug).unwrap();
+        type Job = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+        let job = |secs: u64, fails: bool| -> Job {
+            Box::new(move || {
+                std::thread::sleep(std::time::Duration::from_millis(secs));
+                if fails {
+                    anyhow::bail!("its VM said no")
+                }
+                Ok(())
+            })
+        };
+        let started = std::time::Instant::now();
+        let came = super::bounded_each(
+            vec![
+                (id("i-0001"), job(300, false)),
+                (id("i-0002"), job(10_000, false)),
+                (id("i-0003"), job(300, true)),
+                (id("i-0004"), job(300, false)),
+            ],
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(2_500),
+            "bounded, and at once: {took:?}"
+        );
+        let ids: Vec<&str> = came.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["i-0001", "i-0002", "i-0003", "i-0004"]);
+        assert_eq!(came[0].1, Ok(()));
+        assert_eq!(came[1].1, Err("did not answer in 1 s".to_string()));
+        assert_eq!(came[2].1, Err("its VM said no".to_string()));
+        assert_eq!(came[3].1, Ok(()));
+    }
+
     /// A meter's bucket is a difference between two readings of the same
     /// side, and nothing when either lacks it: a side read again after a
     /// miss is a baseline, not everything since boot.

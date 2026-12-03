@@ -396,8 +396,10 @@ guest decides:
 - **The deferred shutdown is a watcher.** Its timer fires every minute; its
   service asks each of the workspace's marked guests whether it is due,
   and re-checks and powers off one that is, and the guest gives it three
-  minutes before powering itself off. A marker whose re-check never ran
-  is not honoured, and a VM met running more than two minutes after its
+  minutes before powering itself off. The marker is a record of a fact
+  now — `<name>.synced-at-exit`, "this VM's work was all synced back at
+  IDE exit", with the time and what was compared — and one whose re-check
+  never ran is not believed, nor one whose VM's state moved since, and a VM met running more than two minutes after its
   close does not come back clean (`disposable::CLEAN_RETURN_WINDOW`).
 - **The launch sweep** stops another project's unowned VM only when its
   guest says it is past its time, quiet, or says nothing, and names on
@@ -411,3 +413,9 @@ that outlive the IDE: the agent's own process (started with its stdin
 attached, which ends with its client), the agent host's marker during a
 turn and the keep-awake lease, and an `ide_exec` job's output and handle
 for the next IDE.
+
+The close also brings every other environment that is up home before it
+records anything: its commits fetched into its peer and its uncommitted
+work snapshotted, all at once, each held to twenty seconds
+(`EnvironmentRegistry::bring_home_for_close`), stopping nothing. The
+agent-continuity handover is to come after that and before the record.

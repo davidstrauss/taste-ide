@@ -1,4 +1,4 @@
-//! **A VM's disk, marked as holding nothing this machine lacks.**
+//! **A VM, recorded as synced at IDE exit.**
 //!
 //! A VM is left on disk when its window closes, so the next launch is a
 //! warm boot rather than a fresh one. Each of those disks holds whatever
@@ -8,55 +8,61 @@
 //! can go needs knowing what is on them, and only the IDE that owned a VM
 //! knows that without booting it.
 //!
-//! So the owning IDE says so, on disk, where every other IDE on this host
-//! can read it (David, 2026-10-11: "leave an indication on disk for other
-//! IDE instances to know if the VM that was owned has no unique data on
-//! it. That way, each IDE can launch and leave around the disk to
-//! accelerate re-launching, but not clutter the host disk in a way that's
-//! hard to clean up"):
+//! So the owning IDE writes down what it found, on disk, where every other
+//! IDE on this host can read it (David, 2026-10-11: "leave an indication on
+//! disk for other IDE instances to know if the VM that was owned has no
+//! unique data on it"). What it writes is a record of a fact, not a
+//! verdict: **this VM's work was all synced back at IDE exit**, at a time,
+//! with what was compared (David, 2026-12-02: "rather than VMs being marked
+//! safe to delete, perhaps we should just mark them literally 'successfully
+//! synced at IDE exit,' which is more literally true about what it shows").
+//! That a disk may then be cleared for room follows from the fact, for as
+//! long as it stays true.
 //!
-//! - **Marked at the window's close**, after the last snapshot and sync,
-//!   with the workspace's containers stopped first — so nothing the
-//!   project runs can write after the look, and the look is the last word
-//!   ([`mark_workspace_vms`]). A VM is marked when every checkout on it,
-//!   and every submodule in those, has its HEAD, every ref tip, and its
-//!   working tree's tree in the repository the folder holds on this host,
-//!   or, for an agent environment's checkout, in its peer here.
-//!   Ignored files, volumes, and images are not counted: they are
-//!   derived, and an environment IS its refs plus its config
-//!   (ENVIRONMENTS → "Uncommitted work, backups, and artifacts").
+//! - **Recorded at the window's close**, after the last snapshot and sync
+//!   ([`record_exit_sync`]). A VM is synced when every checkout on it, and
+//!   every submodule in those, has its HEAD, every ref tip, and its working
+//!   tree's tree in the repository the folder holds on this host, or, for
+//!   an agent environment's checkout, in its peer here. Ignored files,
+//!   volumes, and images are not counted: they are derived, and an
+//!   environment IS its refs plus its config (ENVIRONMENTS → "Uncommitted
+//!   work, backups, and artifacts"). The record names the time, the
+//!   checkouts, and the SHA-256 of the guest's report it was judged on.
 //! - **Withdrawn before the VM is used again**, by whichever IDE brings it
 //!   up (`VmSession::bring_up`) — the one choke point every local VM
 //!   passes on its way back into use.
+//! - **Re-checked as the VM goes down** ([`recheck_script`]): agents and
+//!   builds keep working after the IDE leaves (since 2026-12-02), so a VM
+//!   synced at exit can stop being synced. The close leaves a re-check
+//!   beside the record, which the close's watcher runs once the guest says
+//!   it is due to power off — its work done, or its hours up
+//!   (`provision::GUEST_IDLE_OFF_SCRIPT`): the same look with its containers
+//!   stopped, which only costs nothing then, and the record taken back
+//!   unless the report is byte for byte the one the close saw. Until that
+//!   re-check has run, the record is not believed ([`still_clearable`]): a
+//!   VM whose guest powered itself off with no watcher to ask may hold what
+//!   its work wrote since, and is never cleared. A relaunch stops the
+//!   watcher and finds the containers up.
 //! - **Honoured by any IDE short of disk** ([`clear_for_room`],
-//!   [`clear_for_floor`]): marked VMs that are shut off and whose owner is
-//!   not open go, least recently used first, until a new VM fits or the
-//!   host is above its floor again. An unmarked disk is never touched; the
-//!   refusal names it instead, with what would mark it.
+//!   [`clear_for_floor`]): VMs synced at exit and confirmed since, shut off,
+//!   and whose owner is not open go, least recently used first, until a new
+//!   VM fits or the host is above its floor again — asked again at the
+//!   moment each goes (`VmSession::dispose`). Any other disk is never
+//!   touched; the refusal names it instead, with what would record it.
 //! - **Retired when idle** ([`retire_idle`]): at any IDE's launch, a VM
 //!   that may be cleared and has not run for [`IDLE_RETIREMENT`] goes
 //!   whether or not the room is wanted, so disks do not pile up on a host
 //!   that never runs short.
 //!
-//! The marker is `<name>.disposable` beside the disk, and it names the
-//! disk's inode, so a disk that was replaced under the same name does not
-//! inherit it.
+//! The record is `<name>.synced-at-exit` beside the disk (`<name>.disposable`
+//! before 2026-12-02, still read), and it names the disk's inode, so a disk
+//! that was replaced under the same name does not inherit it.
 //!
 //! **The close looks without stopping anything.** It used to stop every
 //! container first, so nothing could write after the look; but a relaunch
 //! within the shutdown's grace — the common case — then found every job an
-//! agent had left running killed (2026-10-11: a mail restore, twice). So
-//! the close looks at the VM as it runs, marks it, and leaves beside the
-//! marker a re-check ([`recheck_script`]): the close's watcher runs it once
-//! the guest says it is due to power off — its work done, or its hours up
-//! (`provision::GUEST_IDLE_OFF_SCRIPT`) — which is when stopping the
-//! containers costs nothing, and it looks again with them stopped and
-//! takes the marker back when anything moved since. Since 2026-12-02 the
-//! VM runs on after its close for as long as anything in it works, so the
-//! marker is honoured only once its re-check has run ([`still_disposable`]):
-//! a VM whose guest powered itself off with no watcher to ask may hold
-//! what that work wrote. A relaunch stops the watcher and finds the
-//! containers up.
+//! agent had left running killed (2026-10-11: a mail restore, twice). The
+//! re-check above is what stopping them first bought.
 
 use std::path::{Path, PathBuf};
 
@@ -67,31 +73,50 @@ use crate::keys::Keys;
 use crate::provision::{disks_dir, Vm, VmSession, VmState};
 
 /// How long the look at one VM may take at close. The close has its own
-/// budget, and a VM that does not answer in this is simply not marked.
+/// budget, and a VM that does not answer in this is simply not recorded.
 pub const MARK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// What the marker says. Read back to check it still describes the disk
-/// beside it; the rest is for a person reading the file.
+/// What a VM synced at IDE exit records. Read back to check it still
+/// describes the disk beside it; the rest is for a person reading the
+/// file.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Marker {
     domain: String,
     workspace_root: PathBuf,
-    /// When the look was taken, in seconds since the epoch.
-    marked_at: u64,
+    /// When the IDE found it synced, at its exit, in seconds since the
+    /// epoch.
+    #[serde(alias = "marked_at")]
+    synced_at: u64,
     /// The disk's inode at the time: a disk made again under the same
     /// name is another disk.
     disk_inode: u64,
-    /// The checkouts that were looked at, by their place in the VM.
+    /// The checkouts that were compared, by their place in the VM.
     checkouts: Vec<String>,
+    /// What was compared, in words.
+    #[serde(default)]
+    compared: String,
+    /// The SHA-256 of the guest's report it was judged on, which its
+    /// re-check holds the guest to.
+    #[serde(default)]
+    report_sha256: String,
 }
 
-/// Where a VM's marker lives: beside its disk.
+/// What a record says was compared.
+const COMPARED: &str = "each checkout's and submodule's HEAD, every ref tip, and its working \
+                        tree, against the folder and the environments' peers on this host";
+
+/// Where a VM's record of being synced at exit lives: beside its disk.
 pub fn marker_path(domain: &str) -> PathBuf {
+    disks_dir().join(format!("{domain}.synced-at-exit"))
+}
+
+/// Where a record written before 2026-12-02 lives, read as one.
+pub(crate) fn legacy_marker_path(domain: &str) -> PathBuf {
     disks_dir().join(format!("{domain}.disposable"))
 }
 
-/// Where a VM's re-check lives, beside its marker: the script the deferred
-/// shutdown runs before it shuts the VM down ([`recheck_script`]).
+/// Where a VM's re-check lives, beside its record: the script the close's
+/// watcher runs before it powers the VM off ([`recheck_script`]).
 pub fn recheck_path(domain: &str) -> PathBuf {
     disks_dir().join(format!("{domain}.recheck"))
 }
@@ -101,9 +126,9 @@ pub fn recheck_path(domain: &str) -> PathBuf {
 /// nothing has run on them since that could have changed it. What differs
 /// from the folder on such a VM's return was done on this side, and wins
 /// (`peer::give_checkout_the_folder`) — whether the VM shut down in
-/// between, its re-check confirming the marker, or was met still running
+/// between, its re-check confirming the record, or was met still running
 /// within [`CLEAN_RETURN_WINDOW`] of the close.
-/// The marker is a synchronization point: the close found Personal holding
+/// The record is a synchronization point: the close found Personal holding
 /// nothing the folder lacks, and while the IDE is gone the folder is the
 /// only side anyone works on. That holds from the close, not from the
 /// power-off, so the VM's state on return does not enter into it. Keyed to
@@ -115,7 +140,7 @@ pub fn recheck_path(domain: &str) -> PathBuf {
 static CLEAN_RETURNS: tracing_mutex::stdsync::Mutex<Vec<String>> =
     tracing_mutex::stdsync::Mutex::new(Vec::new());
 
-/// How long after its window's close a VM met still running, its marker
+/// How long after its window's close a VM met still running, its record
 /// not yet confirmed by its re-check, still comes back clean: the
 /// relaunch the old two-minute shutdown's grace was for. Past it, what
 /// the close left running — a build, a task, an agent, which go on since
@@ -124,18 +149,18 @@ static CLEAN_RETURNS: tracing_mutex::stdsync::Mutex<Vec<String>> =
 pub const CLEAN_RETURN_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Whether `vm` comes back clean as of `now` (seconds since the epoch):
-/// marked, and either confirmed — its re-check ran with its containers
+/// synced at exit, and either confirmed — its re-check ran with its containers
 /// stopped as it went down, or it never had one — or met within
 /// [`CLEAN_RETURN_WINDOW`] of the close's look.
 fn returns_clean(vm: &Vm, now: u64) -> bool {
     clean_by(
-        read_marker(vm).map(|marker| marker.marked_at),
+        read_marker(vm).map(|marker| marker.synced_at),
         recheck_path(&vm.domain).exists(),
         now,
     )
 }
 
-/// [`returns_clean`] from what it reads: when the marker was written, if
+/// [`returns_clean`] from what it reads: when the record was written, if
 /// there is one, and whether its re-check is still to run.
 fn clean_by(marked_at: Option<u64>, recheck_pending: bool, now: u64) -> bool {
     marked_at.is_some_and(|marked_at| {
@@ -144,7 +169,7 @@ fn clean_by(marked_at: Option<u64>, recheck_pending: bool, now: u64) -> bool {
 }
 
 /// `vm` is being brought into use: remember whether it comes back clean
-/// ([`returns_clean`]). Asked before its marker is withdrawn, which the
+/// ([`returns_clean`]). Asked before its record is withdrawn, which the
 /// bring-up does next.
 pub fn note_return(vm: &Vm) {
     let now = std::time::SystemTime::now()
@@ -158,7 +183,7 @@ pub fn note_return(vm: &Vm) {
     }
 }
 
-/// Whether `domain` came back marked, answered once: the
+/// Whether `domain` came back clean, answered once: the
 /// first sync after the return is the one it is for.
 pub fn take_clean_return(domain: &str) -> bool {
     let mut clean = CLEAN_RETURNS.lock().unwrap();
@@ -167,14 +192,16 @@ pub fn take_clean_return(domain: &str) -> bool {
     clean.len() != before
 }
 
-/// Take a VM's marker back: it is about to be used, and what it holds is
-/// no longer known. Absent is the same as withdrawn.
+/// Take a VM's record of being synced at exit back: it is about to be
+/// used, and what it holds is no longer known. Absent is the same as
+/// withdrawn.
 pub fn withdraw(domain: &str) {
     let _ = std::fs::remove_file(recheck_path(domain));
+    let _ = std::fs::remove_file(legacy_marker_path(domain));
     match std::fs::remove_file(marker_path(domain)) {
-        Ok(()) => tracing::info!("{domain}: no longer marked disposable — it is in use"),
+        Ok(()) => tracing::info!("{domain}: no longer recorded as synced at exit — it is in use"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => tracing::warn!("{domain}: could not withdraw its disposable marker: {e}"),
+        Err(e) => tracing::warn!("{domain}: could not withdraw its record of the exit sync: {e}"),
     }
 }
 
@@ -183,30 +210,59 @@ fn disk_inode(vm: &Vm) -> Option<u64> {
     std::fs::metadata(vm.disk_path()).ok().map(|m| m.ino())
 }
 
-/// Whether `vm` carries a marker that still describes its disk.
-pub fn is_marked(vm: &Vm) -> bool {
+/// Whether `vm` carries a record of being synced at exit that still
+/// describes its disk — not whether it has been confirmed since
+/// ([`still_clearable`]).
+pub fn synced_at_exit(vm: &Vm) -> bool {
     read_marker(vm).is_some()
 }
 
-/// `vm`'s marker, when it has one that still describes its disk.
+/// `vm`'s record, when it has one that still describes its disk.
 fn read_marker(vm: &Vm) -> Option<Marker> {
-    let text = std::fs::read_to_string(marker_path(&vm.domain)).ok()?;
-    let marker = serde_json::from_str::<Marker>(&text).ok()?;
-    (marker.domain == vm.domain && Some(marker.disk_inode) == disk_inode(vm)).then_some(marker)
+    let disk = vm.disk_path();
+    read_marker_at(&marker_path(&vm.domain), &vm.domain, &disk)
+        .or_else(|| read_marker_at(&legacy_marker_path(&vm.domain), &vm.domain, &disk))
 }
 
-fn write_marker(vm: &Vm, checkouts: Vec<String>) -> Result<()> {
+/// The record at `path`, when it is `domain`'s and names `disk`'s inode.
+fn read_marker_at(path: &Path, domain: &str, disk: &Path) -> Option<Marker> {
+    use std::os::unix::fs::MetadataExt;
+    let text = std::fs::read_to_string(path).ok()?;
+    let marker = serde_json::from_str::<Marker>(&text).ok()?;
+    let inode = std::fs::metadata(disk).ok()?.ino();
+    (marker.domain == domain && marker.disk_inode == inode).then_some(marker)
+}
+
+fn write_marker(vm: &Vm, checkouts: Vec<String>, report_sha256: &str) -> Result<()> {
+    write_marker_at(
+        &marker_path(&vm.domain),
+        vm,
+        disk_inode(vm).context("the VM's disk is not there to record")?,
+        checkouts,
+        report_sha256,
+    )
+}
+
+fn write_marker_at(
+    path: &Path,
+    vm: &Vm,
+    disk_inode: u64,
+    checkouts: Vec<String>,
+    report_sha256: &str,
+) -> Result<()> {
     let marker = Marker {
         domain: vm.domain.clone(),
         workspace_root: vm.workspace_root.clone(),
-        marked_at: std::time::SystemTime::now()
+        synced_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
-        disk_inode: disk_inode(vm).context("the VM's disk is not there to mark")?,
+        disk_inode,
         checkouts,
+        compared: COMPARED.to_string(),
+        report_sha256: report_sha256.to_string(),
     };
-    let path = marker_path(&vm.domain);
-    let part = path.with_extension("disposable.part");
+    let path = path.to_path_buf();
+    let part = path.with_extension("part");
     std::fs::write(&part, serde_json::to_string_pretty(&marker)? + "\n")
         .with_context(|| format!("writing {}", part.display()))?;
     std::fs::rename(&part, &path).with_context(|| format!("writing {}", path.display()))
@@ -293,13 +349,14 @@ echo END
     )
 }
 
-/// The re-check the close's watcher runs for a marked VM just before it
-/// powers it off (`provision::DEFERRED_SHUTDOWN_SCRIPT`): the same look,
-/// with the containers stopped now, since the VM is going down; the marker
-/// taken back unless the report is the one the close's look saw (`digest`,
-/// the SHA-256 of its output). A guest that does not answer reports
+/// The re-check the close's watcher runs for a VM synced at exit just
+/// before it powers it off (`provision::DEFERRED_SHUTDOWN_SCRIPT`): the same
+/// look, with the containers stopped now, since the VM is going down; the
+/// record taken back unless the report is the one the close's look saw
+/// (`digest`, the SHA-256 of its output) — whatever moved on the VM since
+/// the exit, it is no longer synced. A guest that does not answer reports
 /// nothing, which is not that report either. It removes itself — and until
-/// it has, the marker is not honoured ([`still_disposable`]): a VM that
+/// it has, the record is not believed ([`still_clearable`]): a VM that
 /// went down without it, its guest powering itself off with no watcher to
 /// ask, may have been written to after the close's look, by the work the
 /// guest kept running. Run with `due`, it only asks the guest whether it is
@@ -322,16 +379,20 @@ pub fn recheck_script(vm: &Vm, digest: &str) -> String {
         &format!("ssh {}", ssh.join(" ")),
         &look,
         digest,
-        &marker_path(&vm.domain),
+        &[&marker_path(&vm.domain), &legacy_marker_path(&vm.domain)],
     )
 }
 
 /// [`recheck_script`] with what it runs `look` through spelled out:
 /// `remote` is a shell command that runs the script on its stdin.
-fn recheck_text(domain: &str, remote: &str, look: &str, digest: &str, marker: &Path) -> String {
+fn recheck_text(domain: &str, remote: &str, look: &str, digest: &str, markers: &[&Path]) -> String {
     let quote = |arg: &str| format!("'{}'", arg.replace('\'', "'\\''"));
+    let markers: Vec<String> = markers
+        .iter()
+        .map(|marker| quote(&marker.display().to_string()))
+        .collect();
     format!(
-        "# taste-ide: before {domain}'s deferred shutdown, confirm its disposable marker\n\
+        "# taste-ide: before {domain} goes down, confirm it is still as synced as at IDE exit\n\
          # (with `due`: only whether its guest is due to power off)\n\
          if [ \"${{1:-}}\" = due ]; then\n\
          echo 'cat {state}' | {remote} 2>/dev/null | grep -qx 'due=yes'; exit $?\n\
@@ -339,10 +400,10 @@ fn recheck_text(domain: &str, remote: &str, look: &str, digest: &str, marker: &P
          got=$({remote} <<'TASTE_REPORT_EOF' | sha256sum | cut -d' ' -f1\n\
          {look}TASTE_REPORT_EOF\n\
          )\n\
-         [ \"$got\" = {digest} ] || rm -f {marker}\n\
+         [ \"$got\" = {digest} ] || rm -f {markers}\n\
          rm -f \"$0\"\n",
         digest = quote(digest),
-        marker = quote(&marker.display().to_string()),
+        markers = markers.join(" "),
         state = crate::provision::GUEST_IDLE_STATE,
     )
 }
@@ -473,16 +534,18 @@ fn unique_in(report: &Report, roots: impl Fn(&str) -> Vec<PathBuf>) -> Vec<Strin
 /// What a look at a VM came to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// Marked: everything on it is on this machine.
-    Marked { checkouts: usize },
-    /// Not marked, and why.
-    Kept { reasons: Vec<String> },
+    /// Synced: everything on it is on this machine, recorded so.
+    Synced { checkouts: usize },
+    /// Not synced, and what this machine lacks.
+    NotSynced { reasons: Vec<String> },
 }
 
 /// Look at a running VM — stopping its containers first when asked — and
-/// mark it when nothing on it is missing here, or take back any marker it
-/// had when something is.
-pub async fn look_and_mark(vm: &Vm, stop_containers: bool, recheck: bool) -> Result<Verdict> {
+/// record it as synced when nothing on it is missing here, or take back
+/// any record it had when something is. With `recheck`, the re-check is
+/// written first and the record after it, so a record is never on disk
+/// without the re-check that is to confirm it.
+pub async fn look_and_record(vm: &Vm, stop_containers: bool, recheck: bool) -> Result<Verdict> {
     let (report, stdout) = match look(vm, stop_containers).await {
         Ok(look) => look,
         Err(e) => {
@@ -492,23 +555,23 @@ pub async fn look_and_mark(vm: &Vm, stop_containers: bool, recheck: bool) -> Res
     };
     let reasons = unique_here(&report, &vm.workspace_root);
     if reasons.is_empty() {
+        use sha2::Digest;
         let places: Vec<String> = report.checkouts.iter().map(|c| c.place.clone()).collect();
         let count = places.len();
-        write_marker(vm, places)?;
+        let digest: String = sha2::Sha256::digest(&stdout)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         if recheck {
-            use sha2::Digest;
-            let digest: String = sha2::Sha256::digest(&stdout)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
             let path = recheck_path(&vm.domain);
             std::fs::write(&path, recheck_script(vm, &digest))
                 .with_context(|| format!("writing {}", path.display()))?;
         }
-        Ok(Verdict::Marked { checkouts: count })
+        write_marker(vm, places, &digest)?;
+        Ok(Verdict::Synced { checkouts: count })
     } else {
         withdraw(&vm.domain);
-        Ok(Verdict::Kept { reasons })
+        Ok(Verdict::NotSynced { reasons })
     }
 }
 
@@ -575,11 +638,12 @@ async fn look(vm: &Vm, stop_containers: bool) -> Result<(Report, Vec<u8>)> {
 }
 
 /// The window's close: every running VM of the workspace looked at as it
-/// runs, and marked when nothing on it is missing here — the marker to be
-/// confirmed, with the containers stopped, just before the VM's deferred
-/// shutdown ([`recheck_script`]). A VM that does not answer within [`MARK_TIMEOUT`] is left as it
-/// is — unmarked, since bringing it up withdrew any marker it had.
-pub async fn mark_workspace_vms(workspace_root: &Path) -> Vec<(String, Result<Verdict>)> {
+/// runs, and recorded as synced at exit when nothing on it is missing here
+/// — the record to be confirmed, with the containers stopped, as the VM
+/// goes down ([`recheck_script`]). A VM that does not answer within
+/// [`MARK_TIMEOUT`] is left as it is — unrecorded, since bringing it up
+/// withdrew any record it had.
+pub async fn record_exit_sync(workspace_root: &Path) -> Vec<(String, Result<Verdict>)> {
     let prefix = crate::provision::vm_prefix(workspace_root);
     let vms = match VmSession::new().list_all().await {
         Ok(vms) => vms,
@@ -594,7 +658,7 @@ pub async fn mark_workspace_vms(workspace_root: &Path) -> Vec<(String, Result<Ve
     {
         looks.spawn(async move {
             let verdict =
-                match tokio::time::timeout(MARK_TIMEOUT, look_and_mark(&vm, false, true)).await {
+                match tokio::time::timeout(MARK_TIMEOUT, look_and_record(&vm, false, true)).await {
                     Ok(verdict) => verdict,
                     Err(_) => Err(anyhow::anyhow!(
                         "did not answer within {}s",
@@ -614,18 +678,19 @@ pub async fn mark_workspace_vms(workspace_root: &Path) -> Vec<(String, Result<Ve
     verdicts
 }
 
-/// A VM on this host that may be removed to make room: shut off, marked
-/// with its re-check run, and not owned by an IDE that is open — which
-/// could bring it up at any moment, and would withdraw the marker as it
-/// did.
+/// A VM on this host that may be removed to make room: shut off, synced
+/// at exit and confirmed since by its re-check, and not owned by an IDE
+/// that is open — which could bring it up at any moment, and would
+/// withdraw the record as it did.
 fn may_clear(vm: &Vm) -> bool {
-    vm.state == VmState::ShutOff && still_disposable(vm)
+    vm.state == VmState::ShutOff && still_clearable(vm)
 }
 
-/// A marked VM's re-check, run now — before something other than the
-/// close's watcher stops it, as a launch's sweep of other projects' VMs
-/// does — so the marker is confirmed or taken back, as the watcher would
-/// have (`recheck_script`). Nothing when it has none. At most a minute.
+/// A VM's re-check, run now — before something other than the close's
+/// watcher stops it, as a launch's sweep of other projects' VMs does — so
+/// its record of the exit sync is confirmed or taken back, as the watcher
+/// would have (`recheck_script`). Nothing when it has none. At most a
+/// minute.
 pub async fn run_recheck(domain: &str) {
     let path = recheck_path(domain);
     if !path.exists() {
@@ -650,20 +715,29 @@ pub async fn run_recheck(domain: &str) {
     )
     .await;
     if !matches!(ran, Ok(Ok(status)) if status.success()) {
-        tracing::warn!("{domain}: its disposable marker's re-check did not finish");
+        tracing::warn!("{domain}: the re-check of its exit sync did not finish");
     }
 }
 
-/// Whether `vm` carries its marker, confirmed by its re-check, and no open
-/// window owns it, as of now:
-/// what a disposal asks again at the moment it removes the VM
+/// Whether `vm` may be cleared, as of now: synced at exit, that confirmed
+/// since — its re-check has run, which takes the record back when the
+/// VM's state moved after the exit — and no open window owns it. What a
+/// disposal asks again at the moment it removes the VM
 /// (`VmSession::dispose`), after [`may_clear`] chose it from a listing a
 /// while before.
-pub(crate) fn still_disposable(vm: &Vm) -> bool {
-    is_marked(vm)
-        && !recheck_path(&vm.domain).exists()
-        && !(!vm.workspace_root.as_os_str().is_empty()
-            && taste_core::instance::held_elsewhere(&vm.workspace_root))
+pub(crate) fn still_clearable(vm: &Vm) -> bool {
+    let held = !vm.workspace_root.as_os_str().is_empty()
+        && taste_core::instance::held_elsewhere(&vm.workspace_root);
+    clearable_in(&disks_dir(), &vm.domain, &vm.disk_path(), held)
+}
+
+/// [`still_clearable`] for a VM whose files are in `dir`, its disk at
+/// `disk`, and whose owner is open when `held`.
+fn clearable_in(dir: &Path, domain: &str, disk: &Path, held: bool) -> bool {
+    let recorded = read_marker_at(&dir.join(format!("{domain}.synced-at-exit")), domain, disk)
+        .or_else(|| read_marker_at(&dir.join(format!("{domain}.disposable")), domain, disk))
+        .is_some();
+    recorded && !dir.join(format!("{domain}.recheck")).exists() && !held
 }
 
 fn allocated(vm: &Vm) -> u64 {
@@ -673,7 +747,7 @@ fn allocated(vm: &Vm) -> u64 {
 
 /// When a VM was last used: its disk's modification time. A running guest
 /// writes its disk throughout, and its shutdown writes it last, so this is
-/// when it last ran — whoever marked it, and however (David, 2026-10-11:
+/// when it last ran — whoever recorded it, and however (David, 2026-10-11:
 /// "prune using LRU VMs until it has enough space"). A disk whose time
 /// cannot be read sorts first.
 fn last_used(vm: &Vm) -> std::time::SystemTime {
@@ -693,12 +767,12 @@ fn gib(bytes: u64) -> f64 {
 
 /// Room on the host for a new VM ([`crate::sizing::room_for_new_vm`]),
 /// made first when there is not enough: the running guests trimmed, which
-/// hands back what they have freed (`VmSession::trim_guests`), then marked
-/// VMs that may go
+/// hands back what they have freed (`VmSession::trim_guests`), then VMs
+/// synced at exit that may go
 /// ([`may_clear`]) are removed, least recently used first ([`last_used`]),
 /// until the new one fits — and then the base images no disk is built on
 /// any more. Still short, the refusal names the VMs that were kept and
-/// what would mark them.
+/// what would sync them.
 pub async fn clear_for_room(session: &VmSession) -> Result<()> {
     let dir = disks_dir();
     let first = match crate::sizing::room_for_new_vm(&dir) {
@@ -721,8 +795,8 @@ pub async fn clear_for_room(session: &VmSession) -> Result<()> {
                 session.say(
                     &vm.domain,
                     format!(
-                        "removed to make room: {:.1} GiB, and nothing on it that this machine \
-                         lacks — its window marked it so when it closed ({})",
+                        "removed to make room: {:.1} GiB, its work all synced here when its IDE \
+                         exited and nothing changed on it since ({})",
                         gib(size),
                         folder_name(&vm.workspace_root)
                     ),
@@ -758,14 +832,14 @@ pub async fn clear_for_room(session: &VmSession) -> Result<()> {
 
 /// The host above its floor again while `vm` runs ([`crate::sizing::
 /// host_short`]), as [`clear_for_room`] makes room for a new VM: the running
-/// guests trimmed first (`VmSession::trim_guests`), then marked VMs that may
-/// go ([`may_clear`]) — shut off, held by no open window — removed, least
+/// guests trimmed first (`VmSession::trim_guests`), then VMs synced at exit
+/// that may go ([`may_clear`]) — shut off, held by no open window — removed, least
 /// recently used first, until it is. Every VM's disk takes from the
 /// host as its guest writes, so a running VM whose build is filling the
 /// host is helped by the VMs nobody is using giving their room back
 /// (2026-11-13: a Rails project's image build ran out of space while
 /// fourteen other disks sat idle). `Err` says why the host is still short:
-/// the VMs that were kept, and what would mark them.
+/// the VMs that were kept, and what would sync them.
 pub async fn clear_for_floor(session: &VmSession, vm: &Vm) -> std::result::Result<(), String> {
     let dir = disks_dir();
     if !crate::sizing::host_short(&dir) {
@@ -787,9 +861,8 @@ pub async fn clear_for_floor(session: &VmSession, vm: &Vm) -> std::result::Resul
                 session.say(
                     &other.domain,
                     format!(
-                        "removed to make room for {}'s VM to write: {:.1} GiB, and nothing on \
-                         it that this machine lacks — its window marked it so when it closed \
-                         ({})",
+                        "removed to make room for {}'s VM to write: {:.1} GiB, its work all \
+                         synced here when its IDE exited and nothing changed on it since ({})",
                         folder_name(&vm.workspace_root),
                         gib(size),
                         folder_name(&other.workspace_root)
@@ -821,7 +894,7 @@ pub async fn clear_for_floor(session: &VmSession, vm: &Vm) -> std::result::Resul
     })
 }
 
-/// How long a marked VM sits unused before any IDE's launch removes it,
+/// How long a VM synced at exit sits unused before any IDE's launch removes it,
 /// room or no room. Room alone never came: a host with a hundred gigabytes
 /// free kept every VM it had ever made, and the disk filled with machines
 /// nobody had booted in weeks (David, 2026-10-22: "How can we clean up the
@@ -858,8 +931,8 @@ pub async fn retire_idle(session: &VmSession, opening: &Path) -> Vec<(String, u6
                 session.say(
                     &vm.domain,
                     format!(
-                        "removed after {} days unused: {:.1} GiB, and nothing on it that this \
-                         machine lacks — its window marked it so when it closed ({})",
+                        "removed after {} days unused: {:.1} GiB, its work all synced here when \
+                         its IDE exited and nothing changed on it since ({})",
                         IDLE_RETIREMENT.as_secs() / 86_400,
                         gib(size),
                         folder_name(&vm.workspace_root)
@@ -877,8 +950,8 @@ pub async fn retire_idle(session: &VmSession, opening: &Path) -> Vec<(String, u6
 }
 
 /// A VM whose workspace folder is gone, kept for the user to decide on:
-/// nothing marked it as holding only what the folder had, so it may hold
-/// work that is nowhere else.
+/// it was not recorded as synced at its IDE's exit, so it may hold work
+/// that is nowhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stray {
     pub domain: String,
@@ -916,8 +989,8 @@ impl Stray {
 }
 
 /// The VMs of `strays` — each made for a folder no longer on this
-/// machine — that hold nothing the folder lacked when it last closed
-/// (`may_clear`), removed: whether the folder was deleted or moved, what
+/// machine — whose work was all synced to it at their IDE's last exit, and
+/// stayed so (`may_clear`), removed: whether the folder was deleted or moved, what
 /// was on the VM was in it. What each freed, by domain and folder. The
 /// rest are left, for [`Stray`]'s question, since only the user knows
 /// whether what is on them matters (David, 2026-11-13, of a notice that
@@ -938,8 +1011,8 @@ pub async fn clear_strays(
                     session.say(
                         &vm.domain,
                         format!(
-                            "removed: {} is no longer on this machine, and this VM held \
-                             nothing it lacked when its window last closed ({:.1} GiB)",
+                            "removed: {} is no longer on this machine, and this VM's work was \
+                             all synced to it at its IDE's last exit ({:.1} GiB)",
                             vm.workspace_root.display(),
                             gib(bytes)
                         ),
@@ -974,13 +1047,13 @@ fn folder_name(root: &Path) -> String {
         .unwrap_or_else(|| "a workspace no longer on this machine".to_string())
 }
 
-/// The shut-off VMs nothing has marked, grouped by project, in words: what
-/// is taking the room, and what would let it go.
+/// The shut-off VMs not recorded as synced at exit, grouped by project, in
+/// words: what is taking the room, and what would let it go.
 fn kept_summary(vms: &[Vm]) -> Option<String> {
     let mut groups: Vec<(String, usize, u64)> = Vec::new();
     for vm in vms
         .iter()
-        .filter(|vm| vm.state == VmState::ShutOff && !is_marked(vm))
+        .filter(|vm| vm.state == VmState::ShutOff && !still_clearable(vm))
     {
         let name = folder_name(&vm.workspace_root);
         let size = allocated(vm);
@@ -1006,8 +1079,8 @@ fn kept_summary(vms: &[Vm]) -> Option<String> {
         })
         .collect();
     Some(format!(
-        "kept, since nothing has marked them as holding nothing this machine lacks: {}; \
-         opening and closing a project marks its VMs",
+        "kept, since they were not synced here at their IDE's exit, or changed after it: {}; \
+         opening and closing a project syncs its VMs",
         listed.join(", ")
     ))
 }
@@ -1289,7 +1362,11 @@ mod tests {
         let run = |remote: &str| {
             std::fs::write(&marker, "").unwrap();
             let script = dir.path().join("vm.recheck");
-            std::fs::write(&script, recheck_text("vm", remote, &look, &digest, &marker)).unwrap();
+            std::fs::write(
+                &script,
+                recheck_text("vm", remote, &look, &digest, &[&marker]),
+            )
+            .unwrap();
             assert!(std::process::Command::new("sh")
                 .arg(&script)
                 .status()
@@ -1308,7 +1385,11 @@ mod tests {
         let due = |remote: &str| {
             std::fs::write(&marker, "").unwrap();
             let script = dir.path().join("vm.recheck");
-            std::fs::write(&script, recheck_text("vm", remote, &look, &digest, &marker)).unwrap();
+            std::fs::write(
+                &script,
+                recheck_text("vm", remote, &look, &digest, &[&marker]),
+            )
+            .unwrap();
             let said = std::process::Command::new("sh")
                 .arg(&script)
                 .arg("due")
@@ -1325,5 +1406,97 @@ mod tests {
         assert!(due(&state("where=local\\nide=gone\\ndue=yes\\n")));
         assert!(!due(&state("where=local\\nide=gone\\ndue=no\\n")));
         assert!(!due("false"), "no answer: not due");
+    }
+    /// A VM synced at exit is cleared only once its re-check has confirmed
+    /// that nothing moved since: a record whose re-check is still to run is
+    /// not believed, and one whose VM's state moved after the exit — the
+    /// work it kept running wrote to its checkout — is taken back by the
+    /// re-check, and the VM is never cleared. One that did not move is.
+    #[test]
+    fn a_vm_whose_state_moved_after_exit_is_never_cleared() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let disks = dir.path().join("disks");
+        std::fs::create_dir_all(&disks).unwrap();
+        let workspace = dir.path().join("guest");
+        let checkout = workspace.join("primary");
+        std::fs::create_dir_all(&checkout).unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&checkout)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(checkout.join("a.txt"), "at exit\n").unwrap();
+        let look = report_script(&workspace, false);
+        let digest: String = sha2::Sha256::digest(
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&look)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+        let disk = disks.join("taste-w-x.qcow2");
+        std::fs::write(&disk, "").unwrap();
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&disk).unwrap().ino()
+        };
+        let vm = Vm {
+            domain: "taste-w-x".into(),
+            ssh: crate::provision::SshAddr::Loopback(40001),
+            workspace_root: "/work/proj".into(),
+            state: VmState::ShutOff,
+            cloud: None,
+        };
+        let marker = disks.join("taste-w-x.synced-at-exit");
+        let recheck = disks.join("taste-w-x.recheck");
+        let record = || {
+            std::fs::write(
+                &recheck,
+                recheck_text("taste-w-x", "sh -s", &look, &digest, &[&marker]),
+            )
+            .unwrap();
+            write_marker_at(&marker, &vm, inode, vec!["primary".into()], &digest).unwrap();
+        };
+        let clearable = || clearable_in(&disks, "taste-w-x", &disk, false);
+        let recheck_runs = || {
+            assert!(std::process::Command::new("sh")
+                .arg(&recheck)
+                .status()
+                .unwrap()
+                .success())
+        };
+
+        // Recorded at exit: not believed until it is re-checked.
+        record();
+        assert!(
+            !clearable(),
+            "a record still to be re-checked is not believed"
+        );
+        // The work went on after the exit, and wrote.
+        std::fs::write(checkout.join("a.txt"), "after exit\n").unwrap();
+        recheck_runs();
+        assert!(!marker.exists(), "the record is taken back");
+        assert!(!clearable(), "and the VM is never cleared");
+
+        // Nothing moved after the exit: confirmed, and cleared.
+        std::fs::write(checkout.join("a.txt"), "at exit\n").unwrap();
+        record();
+        recheck_runs();
+        assert!(clearable());
+        assert!(
+            !clearable_in(&disks, "taste-w-x", &disk, true),
+            "an open window's VM is never cleared"
+        );
+        let text = std::fs::read_to_string(&marker).unwrap();
+        assert!(
+            text.contains("\"synced_at\"") && text.contains(&digest),
+            "{text}"
+        );
     }
 }

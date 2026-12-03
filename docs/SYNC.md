@@ -221,7 +221,7 @@ removals emptied stayed in the checkout until 096b680 (P11).
   it comes back into scope has its edit propagated, where P7's "decided
   with A(p) absent" would ask about it as a conflict.
 - **After a clean close, the folder wins.** A VM brought back into use
-  still marked disposable — its window's close found nothing on it this
+  still recorded as synced at IDE exit — its window's close found nothing on it this
   machine lacked (`disposable`) — is taken as unchanged since the two last
   agreed, so whatever differs was done on the folder's side: a
   history rewritten, a fresh clone, a branch switched, files edited. Before
@@ -233,7 +233,7 @@ removals emptied stayed in the checkout until 096b680 (P11).
   step. Without it, a folder cloned afresh had no archive to measure from,
   and its rewritten history stood as a divergence for the person to settle
   (David, 2026-10-22: "any changes since the VM's clean shutdown should
-  clearly win"). Why it wins is what the marker is: a synchronization
+  clearly win"). Why it wins is what the record is: a synchronization
   point. The close that writes it has found Personal holding nothing the
   folder lacks, and from then until the IDE is back, the folder is the
   only side anyone works on. That is true from the moment the IDE closes,
@@ -243,7 +243,7 @@ removals emptied stayed in the checkout until 096b680 (P11).
   2026-12-02 a VM runs on after its close while anything in it works,
   so "nobody works on Personal" holds only until something the close left
   running could have written there: a VM comes back clean when its
-  re-check confirmed the marker as it went down, with its containers
+  re-check confirmed the record as it went down, with its containers
   stopped, or within those two minutes, and otherwise keeps the ordinary
   rules, where nothing is overwritten unasked
   (`disposable::CLEAN_RETURN_WINDOW`). Keyed
@@ -251,7 +251,7 @@ removals emptied stayed in the checkout until 096b680 (P11).
   folder stood as a divergence, with a commit made in Personal on the old
   history and uncounted by ↑ (2026-10-27; David: "The local copy is
   supposed to win when the VM diverges (including no shared history) and
-  the VM was already marked as safe to delete"). A VM whose marker was
+  the VM was already marked as safe to delete"). A VM whose record was
   taken back (the re-check before the shutdown found something moved)
   keeps the rules above.
 - **Before the first commit, too.** A branch with no commit on either

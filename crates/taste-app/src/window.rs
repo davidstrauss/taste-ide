@@ -82,6 +82,11 @@ fn vms_left_words() -> String {
     )
 }
 
+/// The longest a close waits for one environment to bring its work here
+/// (`EnvironmentRegistry::bring_home_for_close`); they go at once, so this
+/// is the most the step holds the close.
+const ENVIRONMENTS_CLOSE_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// The longest a close waits for a move under way to finish.
 const MOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
@@ -5460,7 +5465,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             cloud_form.freeze();
             // `=move`: a move under way, the close waiting on it.
             let moving = std::env::var("TASTE_PROBE_CLOSING").as_deref() == Ok("move");
-            let page = crate::closing::ClosingPage::new(&sync_status.take_over(), true, moving);
+            let page =
+                crate::closing::ClosingPage::new(&sync_status.take_over(), true, moving, true);
             window.set_content(Some(&page.widget));
             if moving {
                 page.begin(Step::Move, Some("primary: bringing up the VM it moves to"));
@@ -5468,14 +5474,19 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             page.finish(Step::Save, "4 tabs and 2 chats saved");
             page.finish(Step::StopVms, &vms_left_words());
             page.finish(Step::Snapshot, "Kept as a snapshot of Personal");
-            // `=done`: the close at its last line, the VMs marked — the
+            // `=done`: the close at its last line, the VMs recorded — the
             // longest thing the page says.
             if std::env::var("TASTE_PROBE_CLOSING").as_deref() == Ok("done") {
                 page.finish(Step::Sync, "Your folder is up to date");
+                let id = |slug: &str| taste_core::EnvironmentId::parse(slug).unwrap();
+                let (line, _) = crate::closing::environments_summary(&[
+                    (id("i-0002"), Ok(())),
+                    (id("i-0004"), Ok(())),
+                ]);
+                page.finish(Step::Environments, &line);
                 page.finish(
                     Step::Mark,
-                    "Their 2 disks hold nothing this machine lacks, so they can go if space \
-                     runs short",
+                    "Synced at exit: everything on their 2 VMs is on this machine",
                 );
             } else {
                 page.begin(Step::Sync, None);
@@ -5544,10 +5555,14 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             // until then.
             let moving = environments_for_close.moving();
             let environments = environments_for_close.clone();
+            // The environments besides Personal that are up, whose work
+            // the close brings here (`bring_home_for_close`).
+            let envs_up = environments_for_close.up_for_close();
             let page = crate::closing::ClosingPage::new(
                 &sync_status_for_close.take_over(),
                 remote,
                 !moving.is_empty(),
+                !envs_up.is_empty(),
             );
             // The page only for a close that takes a while: one with
             // nothing to do is over before it would have been read, and
@@ -5780,12 +5795,59 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         }
                     }
                 }
-                // Last, with the folder as up to date as it gets — in step
-                // already, or brought there above: each VM is looked at,
-                // and one holding nothing this machine lacks is marked, so
-                // any IDE short of disk may clear it rather than refuse a
-                // VM (David, 2026-10-11). Its own budget; a VM not looked
-                // at in it is simply left unmarked.
+                // Then every other environment that is up brings its work
+                // here — its commits into its peer, its uncommitted work as
+                // a snapshot — all at once, each held to its own bound, so
+                // a VM that does not answer holds the close no longer than
+                // that (David, 2026-12-02: "at IDE exit, … all work the user
+                // has seen up to that point is synced back, especially
+                // committed work"). Nothing is stopped: the environments,
+                // their containers, and their agents go on, under the
+                // guest's idle power-off. Close Now skips it, and what it
+                // skips stays in the environments' checkouts.
+                if !envs_up.is_empty() && !skip.get() {
+                    let count = envs_up.len();
+                    page.begin(
+                        Step::Environments,
+                        Some(&format!(
+                            "{count} environment{}",
+                            if count == 1 { "" } else { "s" }
+                        )),
+                    );
+                    let registry = environments.clone();
+                    let came = crate::runtime::runtime()
+                        .spawn(async move {
+                            registry
+                                .bring_home_for_close(envs_up, ENVIRONMENTS_CLOSE_BOUND)
+                                .await
+                        })
+                        .await
+                        .unwrap_or_default();
+                    lap("environments");
+                    for (id, result) in &came {
+                        if let Err(why) = result {
+                            tracing::warn!("bringing {id}'s work here on close: {why}");
+                        }
+                    }
+                    let (line, failed) = crate::closing::environments_summary(&came);
+                    if failed {
+                        page.fail(Step::Environments, &line);
+                    } else {
+                        page.finish(Step::Environments, &line);
+                    }
+                }
+                // ── Here, once everything the user has seen is here: the
+                // handover of the environments to the IDE's absence
+                // (docs/spikes/agent-continuity.md), which must come after
+                // the syncs above and before the record below.
+
+                // Last, with the folder and the peers as up to date as they
+                // get: each VM is looked at, and one whose work is all on
+                // this machine is recorded as synced at IDE exit, which lets
+                // any IDE short of disk clear it for as long as that stays
+                // true (David, 2026-10-11; 2026-12-02: "mark them literally
+                // 'successfully synced at IDE exit'"). Its own budget; a VM
+                // not looked at in it is simply not recorded.
                 if remote && !skip.get() {
                     {
                         page.begin(Step::Mark, None);
@@ -5793,7 +5855,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         let marking = crate::runtime::runtime().spawn(async move {
                             tokio::time::timeout(
                                 std::time::Duration::from_secs(30),
-                                taste_devcontainer::disposable::mark_workspace_vms(&root),
+                                taste_devcontainer::disposable::record_exit_sync(&root),
                             )
                             .await
                         });
@@ -5808,7 +5870,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                             }
                             _ => page.fail(
                                 Step::Mark,
-                                "Did not finish in time — the VMs' disks are kept",
+                                "Did not finish in time — the VMs are not recorded as synced",
                             ),
                         }
                         lap("mark");
@@ -6656,9 +6718,9 @@ fn probe_port(
 /// 2026-09-16: "Got this on rebuild"). Every toast the window raises comes
 /// through here, escaped.
 /// What the close's look at the VMs came to, as the step's line, and
-/// whether it is a failure: marked VMs said as what they now allow, kept
-/// ones with the first reason, and a VM that could not be looked at as the
-/// failure it is.
+/// whether it is a failure: VMs synced at exit said as that fact, ones
+/// not synced with the first thing this machine lacks, and a VM that could
+/// not be looked at as the failure it is.
 fn mark_summary(
     verdicts: &[(
         String,
@@ -6669,14 +6731,14 @@ fn mark_summary(
     if verdicts.is_empty() {
         return ("No VM was running to look at".to_string(), false);
     }
-    let marked = verdicts
+    let synced = verdicts
         .iter()
-        .filter(|(_, v)| matches!(v, Ok(Verdict::Marked { .. })))
+        .filter(|(_, v)| matches!(v, Ok(Verdict::Synced { .. })))
         .count();
-    let kept: Vec<&String> = verdicts
+    let unsynced: Vec<&String> = verdicts
         .iter()
         .filter_map(|(_, v)| match v {
-            Ok(Verdict::Kept { reasons }) => reasons.first(),
+            Ok(Verdict::NotSynced { reasons }) => reasons.first(),
             _ => None,
         })
         .collect();
@@ -6685,23 +6747,19 @@ fn mark_summary(
         .filter_map(|(_, v)| v.as_ref().err().map(|e| format!("{e:#}")))
         .collect();
     if let Some(why) = failed.first() {
-        return (format!("Kept, unexamined: {why}"), true);
+        return (format!("Not recorded, unexamined: {why}"), true);
     }
-    if let Some(why) = kept.first() {
+    if let Some(why) = unsynced.first() {
         return (
-            format!("Kept, since this machine lacks something on them — {why}"),
+            format!("Not synced: this machine lacks something on them — {why}"),
             false,
         );
     }
     (
-        if marked == 1 {
-            "Its disk holds nothing this machine lacks, so it can go if space runs short"
-                .to_string()
+        if synced == 1 {
+            "Synced at exit: everything on its VM is on this machine".to_string()
         } else {
-            format!(
-                "Their {marked} disks hold nothing this machine lacks, so they can go if space \
-                 runs short"
-            )
+            format!("Synced at exit: everything on their {synced} VMs is on this machine")
         },
         false,
     )

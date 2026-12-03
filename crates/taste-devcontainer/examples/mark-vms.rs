@@ -1,16 +1,17 @@
-//! Judge, by hand, the VMs on this host that nothing has marked
-//! (`taste_devcontainer::disposable`): each shut-off one is booted in turn,
-//! looked at with its containers stopped, marked when nothing on it is
-//! missing from its folder here, and shut down again — the look a window's
-//! close takes, for VMs whose window closed before closes took it, or never
-//! got to. A marked VM is then removed by the next launch once it has gone
-//! unused past `IDLE_RETIREMENT`, or sooner by one short of room.
+//! Judge, by hand, the VMs on this host not recorded as synced at their
+//! IDE's exit (`taste_devcontainer::disposable`): each shut-off one is
+//! booted in turn, looked at with its containers stopped, recorded as
+//! synced when nothing on it is missing from its folder here, and shut down
+//! again — the look a window's close takes, for VMs whose window closed
+//! before closes took it, or never got to. A VM recorded so is then removed
+//! by the next launch once it has gone unused past `IDLE_RETIREMENT`, or
+//! sooner by one short of room.
 //!
 //! ```text
 //! mark-vms [VM…]
 //! ```
 //!
-//! With no names, every unmarked shut-off VM. A VM whose folder an IDE
+//! With no names, every shut-off VM not recorded so. A VM whose folder an IDE
 //! has open is skipped: that IDE may bring it up meanwhile. One VM runs at
 //! a time, since each commits its whole memory while it does.
 //!
@@ -33,8 +34,11 @@ async fn main() -> Result<()> {
             continue;
         }
         let folder = vm.workspace_root.display();
-        if vm.state != VmState::ShutOff || disposable::is_marked(&vm) {
-            println!("{}: skipped, running or already marked", vm.domain);
+        if vm.state != VmState::ShutOff || disposable::synced_at_exit(&vm) {
+            println!(
+                "{}: skipped, running or already recorded as synced",
+                vm.domain
+            );
             continue;
         }
         if taste_core::instance::held_elsewhere(&vm.workspace_root) {
@@ -44,16 +48,16 @@ async fn main() -> Result<()> {
         println!("{} ({folder}): booting", vm.domain);
         session.start(&vm).await?;
         let verdict = match session.wait_ready(&vm, Duration::from_secs(300)).await {
-            Ok(()) => disposable::look_and_mark(&vm, true, false).await,
+            Ok(()) => disposable::look_and_record(&vm, true, false).await,
             Err(e) => Err(e),
         };
         match verdict {
-            Ok(Verdict::Marked { checkouts }) => println!(
-                "{}: marked, {checkouts} checkout(s), all on this machine",
+            Ok(Verdict::Synced { checkouts }) => println!(
+                "{}: synced, {checkouts} checkout(s), all on this machine",
                 vm.domain
             ),
-            Ok(Verdict::Kept { reasons }) => {
-                println!("{}: kept", vm.domain);
+            Ok(Verdict::NotSynced { reasons }) => {
+                println!("{}: not synced", vm.domain);
                 for reason in reasons {
                     println!("  {reason}");
                 }

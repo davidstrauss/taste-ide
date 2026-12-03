@@ -730,6 +730,80 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
         "the environment's container is in the VM's podman: {containers}"
     );
 
+    // A close brings the environment's work here: a commit made over
+    // there is in its peer, and work in progress in a snapshot, within the
+    // close's bound — and nothing is stopped by it. Then the VMs are
+    // recorded as synced at exit, as the close does next. Both timed: the
+    // close's cost for one environment. The record holds an agent
+    // environment's checkout to its peer under the real environments'
+    // directory, which this test's registry does not use, so here it reads
+    // as not synced; that is the record's half of the close, not its verdict.
+    let committed = tokio::task::spawn_blocking({
+        let files = files.clone();
+        let checkout_path = checkout_path.clone();
+        move || {
+            files
+                .write(&checkout_path.join("close.txt"), b"seen before the close\n")
+                .unwrap();
+            let git = |args: &[&str]| {
+                let mut argv = vec![
+                    "git".to_string(),
+                    "-c".into(),
+                    "user.name=t".into(),
+                    "-c".into(),
+                    "user.email=t@t".into(),
+                ];
+                argv.extend(args.iter().map(|a| a.to_string()));
+                let out = files.exec(&checkout_path, &argv).unwrap();
+                assert!(out.success(), "{}", out.stderr_utf8());
+                out.stdout_utf8().trim().to_string()
+            };
+            git(&["add", "close.txt"]);
+            git(&["commit", "-q", "-m", "committed before the close"]);
+            files
+                .write(
+                    &checkout_path.join("unsaved.txt"),
+                    b"in progress at close\n",
+                )
+                .unwrap();
+            git(&["rev-parse", "HEAD"])
+        }
+    })
+    .await
+    .unwrap();
+    let closing = std::time::Instant::now();
+    let came = registry
+        .bring_home_for_close(registry.up_for_close(), Duration::from_secs(20))
+        .await;
+    let brought = closing.elapsed();
+    let recorded = taste_devcontainer::disposable::record_exit_sync(root).await;
+    eprintln!(
+        "the close's environments step took {brought:.1?} for {came:?}, and the record \
+         {:.1?} more: {recorded:?}",
+        closing.elapsed() - brought
+    );
+    assert_eq!(came.len(), 1, "the one environment up: {came:?}");
+    assert_eq!(came[0].1, Ok(()), "{came:?}");
+    let peer = git2::Repository::open(placed.peer()).unwrap();
+    let head = git2::Oid::from_str(&committed).unwrap();
+    assert!(peer.find_commit(head).is_ok(), "the commit is in the peer");
+    let snapshot = peer
+        .find_reference(&taste_git::snapshot_ref(env_id.as_str()))
+        .unwrap()
+        .peel_to_commit()
+        .unwrap();
+    assert!(snapshot
+        .tree()
+        .unwrap()
+        .get_path(Path::new("unsaved.txt"))
+        .is_ok());
+    assert!(
+        matches!(placed.state(), SupervisorState::Running { .. }),
+        "the close stopped nothing: {:?}",
+        placed.state()
+    );
+    assert_eq!(session.state(&vm).await.unwrap(), VmState::Running);
+
     // Work outlives the IDE's connection: a command started the way
     // `ide_exec` starts one (an attached `podman exec`, its output piped
     // here), and one the way a task starts (`podman exec -d`), go on in the

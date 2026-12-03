@@ -2379,7 +2379,7 @@ writes, and each of these is a way those bytes reach this disk:
   refused when free space, less the floor, does not cover the 12 GiB one
   writes in its first days (`sizing::room_for_new_vm`), and while VMs run
   the host is looked at every fifteen seconds — under 6 GiB past the
-  floor, marked VMs nobody is using are cleared and what is still short
+  floor, VMs synced at exit that nobody is using are cleared and what is still short
   is said, once, and quoted by any build that runs out of room
   (`VmSession::watch_disk`). That is a watchdog, not a wall: a guest
   writing faster than fifteen seconds can still take the host under the
@@ -2898,8 +2898,8 @@ host nothing. The disk never needs growing: the guest's filesystem fills
 its whole size at bring-up, and it is the HOST whose room is watched,
 every fifteen seconds while VMs run — under 6 GiB past the floor, the
 running guests are trimmed (`VmSession::trim_guests`; each also trims
-itself hourly), then VMs marked as holding nothing the machine lacks are
-cleared, and what is still short is said (`VmSession::watch_disk`) — and
+itself hourly), then VMs recorded as synced at IDE exit, and unchanged
+since, are cleared, and what is still short is said (`VmSession::watch_disk`) — and
 every three seconds for the guard: under the floor itself, the VMs that
 are writing are frozen, the busiest first (`systemctl --user freeze`, so
 the guest stands still with everything it was doing), paused on their
@@ -3076,9 +3076,9 @@ is shouted, but nothing runs either. The rows say what is missing, and
   reasons with it (`provision::DetachedStatus`). The window leaves one
   transient timer of the user's behind per workspace
   (`VmSession::shutdown_deferred`), a watcher for the one thing a guest
-  cannot do for itself: a VM its close marked disposable is re-checked
-  with its containers stopped as it goes down (below), so each minute it
-  asks the workspace's marked guests whether they are due, re-checks one
+  cannot do for itself: a VM its close recorded as synced at exit is
+  re-checked with its containers stopped as it goes down (below), so each
+  minute it asks the workspace's recorded guests whether they are due, re-checks one
   that is, and powers it off; a guest waits three minutes for that
   (`GUEST_DUE_GRACE`) before it powers itself off. A relaunch stops the
   watcher and finds the VMs up. Until 2026-12-02 the window powered its
@@ -3155,8 +3155,8 @@ is shouted, but nothing runs either. The rows say what is missing, and
   enforcement needs root this design has nowhere (see "Egress policy" in
   the plan).
 
-- **A disk left behind says whether it may go** (2026-10-11,
-  `taste_devcontainer::disposable`). A VM stays on disk when its window
+- **A disk left behind says whether it was synced at IDE exit**
+  (2026-10-11, reframed 2026-12-02; `taste_devcontainer::disposable`). A VM stays on disk when its window
   closes, so the next launch is a warm boot — and each holds what its
   guest wrote, so a few projects opened once were enough for a new one to
   be refused a VM (43.9 GiB free, five VMs, four idle for weeks). Only the IDE that
@@ -3164,41 +3164,54 @@ is shouted, but nothing runs either. The rows say what is missing, and
   disk, for every other IDE on the host (David: "leave an indication on
   disk for other IDE instances to know if the VM that was owned has no
   unique data on it … but not clutter the host disk in a way that's hard
-  to clean up"). At the close, after the last snapshot and sync, each
+  to clean up"). What it writes is a record of a fact, not a verdict
+  (David, 2026-12-02: "rather than VMs being marked safe to delete,
+  perhaps we should just mark them literally 'successfully synced at IDE
+  exit,' which is more literally true about what it shows"); that a disk
+  may be cleared follows from the fact for as long as it stays true. At
+  the close, after the last snapshot and sync of Personal and of every
+  other environment that is up (their commits fetched into their peers,
+  their uncommitted work snapshotted, all at once, each held to twenty
+  seconds, `EnvironmentRegistry::bring_home_for_close`), each
   running VM of the workspace is looked at as it runs: every checkout
   on it, and every submodule in those, must have its HEAD, every ref tip,
   and its working tree's tree (through a throwaway index, so nothing is
   touched) in the folder's repository on this host — or, for an agent
   environment's checkout, in its peer here, where its commits and
   snapshots are fetched (held to the folder alone, no VM with an agent
-  environment on it could be marked). One that passes gets
-  `<domain>.disposable` beside its disk, naming the disk's inode, and a
-  `<domain>.recheck` beside that. The look once stopped every container
+  environment on it could be recorded). One that passes gets
+  `<domain>.synced-at-exit` beside its disk (`.disposable` before
+  2026-12-02, still read), naming the time, the disk's inode, the
+  checkouts, what was compared, and the SHA-256 of the report it was
+  judged on — after a `<domain>.recheck` beside it, so a record is never
+  there without its re-check. The look once stopped every container
   first, so nothing could write after it, and a relaunch inside the
   shutdown's grace found the jobs an agent had left running killed (a
   mail restore, twice). Now the close's watcher runs the re-check once
   the guest says it is due to power off: the same look, with the
-  containers stopped then, when that costs nothing, and the marker taken
-  back unless the report is byte for byte the one the close saw. Since
-  the VMs run on after the close (above), a marker whose re-check has not
-  run is not honoured: a guest that powered itself off with no watcher to
+  containers stopped then, when that costs nothing, and the record taken
+  back unless the report is byte for byte the one the close saw: agents
+  and builds go on after the close (above), so a VM synced at exit can
+  stop being synced, and one whose state moved since is never cleared. A
+  record whose re-check has not run is not believed: a guest that powered itself off with no watcher to
   ask — the user logged out first — may hold what the work it kept
   running wrote, so its disk stays until the project is opened and closed
   again. A relaunch stops the watcher and its service, re-check included,
   and finds the containers up — or, when the watcher is at work, waits
   for it to finish and starts the VMs it powered off
   (`VmSession::settle_deferred_shutdown`). Ignored files, volumes, and images are not counted: they are derived,
-  and an environment is its refs plus its config. The marker is withdrawn
+  and an environment is its refs plus its config. The record is withdrawn
   before the VM is used again, in `VmSession::bring_up`, the one
   path every local VM takes back into use, under the VM's use lock
   (`<domain>.lock`), which a removal for room takes too and re-checks
   under (`VmSession::dispose`): a VM another window brought into use
   after the listing that chose it is kept. An IDE whose new VM does not
-  fit clears marked VMs that are shut off and whose owner is not open,
+  fit clears VMs synced at exit and confirmed since, shut off and whose
+  owner is not open, asked again at the moment each goes,
   least recently used first (by the disk's modification time, which a
   running guest keeps current), until it does, then the base images no disk overlays any
-  more; an unmarked disk is never touched, and the refusal names those
-  kept by project, with what would mark them (opening and closing it).
+  more; any other disk is never touched, and the refusal names those
+  kept by project, with what would sync them (opening and closing it).
   Room alone was not enough: a host with a hundred gigabytes free never
   ran short, so it kept every VM it had made (2026-10-22, 76 GiB of five
   idle VMs; David: "How can we clean up the disk of junk and keep it
@@ -3211,14 +3224,14 @@ is shouted, but nothing runs either. The rows say what is missing, and
   A host that runs short while VMs write to it makes room the same way
   (`disposable::clear_for_floor`, from `VmSession::watch_disk`): a Rails
   project's image build once ran out of space while fourteen idle disks
-  held the room (2026-11-13). Still short, it says which unmarked VMs
+  held the room (2026-11-13). Still short, it says which unsynced VMs
   hold the room, and a build that ran out of space says that first
   rather than leaving the Dockerfile's last step looking at fault.
   A VM whose folder is gone (`Pool::stale`) is decided by the same
-  marker (`disposable::clear_strays`). Marked, it held nothing the folder
-  lacked when its window last closed, so whether the folder was deleted
+  record (`disposable::clear_strays`). Synced at its IDE's last exit, and
+  unchanged since, it held nothing the folder lacked, so whether the folder was deleted
   or moved, what was on the VM is in it or went with it on purpose: the
-  VM is removed at launch, and the log says so. Unmarked, it may hold
+  VM is removed at launch, and the log says so. Otherwise it may hold
   work found nowhere else, so each is a notice of its own — the folder,
   the space, and that it may hold work — with Remove…, which asks first,
   says what goes, and removes only a VM whose folder is still gone. Those

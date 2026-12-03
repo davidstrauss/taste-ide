@@ -42,18 +42,25 @@ pub enum Step {
     Snapshot,
     /// The folder brought up to date with Personal.
     Sync,
-    /// The VMs looked at, and those holding nothing this machine lacks
-    /// marked as disks any IDE may clear (`taste_devcontainer::disposable`).
+    /// Every other environment that is up brings its work here: its
+    /// commits into its peer, its uncommitted work as a snapshot
+    /// (`EnvironmentRegistry::bring_home_for_close`). Before anything that
+    /// hands the environments over for the IDE's absence, so what the user
+    /// has seen is here first.
+    Environments,
+    /// The VMs looked at, and each whose work is all on this machine
+    /// recorded as synced at IDE exit (`taste_devcontainer::disposable`).
     Mark,
 }
 
 impl Step {
-    pub const ALL: [Step; 6] = [
+    pub const ALL: [Step; 7] = [
         Step::Save,
         Step::StopVms,
         Step::Move,
         Step::Snapshot,
         Step::Sync,
+        Step::Environments,
         Step::Mark,
     ];
 
@@ -64,7 +71,8 @@ impl Step {
             Step::Move => "Finish moving to the new VM",
             Step::Snapshot => "Keep Personal's uncommitted work",
             Step::Sync => "Bring your folder up to date",
-            Step::Mark => "Let the VMs' disks be cleared when space runs short",
+            Step::Environments => "Bring the environments' work here",
+            Step::Mark => "Record which VMs are synced at exit",
         }
     }
 }
@@ -82,7 +90,9 @@ impl ClosingPage {
     /// when it does not, there is nothing to snapshot or bring over, and
     /// those steps are not listed. `moving` is whether an environment is
     /// moving to another VM; when none is, that step is not listed.
-    pub fn new(status: &gtk::Widget, mirrored: bool, moving: bool) -> Rc<Self> {
+    /// `environments` is whether any environment besides Personal is up;
+    /// when none is, there is nothing of theirs to bring here.
+    pub fn new(status: &gtk::Widget, mirrored: bool, moving: bool, environments: bool) -> Rc<Self> {
         let icon = gtk::Image::builder()
             .icon_name("taste-cloud-symbolic")
             .pixel_size(48)
@@ -102,8 +112,15 @@ impl ClosingPage {
         let steps = gtk::Box::new(gtk::Orientation::Vertical, 12);
         let rows: Vec<(Step, StepRow)> = Step::ALL
             .into_iter()
-            .filter(|step| mirrored || matches!(step, Step::Save | Step::StopVms | Step::Move))
+            .filter(|step| {
+                mirrored
+                    || matches!(
+                        step,
+                        Step::Save | Step::StopVms | Step::Move | Step::Environments
+                    )
+            })
             .filter(|step| moving || *step != Step::Move)
+            .filter(|step| environments || *step != Step::Environments)
             .map(|step| {
                 let row = StepRow::titled(step.title());
                 steps.append(&row.row);
@@ -216,9 +233,75 @@ impl ClosingPage {
     }
 }
 
+/// What bringing the environments' work here came to, as the step's line,
+/// and whether it is a failure: how many came, and each that did not, by
+/// name and why — what it holds stays in its checkout, and comes when the
+/// project next opens.
+pub fn environments_summary(
+    came: &[(taste_core::EnvironmentId, Result<(), String>)],
+) -> (String, bool) {
+    let failed: Vec<String> = came
+        .iter()
+        .filter_map(|(id, result)| result.as_ref().err().map(|why| format!("{id}: {why}")))
+        .collect();
+    if failed.is_empty() {
+        return (
+            match came.len() {
+                1 => "1 environment's work is here: its commits, and its uncommitted work as a \
+                      snapshot"
+                    .to_string(),
+                n => format!(
+                    "{n} environments' work is here: their commits, and their uncommitted work \
+                     as snapshots"
+                ),
+            },
+            false,
+        );
+    }
+    (
+        format!(
+            "{} of {} brought here; not {} — what is not here stays in its checkout",
+            came.len() - failed.len(),
+            came.len(),
+            failed.join("; ")
+        ),
+        true,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::Step;
+
+    /// The environments' work is brought here after Personal's, and before
+    /// the VMs are recorded as synced — which looks at what is in their
+    /// peers — and before anything after that hands them over.
+    #[test]
+    fn the_environments_come_home_after_personal_and_before_the_record() {
+        let at = |step: Step| Step::ALL.iter().position(|s| *s == step).unwrap();
+        assert!(at(Step::Sync) < at(Step::Environments));
+        assert!(at(Step::Environments) < at(Step::Mark));
+        assert_eq!(Step::ALL.last(), Some(&Step::Mark));
+    }
+
+    /// Its line names how many came, and each that did not with why.
+    #[test]
+    fn the_environments_line_names_each_that_did_not_come() {
+        let id = |slug: &str| taste_core::EnvironmentId::parse(slug).unwrap();
+        let (line, failed) = super::environments_summary(&[(id("i-0001"), Ok(()))]);
+        assert!(!failed);
+        assert_eq!(
+            line,
+            "1 environment's work is here: its commits, and its uncommitted work as a snapshot"
+        );
+        let (line, failed) = super::environments_summary(&[
+            (id("i-0001"), Ok(())),
+            (id("i-0002"), Err("did not answer in 20 s".into())),
+        ]);
+        assert!(failed);
+        assert!(line.starts_with("1 of 2 brought here"), "{line}");
+        assert!(line.contains("i-0002: did not answer in 20 s"), "{line}");
+    }
 
     #[test]
     fn steps_are_named_as_acts_and_in_order() {
