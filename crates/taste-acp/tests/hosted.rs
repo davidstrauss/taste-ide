@@ -425,6 +425,88 @@ async fn a_new_session_attaches_without_initializing_and_records_only_what_it_mi
     end_host(&env).await;
 }
 
+/// A turn lived to its end, the IDE gone, and a new session attached: the
+/// turn's end is journaled past the last number the chat records (a turn's
+/// end is no update, so it carries none), so the host says that turn ended
+/// after what the session has. That is history, not a turn to follow: no
+/// `TurnRunning` comes, so the chat is never busy for a moment, which took
+/// the suggested replies the turn ended on (2026-12-06), and the session's
+/// own next turn is its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_ended_is_not_followed_by_the_next_attachment() {
+    if !node_here() {
+        println!("no node here — skipped");
+        return;
+    }
+    let env = fresh("ended");
+    let dir = tempfile::tempdir().unwrap();
+    let record = Record {
+        archive: ChatArchive::at(dir.path().join("chats")),
+        env: env.clone(),
+    };
+    let a = EnvChannel::start_here_for_tests(env.clone(), Arc::new(Nothing))
+        .await
+        .unwrap();
+    let first = spawn(&env, dir.path(), a.link(), None);
+    let SessionEvent::Ready { session_id, .. } = next(&first).await else {
+        panic!("ready first");
+    };
+    assert_eq!(turn(&first, &record, "done").await, ["echo: done"]);
+    drop(first);
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let have = record
+        .archive
+        .recorded_seq(&env)
+        .expect("a number recorded");
+    let b = EnvChannel::start_here_for_tests(env.clone(), Arc::new(Nothing))
+        .await
+        .unwrap();
+    let second = spawn(
+        &env,
+        dir.path(),
+        b.link(),
+        Some(Restore {
+            session: session_id.clone(),
+            history_here: true,
+            have: Some(have),
+            attach_only: false,
+        }),
+    );
+    let SessionEvent::Reattaching { .. } = next(&second).await else {
+        panic!("reattaching first");
+    };
+    let SessionEvent::Ready { .. } = next(&second).await else {
+        panic!("ready");
+    };
+    // Whatever the catch-up brings in a second, none of it is a turn.
+    let quiet = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match next(&second).await {
+                SessionEvent::TurnRunning { since } => {
+                    panic!("an ended turn was followed (since {since})")
+                }
+                SessionEvent::TurnEnded { .. } => panic!("an ended turn ended again"),
+                SessionEvent::Closed(e) => panic!("closed: {e:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err(), "the catch-up is followed by nothing");
+    assert_eq!(turn(&second, &record, "after").await, ["echo: after"]);
+    second.stop();
+    loop {
+        if let SessionEvent::Closed(_) = next(&second).await {
+            break;
+        }
+    }
+    drop(second);
+    drop(b);
+    end_host(&env).await;
+}
+
 /// Kill the host this machine ran for `env`, and its directory.
 async fn end_host(env: &EnvironmentId) {
     let dir = environment::container_channel_dir(env);

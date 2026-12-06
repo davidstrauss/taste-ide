@@ -1637,8 +1637,16 @@ async fn attach_session(
             config_options,
         })
         .await;
-    let running = answer.turn.is_some();
-    if let Some(turn) = &answer.turn {
+    // Only a turn still under way is followed. A turn that ended after
+    // what this client holds (`ended`) is history the replay carries: the
+    // chat numbers only the agent's updates, never a turn's end, so every
+    // attach after a finished turn reports that turn, and following it
+    // made the chat busy for a moment, which took the suggested replies
+    // the turn had ended on (2026-12-06, a question's options gone after a
+    // relaunch). The replayed end is then answered to nothing here
+    // (`hosted::State::end_turn`, kept for a wait that never comes).
+    let running = answer.turn.as_ref().is_some_and(|turn| !turn.ended);
+    if let Some(turn) = answer.turn.as_ref().filter(|turn| !turn.ended) {
         let _ = event_tx
             .send(SessionEvent::TurnRunning { since: turn.since })
             .await;
