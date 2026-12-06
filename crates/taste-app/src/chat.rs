@@ -16304,6 +16304,18 @@ impl ChatPane {
         let fields = gtk::Box::new(gtk::Orientation::Vertical, 14);
         let mut readers: Vec<(String, Box<dyn Fn() -> crate::elicit::Answer>)> = Vec::new();
         let answer_now: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        // Said whenever an answer changes: Answer waits until every
+        // question has one (`elicit::unanswered`).
+        let changed: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let tell = |changed: &Rc<RefCell<Option<Rc<dyn Fn()>>>>| {
+            let changed = changed.clone();
+            move || {
+                let call = changed.borrow().clone();
+                if let Some(call) = call {
+                    call();
+                }
+            }
+        };
         for field in &form.fields {
             let group = gtk::Box::new(gtk::Orientation::Vertical, 6);
             // The field's short name, and — when the card asks several
@@ -16351,6 +16363,8 @@ impl ChatPane {
                             choice.description.as_deref(),
                             many,
                         ));
+                        let told = tell(&changed);
+                        button.connect_toggled(move |_| told());
                         buttons.push((button, choice.value.clone()));
                     }
                     // The answer of the user's own is an option like the
@@ -16386,11 +16400,17 @@ impl ChatPane {
                         entry.add_controller(focus);
                         {
                             let button = button.clone();
+                            let told = tell(&changed);
                             entry.connect_changed(move |entry| {
                                 if !entry.text().is_empty() {
                                     button.set_active(true);
                                 }
+                                told();
                             });
+                        }
+                        {
+                            let told = tell(&changed);
+                            button.connect_toggled(move |_| told());
                         }
                         {
                             let entry = entry.clone();
@@ -16446,6 +16466,10 @@ impl ChatPane {
                     }
                     if number {
                         entry.set_input_purpose(gtk::InputPurpose::Number);
+                    }
+                    {
+                        let told = tell(&changed);
+                        entry.connect_changed(move |_| told());
                     }
                     if !several {
                         if let Some(title) = &field.title {
@@ -16536,6 +16560,30 @@ impl ChatPane {
             });
             *answer_now.borrow_mut() = Some(go.clone());
             answer.connect_clicked(move |_| go());
+        }
+        {
+            // Weak both ways: the card's widgets hold this, and it must
+            // not hold them back past the card.
+            let form = form.clone();
+            let read = Rc::downgrade(&read);
+            let answer = answer.downgrade();
+            let refresh: Rc<dyn Fn()> = Rc::new(move || {
+                let (Some(read), Some(answer)) = (read.upgrade(), answer.upgrade()) else {
+                    return;
+                };
+                let left = crate::elicit::unanswered(&form, &read());
+                answer.set_sensitive(left.is_empty());
+                answer.set_tooltip_text(
+                    match left.len() {
+                        0 => None,
+                        1 if form.fields.len() == 1 => Some("Pick an answer first".to_string()),
+                        _ => Some(format!("Still to answer: {}", left.join(", "))),
+                    }
+                    .as_deref(),
+                );
+            });
+            refresh();
+            *changed.borrow_mut() = Some(refresh);
         }
         self.permission_answers.append(&skip);
         self.permission_answers.append(&answer);

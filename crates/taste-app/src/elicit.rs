@@ -326,13 +326,49 @@ pub fn accept(
             }
             _ => false,
         };
-        if field.required && !given {
+        if needs_answer(field) && !given {
             return Err(format!("{name} needs an answer"));
         }
     }
     Ok(CreateElicitationResponse::new(ElicitationAction::Accept(
         ElicitationAcceptAction::new().content(content),
     )))
+}
+
+/// Whether the card's Answer waits on `field`: one the form requires, and
+/// every question with options, which is what a series of questions
+/// (AskUserQuestion's) is made of, whether or not its schema says so. A
+/// group is answered whole or skipped whole (David, 2026-12-06: "You're
+/// supposed to require me to finish all answers in a series (in one way or
+/// another) to submit the group"): a pick, or words of the user's own in
+/// its box, answers one.
+pub fn needs_answer(field: &Field) -> bool {
+    field.required || matches!(field.kind, Kind::One { .. } | Kind::Many { .. })
+}
+
+/// The fields Answer still waits on, by name, in the form's order: what
+/// keeps the card's Answer insensitive, and its tooltip says.
+pub fn unanswered(form: &Form, answers: &BTreeMap<String, Answer>) -> Vec<String> {
+    form.fields
+        .iter()
+        .filter(|field| needs_answer(field))
+        .filter(|field| {
+            let given = match (&field.kind, answers.get(&field.key)) {
+                (Kind::One { other, .. }, Some(Answer::One(picked, typed))) => {
+                    picked.is_some() || (other.is_some() && !typed.trim().is_empty())
+                }
+                (Kind::Many { other, .. }, Some(Answer::Many(picked, typed))) => {
+                    !picked.is_empty() || (other.is_some() && !typed.trim().is_empty())
+                }
+                (Kind::Text { .. }, Some(Answer::Text(text))) => !text.trim().is_empty(),
+                (Kind::Number { .. }, Some(Answer::Number(text))) => !text.trim().is_empty(),
+                (Kind::Toggle { .. }, Some(Answer::Toggle(_))) => true,
+                _ => false,
+            };
+            !given
+        })
+        .map(|field| field.title.clone().unwrap_or_else(|| field.key.clone()))
+        .collect()
 }
 
 /// The user skipped the questions: the agent is told so and goes on.
@@ -456,15 +492,48 @@ mod tests {
         assert_eq!(response["content"]["question_0_custom"], "keep both");
     }
 
+    /// A question of a series left with nothing picked holds the group
+    /// back, though its schema requires nothing: it is answered by a pick
+    /// or by words of the user's own, and the group is answered whole or
+    /// skipped whole.
     #[test]
-    fn nothing_picked_sends_nothing_for_that_question() {
-        let form = form(&ask_user_question()).unwrap();
-        let answers = BTreeMap::from([("question_0".to_string(), Answer::One(None, "".into()))]);
-        let response = serde_json::to_value(accept(&form, &answers).unwrap()).unwrap();
-        assert_eq!(response["content"], serde_json::json!({}));
+    fn every_question_of_a_series_needs_an_answer() {
+        let mut request = serde_json::to_value(ask_user_question()).unwrap();
+        request["requestedSchema"]["properties"]["question_1"] = serde_json::json!({
+            "type": "string", "title": "Next step",
+            "oneOf": [{"const": "Backlog", "title": "Backlog"}, {"const": "Now", "title": "Now"}]
+        });
+        let form = form(&serde_json::from_value(request).unwrap()).unwrap();
+        let picked = |value: Option<&str>, typed: &str| {
+            Answer::One(value.map(str::to_string), typed.to_string())
+        };
+        let half = BTreeMap::from([
+            (
+                "question_0".to_string(),
+                picked(Some("Separate target"), ""),
+            ),
+            ("question_1".to_string(), picked(None, "")),
+        ]);
+        assert_eq!(unanswered(&form, &half), ["Next step"]);
+        assert_eq!(
+            accept(&form, &half).unwrap_err(),
+            "Next step needs an answer"
+        );
+        let own_words = BTreeMap::from([
+            ("question_0".to_string(), picked(None, "neither; keep both")),
+            ("question_1".to_string(), picked(Some("Now"), "")),
+        ]);
+        assert!(unanswered(&form, &own_words).is_empty());
+        let response = serde_json::to_value(accept(&form, &own_words).unwrap()).unwrap();
+        assert_eq!(
+            response["content"]["question_0_custom"],
+            "neither; keep both"
+        );
+        assert_eq!(response["content"]["question_1"], "Now");
         assert_eq!(
             serde_json::to_value(decline()).unwrap()["action"],
-            "decline"
+            "decline",
+            "skipping the group is the way past it unanswered"
         );
     }
 
