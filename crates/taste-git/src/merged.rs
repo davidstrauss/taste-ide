@@ -11,12 +11,12 @@
 //! the branch's upstream gone, which is said as just that, since a branch
 //! is also deleted unmerged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use tracing_mutex::stdsync::Mutex;
 
 use crate::Oid;
-use git2::BranchType;
 
 use crate::GitWorkspace;
 
@@ -51,27 +51,41 @@ impl GitWorkspace {
     /// The remote's default branch: what `refs/remotes/<remote>/HEAD`
     /// names, else its `main` or its `master`. Its name and its tracking
     /// ref, in full.
+    ///
+    /// One `for-each-ref` over the three candidates, the symbolic one's
+    /// target said beside it, rather than a lookup of each.
     pub fn default_branch(&self) -> Option<(String, String)> {
         let remote = self.default_remote();
         let prefix = format!("refs/remotes/{remote}/");
-        let named = self
-            .repo()
-            .ok()?
-            .find_reference(&format!("{prefix}HEAD"))
-            .ok()
-            .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
-            .filter(|target| {
-                self.repo()
-                    .is_ok_and(|repo| repo.find_reference(target).is_ok())
-            });
+        let out = self
+            .git()
+            .text(&[
+                "for-each-ref",
+                "--format=%(refname)%00%(symref)",
+                &format!("{prefix}HEAD"),
+                &format!("{prefix}main"),
+                &format!("{prefix}master"),
+            ])
+            .ok()?;
+        let mut present: HashSet<String> = HashSet::new();
+        let mut head_target = None;
+        for line in out.lines() {
+            let (name, symref) = line.split_once('\0')?;
+            present.insert(name.to_string());
+            if name == format!("{prefix}HEAD") && !symref.is_empty() {
+                head_target = Some(symref.to_string());
+            }
+        }
+        // A target that is not one of the three (`develop`) is asked of
+        // git: it is the default branch only if it exists.
+        let named = head_target.filter(|target| {
+            present.contains(target) || self.read_ref(target).ok().flatten().is_some()
+        });
         let tracking = named.or_else(|| {
             ["main", "master"]
                 .iter()
                 .map(|name| format!("{prefix}{name}"))
-                .find(|name| {
-                    self.repo()
-                        .is_ok_and(|repo| repo.find_reference(name).is_ok())
-                })
+                .find(|name| present.contains(name))
         })?;
         let name = tracking.strip_prefix(&prefix)?.to_string();
         Some((name, tracking))
@@ -86,20 +100,9 @@ impl GitWorkspace {
         if branch == default_branch {
             return None;
         }
-        let tip = self
-            .repo()
-            .ok()?
-            .find_branch(branch, BranchType::Local)
-            .ok()?
-            .get()
-            .target()?;
-        let theirs = self
-            .repo()
-            .ok()?
-            .find_reference(&tracking_ref)
-            .ok()?
-            .target()?;
-        let (ahead, behind) = self.repo().ok()?.graph_ahead_behind(tip, theirs).ok()?;
+        let tip = self.read_ref(&format!("refs/heads/{branch}")).ok()??;
+        let theirs = self.read_ref(&tracking_ref).ok()??;
+        let (ahead, behind) = self.ahead_behind(tip.as_str(), theirs.as_str()).ok()?;
         let gone = self.upstream_gone(branch);
         let how = if ahead == 0 && (behind > 0 || gone) {
             Merged::Contained
@@ -112,7 +115,7 @@ impl GitWorkspace {
         };
         Some(MergedInto {
             branch: branch.to_string(),
-            tip: Oid::from_git2(tip),
+            tip,
             default_branch,
             tracking: tracking_ref
                 .strip_prefix("refs/remotes/")
@@ -122,54 +125,102 @@ impl GitWorkspace {
         })
     }
 
+    /// One key of the repository's own config, the local level only: what
+    /// a branch's upstream and a remote are set to is the repository's to
+    /// say, and the machine's config is never read.
+    fn merged_config(&self, key: &str) -> Option<String> {
+        let out = self
+            .git()
+            .output(&["config", "--local", "--get", key], None)
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
     /// Whether `branch` was pushed to a remote that no longer has it: an
     /// upstream configured on a named remote, whose tracking ref the last
     /// fetch pruned. A branch never pushed has no upstream, and is not.
     fn upstream_gone(&self, branch: &str) -> bool {
-        let Some(remote) = self.config_string(&format!("branch.{branch}.remote")) else {
+        let Some(remote) = self.merged_config(&format!("branch.{branch}.remote")) else {
             return false;
         };
-        let Some(merge) = self.config_string(&format!("branch.{branch}.merge")) else {
+        let Some(merge) = self.merged_config(&format!("branch.{branch}.merge")) else {
             return false;
         };
         let Some(name) = merge.strip_prefix("refs/heads/") else {
             return false;
         };
-        self.is_named_remote(&remote)
-            && self.repo().is_ok_and(|repo| {
-                repo.find_reference(&format!("refs/remotes/{remote}/{name}"))
-                    .is_err()
-            })
+        // A named remote has a URL; `.`, which a branch tracking a local
+        // branch names, does not.
+        self.merged_config(&format!("remote.{remote}.url"))
+            .is_some()
+            && matches!(
+                self.read_ref(&format!("refs/remotes/{remote}/{name}")),
+                Ok(None)
+            )
     }
 
     /// Whether merging `tip` into `base` changes nothing: no conflict, and
-    /// the merge's result is `base`'s tree. Done in memory, writing no
-    /// object, and remembered per pair, since the file tree asks on every
-    /// status refresh and the answer for two commits never changes.
-    fn merges_to_nothing(&self, base: git2::Oid, tip: git2::Oid) -> bool {
-        static SEEN: OnceLock<Mutex<HashMap<(git2::Oid, git2::Oid), bool>>> = OnceLock::new();
+    /// the merge's result is `base`'s tree. `git merge-tree --write-tree`
+    /// does the merge without a working tree or an index, into a scratch
+    /// object directory that sees the repository's own through an
+    /// alternate, so the repository is left with no object it did not
+    /// have. Remembered per pair, since the file tree asks on every status
+    /// refresh and the answer for two commits never changes.
+    fn merges_to_nothing(&self, base: Oid, tip: Oid) -> bool {
+        static SEEN: OnceLock<Mutex<HashMap<(Oid, Oid), bool>>> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let seen = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
         if let Some(known) = seen.lock().unwrap().get(&(base, tip)) {
             return *known;
         }
+        let scratch = self.git_dir().join(format!(
+            "taste-merge.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let answer = (|| -> Option<bool> {
-            let ours = self.repo().ok()?.find_commit(base).ok()?;
-            let theirs = self.repo().ok()?.find_commit(tip).ok()?;
-            let merged = self.repo().ok()?.merge_commits(&ours, &theirs, None).ok()?;
-            if merged.has_conflicts() {
-                return Some(false);
+            std::fs::create_dir_all(&scratch).ok()?;
+            let git = self
+                .git()
+                .clone()
+                .env("GIT_OBJECT_DIRECTORY", &scratch.to_string_lossy())
+                .env(
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    &self.git_dir().join("objects").to_string_lossy(),
+                );
+            let out = git
+                .output(
+                    &[
+                        "merge-tree",
+                        "--write-tree",
+                        "--no-messages",
+                        base.as_str(),
+                        tip.as_str(),
+                    ],
+                    None,
+                )
+                .ok()?;
+            match out.status.code() {
+                Some(0) => {}
+                // A conflict: not nothing.
+                Some(1) => return Some(false),
+                _ => return None,
             }
-            let mut expected = git2::Index::new().ok()?;
-            expected.read_tree(&ours.tree().ok()?).ok()?;
-            let entries = |index: &git2::Index| {
-                index
-                    .iter()
-                    .map(|entry| (entry.path, entry.id, entry.mode))
-                    .collect::<Vec<_>>()
-            };
-            Some(entries(&merged) == entries(&expected))
+            let merged = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(str::to_string)?;
+            let ours = self
+                .git()
+                .text(&["rev-parse", &format!("{base}^{{tree}}")])
+                .ok()?;
+            Some(merged == ours)
         })()
         .unwrap_or(false);
+        let _ = std::fs::remove_dir_all(&scratch);
         seen.lock().unwrap().insert((base, tip), answer);
         answer
     }
@@ -178,30 +229,32 @@ impl GitWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::fixtures::FORMATS;
+    use crate::cli::Git;
     use std::path::Path;
-    use std::process::Command;
 
     fn git(cwd: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .current_dir(cwd)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        Git::at(cwd)
+            .author("t", "t@t")
+            .run(args)
+            .unwrap_or_else(|e| panic!("git {args:?}: {e:#}"));
     }
 
     /// A remote with main, and a clone of it at `mine`, `origin/HEAD` set
     /// as a clone sets it.
-    fn cloned(root: &Path) -> std::path::PathBuf {
-        git(root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    fn cloned(root: &Path, format: &str) -> std::path::PathBuf {
+        git(
+            root,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                &format!("--object-format={format}"),
+                "remote.git",
+            ],
+        );
         git(root, &["clone", "-q", "remote.git", "theirs"]);
         let theirs = root.join("theirs");
         std::fs::write(theirs.join("a.txt"), "one\n").unwrap();
@@ -221,70 +274,82 @@ mod tests {
 
     #[test]
     fn a_branch_just_made_is_not_merged_and_main_never_is() {
-        let dir = tempfile::tempdir().unwrap();
-        let mine = cloned(dir.path());
-        git(&mine, &["switch", "-q", "-c", "topic"]);
-        assert_eq!(merged(&mine, "topic"), None);
-        assert_eq!(merged(&mine, "main"), None);
-        let ws = GitWorkspace::discover(&mine).unwrap();
-        assert_eq!(
-            ws.default_branch(),
-            Some(("main".into(), "refs/remotes/origin/main".into()))
-        );
+        for format in FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            let mine = cloned(dir.path(), format);
+            git(&mine, &["switch", "-q", "-c", "topic"]);
+            assert_eq!(merged(&mine, "topic"), None, "{format}");
+            assert_eq!(merged(&mine, "main"), None);
+            let ws = GitWorkspace::discover(&mine).unwrap();
+            assert_eq!(
+                ws.default_branch(),
+                Some(("main".into(), "refs/remotes/origin/main".into()))
+            );
+        }
     }
 
     /// Merged with a merge commit; squash-merged, its own commits never in
     /// main; and deleted on the remote unmerged, which is said as gone.
     #[test]
     fn a_branch_merged_squashed_or_deleted_on_the_remote_is_found() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let mine = cloned(root);
-        let theirs = root.join("theirs");
+        for format in FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mine = cloned(root, format);
+            let theirs = root.join("theirs");
 
-        // A merge commit on the remote.
-        git(&mine, &["switch", "-q", "-c", "merged"]);
-        std::fs::write(mine.join("b.txt"), "b\n").unwrap();
-        git(&mine, &["add", "-A"]);
-        git(&mine, &["commit", "-q", "-m", "b"]);
-        git(&mine, &["push", "-q", "-u", "origin", "merged"]);
-        git(&theirs, &["fetch", "-q"]);
-        git(
-            &theirs,
-            &["merge", "-q", "--no-ff", "-m", "merge", "origin/merged"],
-        );
-        git(&theirs, &["push", "-q", "origin", "HEAD:main"]);
-        git(&mine, &["fetch", "-q"]);
-        assert_eq!(merged(&mine, "merged"), Some(Merged::Contained));
+            // A merge commit on the remote.
+            git(&mine, &["switch", "-q", "-c", "merged"]);
+            std::fs::write(mine.join("b.txt"), "b\n").unwrap();
+            git(&mine, &["add", "-A"]);
+            git(&mine, &["commit", "-q", "-m", "b"]);
+            git(&mine, &["push", "-q", "-u", "origin", "merged"]);
+            git(&theirs, &["fetch", "-q"]);
+            git(
+                &theirs,
+                &["merge", "-q", "--no-ff", "-m", "merge", "origin/merged"],
+            );
+            git(&theirs, &["push", "-q", "origin", "HEAD:main"]);
+            git(&mine, &["fetch", "-q"]);
+            assert_eq!(merged(&mine, "merged"), Some(Merged::Contained), "{format}");
 
-        // A squash merge, main moving on in another file after it.
-        git(&mine, &["switch", "-q", "-c", "squashed", "origin/main"]);
-        std::fs::write(mine.join("c.txt"), "c\n").unwrap();
-        git(&mine, &["add", "-A"]);
-        git(&mine, &["commit", "-q", "-m", "c one"]);
-        std::fs::write(mine.join("c.txt"), "c\nc\n").unwrap();
-        git(&mine, &["commit", "-qam", "c two"]);
-        git(&mine, &["push", "-q", "-u", "origin", "squashed"]);
-        git(&theirs, &["fetch", "-q"]);
-        git(&theirs, &["merge", "-q", "--ff-only", "origin/main"]);
-        git(&theirs, &["merge", "-q", "--squash", "origin/squashed"]);
-        git(&theirs, &["commit", "-q", "-m", "c (squashed)"]);
-        std::fs::write(theirs.join("d.txt"), "d\n").unwrap();
-        git(&theirs, &["add", "-A"]);
-        git(&theirs, &["commit", "-q", "-m", "d"]);
-        git(&theirs, &["push", "-q", "origin", "HEAD:main"]);
-        git(&mine, &["fetch", "-q"]);
-        assert_eq!(merged(&mine, "squashed"), Some(Merged::Equivalent));
+            // A squash merge, main moving on in another file after it.
+            git(&mine, &["switch", "-q", "-c", "squashed", "origin/main"]);
+            std::fs::write(mine.join("c.txt"), "c\n").unwrap();
+            git(&mine, &["add", "-A"]);
+            git(&mine, &["commit", "-q", "-m", "c one"]);
+            std::fs::write(mine.join("c.txt"), "c\nc\n").unwrap();
+            git(&mine, &["commit", "-qam", "c two"]);
+            git(&mine, &["push", "-q", "-u", "origin", "squashed"]);
+            git(&theirs, &["fetch", "-q"]);
+            git(&theirs, &["merge", "-q", "--ff-only", "origin/main"]);
+            git(&theirs, &["merge", "-q", "--squash", "origin/squashed"]);
+            git(&theirs, &["commit", "-q", "-m", "c (squashed)"]);
+            std::fs::write(theirs.join("d.txt"), "d\n").unwrap();
+            git(&theirs, &["add", "-A"]);
+            git(&theirs, &["commit", "-q", "-m", "d"]);
+            git(&theirs, &["push", "-q", "origin", "HEAD:main"]);
+            git(&mine, &["fetch", "-q"]);
+            assert_eq!(merged(&mine, "squashed"), Some(Merged::Equivalent));
+            // Asking leaves no object behind that the repository did not
+            // have, and no scratch directory.
+            let leftovers: Vec<_> = std::fs::read_dir(mine.join(".git"))
+                .unwrap()
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter(|name| name.starts_with("taste-merge"))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
 
-        // Unmerged, and still on the remote: nothing. Deleted there: gone.
-        git(&mine, &["switch", "-q", "-c", "open", "origin/main"]);
-        std::fs::write(mine.join("e.txt"), "e\n").unwrap();
-        git(&mine, &["add", "-A"]);
-        git(&mine, &["commit", "-q", "-m", "e"]);
-        git(&mine, &["push", "-q", "-u", "origin", "open"]);
-        assert_eq!(merged(&mine, "open"), None);
-        git(&theirs, &["push", "-q", "origin", "--delete", "open"]);
-        git(&mine, &["fetch", "-q", "--prune"]);
-        assert_eq!(merged(&mine, "open"), Some(Merged::Gone));
+            // Unmerged, and still on the remote: nothing. Deleted there: gone.
+            git(&mine, &["switch", "-q", "-c", "open", "origin/main"]);
+            std::fs::write(mine.join("e.txt"), "e\n").unwrap();
+            git(&mine, &["add", "-A"]);
+            git(&mine, &["commit", "-q", "-m", "e"]);
+            git(&mine, &["push", "-q", "-u", "origin", "open"]);
+            assert_eq!(merged(&mine, "open"), None);
+            git(&theirs, &["push", "-q", "origin", "--delete", "open"]);
+            git(&mine, &["fetch", "-q", "--prune"]);
+            assert_eq!(merged(&mine, "open"), Some(Merged::Gone));
+        }
     }
 }

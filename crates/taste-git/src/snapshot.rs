@@ -22,19 +22,24 @@
 //!   was taken back.
 //!
 //! **The definition is `git status`, literally.** The tree is built from
-//! [`GitWorkspace::status`] — which already asks libgit2 for untracked
-//! files, recursing untracked directories, with ignored files excluded — so
-//! there is no second opinion about what belongs in a snapshot to disagree
-//! with the list the user is shown. Tracked modifications, new files git
-//! would offer to add, and deletions all land; anything `.gitignore`
-//! excludes never appears.
+//! what `git status` lists — untracked files with their directories
+//! recursed, ignored files excluded — so there is no second opinion about
+//! what belongs in a snapshot to disagree with the list the user is shown.
+//! Tracked modifications, new files git would offer to add, and deletions
+//! all land; anything `.gitignore` excludes never appears.
 //!
-//! **Nothing is staged and nothing is touched.** No index is written, no
-//! HEAD moves, no file in the working tree changes: blobs are read from
-//! disk straight into the object database and assembled with a tree
-//! builder, exactly as `refs/taste/*` writes have always worked
-//! ([`crate::refs`]). A snapshot of the checkout the user is typing in has
-//! to be invisible to them.
+//! **Nothing is staged and nothing is touched.** No index of the user's is
+//! written, no HEAD moves, no file in the working tree changes: HEAD's tree
+//! is read into an index of the snapshot's own (`GIT_INDEX_FILE`, a
+//! [`ScratchIndex`]), the files' bytes are hashed straight into the object
+//! database, and `write-tree` assembles the result, exactly as
+//! `refs/taste/*` writes have always worked ([`crate::refs`]). A snapshot
+//! of the checkout the user is typing in has to be invisible to them.
+//!
+//! **A file's own bytes, never a filter's.** Hashed with `--no-filters`:
+//! nothing the repository's attributes name runs, and no end-of-line
+//! conversion is applied, which is also what the checkout's snapshot in the
+//! VM hashes.
 //!
 //! **Snapshots do not chain.** Each is parented on HEAD alone, so the ref
 //! holds the working copy as it is now and nothing older. They chained once,
@@ -48,14 +53,16 @@
 //! content-addressed, so a snapshot of an unchanged working copy writes
 //! nothing at all and says so.
 
-use std::os::unix::ffi::OsStrExt;
+use std::collections::{BTreeSet, HashMap};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What a snapshot of a branch with no commit yet says it is against, here
 /// and in the script the checkout runs (`script_avoiding`).
 pub(crate) const UNBORN_SNAPSHOT: &str = "taste snapshot against an unborn branch";
 
+use crate::refs::{cat_batch, run_fed, ScratchIndex};
 use crate::Oid;
 use anyhow::{bail, Context, Result};
 
@@ -82,7 +89,81 @@ pub struct Snapshot {
     pub wrote: bool,
 }
 
+/// A path as git's `--stdin-paths` takes one: C-quoted, so a name with a
+/// newline in it is still one line.
+fn c_quoted(path: &Path) -> Vec<u8> {
+    let mut out = vec![b'"'];
+    for &b in path.as_os_str().as_bytes() {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x20..=0x7e => out.push(b),
+            _ => out.extend_from_slice(format!("\\{b:03o}").as_bytes()),
+        }
+    }
+    out.push(b'"');
+    out
+}
+
 impl GitWorkspace {
+    /// HEAD's commit, or `None` on an unborn branch.
+    fn snap_head_commit(&self) -> Result<Option<Oid>> {
+        self.snap_verified("HEAD^{commit}")
+    }
+
+    /// `rev` as an object name, or `None` when git says there is no such
+    /// thing (`rev-parse --verify --quiet`'s exit 1).
+    fn snap_verified(&self, rev: &str) -> Result<Option<Oid>> {
+        let out = self
+            .git()
+            .output(&["rev-parse", "--verify", "--quiet", rev], None)?;
+        match out.status.code() {
+            Some(0) => Ok(Some(Oid::parse(&String::from_utf8_lossy(&out.stdout))?)),
+            Some(1) => Ok(None),
+            _ => bail!("reading {rev}: {}", crate::refs::said(&out.stderr)),
+        }
+    }
+
+    /// The paths `git status` lists — what a snapshot changes from HEAD's
+    /// tree — each a file or a link, relative to the working tree: staged,
+    /// unstaged, and untracked files with their directories recursed,
+    /// ignored files left out. A directory (an untracked repository inside
+    /// this one is listed as one) is not a path of its own here. Renames
+    /// are not detected, so a rename is the old path gone and the new one
+    /// there.
+    fn snap_status_paths(&self) -> Result<Vec<PathBuf>> {
+        let out = self.git().run(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ])?;
+        let mut paths = Vec::new();
+        for record in out.split(|b| *b == 0).filter(|r| r.len() >= 4) {
+            let (code, path) = record.split_at(3);
+            if &code[..2] == b"!!" || path.ends_with(b"/") {
+                continue;
+            }
+            paths.push(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())));
+        }
+        Ok(paths)
+    }
+
+    /// A commit's tree and its message, as written.
+    fn snap_tree_and_message(&self, commit: Oid) -> Result<(Oid, String)> {
+        let raw = self.git().run(&["cat-file", "commit", commit.as_str()])?;
+        let raw = String::from_utf8_lossy(&raw);
+        let (header, message) = raw.split_once("\n\n").unwrap_or((&raw, ""));
+        let tree = header
+            .lines()
+            .find_map(|line| line.strip_prefix("tree "))
+            .context("a commit with no tree")?;
+        Ok((Oid::parse(tree)?, message.to_string()))
+    }
+
     /// Snapshot the working copy onto `name`.
     ///
     /// See the module docs for what is included and what is left alone.
@@ -91,27 +172,23 @@ impl GitWorkspace {
     pub fn snapshot_worktree(&self, name: &str) -> Result<Snapshot> {
         self.check_ref_writable(name)?;
 
-        let head = self
-            .repo()?
-            .head()
-            .ok()
-            .and_then(|head| head.peel_to_commit().ok());
-        let tree_id = self.worktree_tree()?;
+        let head = self.snap_head_commit()?;
+        let tree = self.worktree_tree()?;
 
         let expected = self.read_ref(name)?;
         let previous = match expected {
-            Some(oid) => Some(
-                self.repo()?
-                    .find_commit(oid.to_git2()?)
+            Some(oid) => Some((
+                oid,
+                self.snap_tree_and_message(oid)
                     .with_context(|| format!("{name} does not point at a commit"))?,
-            ),
+            )),
             None => None,
         };
         // The message names the commit the working copy was sitting on, so
         // a restore can tell what this is a snapshot OF without reading
         // its parent.
-        let message = match &head {
-            Some(commit) => format!("taste snapshot against {}", commit.id()),
+        let message = match head {
+            Some(commit) => format!("taste snapshot against {commit}"),
             None => UNBORN_SNAPSHOT.to_string(),
         };
         // Unchanged only when the tree AND the commit under it are: a
@@ -120,215 +197,288 @@ impl GitWorkspace {
         // snapshot is of, and a snapshot naming the old commit held the
         // folder's mirror at Stale until the next edit (review,
         // 2026-09-23).
-        if let Some(previous) = &previous {
-            if previous.tree_id() == tree_id.to_git2()?
-                && previous.message().ok().map(str::trim) == Some(message.as_str())
-            {
+        if let Some((oid, (previous_tree, previous_message))) = &previous {
+            if *previous_tree == tree && previous_message.trim() == message {
                 return Ok(Snapshot {
-                    commit: Oid::from_git2(previous.id()),
+                    commit: *oid,
                     wrote: false,
                 });
             }
         }
 
-        let tree = self.repo()?.find_tree(tree_id.to_git2()?)?;
         // Parent: HEAD, never the previous snapshot (see the module's
         // docs: a chain kept every version of every synced file).
-        let parent = head.as_ref();
-        let commit = self.commit_tree_to_ref(
-            name,
-            expected.map(Oid::to_git2).transpose()?,
-            parent,
-            &tree,
-            &message,
-        )?;
+        let commit = self.commit_tree_to_ref(name, expected, head, tree, &message)?;
         Ok(Snapshot {
-            commit: Oid::from_git2(commit),
+            commit,
             wrote: true,
         })
     }
 
     /// The working copy as a tree object — the tree a snapshot would
     /// record, HEAD's with every change `git status` shows laid over it —
-    /// written to the object database and nowhere else: no ref, no index,
-    /// no file touched. What a snapshot commits, and what the mirror
-    /// (`crate::mirror`) compares a folder against.
+    /// written to the object database and nowhere else: no ref, no index of
+    /// the user's, no file touched. What a snapshot commits, and what the
+    /// mirror (`crate::mirror`) compares a folder against.
     pub fn worktree_tree(&self) -> Result<Oid> {
         // HEAD is the base the changes are overlaid on, so a snapshot's tree
         // is the whole working copy rather than only the diff — a restore
         // wants a checkout, not a patch. An unborn branch has no tree, and
         // the empty one is the honest base for a repository whose first
         // commit has not happened.
-        let head = self
-            .repo()?
-            .head()
-            .ok()
-            .and_then(|head| head.peel_to_commit().ok());
-        let base_tree = match &head {
-            Some(commit) => commit.tree().context("reading HEAD's tree")?,
-            None => {
-                let empty = self.repo()?.treebuilder(None)?.write()?;
-                self.repo()?.find_tree(empty)?
-            }
-        };
+        let base = self.snap_verified("HEAD^{tree}")?;
 
-        let status = self.status().context("reading status for a snapshot")?;
-        // Sorted for a stable walk. The tree is content-addressed either
-        // way, but a deterministic order makes a failure reproducible.
-        let mut paths: Vec<PathBuf> = status.into_keys().collect();
+        let mut paths = self
+            .snap_status_paths()
+            .context("reading status for a snapshot")?;
         // And what is ignored but syncs anyway (`crate::sync_ignored`).
         paths.extend(self.synced_ignored_files(&self.sync_rules()));
         // And what git converts on its way out of the repository, whose
         // bytes are not HEAD's though status calls it unchanged
         // (`crate::converted`): its bytes are hashed, as the checkout's
         // snapshot hashes them.
-        let converted = crate::converted::changed(self.repo()?, &self.workdir, &base_tree, &paths)
-            .context("finding the files git converts")?;
+        let converted =
+            crate::converted::changed(self.git(), self.workdir(), self.git_dir(), base, &paths)
+                .context("finding the files git converts")?;
         paths.extend(converted);
         paths.sort();
         paths.dedup();
 
-        // A directory the working copy has made a file, or a link: libgit2
-        // will not put a blob where its base has a tree ("cannot replace
-        // 'tree' with 'blob'"), so every snapshot failed until the change
-        // was committed. Such a directory is cleared from the base first.
-        let replaced: Vec<PathBuf> = paths
-            .iter()
-            .filter(|rel| {
-                base_tree
-                    .get_path(rel)
-                    .is_ok_and(|entry| entry.kind() == Some(git2::ObjectType::Tree))
-                    && std::fs::symlink_metadata(self.workdir.join(rel)).is_ok_and(|m| !m.is_dir())
-            })
-            .cloned()
-            .collect();
-        // ...and the other way: a file or a link the working copy has made
-        // a directory, which libgit2 will not put a tree beneath ("D/F
-        // conflict when updating tree"). Cleared from the base too, its new
-        // contents kept: the sync's simulation found every snapshot of the
-        // folder failing once the checkout made `a` a directory
-        // (docs/SYNC.md, P12).
-        let became_dirs: Vec<PathBuf> = paths
-            .iter()
-            .filter(|rel| {
-                base_tree
-                    .get_path(rel)
-                    .is_ok_and(|entry| entry.kind() == Some(git2::ObjectType::Blob))
-                    && std::fs::symlink_metadata(self.workdir.join(rel)).is_ok_and(|m| m.is_dir())
-            })
-            .cloned()
-            .collect();
-        let base_tree = if replaced.is_empty() && became_dirs.is_empty() {
-            base_tree
-        } else {
-            let mut clear = git2::build::TreeUpdateBuilder::new();
-            for rel in replaced.iter().chain(&became_dirs) {
-                clear.remove(rel);
-            }
-            let cleared = clear
-                .create_updated(self.repo()?, &base_tree)
-                .context("clearing the directories the working copy replaced")?;
-            self.repo()?.find_tree(cleared)?
+        // The base is read into an index of the snapshot's own, and each
+        // path's new state put over it by `--index-info`: a blob and a
+        // mode, or mode 0 to take the path out. That index replaces a
+        // directory a file now stands where, and a file a directory now
+        // stands where — which a tree builder refused ("cannot replace
+        // 'tree' with 'blob'", "D/F conflict"), so every snapshot failed
+        // until the change was committed (docs/SYNC.md, P12).
+        let scratch = ScratchIndex::new(self.git_dir(), self.workdir());
+        let index = scratch.git(self.git());
+        if let Some(base) = base {
+            index
+                .run(&["read-tree", base.as_str()])
+                .context("reading HEAD's tree")?;
+        }
+        // With no base there is nothing to take a path out of.
+        let zero = base.map(|base| base.zero_like());
+        let mut info: Vec<u8> = Vec::new();
+        let put = |info: &mut Vec<u8>, mode: &str, oid: Oid, rel: &Path| {
+            info.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
+            info.extend_from_slice(rel.as_os_str().as_bytes());
+            info.push(0);
         };
-        // What was inside them is gone with them.
-        let paths: Vec<PathBuf> = paths
-            .into_iter()
-            .filter(|rel| {
-                !replaced
-                    .iter()
-                    .any(|dir| rel != dir && rel.starts_with(dir))
-            })
-            .collect();
+        let remove = |info: &mut Vec<u8>, rel: &Path| {
+            if let Some(zero) = zero {
+                put(info, "0", zero, rel);
+            }
+        };
 
-        let odb = self.repo()?.odb().context("opening the object database")?;
-        let mut builder = git2::build::TreeUpdateBuilder::new();
+        // What is to be hashed from disk, and what is already known.
+        struct File {
+            rel: PathBuf,
+            absolute: PathBuf,
+            meta: std::fs::Metadata,
+            mode: &'static str,
+            known: Option<Oid>,
+        }
+        let mut files: Vec<File> = Vec::new();
+        let mut dirs: Vec<PathBuf> = Vec::new();
         for rel in &paths {
-            let absolute = self.workdir.join(rel);
+            let absolute = self.workdir().join(rel);
             // `symlink_metadata`, not `metadata`: a symlink is content to
             // record, not a thing to follow. Following one would copy a file
             // from outside the checkout into the snapshot, and a repo can
             // link anywhere.
             match std::fs::symlink_metadata(&absolute) {
-                // Gone. Only remove what the base actually has, since
-                // removing an absent path is an error in libgit2 — and an
-                // untracked file deleted between the status and this loop
-                // is a path the base never had.
-                Err(_) => {
-                    if base_tree.get_path(rel).is_ok() {
-                        builder.remove(rel);
-                    }
-                }
-                Ok(meta) if meta.is_dir() => {
-                    // `status` recurses untracked directories, so entries
-                    // are files. A directory here means the tree changed
-                    // under the walk; skipping it is right, and the next
-                    // snapshot will catch up.
-                }
+                // Gone: out of the tree. A path the base never had is
+                // nothing to take out, and an untracked file deleted
+                // between the status and this loop is such a path.
+                Err(_) => remove(&mut info, rel),
+                // `status` recurses untracked directories, so entries are
+                // files; a directory here is a file that became one, a
+                // submodule, or the tree changing under the walk. Which is
+                // decided below, once the base is asked.
+                Ok(meta) if meta.is_dir() => dirs.push(rel.clone()),
                 Ok(meta) if meta.file_type().is_symlink() => {
                     let target = std::fs::read_link(&absolute)
                         .with_context(|| format!("reading the link {}", absolute.display()))?;
                     let blob = self
-                        .repo()?
-                        .blob(target.as_os_str().as_bytes())
+                        .git()
+                        .run_with_input(
+                            &["hash-object", "-w", "--no-filters", "--stdin"],
+                            target.as_os_str().as_bytes(),
+                        )
                         .context("writing a symlink into the object database")?;
-                    builder.upsert(rel, blob, git2::FileMode::Link);
+                    put(
+                        &mut info,
+                        "120000",
+                        Oid::parse(&String::from_utf8_lossy(&blob))?,
+                        rel,
+                    );
                 }
                 Ok(meta) => {
-                    // The file's own bytes, unfiltered — as the checkout's
-                    // snapshot in the VM takes them, where the repository's
-                    // attributes are not read (the files service's
-                    // GIT_ATTR_SOURCE). `blob_path` applied them here: under
-                    // `* text=auto eol=lf` a CRLF file hashed as its LF
-                    // form, so the folder's copy of every such file read as
-                    // a change of the folder's and went to the checkout
-                    // converted — 3,305 archived .eml files in the finance
-                    // checkout, rewritten with LF minutes after each was
-                    // saved (2026-10-11). Streamed, not read whole.
-                    let known = hashed_before(&absolute, &meta).filter(|oid| odb.exists(*oid));
-                    let blob = known
-                        .map(|oid| Ok(Some(oid)))
-                        .unwrap_or_else(|| {
-                            (|| -> Result<Option<git2::Oid>> {
-                                let mut file = match std::fs::File::open(&absolute) {
-                                    Ok(file) => file,
-                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                        return Ok(None)
-                                    }
-                                    Err(e) => return Err(e.into()),
-                                };
-                                let mut writer = self.repo()?.blob_writer(None)?;
-                                std::io::copy(&mut file, &mut writer)?;
-                                let oid = writer.commit()?;
-                                remember_hashed(&absolute, &meta, oid);
-                                Ok(Some(oid))
-                            })()
-                        })
-                        .with_context(|| format!("reading {}", absolute.display()))?;
-                    // Gone since its metadata was read, as a database's
-                    // write-ahead log comes and goes: gone, as above.
-                    let Some(blob) = blob else {
-                        if base_tree.get_path(rel).is_ok() {
-                            builder.remove(rel);
-                        }
-                        continue;
-                    };
                     // The executable bit is the only permission git keeps,
                     // and losing it would make a restored checkout fail to
                     // run its own scripts.
                     let mode = if meta.permissions().mode() & 0o111 != 0 {
-                        git2::FileMode::BlobExecutable
+                        "100755"
                     } else {
-                        git2::FileMode::Blob
+                        "100644"
                     };
-                    builder.upsert(rel, blob, mode);
+                    let known = hashed_before_oid(&absolute, &meta);
+                    files.push(File {
+                        rel: rel.clone(),
+                        absolute,
+                        meta,
+                        mode,
+                        known,
+                    });
                 }
             }
         }
 
-        let tree_id = builder
-            .create_updated(self.repo()?, &base_tree)
+        // A hash remembered is believed only while its blob is still in the
+        // object database: asked of all of them at once.
+        let remembered: Vec<Oid> = files.iter().filter_map(|file| file.known).collect();
+        if !remembered.is_empty() {
+            let mut input = Vec::new();
+            for oid in &remembered {
+                input.extend_from_slice(oid.as_str().as_bytes());
+                input.push(b'\n');
+            }
+            let answers = run_fed(self.git(), &["cat-file", "--batch-check"], input)
+                .context("asking which blobs are already written")?;
+            let answers = String::from_utf8_lossy(&answers);
+            let missing: std::collections::HashSet<&str> = answers
+                .lines()
+                .filter(|line| line.ends_with(" missing"))
+                .filter_map(|line| line.split(' ').next())
+                .collect();
+            for file in &mut files {
+                if file.known.is_some_and(|oid| missing.contains(oid.as_str())) {
+                    file.known = None;
+                }
+            }
+        }
+
+        // The file's own bytes, unfiltered — as the checkout's snapshot in
+        // the VM takes them, where the repository's attributes are not read
+        // (the files service's GIT_ATTR_SOURCE). A filtered hash applied
+        // them here: under `* text=auto eol=lf` a CRLF file hashed as its LF
+        // form, so the folder's copy of every such file read as a change of
+        // the folder's and went to the checkout converted — 3,305 archived
+        // .eml files in the finance checkout, rewritten with LF minutes
+        // after each was saved (2026-10-11). Streamed by git, not read
+        // whole, and every file in one `hash-object`.
+        let unknown: Vec<usize> = (0..files.len())
+            .filter(|i| files[*i].known.is_none())
+            .collect();
+        let mut hashed: HashMap<usize, Option<Oid>> = HashMap::new();
+        if !unknown.is_empty() {
+            let mut input = Vec::new();
+            for &i in &unknown {
+                input.extend_from_slice(&c_quoted(&files[i].absolute));
+                input.push(b'\n');
+            }
+            let batch = run_fed(
+                self.git(),
+                &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+                input,
+            )
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
+            .filter(|out| out.lines().count() == unknown.len());
+            match batch {
+                Some(out) => {
+                    for (&i, line) in unknown.iter().zip(out.lines()) {
+                        hashed.insert(i, Some(Oid::parse(line)?));
+                    }
+                }
+                // One file that cannot be read — gone since its metadata
+                // was read, as a database's write-ahead log comes and goes
+                // — fails the batch; each is then asked for alone, and one
+                // that is gone is gone from the tree.
+                None => {
+                    for &i in &unknown {
+                        let file = &files[i];
+                        let out = self.git().text(&[
+                            "hash-object",
+                            "-w",
+                            "--no-filters",
+                            "--",
+                            &file.absolute.to_string_lossy(),
+                        ]);
+                        match out {
+                            Ok(line) => {
+                                hashed.insert(i, Some(Oid::parse(&line)?));
+                            }
+                            Err(e) => match std::fs::symlink_metadata(&file.absolute) {
+                                Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => {
+                                    hashed.insert(i, None);
+                                }
+                                _ => {
+                                    return Err(e).with_context(|| {
+                                        format!("reading {}", file.absolute.display())
+                                    });
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        for (i, file) in files.iter().enumerate() {
+            let oid = match file.known {
+                Some(oid) => oid,
+                None => match hashed.get(&i).copied().flatten() {
+                    Some(oid) => {
+                        remember_hashed(&file.absolute, &file.meta, oid);
+                        oid
+                    }
+                    None => {
+                        remove(&mut info, &file.rel);
+                        continue;
+                    }
+                },
+            };
+            put(&mut info, file.mode, oid, &file.rel);
+        }
+
+        // A directory where the status named a path: when the base has a
+        // file there, the file is gone from the tree — what is in the
+        // directory is its own paths' business. A submodule's entry stays.
+        if zero.is_some() {
+            for chunk in dirs.chunks(500) {
+                let mut args: Vec<String> = ["ls-files", "--stage", "-z", "--"]
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect();
+                args.extend(
+                    chunk
+                        .iter()
+                        .map(|rel| format!(":(literal){}", rel.to_string_lossy())),
+                );
+                let listed = index.run(&args)?;
+                for record in listed.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+                    let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+                        continue;
+                    };
+                    let path = Path::new(std::ffi::OsStr::from_bytes(&record[tab + 1..]));
+                    let mode = record.split(|b| *b == b' ').next().unwrap_or_default();
+                    if mode != b"160000" && chunk.iter().any(|rel| rel == path) {
+                        remove(&mut info, path);
+                    }
+                }
+            }
+        }
+
+        if !info.is_empty() {
+            run_fed(&index, &["update-index", "-z", "--index-info"], info)
+                .context("laying the working copy over HEAD's tree")?;
+        }
+        let tree = index
+            .text(&["write-tree"])
             .context("building the snapshot tree")?;
-        Ok(Oid::from_git2(tree_id))
+        Oid::parse(&tree)
     }
 }
 
@@ -367,13 +517,14 @@ impl Stamp {
 /// changed within the last two seconds is not remembered, since a write in
 /// the same tick as the hash would leave its stat as it was.
 static HASHED: std::sync::LazyLock<
-    tracing_mutex::stdsync::Mutex<std::collections::HashMap<PathBuf, (Stamp, git2::Oid)>>,
+    tracing_mutex::stdsync::Mutex<std::collections::HashMap<PathBuf, (Stamp, Oid)>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// How many files [`HASHED`] remembers before it starts over.
 const HASHED_MAX: usize = 500_000;
 
-pub(crate) fn hashed_before(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<git2::Oid> {
+/// What `path` hashed to when its stat was `meta`'s, if it is remembered.
+pub(crate) fn hashed_before_oid(path: &Path, meta: &std::fs::Metadata) -> Option<Oid> {
     let hashed = HASHED.lock().unwrap_or_else(|e| e.into_inner());
     hashed
         .get(path)
@@ -381,7 +532,15 @@ pub(crate) fn hashed_before(path: &std::path::Path, meta: &std::fs::Metadata) ->
         .map(|(_, oid)| *oid)
 }
 
-fn remember_hashed(path: &std::path::Path, meta: &std::fs::Metadata, oid: git2::Oid) {
+/// [`hashed_before_oid`], as libgit2 names it.
+// batch 6: called from mirror.rs, whose own hashing is still libgit2's; a
+// SHA-256 name is none of libgit2's, so there it answers nothing and the
+// caller hashes the file itself.
+pub(crate) fn hashed_before(path: &Path, meta: &std::fs::Metadata) -> Option<git2::Oid> {
+    hashed_before_oid(path, meta).and_then(|oid| oid.to_git2().ok())
+}
+
+fn remember_hashed(path: &Path, meta: &std::fs::Metadata, oid: Oid) {
     let settled = meta
         .modified()
         .ok()
@@ -615,17 +774,14 @@ pub fn parse_script_output(stdout: &str) -> Result<Snapshot> {
     let mut words = last.split_whitespace();
     let commit = words
         .next()
-        .and_then(|w| git2::Oid::from_str(w).ok())
+        .and_then(|w| Oid::parse(w).ok())
         .with_context(|| format!("the snapshot script's last line is not a commit: {last:?}"))?;
     let wrote = match words.next() {
         Some("wrote") => true,
         Some("unchanged") => false,
         other => bail!("the snapshot script's last line is not understood: {other:?}"),
     };
-    Ok(Snapshot {
-        commit: Oid::from_git2(commit),
-        wrote,
-    })
+    Ok(Snapshot { commit, wrote })
 }
 
 /// Whether a restore may write over a working tree that has changes of its
@@ -670,49 +826,147 @@ impl GitWorkspace {
     /// the module docs), so a restore has no opinion about them, and
     /// deleting somebody's `target/` because it is not in a tree that was
     /// never going to hold it would be indefensible.
+    ///
+    /// **Written by the IDE, not by a checkout.** `git checkout` would
+    /// smudge the files through the repository's filters, which run what
+    /// the repository names, and `git archive` honours `export-ignore`
+    /// and so drops files the snapshot holds. The paths that differ — the
+    /// snapshot's against HEAD's, and what the working tree has changed
+    /// since — are read from the snapshot's tree with one `cat-file
+    /// --batch` and written as the bytes they are, through
+    /// [`crate::beneath`], which a path out of the working tree, a link on
+    /// the way, and a repository's own directory do not pass: the
+    /// snapshot may have come from a VM.
     pub fn restore_snapshot(&self, name: &str, mode: RestoreMode) -> Result<Restored> {
         let Some(oid) = self.read_ref(name)? else {
             bail!("{name} has no snapshot to restore");
         };
-        let commit = self
-            .repo()?
-            .find_commit(oid.to_git2()?)
+        let tree = self
+            .git()
+            .text(&["rev-parse", "--verify", &format!("{oid}^{{tree}}")])
             .with_context(|| format!("{name} does not point at a commit"))?;
-        let tree = commit.tree().context("reading the snapshot's tree")?;
+        let tree = Oid::parse(&tree)?;
 
-        if mode == RestoreMode::OnlyIfClean {
-            let dirty = self.status().context("checking the working tree first")?;
-            if !dirty.is_empty() {
-                bail!(
-                    "the working tree has {} change(s) of its own; restoring would \
-                     overwrite them",
-                    dirty.len()
-                );
+        let dirty = self
+            .snap_status_paths()
+            .context("checking the working tree first")?;
+        if mode == RestoreMode::OnlyIfClean && !dirty.is_empty() {
+            bail!(
+                "the working tree has {} change(s) of its own; restoring would \
+                 overwrite them",
+                dirty.len()
+            );
+        }
+
+        // The snapshot's files, by path.
+        let listing = self
+            .git()
+            .run(&["ls-tree", "-r", "-z", tree.as_str()])
+            .context("reading the snapshot's tree")?;
+        let mut entries: HashMap<PathBuf, (String, Oid)> = HashMap::new();
+        for record in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            let meta = String::from_utf8_lossy(&record[..tab]);
+            let mut fields = meta.split_whitespace();
+            let (Some(mode), Some(_kind), Some(id)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            entries.insert(
+                PathBuf::from(std::ffi::OsStr::from_bytes(&record[tab + 1..])),
+                (mode.to_string(), Oid::parse(id)?),
+            );
+        }
+
+        // What differs: the working tree's own changes, and the paths the
+        // snapshot changed from HEAD.
+        let mut affected: BTreeSet<PathBuf> = dirty.into_iter().collect();
+        match self.snap_verified("HEAD^{tree}")? {
+            Some(head) => {
+                let out = self
+                    .git()
+                    .run(&[
+                        "diff-tree",
+                        "-r",
+                        "-z",
+                        "--name-only",
+                        "--no-renames",
+                        head.as_str(),
+                        tree.as_str(),
+                    ])
+                    .context("comparing the snapshot with HEAD")?;
+                for path in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+                    affected.insert(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
+                }
+            }
+            None => affected.extend(entries.keys().cloned()),
+        }
+
+        let root = self.workdir();
+        let writes: Vec<(&PathBuf, &(String, Oid))> = affected
+            .iter()
+            .filter_map(|path| entries.get(path).map(|entry| (path, entry)))
+            .filter(|(_, (mode, _))| mode != "160000")
+            .collect();
+        let specs: Vec<String> = writes.iter().map(|(_, (_, id))| id.to_string()).collect();
+        let blobs = cat_batch(self.git(), &specs).context("reading the snapshot's files")?;
+        for ((rel, (mode, _)), blob) in writes.into_iter().zip(blobs) {
+            let Some((_, bytes)) = blob else {
+                bail!("the snapshot's {} is not in this repository", rel.display());
+            };
+            // Whatever stands where this goes — a file where a directory is
+            // wanted, a directory where a file is — loses: the working tree
+            // is being made to match the snapshot.
+            let absolute = crate::beneath::checked(root, rel)?;
+            let mut at = root.to_path_buf();
+            for part in rel.parent().into_iter().flat_map(Path::components) {
+                at.push(part);
+                if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_file()) {
+                    std::fs::remove_file(&at)?;
+                }
+            }
+            if std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.is_dir()) {
+                std::fs::remove_dir_all(&absolute)?;
+            }
+            let written = if mode == "120000" {
+                crate::beneath::write_link(root, rel, std::ffi::OsStr::from_bytes(&bytes))
+            } else {
+                crate::beneath::write_file(root, rel, &bytes, mode == "100755")
+            };
+            written.with_context(|| format!("writing {} from {name}", rel.display()))?;
+        }
+        // Files the snapshot does not have go, which is how a deletion is
+        // restored. Untracked-and-not-ignored is exactly the set a snapshot
+        // DOES carry, so anything in that set and absent from the tree was
+        // absent when the snapshot was taken. Their folders go with them
+        // when they are left empty.
+        for rel in affected.iter().filter(|path| !entries.contains_key(*path)) {
+            let absolute = crate::beneath::checked(root, rel)?;
+            if std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            match std::fs::remove_file(&absolute) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("removing {}", absolute.display()))
+                }
+            }
+            let mut dir = absolute.parent();
+            while let Some(at) = dir {
+                if at == root || std::fs::remove_dir(at).is_err() {
+                    break;
+                }
+                dir = at.parent();
             }
         }
 
-        let mut checkout = git2::build::CheckoutBuilder::new();
-        checkout
-            // The working tree is being made to match the snapshot, so
-            // what is there loses — that is the whole request.
-            .force()
-            // Files the snapshot does not have go, which is how a deletion
-            // is restored. Untracked-and-not-ignored is exactly the set a
-            // snapshot DOES carry, so anything in that set and absent from
-            // the tree was absent when the snapshot was taken.
-            .remove_untracked(true)
-            // ...but never the ignored ones: `target/` was not in the
-            // snapshot because it was never eligible, not because it was
-            // deleted.
-            .remove_ignored(false)
-            // The index stays at HEAD, which is what makes the restored
-            // work read as uncommitted rather than as staged.
-            .update_index(false);
-        self.repo()?
-            .checkout_tree(tree.as_object(), Some(&mut checkout))
-            .with_context(|| format!("writing {name}'s tree into the working tree"))?;
-
-        let uncommitted = self.status().map(|s| s.len()).unwrap_or_default();
+        let uncommitted = self
+            .snap_status_paths()
+            .map(|s| s.len())
+            .unwrap_or_default();
         Ok(Restored {
             commit: oid,
             uncommitted,
@@ -723,6 +977,73 @@ impl GitWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::fixtures::{repository, FORMATS};
+    use crate::cli::Git;
+    use std::fs;
+
+    /// `git` in `dir`, as the tests' author, its output as text.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        Git::at(dir)
+            .author("Test", "test@example.invalid")
+            .text(args)
+            .unwrap_or_else(|e| panic!("{args:?}: {e:#}"))
+    }
+
+    /// `sh -c script` in `root`, with `env`.
+    fn sh(root: &Path, script: &str, env: &[(&str, &str)]) -> std::process::Output {
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(script).current_dir(root);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command.output().unwrap()
+    }
+
+    /// What a repository in `format` has for an empty tree, which the
+    /// keeper's `GIT_ATTR_SOURCE` names so that no attribute of the
+    /// repository's applies.
+    fn empty_tree(root: &Path) -> String {
+        git(root, &["hash-object", "-t", "tree", "/dev/null"])
+    }
+
+    /// A file's bytes in `commit`, or `None` when it is not there.
+    fn read(root: &Path, commit: Oid, path: &str) -> Option<Vec<u8>> {
+        Git::at(root)
+            .run(&["cat-file", "blob", &format!("{commit}:{path}")])
+            .ok()
+    }
+
+    const REF: &str = "refs/taste/snapshot/env-1";
+
+    /// A repository in `format` on `main`: README.md and `tracked.txt`
+    /// committed, the repository naming its own author.
+    fn temp_repo(format: &str) -> (tempfile::TempDir, GitWorkspace) {
+        let dir = repository(format);
+        git(dir.path(), &["config", "user.name", "Test"]);
+        git(
+            dir.path(),
+            &["config", "user.email", "test@example.invalid"],
+        );
+        fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        git(dir.path(), &["add", "tracked.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", "base"]);
+        let ws = GitWorkspace::discover(dir.path()).unwrap();
+        (dir, ws)
+    }
+
+    /// The paths in a snapshot's tree, sorted.
+    fn listing(dir: &Path, commit: Oid) -> Vec<String> {
+        let mut out: Vec<String> = git(dir, &["ls-tree", "-r", "--name-only", commit.as_str()])
+            .lines()
+            .map(str::to_string)
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn content(dir: &Path, commit: Oid, path: &str) -> String {
+        String::from_utf8(read(dir, commit, path).unwrap()).unwrap()
+    }
 
     /// A file git expands `$Id$` in on checkout is in the folder's snapshot
     /// as its bytes, as the checkout's snapshot has it — not as HEAD's
@@ -730,76 +1051,61 @@ mod tests {
     /// on (php-src, 2026-10-26).
     #[test]
     fn an_expanded_ident_file_is_snapshotted_as_its_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args:?}: {out:?}");
-        };
-        git(&["init", "-q"]);
-        std::fs::write(root.join(".gitattributes"), "/cdb.c ident\n").unwrap();
-        std::fs::write(root.join("cdb.c"), "/* $Id$ */\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "init"]);
-        std::fs::remove_file(root.join("cdb.c")).unwrap();
-        git(&["checkout", "--", "cdb.c"]);
-        let bytes = std::fs::read(root.join("cdb.c")).unwrap();
-        assert!(String::from_utf8_lossy(&bytes).contains("$Id: "));
+        for format in FORMATS {
+            let dir = repository(format);
+            let root = dir.path();
+            fs::write(root.join(".gitattributes"), "/cdb.c ident\n").unwrap();
+            fs::write(root.join("cdb.c"), "/* $Id$ */\n").unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "init"]);
+            fs::remove_file(root.join("cdb.c")).unwrap();
+            git(root, &["checkout", "--", "cdb.c"]);
+            let bytes = fs::read(root.join("cdb.c")).unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("$Id: "));
 
-        let ws = GitWorkspace::discover(root).unwrap();
-        assert!(ws.status().unwrap().is_empty(), "status calls it unchanged");
-        let tree = ws
-            .repo()
-            .unwrap()
-            .find_tree(ws.worktree_tree().unwrap().to_git2().unwrap())
-            .unwrap();
-        let entry = tree.get_path(Path::new("cdb.c")).unwrap();
-        assert_eq!(
-            entry.id(),
-            git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).unwrap()
-        );
+            let ws = GitWorkspace::discover(root).unwrap();
+            assert_eq!(
+                git(root, &["status", "--porcelain"]),
+                "",
+                "status calls it unchanged"
+            );
+            let tree = ws.worktree_tree().unwrap();
+            let entry = git(root, &["ls-tree", tree.as_str(), "cdb.c"]);
+            let hashed = git(root, &["hash-object", "--no-filters", "--", "cdb.c"]);
+            assert!(
+                entry.contains(&hashed),
+                "{format}: the tree has the file's bytes: {entry} against {hashed}"
+            );
+        }
     }
 
     #[test]
     fn a_commit_that_leaves_the_working_copy_as_it_was_is_a_new_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        let mut config = repo.config().unwrap();
-        config.set_str("user.name", "Test").unwrap();
-        config.set_str("user.email", "test@example.com").unwrap();
-        drop(repo);
-        let ws = GitWorkspace::discover(dir.path()).unwrap();
-        std::fs::write(dir.path().join("a"), "a\n").unwrap();
-        ws.stage(Path::new("a")).unwrap();
-        ws.commit("first").unwrap();
-        std::fs::write(dir.path().join("a"), "edited\n").unwrap();
-        std::fs::write(dir.path().join("b"), "b\n").unwrap();
-        let before = ws.snapshot_worktree(REF).unwrap();
-        assert!(before.wrote);
-        // Part of it committed: the working copy is what it was, the
-        // commit under it is not.
-        ws.stage(Path::new("b")).unwrap();
-        ws.commit("b").unwrap();
-        let after = ws.snapshot_worktree(REF).unwrap();
-        assert!(
-            after.wrote,
-            "a snapshot naming the old commit would be stale"
-        );
-        assert!(
-            !ws.snapshot_worktree(REF).unwrap().wrote,
-            "and then it is unchanged"
-        );
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::write(dir.path().join("a"), "a\n").unwrap();
+            git(dir.path(), &["add", "a"]);
+            git(dir.path(), &["commit", "-qm", "first"]);
+            fs::write(dir.path().join("a"), "edited\n").unwrap();
+            fs::write(dir.path().join("b"), "b\n").unwrap();
+            let before = ws.snapshot_worktree(REF).unwrap();
+            assert!(before.wrote);
+            // Part of it committed: the working copy is what it was, the
+            // commit under it is not.
+            git(dir.path(), &["add", "b"]);
+            git(dir.path(), &["commit", "-qm", "b"]);
+            let after = ws.snapshot_worktree(REF).unwrap();
+            assert!(
+                after.wrote,
+                "a snapshot naming the old commit would be stale"
+            );
+            assert!(
+                !ws.snapshot_worktree(REF).unwrap().wrote,
+                "and then it is unchanged"
+            );
+        }
     }
 
-    /// The script and the library agree byte for byte: run on the same
-    /// dirty working copy, both produce the same tree. The script needs
-    /// `git`, which the devcontainer has; a machine without it skips.
     /// The tidy takes a replaced snapshot's big file — a pack of its own,
     /// unreachable, old — and stale temporary packs, and leaves what any
     /// ref reaches, what is new, and the repository whole.
@@ -807,21 +1113,18 @@ mod tests {
     fn the_tidy_clears_what_replaced_snapshots_left() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        git2::Repository::init(root).unwrap();
+        git(root, &["init", "-q"]);
         fs::write(root.join(".gitignore"), "data/\n").unwrap();
         fs::write(root.join(".gitattributes"), "/data/** taste-sync\n").unwrap();
         fs::create_dir_all(root.join("data")).unwrap();
         let text = script("refs/taste/snapshot/script").unwrap();
-        let sh = |script: &str| {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(script)
-                .current_dir(root)
-                .env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "core.bigFileThreshold")
-                .env("GIT_CONFIG_VALUE_0", "1k")
-                .output()
-                .unwrap();
+        let env = [
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.bigFileThreshold"),
+            ("GIT_CONFIG_VALUE_0", "1k"),
+        ];
+        let run = |script: &str| {
+            let out = sh(root, script, &env);
             assert!(
                 out.status.success(),
                 "{}",
@@ -842,16 +1145,16 @@ mod tests {
         // Two versions of a big file, each snapshotted into a pack of its
         // own; the first is then unreachable.
         fs::write(root.join("data/backup.bin"), vec![1u8; 64 * 1024]).unwrap();
-        sh(&text);
+        run(&text);
         let first = packs();
         assert_eq!(first.len(), 1, "a big file streams into a pack");
         fs::write(root.join("data/backup.bin"), vec![2u8; 64 * 1024]).unwrap();
-        sh(&text);
+        run(&text);
         assert_eq!(packs().len(), 2);
         let stale = root.join(".git/objects/pack/tmp_pack_leftover");
         fs::write(&stale, b"half a pack").unwrap();
         // New: nothing goes yet.
-        sh(TIDY_SCRIPT);
+        run(TIDY_SCRIPT);
         assert_eq!(packs().len(), 2, "a new pack is never taken");
         // Aged past the half hour.
         // Git makes its packs read-only; touch sets their time all the same.
@@ -867,24 +1170,15 @@ mod tests {
                 .success();
             assert!(ok);
         }
-        let freed = tidy_freed(&sh(TIDY_SCRIPT));
+        let freed = tidy_freed(&run(TIDY_SCRIPT));
         assert!(freed > 0, "{freed}");
         assert_eq!(packs().len(), 1, "the replaced snapshot's pack went");
         assert!(!first.iter().any(|p| p.exists()), "and it was the first");
         assert!(!stale.exists(), "the stale temporary pack went");
-        let fsck = std::process::Command::new("git")
-            .args(["fsck", "--connectivity-only"])
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            fsck.status.success(),
-            "{}",
-            String::from_utf8_lossy(&fsck.stderr)
-        );
+        git(root, &["fsck", "--connectivity-only"]);
         // While a rebase is under way, nothing is touched.
         fs::create_dir_all(root.join(".git/rebase-merge")).unwrap();
-        assert_eq!(tidy_freed(&sh(TIDY_SCRIPT)), 0);
+        assert_eq!(tidy_freed(&run(TIDY_SCRIPT)), 0);
     }
 
     /// Every sort the tidy runs keeps its spill in the git directory: the
@@ -907,29 +1201,22 @@ mod tests {
     /// (the sync's simulation found every pass failing on one).
     #[test]
     fn a_sync_rule_matching_nothing_snapshots() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        git2::Repository::init(root).unwrap();
-        fs::write(root.join(".gitignore"), "/ign/\n").unwrap();
-        fs::write(root.join(".gitattributes"), "/ign/** taste-sync\n").unwrap();
-        fs::write(root.join("a.txt"), "a\n").unwrap();
-        let text = script("refs/taste/snapshot/script").unwrap();
-        for _ in 0..2 {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&text)
-                .current_dir(root)
-                .env(
-                    "GIT_ATTR_SOURCE",
-                    "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-                )
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        for format in FORMATS {
+            let dir = repository(format);
+            let root = dir.path();
+            fs::write(root.join(".gitignore"), "/ign/\n").unwrap();
+            fs::write(root.join(".gitattributes"), "/ign/** taste-sync\n").unwrap();
+            fs::write(root.join("a.txt"), "a\n").unwrap();
+            let text = script("refs/taste/snapshot/script").unwrap();
+            let empty = empty_tree(root);
+            for _ in 0..2 {
+                let out = sh(root, &text, &[("GIT_ATTR_SOURCE", &empty)]);
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
         }
     }
 
@@ -942,24 +1229,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        git2::Repository::init(root).unwrap();
-        std::fs::write(root.join(".gitignore"), "data/\n").unwrap();
-        std::fs::write(root.join(".gitattributes"), "/data/** taste-sync\n").unwrap();
-        std::fs::create_dir_all(root.join("data")).unwrap();
-        std::fs::write(root.join("data/a.txt"), "a1").unwrap();
-        std::fs::write(root.join("data/b.db"), "b1").unwrap();
+        git(root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "data/\n").unwrap();
+        fs::write(root.join(".gitattributes"), "/data/** taste-sync\n").unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(root.join("data/a.txt"), "a1").unwrap();
+        fs::write(root.join("data/b.db"), "b1").unwrap();
         let text = script("refs/taste/snapshot/script").unwrap();
+        let empty = empty_tree(root);
         let run = || {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&text)
-                .current_dir(root)
-                .env(
-                    "GIT_ATTR_SOURCE",
-                    "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-                )
-                .output()
-                .unwrap();
+            let out = sh(root, &text, &[("GIT_ATTR_SOURCE", &empty)]);
             assert!(
                 out.status.success(),
                 "{}",
@@ -968,31 +1247,25 @@ mod tests {
             parse_script_output(&String::from_utf8_lossy(&out.stdout)).unwrap()
         };
         run();
-        std::fs::write(root.join("data/a.txt"), "a2").unwrap();
-        std::fs::write(root.join("data/b.db"), "b2").unwrap();
-        std::fs::write(root.join("data/c.txt"), "c1").unwrap();
+        fs::write(root.join("data/a.txt"), "a2").unwrap();
+        fs::write(root.join("data/b.db"), "b2").unwrap();
+        fs::write(root.join("data/c.txt"), "c1").unwrap();
         let db = root.join("data/b.db");
-        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
-        if std::fs::read(&db).is_ok() {
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&db).is_ok() {
             eprintln!("SKIP: running as a user every file is readable to");
             return;
         }
         let second = run();
-        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(second.wrote);
-        let repo = git2::Repository::open(root).unwrap();
-        let tree = repo
-            .find_commit(second.commit.to_git2().unwrap())
-            .unwrap()
-            .tree()
-            .unwrap();
-        let read = |path: &str| {
-            let entry = tree.get_path(Path::new(path)).expect(path);
-            repo.find_blob(entry.id()).unwrap().content().to_vec()
-        };
-        assert_eq!(read("data/a.txt"), b"a2");
-        assert_eq!(read("data/c.txt"), b"c1");
-        assert_eq!(read("data/b.db"), b"b1", "kept from the last snapshot");
+        assert_eq!(read(root, second.commit, "data/a.txt").unwrap(), b"a2");
+        assert_eq!(read(root, second.commit, "data/c.txt").unwrap(), b"c1");
+        assert_eq!(
+            read(root, second.commit, "data/b.db").unwrap(),
+            b"b1",
+            "kept from the last snapshot"
+        );
     }
 
     /// A file hashed once is not read again while its stat holds — and a
@@ -1002,15 +1275,15 @@ mod tests {
     fn a_remembered_hash_gives_way_to_a_rewrite() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        git2::Repository::init(root).unwrap();
-        std::fs::write(root.join(".gitignore"), "data/\n").unwrap();
-        std::fs::write(root.join(".gitattributes"), "/data/** taste-sync\n").unwrap();
-        std::fs::create_dir_all(root.join("data")).unwrap();
+        git(root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "data/\n").unwrap();
+        fs::write(root.join(".gitattributes"), "/data/** taste-sync\n").unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
         let file = root.join("data/a.db");
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         let write = |text: &str| {
-            std::fs::write(&file, text).unwrap();
-            std::fs::File::options()
+            fs::write(&file, text).unwrap();
+            fs::File::options()
                 .write(true)
                 .open(&file)
                 .unwrap()
@@ -1019,25 +1292,14 @@ mod tests {
         };
         write("one");
         let ws = GitWorkspace::discover(root).unwrap();
-        let blob_in = |tree: git2::Oid| {
-            let tree = ws.repo().unwrap().find_tree(tree).unwrap();
-            let entry = tree.get_path(Path::new("data/a.db")).unwrap();
-            ws.repo()
-                .unwrap()
-                .find_blob(entry.id())
-                .unwrap()
-                .content()
-                .to_vec()
-        };
+        let blob_in =
+            |tree: Oid| git(root, &["cat-file", "blob", &format!("{tree}:data/a.db")]).into_bytes();
         let first = ws.worktree_tree().unwrap();
-        assert_eq!(blob_in(first.to_git2().unwrap()), b"one");
-        assert!(hashed_before(&file, &std::fs::symlink_metadata(&file).unwrap()).is_some());
+        assert_eq!(blob_in(first), b"one");
+        assert!(hashed_before_oid(&file, &fs::symlink_metadata(&file).unwrap()).is_some());
         assert_eq!(ws.worktree_tree().unwrap(), first, "unchanged, from memory");
         write("two");
-        assert_eq!(
-            blob_in(ws.worktree_tree().unwrap().to_git2().unwrap()),
-            b"two"
-        );
+        assert_eq!(blob_in(ws.worktree_tree().unwrap()), b"two");
     }
 
     /// The VM's snapshot keeps the synced files' index between runs: a
@@ -1047,24 +1309,16 @@ mod tests {
     fn the_scripts_kept_index_follows_the_synced_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        git2::Repository::init(root).unwrap();
-        std::fs::write(root.join(".gitignore"), "data/\n").unwrap();
-        std::fs::write(root.join(".gitattributes"), "/data/** taste-sync\n").unwrap();
-        std::fs::create_dir_all(root.join("data")).unwrap();
-        std::fs::write(root.join("data/a.txt"), "a1").unwrap();
-        std::fs::write(root.join("data/b.txt"), "b1").unwrap();
+        git(root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "data/\n").unwrap();
+        fs::write(root.join(".gitattributes"), "/data/** taste-sync\n").unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(root.join("data/a.txt"), "a1").unwrap();
+        fs::write(root.join("data/b.txt"), "b1").unwrap();
         let text = script("refs/taste/snapshot/script").unwrap();
+        let empty = empty_tree(root);
         let run = || {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&text)
-                .current_dir(root)
-                .env(
-                    "GIT_ATTR_SOURCE",
-                    "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-                )
-                .output()
-                .unwrap();
+            let out = sh(root, &text, &[("GIT_ATTR_SOURCE", &empty)]);
             assert!(
                 out.status.success(),
                 "{}",
@@ -1074,25 +1328,24 @@ mod tests {
         };
         run();
         assert!(root.join(".git/taste-synced-index").exists());
-        std::fs::write(root.join("data/a.txt"), "a2").unwrap();
-        std::fs::remove_file(root.join("data/b.txt")).unwrap();
-        std::fs::write(root.join("data/c.txt"), "c1").unwrap();
+        fs::write(root.join("data/a.txt"), "a2").unwrap();
+        fs::remove_file(root.join("data/b.txt")).unwrap();
+        fs::write(root.join("data/c.txt"), "c1").unwrap();
         let second = run();
-        let repo = git2::Repository::open(root).unwrap();
-        let tree = repo
-            .find_commit(second.commit.to_git2().unwrap())
-            .unwrap()
-            .tree()
-            .unwrap();
-        let read = |path: &str| {
-            tree.get_path(Path::new(path))
-                .ok()
-                .map(|entry| repo.find_blob(entry.id()).unwrap().content().to_vec())
-        };
-        assert_eq!(read("data/a.txt").as_deref(), Some(&b"a2"[..]));
-        assert_eq!(read("data/b.txt"), None, "deleted, so gone");
-        assert_eq!(read("data/c.txt").as_deref(), Some(&b"c1"[..]));
-        let leftovers: Vec<_> = std::fs::read_dir(root.join(".git"))
+        assert_eq!(
+            read(root, second.commit, "data/a.txt").as_deref(),
+            Some(&b"a2"[..])
+        );
+        assert_eq!(
+            read(root, second.commit, "data/b.txt"),
+            None,
+            "deleted, so gone"
+        );
+        assert_eq!(
+            read(root, second.commit, "data/c.txt").as_deref(),
+            Some(&b"c1"[..])
+        );
+        let leftovers: Vec<_> = fs::read_dir(root.join(".git"))
             .unwrap()
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .filter(|name| name.starts_with("taste-snapshot-index"))
@@ -1109,30 +1362,14 @@ mod tests {
     fn the_scripts_cached_index_changes_only_what_is_read() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args:?}: {out:?}");
-            String::from_utf8_lossy(&out.stdout).to_string()
-        };
-        git(&["init", "-q"]);
-        std::fs::write(root.join("a.txt"), "a1\n").unwrap();
-        std::fs::write(root.join("junk.o"), "junk\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "base"]);
+        git(root, &["init", "-q"]);
+        fs::write(root.join("a.txt"), "a1\n").unwrap();
+        fs::write(root.join("junk.o"), "junk\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
         let text = script("refs/taste/snapshot/script").unwrap();
         let run = || {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&text)
-                .current_dir(root)
-                .output()
-                .unwrap();
+            let out = sh(root, &text, &[]);
             assert!(
                 out.status.success(),
                 "{}",
@@ -1140,38 +1377,31 @@ mod tests {
             );
             parse_script_output(&String::from_utf8_lossy(&out.stdout)).unwrap()
         };
-        let repo = git2::Repository::open(root).unwrap();
-        let read = |commit: git2::Oid, path: &str| {
-            let tree = repo.find_commit(commit).unwrap().tree().unwrap();
-            tree.get_path(Path::new(path))
-                .ok()
-                .map(|entry| repo.find_blob(entry.id()).unwrap().content().to_vec())
-        };
-        std::fs::write(root.join("a.txt"), "a2\n").unwrap();
+        fs::write(root.join("a.txt"), "a2\n").unwrap();
         let first = run();
         assert!(root.join(".git/taste-snapshot-cache").exists());
         assert_eq!(
-            read(first.commit.to_git2().unwrap(), "a.txt").as_deref(),
+            read(root, first.commit, "a.txt").as_deref(),
             Some(&b"a2\n"[..])
         );
         assert_eq!(
-            read(first.commit.to_git2().unwrap(), "junk.o").as_deref(),
+            read(root, first.commit, "junk.o").as_deref(),
             Some(&b"junk\n"[..])
         );
 
         // Dropped from the repository and ignored, still on disk.
-        git(&["rm", "-q", "--cached", "junk.o"]);
-        std::fs::write(root.join(".gitignore"), "*.o\n").unwrap();
-        git(&["add", ".gitignore"]);
-        git(&["commit", "-qm", "ignore objects"]);
+        git(root, &["rm", "-q", "--cached", "junk.o"]);
+        fs::write(root.join(".gitignore"), "*.o\n").unwrap();
+        git(root, &["add", ".gitignore"]);
+        git(root, &["commit", "-qm", "ignore objects"]);
         // Changed again, by a write of the same length.
-        std::fs::write(root.join("a.txt"), "a3\n").unwrap();
+        fs::write(root.join("a.txt"), "a3\n").unwrap();
         let second = run();
         assert_eq!(
-            read(second.commit.to_git2().unwrap(), "a.txt").as_deref(),
+            read(root, second.commit, "a.txt").as_deref(),
             Some(&b"a3\n"[..])
         );
-        assert_eq!(read(second.commit.to_git2().unwrap(), "junk.o"), None);
+        assert_eq!(read(root, second.commit, "junk.o"), None);
 
         // Unchanged: nothing written, and the same tree.
         let third = run();
@@ -1179,108 +1409,88 @@ mod tests {
         assert_eq!(third.commit, second.commit);
     }
 
-    #[test]
-    fn the_script_snapshots_exactly_what_the_library_does() {
-        if std::process::Command::new("git")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            eprintln!("SKIP: no git on this machine");
-            return;
-        }
+    /// The script and the library agree byte for byte: run on the same
+    /// dirty working copy, both produce the same tree, and the restore
+    /// script puts it back. The script needs `git`, which the
+    /// devcontainer has. `synced` adds the files an attribute sets to sync
+    /// though ignored, which the library finds through code that reads
+    /// SHA-1 repositories only until it moves to git too.
+    fn script_and_library_agree(format: &str, synced: bool) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let repo = git2::Repository::init(root).unwrap();
-        std::fs::write(root.join("kept.txt"), "kept\n").unwrap();
-        std::fs::write(root.join("gone.txt"), "gone\n").unwrap();
-        std::fs::write(root.join(".gitignore"), "target/\n*.pdf\n").unwrap();
-        {
-            let mut index = repo.index().unwrap();
-            index
-                .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
-                .unwrap();
-            index.write().unwrap();
-            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-            let sig = git2::Signature::now("t", "t@t").unwrap();
-            repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
-                .unwrap();
-        }
+        git(root, &["init", "-q", &format!("--object-format={format}")]);
+        fs::write(root.join("kept.txt"), "kept\n").unwrap();
+        fs::write(root.join("gone.txt"), "gone\n").unwrap();
+        fs::write(root.join(".gitignore"), "target/\n*.pdf\n").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "base"]);
         // Dirty it every way a snapshot has to notice.
-        std::fs::write(root.join("kept.txt"), "changed\n").unwrap();
-        std::fs::remove_file(root.join("gone.txt")).unwrap();
-        std::fs::create_dir_all(root.join("new/deep")).unwrap();
-        std::fs::write(root.join("new/deep/file.rs"), "fn f() {}\n").unwrap();
-        std::fs::create_dir_all(root.join("target")).unwrap();
-        std::fs::write(root.join("target/ignored.o"), "x").unwrap();
+        fs::write(root.join("kept.txt"), "changed\n").unwrap();
+        fs::remove_file(root.join("gone.txt")).unwrap();
+        fs::create_dir_all(root.join("new/deep")).unwrap();
+        fs::write(root.join("new/deep/file.rs"), "fn f() {}\n").unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("target/ignored.o"), "x").unwrap();
         std::os::unix::fs::symlink("kept.txt", root.join("link")).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::write(root.join("run.sh"), "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755))
-                .unwrap();
+            fs::write(root.join("run.sh"), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(root.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        // Ignored but set to sync (`crate::sync_ignored`), by the root's
-        // `.gitattributes` and by a nested one, beside ignored files that
-        // are not; and a filter that fails if anything runs it.
-        std::fs::write(
-            root.join(".gitattributes"),
-            "* text=auto eol=lf\n/target/keep/** taste-sync\n*.bin filter=boom\n*.pdf taste-sync\n",
-        )
-        .unwrap();
-
-        std::fs::create_dir_all(root.join("target/keep/deep")).unwrap();
-        std::fs::write(root.join("target/keep/deep/w.bin"), "weights").unwrap();
-        // A file with CRLF line endings under `eol=lf`: both snapshots keep
-        // its bytes, unconverted. The library converted it once, and the
-        // folder's copy then read as a change, sent to the checkout as LF.
-        std::fs::write(
-            root.join("target/keep/message.eml"),
-            "To: a\r\nSubject: b\r\n\r\nbody\r\n",
-        )
-        .unwrap();
-        // A type's rule over files in folders git has never seen: one with
-        // a source file beside it, and one holding nothing but what is
-        // ignored — which git's `attr:` pathspec does not enter, since it
-        // asks the folder's own attribute first (2026-10-20: a new deck's
-        // PDF missing from the tree).
-        std::fs::write(root.join("new/deep/deck.pdf"), "pdf").unwrap();
-        std::fs::create_dir_all(root.join("fresh/out")).unwrap();
-        std::fs::write(root.join("fresh/out/only.pdf"), "pdf").unwrap();
-        std::fs::create_dir_all(root.join("sub/out")).unwrap();
-        std::fs::write(root.join("sub/.gitignore"), "out/\n").unwrap();
-        std::fs::write(root.join("sub/.gitattributes"), "/out/*.txt taste-sync\n").unwrap();
-        std::fs::write(root.join("sub/out/a.txt"), "a").unwrap();
-        std::fs::write(root.join("sub/out/b.o"), "b").unwrap();
-        repo.config()
-            .unwrap()
-            .set_str("filter.boom.clean", "false")
+        if synced {
+            // Ignored but set to sync (`crate::sync_ignored`), by the
+            // root's `.gitattributes` and by a nested one, beside ignored
+            // files that are not; and a filter that fails if anything runs
+            // it.
+            fs::write(
+                root.join(".gitattributes"),
+                "* text=auto eol=lf\n/target/keep/** taste-sync\n*.bin filter=boom\n*.pdf taste-sync\n",
+            )
             .unwrap();
-        repo.config()
-            .unwrap()
-            .set_bool("filter.boom.required", true)
+            fs::create_dir_all(root.join("target/keep/deep")).unwrap();
+            fs::write(root.join("target/keep/deep/w.bin"), "weights").unwrap();
+            // A file with CRLF line endings under `eol=lf`: both snapshots
+            // keep its bytes, unconverted. The library converted it once,
+            // and the folder's copy then read as a change, sent to the
+            // checkout as LF.
+            fs::write(
+                root.join("target/keep/message.eml"),
+                "To: a\r\nSubject: b\r\n\r\nbody\r\n",
+            )
             .unwrap();
+            // A type's rule over files in folders git has never seen: one
+            // with a source file beside it, and one holding nothing but
+            // what is ignored — which git's `attr:` pathspec does not
+            // enter, since it asks the folder's own attribute first
+            // (2026-10-20: a new deck's PDF missing from the tree).
+            fs::write(root.join("new/deep/deck.pdf"), "pdf").unwrap();
+            fs::create_dir_all(root.join("fresh/out")).unwrap();
+            fs::write(root.join("fresh/out/only.pdf"), "pdf").unwrap();
+            fs::create_dir_all(root.join("sub/out")).unwrap();
+            fs::write(root.join("sub/.gitignore"), "out/\n").unwrap();
+            fs::write(root.join("sub/.gitattributes"), "/out/*.txt taste-sync\n").unwrap();
+            fs::write(root.join("sub/out/a.txt"), "a").unwrap();
+            fs::write(root.join("sub/out/b.o"), "b").unwrap();
+            git(root, &["config", "filter.boom.clean", "false"]);
+            git(root, &["config", "filter.boom.required", "true"]);
+        } else {
+            // Conversions the library must not apply either.
+            fs::write(root.join(".gitattributes"), "* text=auto eol=lf\n").unwrap();
+            fs::write(root.join("crlf.txt"), "one\r\ntwo\r\n").unwrap();
+        }
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "user.email", "test@example.invalid"]);
 
         let ws = GitWorkspace::discover(root).unwrap();
         let library = ws.snapshot_worktree("refs/taste/snapshot/lib").unwrap();
         assert!(library.wrote);
 
         let text = script("refs/taste/snapshot/script").unwrap();
-        let run = |script: &str| {
-            std::process::Command::new("sh")
-                .arg("-c")
-                .arg(script)
-                .current_dir(root)
-                // As the keeper runs it: no attribute of the repository's.
-                .env(
-                    "GIT_ATTR_SOURCE",
-                    "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-                )
-                .output()
-                .unwrap()
-        };
-        let out = run(&text);
+        let empty = empty_tree(root);
+        // As the keeper runs it: no attribute of the repository's.
+        let env = [("GIT_ATTR_SOURCE", empty.as_str())];
+        let out = sh(root, &text, &env);
         assert!(
             out.status.success(),
             "{}",
@@ -1289,51 +1499,61 @@ mod tests {
         let scripted = parse_script_output(&String::from_utf8_lossy(&out.stdout)).unwrap();
         assert!(scripted.wrote);
 
-        let tree_of = |oid: git2::Oid| repo.find_commit(oid).unwrap().tree_id();
-        let scripted_tree = repo
-            .find_tree(tree_of(scripted.commit.to_git2().unwrap()))
-            .unwrap();
-        let eml = scripted_tree
-            .get_path(Path::new("target/keep/message.eml"))
-            .expect("the CRLF file is in the script's snapshot");
         assert_eq!(
-            repo.find_blob(eml.id()).unwrap().content(),
-            b"To: a\r\nSubject: b\r\n\r\nbody\r\n",
-            "kept as its bytes"
+            read(root, scripted.commit, "crlf.txt").is_some(),
+            !synced,
+            "{format}"
         );
+        if !synced {
+            assert_eq!(
+                read(root, library.commit, "crlf.txt").unwrap(),
+                b"one\r\ntwo\r\n",
+                "the library keeps the file's bytes, unconverted"
+            );
+        }
         for (path, there) in [
-            ("target/keep/deep/w.bin", true),
-            ("sub/out/a.txt", true),
-            ("new/deep/deck.pdf", true),
-            ("fresh/out/only.pdf", true),
+            ("target/keep/deep/w.bin", synced),
+            ("sub/out/a.txt", synced),
+            ("new/deep/deck.pdf", synced),
+            ("fresh/out/only.pdf", synced),
             ("target/ignored.o", false),
             ("sub/out/b.o", false),
         ] {
             assert_eq!(
-                scripted_tree.get_path(Path::new(path)).is_ok(),
+                read(root, scripted.commit, path).is_some(),
                 there,
                 "{path} in the script's snapshot"
             );
         }
+        if synced {
+            assert_eq!(
+                read(root, scripted.commit, "target/keep/message.eml").unwrap(),
+                b"To: a\r\nSubject: b\r\n\r\nbody\r\n",
+                "kept as its bytes"
+            );
+        }
+        let tree_of = |commit: Oid| git(root, &["rev-parse", &format!("{commit}^{{tree}}")]);
         assert_eq!(
-            tree_of(scripted.commit.to_git2().unwrap()),
-            tree_of(library.commit.to_git2().unwrap()),
+            tree_of(scripted.commit),
+            tree_of(library.commit),
             "the script and the library must snapshot the same tree"
         );
         // Both chain on HEAD for the first snapshot...
-        let head = repo.head().unwrap().peel_to_commit().unwrap().id();
+        let head = git(root, &["rev-parse", "HEAD"]);
         assert_eq!(
-            repo.find_commit(scripted.commit.to_git2().unwrap())
-                .unwrap()
-                .parent_id(0)
-                .unwrap(),
+            git(root, &["rev-parse", &format!("{}^", scripted.commit)]),
+            head
+        );
+        assert_eq!(
+            git(root, &["rev-parse", &format!("{}^", library.commit)]),
             head
         );
         // ...neither touched HEAD or the index...
-        assert_eq!(repo.head().unwrap().peel_to_commit().unwrap().id(), head);
+        assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
         assert!(!root.join(".git/taste-snapshot-index").exists());
+        assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "");
         // ...and an unchanged working copy writes nothing.
-        let again = run(&text);
+        let again = sh(root, &text, &env);
         let unchanged = parse_script_output(&String::from_utf8_lossy(&again.stdout)).unwrap();
         assert!(!unchanged.wrote);
         assert_eq!(unchanged.commit, scripted.commit);
@@ -1342,41 +1562,34 @@ mod tests {
         // on a clean checkout of the same base — and refuses a dirty one.
         let other = tempfile::tempdir().unwrap();
         let other_root = other.path();
-        std::process::Command::new("git")
-            .args([
+        git(
+            root,
+            &[
                 "clone",
                 "-q",
                 &root.display().to_string(),
                 &other_root.display().to_string(),
-            ])
-            .output()
-            .unwrap();
+            ],
+        );
         // The snapshot ref travels like any ref.
-        std::process::Command::new("git")
-            .args([
-                "-C",
-                &other_root.display().to_string(),
+        git(
+            other_root,
+            &[
                 "fetch",
                 "-q",
                 &root.display().to_string(),
                 "refs/taste/snapshot/script:refs/taste/snapshot/script",
-            ])
-            .output()
-            .unwrap();
+            ],
+        );
         let restore = restore_script("refs/taste/snapshot/script", true).unwrap();
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&restore)
-            .current_dir(other_root)
-            .output()
-            .unwrap();
+        let out = sh(other_root, &restore, &[]);
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(
-            std::fs::read_to_string(other_root.join("kept.txt")).unwrap(),
+            fs::read_to_string(other_root.join("kept.txt")).unwrap(),
             "changed\n"
         );
         assert!(
@@ -1389,23 +1602,10 @@ mod tests {
             "ignored files were never in it"
         );
         // HEAD did not move: the restored work is uncommitted.
-        let restored = git2::Repository::open(other_root).unwrap();
-        assert_eq!(
-            restored.head().unwrap().peel_to_commit().unwrap().id(),
-            head
-        );
-        assert!(!crate::GitWorkspace::discover(other_root)
-            .unwrap()
-            .status()
-            .unwrap()
-            .is_empty());
+        assert_eq!(git(other_root, &["rev-parse", "HEAD"]), head);
+        assert_ne!(git(other_root, &["status", "--porcelain"]), "");
         // Now dirty, a second only-if-clean restore is refused.
-        let refused = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&restore)
-            .current_dir(other_root)
-            .output()
-            .unwrap();
+        let refused = sh(other_root, &restore, &[]);
         assert_eq!(refused.status.code(), Some(4));
         assert!(restore_script("refs/heads/x", true).is_err());
 
@@ -1414,104 +1614,71 @@ mod tests {
         assert!(parse_script_output("").is_err());
         assert!(parse_script_output("not-an-oid wrote").is_err());
     }
-    use std::fs;
-    use std::path::Path;
 
-    const REF: &str = "refs/taste/snapshot/env-1";
-
-    fn temp_repo() -> (tempfile::TempDir, GitWorkspace) {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        let mut config = repo.config().unwrap();
-        config.set_str("user.name", "Test").unwrap();
-        config
-            .set_str("user.email", "test@example.invalid")
-            .unwrap();
-        drop(repo);
-        let ws = GitWorkspace::discover(dir.path()).unwrap();
-        fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
-        ws.stage(Path::new("tracked.txt")).unwrap();
-        ws.commit("base").unwrap();
-        (dir, ws)
+    #[test]
+    fn the_script_snapshots_exactly_what_the_library_does() {
+        for format in FORMATS {
+            script_and_library_agree(format, false);
+        }
     }
 
-    /// The paths in a snapshot's tree, sorted.
-    fn listing(ws: &GitWorkspace, commit: git2::Oid) -> Vec<String> {
-        let tree = ws
-            .repo()
-            .unwrap()
-            .find_commit(commit)
-            .unwrap()
-            .tree()
-            .unwrap();
-        let mut out = Vec::new();
-        tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
-            if entry.kind() == Some(git2::ObjectType::Blob) {
-                out.push(format!("{root}{}", entry.name().unwrap_or_default()));
-            }
-            git2::TreeWalkResult::Ok
-        })
-        .unwrap();
-        out.sort();
-        out
-    }
-
-    fn content(ws: &GitWorkspace, commit: git2::Oid, path: &str) -> String {
-        let tree = ws
-            .repo()
-            .unwrap()
-            .find_commit(commit)
-            .unwrap()
-            .tree()
-            .unwrap();
-        let entry = tree.get_path(Path::new(path)).unwrap();
-        let blob = ws.repo().unwrap().find_blob(entry.id()).unwrap();
-        String::from_utf8(blob.content().to_vec()).unwrap()
+    /// With the synced files too, which are found through the sync rules'
+    /// own reading of the repository (SHA-1 only until that moves).
+    #[test]
+    fn the_script_and_the_library_agree_on_synced_files_too() {
+        script_and_library_agree("sha1", true);
     }
 
     /// The definition is `git status`: modifications and new files in,
     /// ignored files out, and the whole checkout present rather than a diff.
     #[test]
     fn a_snapshot_is_what_git_status_shows() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join(".gitignore"), "ignored/\n*.log\n").unwrap();
-        fs::write(dir.path().join("tracked.txt"), "modified\n").unwrap();
-        fs::write(dir.path().join("untracked.txt"), "new\n").unwrap();
-        fs::create_dir(dir.path().join("ignored")).unwrap();
-        fs::write(dir.path().join("ignored/secret.txt"), "no\n").unwrap();
-        fs::write(dir.path().join("noisy.log"), "no\n").unwrap();
-        fs::create_dir(dir.path().join("nested")).unwrap();
-        fs::write(dir.path().join("nested/deep.txt"), "deep\n").unwrap();
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::write(dir.path().join(".gitignore"), "ignored/\n*.log\n").unwrap();
+            fs::write(dir.path().join("tracked.txt"), "modified\n").unwrap();
+            fs::write(dir.path().join("untracked.txt"), "new\n").unwrap();
+            fs::create_dir(dir.path().join("ignored")).unwrap();
+            fs::write(dir.path().join("ignored/secret.txt"), "no\n").unwrap();
+            fs::write(dir.path().join("noisy.log"), "no\n").unwrap();
+            fs::create_dir(dir.path().join("nested")).unwrap();
+            fs::write(dir.path().join("nested/deep.txt"), "deep\n").unwrap();
 
-        let snap = ws.snapshot_worktree(REF).unwrap();
-        assert!(snap.wrote);
-        assert_eq!(
-            listing(&ws, snap.commit.to_git2().unwrap()),
-            vec![
-                ".gitignore",
-                "nested/deep.txt",
-                "tracked.txt",
-                "untracked.txt"
-            ],
-            "ignored paths must not appear, and the tree is the whole checkout"
-        );
-        assert_eq!(
-            content(&ws, snap.commit.to_git2().unwrap(), "tracked.txt"),
-            "modified\n"
-        );
+            let snap = ws.snapshot_worktree(REF).unwrap();
+            assert!(snap.wrote);
+            assert_eq!(snap.commit.is_sha256(), format == "sha256");
+            assert_eq!(
+                listing(dir.path(), snap.commit),
+                vec![
+                    ".gitignore",
+                    "README.md",
+                    "nested/deep.txt",
+                    "tracked.txt",
+                    "untracked.txt"
+                ],
+                "ignored paths must not appear, and the tree is the whole checkout ({format})"
+            );
+            assert_eq!(
+                content(dir.path(), snap.commit, "tracked.txt"),
+                "modified\n"
+            );
+        }
     }
 
     /// Deletions are part of what status shows, so they are part of the
     /// snapshot: a restore has to be able to not-have a file.
     #[test]
     fn a_deleted_file_is_absent_from_the_snapshot() {
-        let (dir, ws) = temp_repo();
-        fs::remove_file(dir.path().join("tracked.txt")).unwrap();
-        let snap = ws.snapshot_worktree(REF).unwrap();
-        assert!(
-            listing(&ws, snap.commit.to_git2().unwrap()).is_empty(),
-            "the file was deleted"
-        );
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::remove_file(dir.path().join("tracked.txt")).unwrap();
+            let snap = ws.snapshot_worktree(REF).unwrap();
+            assert_eq!(
+                listing(dir.path(), snap.commit),
+                vec!["README.md"],
+                "the file was deleted"
+            );
+        }
     }
 
     /// Nothing is staged, nothing moves, and the user's own view is
@@ -1519,29 +1686,40 @@ mod tests {
     /// invisible to them.
     #[test]
     fn snapshotting_touches_neither_head_nor_the_index_nor_the_worktree() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join("tracked.txt"), "modified\n").unwrap();
-        fs::write(dir.path().join("untracked.txt"), "new\n").unwrap();
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::write(dir.path().join("tracked.txt"), "modified\n").unwrap();
+            fs::write(dir.path().join("untracked.txt"), "new\n").unwrap();
 
-        let head_before = ws.read_ref("HEAD").unwrap();
-        let status_before = ws.status().unwrap();
+            let head_before = ws.read_ref("HEAD").unwrap();
+            let status_before = git(dir.path(), &["status", "--porcelain"]);
+            let index_before = fs::read(dir.path().join(".git/index")).unwrap();
 
-        ws.snapshot_worktree(REF).unwrap();
+            ws.snapshot_worktree(REF).unwrap();
 
-        assert_eq!(ws.read_ref("HEAD").unwrap(), head_before, "HEAD moved");
-        assert_eq!(
-            ws.status().unwrap(),
-            status_before,
-            "the snapshot staged something"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
-            "modified\n",
-            "the working tree was rewritten"
-        );
-        // A fresh handle, so the answer cannot come from a cached index.
-        let reopened = GitWorkspace::discover(dir.path()).unwrap();
-        assert_eq!(reopened.status().unwrap(), status_before);
+            assert_eq!(ws.read_ref("HEAD").unwrap(), head_before, "HEAD moved");
+            assert_eq!(
+                git(dir.path(), &["status", "--porcelain"]),
+                status_before,
+                "the snapshot staged something"
+            );
+            assert_eq!(
+                fs::read(dir.path().join(".git/index")).unwrap(),
+                index_before,
+                "the user's index was written"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+                "modified\n",
+                "the working tree was rewritten"
+            );
+            let leftovers: Vec<String> = fs::read_dir(dir.path().join(".git"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with("taste-index"))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        }
     }
 
     /// An unchanged working copy writes nothing, and says so. Callers
@@ -1549,104 +1727,168 @@ mod tests {
     /// commits for work that did not happen.
     #[test]
     fn an_unchanged_working_copy_writes_no_second_commit() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join("untracked.txt"), "new\n").unwrap();
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::write(dir.path().join("untracked.txt"), "new\n").unwrap();
 
-        let first = ws.snapshot_worktree(REF).unwrap();
-        assert!(first.wrote);
-        let again = ws.snapshot_worktree(REF).unwrap();
-        assert!(
-            !again.wrote,
-            "an identical working copy was committed twice"
-        );
-        assert_eq!(again.commit, first.commit);
+            let first = ws.snapshot_worktree(REF).unwrap();
+            assert!(first.wrote);
+            let again = ws.snapshot_worktree(REF).unwrap();
+            assert!(
+                !again.wrote,
+                "an identical working copy was committed twice"
+            );
+            assert_eq!(again.commit, first.commit);
 
-        // A real change does write, on HEAD rather than on the first: the
-        // snapshot it replaces is left unreachable, for git to prune.
-        fs::write(dir.path().join("untracked.txt"), "changed\n").unwrap();
-        let third = ws.snapshot_worktree(REF).unwrap();
-        assert!(third.wrote);
-        assert_ne!(third.commit, first.commit);
-        let commit = ws
-            .repo()
-            .unwrap()
-            .find_commit(third.commit.to_git2().unwrap())
-            .unwrap();
-        let head = ws
-            .repo()
-            .unwrap()
-            .head()
-            .unwrap()
-            .peel_to_commit()
-            .unwrap()
-            .id();
-        assert_eq!(commit.parent_ids().collect::<Vec<_>>(), vec![head]);
+            // A real change does write, on HEAD rather than on the first: the
+            // snapshot it replaces is left unreachable, for git to prune.
+            fs::write(dir.path().join("untracked.txt"), "changed\n").unwrap();
+            let third = ws.snapshot_worktree(REF).unwrap();
+            assert!(third.wrote);
+            assert_ne!(third.commit, first.commit);
+            assert_eq!(
+                git(
+                    dir.path(),
+                    &["rev-list", "--parents", "-n1", third.commit.as_str()]
+                ),
+                format!("{} {}", third.commit, ws.read_ref("HEAD").unwrap().unwrap())
+            );
+        }
     }
 
     /// The first snapshot is rooted in the branch it came from, and says
     /// which commit it was taken against.
     #[test]
     fn the_first_snapshot_parents_itself_on_head() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join("untracked.txt"), "new\n").unwrap();
-        let head = ws.read_ref("HEAD").unwrap().unwrap();
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::write(dir.path().join("untracked.txt"), "new\n").unwrap();
+            let head = ws.read_ref("HEAD").unwrap().unwrap();
 
-        let snap = ws.snapshot_worktree(REF).unwrap();
-        let commit = ws
-            .repo()
-            .unwrap()
-            .find_commit(snap.commit.to_git2().unwrap())
-            .unwrap();
-        assert_eq!(commit.parent_id(0).unwrap(), head.to_git2().unwrap());
-        assert!(
-            commit.message().unwrap().contains(&head.to_string()),
-            "the message names the commit the working copy sat on"
-        );
+            let snap = ws.snapshot_worktree(REF).unwrap();
+            assert_eq!(
+                git(dir.path(), &["rev-parse", &format!("{}^", snap.commit)]),
+                head.as_str()
+            );
+            let message = git(
+                dir.path(),
+                &["log", "-1", "--format=%B", snap.commit.as_str()],
+            );
+            assert!(
+                message.contains(&head.to_string()),
+                "the message names the commit the working copy sat on"
+            );
+            // The author is the repository's own.
+            assert_eq!(
+                git(
+                    dir.path(),
+                    &["log", "-1", "--format=%an", snap.commit.as_str()]
+                ),
+                "Test"
+            );
+        }
+    }
+
+    /// A branch with no commit yet is snapshotted against nothing, and says so.
+    #[test]
+    fn an_unborn_branch_is_snapshotted_against_nothing() {
+        for format in FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            git(
+                dir.path(),
+                &["init", "-q", &format!("--object-format={format}")],
+            );
+            fs::write(dir.path().join("first.txt"), "first\n").unwrap();
+            let ws = GitWorkspace::discover(dir.path()).unwrap();
+            let snap = ws.snapshot_worktree(REF).unwrap();
+            assert_eq!(listing(dir.path(), snap.commit), vec!["first.txt"]);
+            assert_eq!(
+                git(
+                    dir.path(),
+                    &["log", "-1", "--format=%B", snap.commit.as_str()]
+                ),
+                UNBORN_SNAPSHOT
+            );
+            assert_eq!(
+                git(
+                    dir.path(),
+                    &["log", "-1", "--format=%an <%ae>", snap.commit.as_str()]
+                ),
+                "nobody <nobody@localhost>",
+                "no project author, so nobody"
+            );
+            assert!(!ws.snapshot_worktree(REF).unwrap().wrote);
+        }
     }
 
     /// A committed file the working copy made a directory: the snapshot
     /// holds the directory's files and not the file.
     #[test]
     fn a_file_made_a_directory_is_snapshotted() {
-        let (dir, ws) = temp_repo();
-        fs::remove_file(dir.path().join("tracked.txt")).unwrap();
-        fs::create_dir_all(dir.path().join("tracked.txt")).unwrap();
-        fs::write(dir.path().join("tracked.txt/inside"), "now a directory\n").unwrap();
-        let tree = ws
-            .repo()
-            .unwrap()
-            .find_tree(ws.worktree_tree().unwrap().to_git2().unwrap())
-            .unwrap();
-        let entry = tree.get_path(Path::new("tracked.txt/inside")).unwrap();
-        assert_eq!(
-            ws.repo().unwrap().find_blob(entry.id()).unwrap().content(),
-            b"now a directory\n"
-        );
-        assert_eq!(
-            tree.get_path(Path::new("tracked.txt")).unwrap().kind(),
-            Some(git2::ObjectType::Tree)
-        );
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::remove_file(dir.path().join("tracked.txt")).unwrap();
+            fs::create_dir_all(dir.path().join("tracked.txt")).unwrap();
+            fs::write(dir.path().join("tracked.txt/inside"), "now a directory\n").unwrap();
+            let tree = ws.worktree_tree().unwrap();
+            assert_eq!(
+                git(
+                    dir.path(),
+                    &["cat-file", "blob", &format!("{tree}:tracked.txt/inside")]
+                ),
+                "now a directory"
+            );
+            assert_eq!(
+                git(
+                    dir.path(),
+                    &["cat-file", "-t", &format!("{tree}:tracked.txt")]
+                ),
+                "tree"
+            );
+        }
+    }
+
+    /// A committed directory the working copy made a file, and a committed
+    /// file it made an empty directory: the file is in the first
+    /// snapshot, and the second holds nothing at that path.
+    #[test]
+    fn a_directory_made_a_file_and_a_file_made_an_empty_directory_are_snapshotted() {
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::create_dir_all(dir.path().join("d")).unwrap();
+            fs::write(dir.path().join("d/x"), "x\n").unwrap();
+            fs::write(dir.path().join("d/y"), "y\n").unwrap();
+            git(dir.path(), &["add", "d"]);
+            git(dir.path(), &["commit", "-qm", "d"]);
+            fs::remove_dir_all(dir.path().join("d")).unwrap();
+            fs::write(dir.path().join("d"), "now a file\n").unwrap();
+            fs::remove_file(dir.path().join("tracked.txt")).unwrap();
+            fs::create_dir(dir.path().join("tracked.txt")).unwrap();
+
+            let tree = ws.worktree_tree().unwrap();
+            assert_eq!(
+                git(dir.path(), &["cat-file", "blob", &format!("{tree}:d")]),
+                "now a file"
+            );
+            let listed = git(dir.path(), &["ls-tree", "-r", "--name-only", tree.as_str()]);
+            assert_eq!(listed.lines().collect::<Vec<_>>(), vec!["README.md", "d"]);
+        }
     }
 
     /// The executable bit is the only permission git keeps, and a restored
     /// checkout whose scripts lost it does not run.
     #[test]
     fn the_executable_bit_survives() {
-        let (dir, ws) = temp_repo();
-        let script = dir.path().join("run.sh");
-        fs::write(&script, "#!/bin/sh\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            let script = dir.path().join("run.sh");
+            fs::write(&script, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let snap = ws.snapshot_worktree(REF).unwrap();
-        let tree = ws
-            .repo()
-            .unwrap()
-            .find_commit(snap.commit.to_git2().unwrap())
-            .unwrap()
-            .tree()
-            .unwrap();
-        let entry = tree.get_path(Path::new("run.sh")).unwrap();
-        assert_eq!(entry.filemode(), i32::from(git2::FileMode::BlobExecutable));
+            let snap = ws.snapshot_worktree(REF).unwrap();
+            let entry = git(dir.path(), &["ls-tree", snap.commit.as_str(), "run.sh"]);
+            assert!(entry.starts_with("100755 blob"), "{entry}");
+        }
     }
 
     /// A symlink is recorded, never followed: a repository can link
@@ -1654,161 +1896,215 @@ mod tests {
     /// checkout into a snapshot that then travels off the machine.
     #[test]
     fn a_symlink_is_recorded_rather_than_followed() {
-        let (dir, ws) = temp_repo();
-        let outside = dir.path().join("outside-the-checkout.txt");
-        fs::write(&outside, "host secret\n").unwrap();
-        std::os::unix::fs::symlink(&outside, dir.path().join("link")).unwrap();
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            let outside = dir.path().join("outside-the-checkout.txt");
+            fs::write(&outside, "host secret\n").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.path().join("link")).unwrap();
 
-        let snap = ws.snapshot_worktree(REF).unwrap();
-        let tree = ws
-            .repo()
-            .unwrap()
-            .find_commit(snap.commit.to_git2().unwrap())
-            .unwrap()
-            .tree()
-            .unwrap();
-        let entry = tree.get_path(Path::new("link")).unwrap();
-        assert_eq!(entry.filemode(), i32::from(git2::FileMode::Link));
-        let blob = ws.repo().unwrap().find_blob(entry.id()).unwrap();
-        assert_eq!(
-            String::from_utf8(blob.content().to_vec()).unwrap(),
-            outside.display().to_string(),
-            "the link's target is the content, not the file it points at"
-        );
+            let snap = ws.snapshot_worktree(REF).unwrap();
+            let entry = git(dir.path(), &["ls-tree", snap.commit.as_str(), "link"]);
+            assert!(entry.starts_with("120000 blob"), "{entry}");
+            assert_eq!(
+                content(dir.path(), snap.commit, "link"),
+                outside.display().to_string(),
+                "the link's target is the content, not the file it points at"
+            );
+        }
+    }
+
+    /// A name with a newline and a quote in it is one path, snapshotted.
+    #[test]
+    fn an_awkward_name_is_one_path() {
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            let name = "two\nlines \"quoted\".txt";
+            fs::write(dir.path().join(name), "odd\n").unwrap();
+            let snap = ws.snapshot_worktree(REF).unwrap();
+            assert_eq!(
+                read(dir.path(), snap.commit, name).as_deref(),
+                Some(&b"odd\n"[..])
+            );
+        }
     }
 
     /// The ref rules are the ref rules: a snapshot goes through the same
     /// gate every `refs/taste/*` write does.
     #[test]
     fn a_snapshot_will_not_write_a_branch_or_a_bad_name() {
-        let (_dir, ws) = temp_repo();
-        for name in ["taste/snapshot/env-1", "refs/taste/bad name", "HEAD"] {
+        for format in FORMATS {
+            let (_dir, ws) = temp_repo(format);
+            for name in ["taste/snapshot/env-1", "refs/taste/bad name", "HEAD"] {
+                assert!(
+                    ws.snapshot_worktree(name).is_err(),
+                    "{name} should be refused"
+                );
+            }
             assert!(
-                ws.snapshot_worktree(name).is_err(),
-                "{name} should be refused"
+                ws.snapshot_worktree("refs/heads/main").is_err(),
+                "the checked-out branch is not a snapshot target"
             );
         }
-        let branch = ws.branch_name().unwrap();
-        assert!(
-            ws.snapshot_worktree(&format!("refs/heads/{branch}"))
-                .is_err(),
-            "the checked-out branch is not a snapshot target"
-        );
     }
 
     /// The point of the whole mechanism: uncommitted work goes away and
     /// comes back as uncommitted work.
     #[test]
     fn a_restore_brings_back_the_working_copy_as_uncommitted() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
-        fs::write(dir.path().join("tracked.txt"), "half-finished\n").unwrap();
-        fs::write(dir.path().join("untracked.txt"), "new thought\n").unwrap();
-        fs::create_dir(dir.path().join("ignored")).unwrap();
-        fs::write(dir.path().join("ignored/build.o"), "artifact\n").unwrap();
-        let before = ws.status().unwrap();
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
+            fs::write(dir.path().join("tracked.txt"), "half-finished\n").unwrap();
+            fs::write(dir.path().join("untracked.txt"), "new thought\n").unwrap();
+            fs::create_dir(dir.path().join("ignored")).unwrap();
+            fs::write(dir.path().join("ignored/build.o"), "artifact\n").unwrap();
+            let before = git(dir.path(), &["status", "--porcelain"]);
+            let head = ws.read_ref("HEAD").unwrap();
 
-        ws.snapshot_worktree(REF).unwrap();
+            ws.snapshot_worktree(REF).unwrap();
 
-        // The machine goes away: the checkout comes back from the branch
-        // alone, with none of the work in it.
-        fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
-        fs::remove_file(dir.path().join("untracked.txt")).unwrap();
-        fs::remove_file(dir.path().join(".gitignore")).unwrap();
+            // The machine goes away: the checkout comes back from the branch
+            // alone, with none of the work in it.
+            fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+            fs::remove_file(dir.path().join("untracked.txt")).unwrap();
+            fs::remove_file(dir.path().join(".gitignore")).unwrap();
 
-        let restored = ws
-            .restore_snapshot(REF, RestoreMode::Overwrite)
-            .expect("restoring onto a checkout with its own changes was asked for");
+            let restored = ws
+                .restore_snapshot(REF, RestoreMode::Overwrite)
+                .expect("restoring onto a checkout with its own changes was asked for");
 
-        assert_eq!(
-            fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
-            "half-finished\n",
-            "the modification came back"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.path().join("untracked.txt")).unwrap(),
-            "new thought\n",
-            "the untracked file came back"
-        );
-        // And it is uncommitted, not staged and not committed: the same
-        // status the user had before their machine went away.
-        assert_eq!(ws.status().unwrap(), before);
-        assert!(restored.uncommitted >= 2, "{restored:?}");
-        assert_eq!(
-            ws.read_ref("HEAD").unwrap(),
-            ws.repo()
-                .unwrap()
-                .head()
-                .unwrap()
-                .resolve()
-                .unwrap()
-                .target()
-                .map(Oid::from_git2),
-            "HEAD did not move"
-        );
+            assert_eq!(
+                fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+                "half-finished\n",
+                "the modification came back"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join("untracked.txt")).unwrap(),
+                "new thought\n",
+                "the untracked file came back"
+            );
+            // And it is uncommitted, not staged and not committed: the same
+            // status the user had before their machine went away.
+            assert_eq!(git(dir.path(), &["status", "--porcelain"]), before);
+            assert!(restored.uncommitted >= 2, "{restored:?}");
+            assert_eq!(ws.read_ref("HEAD").unwrap(), head, "HEAD did not move");
+        }
+    }
+
+    /// A restore carries what a snapshot holds that a plain checkout would
+    /// not: a script's executable bit, a link, and a file whose name an
+    /// `export-ignore` would have dropped from an archive.
+    #[test]
+    fn a_restore_keeps_modes_links_and_export_ignored_files() {
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::write(
+                dir.path().join(".gitattributes"),
+                "skipped.txt export-ignore\n",
+            )
+            .unwrap();
+            fs::write(dir.path().join("skipped.txt"), "kept\n").unwrap();
+            fs::write(dir.path().join("run.sh"), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(dir.path().join("run.sh"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::os::unix::fs::symlink("tracked.txt", dir.path().join("link")).unwrap();
+            ws.snapshot_worktree(REF).unwrap();
+            for gone in [".gitattributes", "skipped.txt", "run.sh", "link"] {
+                let _ = fs::remove_file(dir.path().join(gone));
+            }
+            ws.restore_snapshot(REF, RestoreMode::OnlyIfClean).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.path().join("skipped.txt")).unwrap(),
+                "kept\n"
+            );
+            assert_eq!(
+                fs::metadata(dir.path().join("run.sh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
+                0o111
+            );
+            assert_eq!(
+                fs::read_link(dir.path().join("link")).unwrap(),
+                Path::new("tracked.txt")
+            );
+        }
     }
 
     /// A deletion is part of the working copy, so restoring one means the
     /// file is absent afterwards.
     #[test]
     fn a_restore_reproduces_a_deletion() {
-        let (dir, ws) = temp_repo();
-        fs::remove_file(dir.path().join("tracked.txt")).unwrap();
-        ws.snapshot_worktree(REF).unwrap();
-        // The file is back, the way a fresh checkout would have it.
-        fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::remove_file(dir.path().join("tracked.txt")).unwrap();
+            ws.snapshot_worktree(REF).unwrap();
+            // The file is back, the way a fresh checkout would have it.
+            fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
 
-        ws.restore_snapshot(REF, RestoreMode::Overwrite).unwrap();
-        assert!(
-            !dir.path().join("tracked.txt").exists(),
-            "the snapshot did not have this file"
-        );
+            ws.restore_snapshot(REF, RestoreMode::Overwrite).unwrap();
+            assert!(
+                !dir.path().join("tracked.txt").exists(),
+                "the snapshot did not have this file"
+            );
+        }
     }
 
     /// Ignored files are nobody's business here. A snapshot never held
     /// them, so a restore must not read their absence as a deletion.
     #[test]
     fn a_restore_leaves_ignored_files_alone() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
-        ws.snapshot_worktree(REF).unwrap();
-        fs::create_dir(dir.path().join("ignored")).unwrap();
-        fs::write(dir.path().join("ignored/build.o"), "expensive\n").unwrap();
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
+            ws.snapshot_worktree(REF).unwrap();
+            fs::create_dir(dir.path().join("ignored")).unwrap();
+            fs::write(dir.path().join("ignored/build.o"), "expensive\n").unwrap();
 
-        ws.restore_snapshot(REF, RestoreMode::Overwrite).unwrap();
-        assert_eq!(
-            fs::read_to_string(dir.path().join("ignored/build.o")).unwrap(),
-            "expensive\n",
-            "a restore deleted a build artifact it was never carrying"
-        );
+            ws.restore_snapshot(REF, RestoreMode::Overwrite).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.path().join("ignored/build.o")).unwrap(),
+                "expensive\n",
+                "a restore deleted a build artifact it was never carrying"
+            );
+        }
     }
 
     /// The default refuses rather than overwriting work it was not told
     /// about.
     #[test]
     fn a_restore_refuses_a_working_tree_with_its_own_changes() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join("untracked.txt"), "snapshotted\n").unwrap();
-        ws.snapshot_worktree(REF).unwrap();
-        fs::write(dir.path().join("mine.txt"), "not in the snapshot\n").unwrap();
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::write(dir.path().join("untracked.txt"), "snapshotted\n").unwrap();
+            ws.snapshot_worktree(REF).unwrap();
+            fs::write(dir.path().join("mine.txt"), "not in the snapshot\n").unwrap();
 
-        let refused = ws.restore_snapshot(REF, RestoreMode::OnlyIfClean);
-        assert!(refused.is_err(), "it overwrote a dirty working tree");
-        assert_eq!(
-            fs::read_to_string(dir.path().join("mine.txt")).unwrap(),
-            "not in the snapshot\n"
-        );
+            let refused = ws.restore_snapshot(REF, RestoreMode::OnlyIfClean);
+            assert!(refused.is_err(), "it overwrote a dirty working tree");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("mine.txt")).unwrap(),
+                "not in the snapshot\n"
+            );
+            // And with nothing to restore, the same refusal in words.
+            assert!(ws
+                .restore_snapshot("refs/taste/snapshot/none", RestoreMode::Overwrite)
+                .is_err());
+        }
     }
 
     #[test]
     fn restoring_a_ref_that_has_no_snapshot_says_so() {
-        let (_dir, ws) = temp_repo();
-        let missing = ws.restore_snapshot(REF, RestoreMode::OnlyIfClean);
-        assert!(missing.is_err());
-        assert!(
-            format!("{:#}", missing.unwrap_err()).contains("no snapshot"),
-            "the reason should name the absence"
-        );
+        for format in FORMATS {
+            let (_dir, ws) = temp_repo(format);
+            let missing = ws.restore_snapshot(REF, RestoreMode::OnlyIfClean);
+            assert!(missing.is_err());
+            assert!(
+                format!("{:#}", missing.unwrap_err()).contains("no snapshot"),
+                "the reason should name the absence"
+            );
+        }
     }
 
     #[test]
