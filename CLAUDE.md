@@ -647,6 +647,13 @@ to.
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, and a probe or a walk when the change is
   visual). The remote is the user's: nothing is ever pushed.
+  **Rebase on `origin` before every new commit, wherever it can be done**
+  — `git fetch`, then rebase the local work onto `origin/main` — since
+  the user pushes from other machines and a commit made on a stale base
+  is a merge left for him (David, 2026-12-06: "you should always rebase
+  if possible before making new commits"). A rebase that would disturb
+  someone's uncommitted work in the same tree waits until it is
+  committed.
 - **Intended interfaces only.** Agents and tools are used through their
   documented surfaces — public CLI, documented env vars, ACP, MCP — and
   never by reverse-engineering their internals, scraping their private
