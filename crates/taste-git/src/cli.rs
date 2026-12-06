@@ -245,6 +245,56 @@ impl Git {
     pub fn object_format(&self) -> Result<String> {
         self.text(&["rev-parse", "--show-object-format"])
     }
+
+    /// This one with every filter driver the repository's config names
+    /// turned off, for a command that reads or writes the working tree —
+    /// `status`, `add`, `checkout`, `commit` — and so would run a driver's
+    /// `clean` or `smudge` on the files it touches.
+    ///
+    /// A driver is a command, and the config that names one is the
+    /// repository's own, which an `include.path` can point into the working
+    /// tree: code the repository names, which nothing here runs
+    /// (docs/spikes/git-cli.md → "What stays on this host"). Git has no
+    /// switch for "no drivers" on these commands, so each one the config
+    /// names is given an empty `clean`, `smudge`, and `process` and made
+    /// not `required`, at the command line's scope, which outranks every
+    /// file. What is left is git's own conversion — line endings, `ident`
+    /// — which is what libgit2 applied too, having no drivers of its own.
+    /// A config that cannot be read leaves this as it was: the command that
+    /// follows fails on the same config.
+    pub fn without_filter_drivers(self) -> Self {
+        let named = self
+            .run(&["config", "--name-only", "--get-regexp", r"^filter\."])
+            .unwrap_or_default();
+        let mut drivers: Vec<String> = String::from_utf8_lossy(&named)
+            .lines()
+            .filter_map(|key| key.strip_prefix("filter."))
+            .filter_map(|rest| rest.rsplit_once('.').map(|(name, _)| name.to_string()))
+            .collect();
+        drivers.sort();
+        drivers.dedup();
+        if drivers.is_empty() {
+            return self;
+        }
+        let mut settings: Vec<(String, &str)> = Vec::new();
+        for driver in &drivers {
+            for (variable, value) in [
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            ] {
+                settings.push((format!("filter.{driver}.{variable}"), value));
+            }
+        }
+        let mut git = self.env("GIT_CONFIG_COUNT", &settings.len().to_string());
+        for (n, (key, value)) in settings.iter().enumerate() {
+            git = git
+                .env(&format!("GIT_CONFIG_KEY_{n}"), key)
+                .env(&format!("GIT_CONFIG_VALUE_{n}"), value);
+        }
+        git
+    }
 }
 
 /// Whether this process is inside the Flatpak's sandbox.

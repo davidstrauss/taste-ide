@@ -144,12 +144,20 @@ fn repository_config(dot_git: &Path) -> Option<git2::Config> {
     git2::Config::open(&common.join("config")).ok()
 }
 
+/// Whether `folder` is in a repository of its own — at it or above it, a
+/// working tree's or a bare one's — as `git` finds one: in whatever object
+/// format, since git reads them all.
+fn has_own_repository(folder: &Path) -> bool {
+    crate::cli::Git::exactly(folder, None)
+        .output(&["rev-parse", "--git-dir"], None)
+        .is_ok_and(|out| out.status.success())
+}
+
 /// How a `git` command line names the repository for `folder`: `-C
 /// <folder>` for a folder with its own, `--git-dir <private> --work-tree
 /// <folder>` for one tracked privately.
 pub fn cli_prefix(folder: &Path) -> Vec<String> {
-    let own = git2::Repository::discover(folder).is_ok() || unreadable_repository(folder).is_some();
-    match (own, find_private(folder)) {
+    match (has_own_repository(folder), find_private(folder)) {
         (false, Some(dir)) => vec![
             "--git-dir".to_string(),
             dir.display().to_string(),
@@ -172,72 +180,61 @@ pub fn ensure_repository(folder: &Path) -> Result<bool> {
             folder.display()
         );
     }
-    if git2::Repository::discover(folder).is_ok() || find_private(folder).is_some() {
+    if has_own_repository(folder) || find_private(folder).is_some() {
         return Ok(false);
     }
     let dir = private_dir(folder).context("no state directory to keep a repository in")?;
     let folder = folder
         .canonicalize()
         .with_context(|| format!("resolving {}", folder.display()))?;
-    std::fs::create_dir_all(dir.parent().unwrap_or(&dir))?;
-    // Made bare and then given the folder as its working tree by config,
-    // not by libgit2's own `workdir_path`, which put a `.git` in the folder
-    // even when told not to — the one thing this exists to avoid.
-    let mut options = git2::RepositoryInitOptions::new();
-    options.bare(true).initial_head("main");
-    let bare = git2::Repository::init_opts(&dir, &options)
-        .with_context(|| format!("making a repository for {}", folder.display()))?;
-    {
-        let mut config = bare.config()?;
-        config.set_bool("core.bare", false)?;
-        config.set_str("core.worktree", &folder.to_string_lossy())?;
-    }
-    drop(bare);
-    let repo = git2::Repository::open(&dir)
-        .with_context(|| format!("opening the repository for {}", folder.display()))?;
-    if repo.workdir().is_none() {
-        let _ = std::fs::remove_dir_all(&dir);
-        bail!(
-            "the repository for {} has no working tree",
-            folder.display()
-        );
-    }
-    std::fs::create_dir_all(dir.join("info"))?;
-    std::fs::write(dir.join("info/exclude"), DEFAULT_EXCLUDES)?;
+    let parent = dir.parent().unwrap_or(&dir).to_path_buf();
+    std::fs::create_dir_all(&parent)?;
     let made = (|| -> Result<()> {
-        let mut index = repo.index()?;
-        let statuses = repo.statuses(Some(
-            git2::StatusOptions::new()
-                .include_untracked(true)
-                .recurse_untracked_dirs(true)
-                .include_ignored(false),
-        ))?;
-        if statuses.len() > MAX_TRACKED_FILES {
+        // Made bare and then given the folder as its working tree by
+        // config, so that the folder never gains a `.git` — the one thing
+        // this exists to avoid, and what `--separate-git-dir` would leave.
+        crate::cli::Git::exactly(&parent, None)
+            .run(&["init", "-q", "--bare", &dir.display().to_string()])
+            .with_context(|| format!("making a repository for {}", folder.display()))?;
+        let git = crate::cli::Git::exactly(&folder, Some(&dir))
+            .author(crate::NOBODY_NAME, crate::NOBODY_EMAIL);
+        git.run(&["config", "core.bare", "false"])?;
+        git.run(&["config", "core.worktree", &folder.display().to_string()])?;
+        let top = git.text(&["rev-parse", "--show-toplevel"]).ok();
+        if top.as_deref().map(Path::new) != Some(folder.as_path()) {
+            bail!(
+                "the repository for {} has no working tree",
+                folder.display()
+            );
+        }
+        std::fs::create_dir_all(dir.join("info"))?;
+        std::fs::write(dir.join("info/exclude"), DEFAULT_EXCLUDES)?;
+        let untracked = git.run(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+        let files = untracked
+            .split(|&b| b == 0)
+            .filter(|f| !f.is_empty())
+            .count();
+        if files > MAX_TRACKED_FILES {
             bail!(
                 "{} has {} files outside the usual build output; the IDE tracks at most {} in \
                  a folder without git of its own. Run git init there with a .gitignore to \
                  open it",
                 folder.display(),
-                statuses.len(),
+                files,
                 MAX_TRACKED_FILES
             );
         }
-        for entry in statuses.iter() {
-            if let Ok(path) = entry.path() {
-                index.add_path(Path::new(path))?;
-            }
-        }
-        index.write()?;
-        let tree = repo.find_tree(index.write_tree()?)?;
-        let signature = crate::nobody_signature()?;
-        repo.commit(
-            Some("HEAD"),
-            &signature,
-            &signature,
+        git.run(&["add", "-A"])?;
+        // Unsigned and allowed empty: the IDE's own record of the folder,
+        // which an empty folder has too.
+        git.run(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-m",
             "The folder as it was when Taste first opened it",
-            &tree,
-            &[],
-        )?;
+        ])?;
         Ok(())
     })();
     if let Err(e) = made {
@@ -263,12 +260,20 @@ pub fn sweep() -> Vec<PathBuf> {
         if dir.extension().is_none_or(|e| e != "git") {
             continue;
         }
-        // Read from its config rather than by opening it: libgit2 will not
-        // open a repository whose working tree is gone, which is the very
-        // case being looked for.
-        let folder = git2::Config::open(&dir.join("config"))
+        // Read from its config file alone, not through the repository,
+        // whose working tree may be gone — the very case being looked for.
+        let config = dir.join("config").display().to_string();
+        let folder = crate::cli::Git::exactly(&root, None)
+            .text(&[
+                "config",
+                "--file",
+                &config,
+                "--type=path",
+                "--get",
+                "core.worktree",
+            ])
             .ok()
-            .and_then(|config| config.get_path("core.worktree").ok());
+            .map(PathBuf::from);
         // Only a verdict the disk can give for certain removes a history:
         // a folder on a drive that is not mounted right now has lost its
         // parent too, and a repository whose config will not read this
@@ -327,12 +332,19 @@ mod tests {
             folder.path().canonicalize().unwrap(),
             "the runner is aimed at the folder through the private repository"
         );
-        let head = git2::Repository::open(private_dir(folder.path()).unwrap()).unwrap();
-        let tree = head.head().unwrap().peel_to_tree().unwrap();
-        assert!(tree.get_path(Path::new("notes.txt")).is_ok());
+        let tree = ws
+            .git()
+            .text(&["ls-tree", "-r", "--name-only", "HEAD"])
+            .unwrap();
+        assert!(tree.lines().any(|path| path == "notes.txt"), "{tree}");
         assert!(
-            tree.get_path(Path::new("node_modules")).is_err(),
-            "default excludes"
+            !tree.lines().any(|path| path.starts_with("node_modules")),
+            "default excludes: {tree}"
+        );
+        assert_eq!(
+            ws.git().text(&["log", "-1", "--format=%an <%ae>"]).unwrap(),
+            "nobody <nobody@localhost>",
+            "the IDE's own record is nobody's"
         );
         let prefix = cli_prefix(folder.path());
         assert_eq!(prefix[0], "--git-dir");
@@ -341,6 +353,21 @@ mod tests {
         drop(folder);
         assert_eq!(sweep(), vec![dir.clone()]);
         assert!(!dir.exists());
+        std::env::remove_var("XDG_STATE_HOME");
+    }
+
+    /// A folder with nothing in it yet is tracked all the same: its first
+    /// commit is the empty tree.
+    #[test]
+    fn an_empty_folder_is_tracked_privately() {
+        let _turn = STATE.lock().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_STATE_HOME", state.path());
+        let folder = tempfile::tempdir().unwrap();
+        assert!(ensure_repository(folder.path()).unwrap());
+        let ws = crate::GitWorkspace::discover(folder.path()).expect("discovered privately");
+        assert_eq!(ws.branch_name().as_deref(), Some("main"));
+        assert!(ws.status().unwrap().is_empty());
         std::env::remove_var("XDG_STATE_HOME");
     }
 
@@ -353,7 +380,9 @@ mod tests {
         std::fs::write(folder.path().join("a"), "a\n").unwrap();
         ensure_repository(folder.path()).unwrap();
         let dir = private_dir(folder.path()).unwrap();
-        git2::Repository::init(folder.path()).unwrap();
+        crate::cli::Git::exactly(folder.path(), None)
+            .run(&["init", "-q"])
+            .unwrap();
         assert_eq!(sweep(), vec![dir]);
         assert_eq!(cli_prefix(folder.path())[0], "-C");
         std::env::remove_var("XDG_STATE_HOME");
@@ -413,21 +442,25 @@ mod tests {
         // A stand-in left from before this check is not taken for the
         // folder's repository, and the sweep collects it.
         let stand_in = private_dir(folder.path()).unwrap();
-        git2::Repository::init_bare(&stand_in).unwrap();
-        {
-            let config = git2::Config::open(&stand_in.join("config")).unwrap();
-            let mut config = config;
-            config
-                .set_str("core.worktree", &folder.path().to_string_lossy())
-                .unwrap();
-        }
+        let bare = crate::cli::Git::exactly(state.path(), None);
+        bare.run(&["init", "-q", "--bare", &stand_in.display().to_string()])
+            .unwrap();
+        crate::cli::Git::exactly(&stand_in, Some(&stand_in))
+            .run(&[
+                "config",
+                "core.worktree",
+                &folder.path().display().to_string(),
+            ])
+            .unwrap();
         assert!(find_private(folder.path()).is_none());
         assert_eq!(sweep(), vec![stand_in]);
 
         // And the folders this is not about: none at all, and SHA-1.
         let plain = tempfile::tempdir().unwrap();
         assert_eq!(unreadable_repository(plain.path()), None);
-        git2::Repository::init(plain.path()).unwrap();
+        crate::cli::Git::exactly(plain.path(), None)
+            .run(&["init", "-q"])
+            .unwrap();
         assert_eq!(unreadable_repository(plain.path()), None);
         std::env::remove_var("XDG_STATE_HOME");
     }

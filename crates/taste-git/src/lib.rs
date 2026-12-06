@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use git2::{Repository, Status, StatusOptions};
+use git2::Repository;
 
 pub mod beneath;
 pub mod cli;
@@ -78,12 +78,19 @@ pub const NOBODY_NAME: &str = "nobody";
 pub const NOBODY_EMAIL: &str = "nobody@localhost";
 
 /// [`NOBODY_NAME`] as a signature.
+///
+/// Batch 6: a libgit2 type, kept for the bodies still on libgit2 that sign
+/// with it — `mirror.rs` and `refs.rs`. The git command is given
+/// [`NOBODY_NAME`] and [`NOBODY_EMAIL`] instead ([`cli::Git::author`]).
 pub fn nobody_signature() -> Result<git2::Signature<'static>> {
     Ok(git2::Signature::now(NOBODY_NAME, NOBODY_EMAIL)?)
 }
 
 /// The identity `repo` sets in its own config — the local level only, so
 /// no global, XDG, or system file can answer for it.
+///
+/// Batch 6: takes libgit2's handle, for `relation.rs`, which still has one;
+/// everything in this file asks [`GitWorkspace::own_identity`] instead.
 fn local_identity(repo: &git2::Repository) -> Option<GitIdentity> {
     let config = repo
         .config()
@@ -97,11 +104,52 @@ fn local_identity(repo: &git2::Repository) -> Option<GitIdentity> {
     (!name.trim().is_empty() && !email.trim().is_empty()).then_some(GitIdentity { name, email })
 }
 
+/// The git that reads and writes a config file by its path, run from the
+/// root so that no repository around it is found or asked about.
+fn config_file_git() -> cli::Git {
+    cli::Git::exactly(Path::new("/"), None)
+}
+
+/// `user.name` and `user.email` as `scope` has them — `--local`, or
+/// `--file <path>` — each half `None` where it is not set, and the last
+/// value winning where a file sets one twice, as git's own `--get` has it.
+/// Includes are followed, as libgit2 followed them.
+fn user_halves(git: &cli::Git, scope: &[&str]) -> (Option<String>, Option<String>) {
+    let mut args: Vec<&str> = vec!["config"];
+    args.extend_from_slice(scope);
+    args.extend(["--includes", "-z", "--get-regexp", r"^user\.(name|email)$"]);
+    // Exit 1 is "no such key", an answer like any other.
+    let Ok(out) = git.output(&args, None) else {
+        return (None, None);
+    };
+    let (mut name, mut email) = (None, None);
+    for entry in out.stdout.split(|&b| b == 0) {
+        let entry = String::from_utf8_lossy(entry);
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        match key {
+            "user.name" => name = Some(value.to_string()),
+            "user.email" => email = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    (name, email)
+}
+
+/// Both halves of [`user_halves`], or nothing: half an identity cannot
+/// commit.
+fn whole_identity(halves: (Option<String>, Option<String>)) -> Option<GitIdentity> {
+    let (Some(name), Some(email)) = halves else {
+        return None;
+    };
+    (!name.trim().is_empty() && !email.trim().is_empty()).then_some(GitIdentity { name, email })
+}
+
 /// The identity the repository at `root` sets for itself — `user.name` and
 /// `user.email` in its own config, not the user's global one — when it
-/// sets both: a project committed to under a name of its own.
+/// sets both: a project committed to under a name of its own. Only the
+/// repository whose working tree is exactly `root`.
 pub fn repo_identity(root: &Path) -> Option<GitIdentity> {
-    local_identity(&git2::Repository::open(root).ok()?)
+    GitWorkspace::open_at(root)?.own_identity()
 }
 
 /// Write `identity` into the repository at `root`'s own config as its
@@ -109,10 +157,9 @@ pub fn repo_identity(root: &Path) -> Option<GitIdentity> {
 /// identity and asks before calling this (`taste-app`'s `author_bar.rs`).
 pub fn set_repo_identity(root: &Path, identity: &GitIdentity) -> Result<()> {
     let _writing = IDENTITY_WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    let repo = git2::Repository::open(root)?;
-    let mut config = repo.config()?.open_level(git2::ConfigLevel::Local)?;
-    write_identity(&mut config, identity)?;
-    Ok(())
+    let ws = GitWorkspace::open_at(root)
+        .with_context(|| format!("{} is not a git working tree", root.display()))?;
+    write_identity(&ws.git, &["--local"], identity)
 }
 
 /// Held around every write of a project's author this process makes: the
@@ -122,23 +169,29 @@ pub fn set_repo_identity(root: &Path, identity: &GitIdentity) -> Result<()> {
 /// met at a file's `config.lock`, and the one that lost failed the save.
 static IDENTITY_WRITES: tracing_mutex::stdsync::Mutex<()> = tracing_mutex::stdsync::Mutex::new(());
 
-/// `user.name` and `user.email` written into `config`, each tried again for
-/// up to two seconds while the file is locked. libgit2 locks a config file
-/// for every key it sets, and the lock is git's own `config.lock`, so
-/// anything else writing the file — git run by the user, a fetch's
-/// bookkeeping, the IDE elsewhere — refuses a write for the moment it
-/// holds it, and a save that met one failed outright.
-fn write_identity(config: &mut git2::Config, identity: &GitIdentity) -> Result<(), git2::Error> {
+/// `user.name` and `user.email` written where `scope` says — `--local`, or
+/// `--file <path>` — each tried again for up to two seconds while the file
+/// is locked. git locks a config file for every key it sets, with its own
+/// `config.lock`, so anything else writing the file — git run by the user,
+/// a fetch's bookkeeping, the IDE elsewhere — refuses a write for the
+/// moment it holds it, and a save that met one failed outright.
+fn write_identity(git: &cli::Git, scope: &[&str], identity: &GitIdentity) -> Result<()> {
     const PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
     for (key, value) in [
         ("user.name", &identity.name),
         ("user.email", &identity.email),
     ] {
+        let mut args: Vec<&str> = vec!["config"];
+        args.extend_from_slice(scope);
+        args.extend([key, value.as_str()]);
         let since = std::time::Instant::now();
         let mut wait = std::time::Duration::from_millis(20);
         loop {
-            match config.set_str(key, value) {
-                Err(e) if e.code() == git2::ErrorCode::Locked && since.elapsed() < PATIENCE => {
+            match git.run(&args) {
+                Err(e)
+                    if format!("{e:#}").contains("could not lock")
+                        && since.elapsed() < PATIENCE =>
+                {
                     std::thread::sleep(wait);
                     wait = (wait * 2).min(std::time::Duration::from_millis(250));
                 }
@@ -157,16 +210,9 @@ fn write_identity(config: &mut git2::Config, identity: &GitIdentity) -> Result<(
 /// else it holds. Only ever on the user's say-so: the author banner's
 /// choice of a `.gitconfig` above a project ([`gitconfigs_above`]).
 pub fn set_identity_in_file(path: &Path, identity: &GitIdentity) -> Result<()> {
-    // Made empty first, without truncating one that is there, so that
-    // opening it never depends on whether libgit2 makes a missing file.
     let _writing = IDENTITY_WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    let mut config = git2::Config::open(path)?;
-    write_identity(&mut config, identity)?;
-    Ok(())
+    let file = path.display().to_string();
+    write_identity(&config_file_git(), &["--file", &file], identity)
 }
 
 /// The project's author: the one the folder's repository at `root` sets
@@ -180,35 +226,32 @@ pub fn set_identity_in_file(path: &Path, identity: &GitIdentity) -> Result<()> {
 /// a folder and a record that both name nobody give `None`.
 pub fn project_identity(root: &Path, record: &Path) -> Option<GitIdentity> {
     let _writing = IDENTITY_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let record_file = record.display().to_string();
+    let record_scope = ["--file", record_file.as_str()];
     let remembered = || -> Option<GitIdentity> {
         if !record.exists() {
             return None;
         }
-        let config = git2::Config::open(record).ok()?.snapshot().ok()?;
-        let name = config.get_string("user.name").ok()?;
-        let email = config.get_string("user.email").ok()?;
-        (!name.trim().is_empty() && !email.trim().is_empty()).then_some(GitIdentity { name, email })
+        whole_identity(user_halves(&config_file_git(), &record_scope))
     };
-    let write = write_identity;
-    if let Some(identity) = repo_identity(root) {
+    let folder = GitWorkspace::open_at(root);
+    if let Some(identity) = folder.as_ref().and_then(GitWorkspace::own_identity) {
         if remembered().as_ref() != Some(&identity) {
             let kept = record
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
-                .map_err(|e| git2::Error::from_str(&e.to_string()))
-                .and_then(|()| git2::Config::open(record))
-                .and_then(|mut config| write(&mut config, &identity));
+                .map_err(anyhow::Error::from)
+                .and_then(|()| write_identity(&config_file_git(), &record_scope, &identity));
             if let Err(e) = kept {
-                tracing::warn!("the project's author not remembered: {e}");
+                tracing::warn!("the project's author not remembered: {e:#}");
             }
         }
         return Some(identity);
     }
     let identity = remembered()?;
-    let restored = git2::Repository::open(root)
-        .and_then(|repo| repo.config())
-        .and_then(|config| config.open_level(git2::ConfigLevel::Local))
-        .and_then(|mut config| write(&mut config, &identity));
+    let restored = folder
+        .with_context(|| format!("{} is not a git working tree", root.display()))
+        .and_then(|folder| write_identity(&folder.git, &["--local"], &identity));
     match restored {
         Ok(()) => tracing::info!(
             "the project's author restored to {}: {} <{}>",
@@ -216,20 +259,45 @@ pub fn project_identity(root: &Path, record: &Path) -> Option<GitIdentity> {
             identity.name,
             identity.email
         ),
-        Err(e) => tracing::warn!("the project's author not restored to the folder: {e}"),
+        Err(e) => tracing::warn!("the project's author not restored to the folder: {e:#}"),
     }
     Some(identity)
 }
 
-/// The host's own identity, from its global config chain. For one use
-/// only: recognizing, and taking back out, the copies of it that earlier
-/// versions of the IDE wrote into containers and checkouts. Nothing may
-/// supply it to a project.
+/// The host's own identity, from its global config chain: `~/.gitconfig`,
+/// the XDG file, and the system one, each half from the first that sets
+/// it, as git ranks them. For one use only: recognizing, and taking back
+/// out, the copies of it that earlier versions of the IDE wrote into
+/// containers and checkouts. Nothing may supply it to a project.
+///
+/// Each file is read by its path (`git config --file`), which is how a git
+/// that never reads the machine's config on its own ([`cli`]) is asked
+/// what one says.
 pub fn host_identity() -> Option<GitIdentity> {
-    let config = git2::Config::open_default().ok()?.snapshot().ok()?;
-    let name = config.get_string("user.name").ok()?;
-    let email = config.get_string("user.email").ok()?;
-    (!name.trim().is_empty() && !email.trim().is_empty()).then_some(GitIdentity { name, email })
+    let home = home();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| home.as_ref().map(|home| home.join(".config")))
+        .map(|dir| dir.join("git").join("config"));
+    let files: Vec<PathBuf> = home
+        .map(|home| home.join(".gitconfig"))
+        .into_iter()
+        .chain(xdg)
+        .chain([PathBuf::from("/etc/gitconfig")])
+        .collect();
+    let (mut name, mut email) = (None, None);
+    for file in files {
+        if name.is_some() && email.is_some() {
+            break;
+        }
+        // A file that is not there names nobody: git reads it as empty.
+        let path = file.display().to_string();
+        let (found_name, found_email) = user_halves(&config_file_git(), &["--file", &path]);
+        name = name.or(found_name);
+        email = email.or(found_email);
+    }
+    whole_identity((name, email))
 }
 
 /// The identity the author banner fills its fields with, for a project
@@ -252,7 +320,8 @@ pub fn host_identity() -> Option<GitIdentity> {
 /// sandbox's: `HOST_XDG_CONFIG_HOME` and `/run/host/etc`. A file's
 /// `include.path` is followed; an `includeIf` is not, since without a
 /// repository it has no gitdir to match. Halves left unnamed are empty.
-/// Blocking: file IO.
+/// Each file is read by `git config --file`. Blocking: file IO, and a
+/// process for each file there is.
 pub fn suggested_identity(folder: &Path) -> GitIdentity {
     let flatpak = std::env::var_os("FLATPAK_ID").is_some();
     let home = home();
@@ -337,24 +406,27 @@ fn identity_in(files: &[PathBuf]) -> GitIdentity {
         if !file.is_file() {
             continue;
         }
-        let Some(config) = git2::Config::open(file)
-            .ok()
-            .and_then(|mut config| config.snapshot().ok())
-        else {
-            continue;
-        };
-        for (key, slot) in [
-            ("user.name", &mut found.name),
-            ("user.email", &mut found.email),
-        ] {
+        let path = on_the_host(file).display().to_string();
+        let (name, email) = user_halves(&config_file_git(), &["--file", &path]);
+        for (value, slot) in [(name, &mut found.name), (email, &mut found.email)] {
             if slot.is_empty() {
-                if let Ok(value) = config.get_string(key) {
+                if let Some(value) = value {
                     *slot = value.trim().to_string();
                 }
             }
         }
     }
     found
+}
+
+/// Where the host's `git` finds a file this process sees at `path`: inside
+/// the Flatpak the host's own files are under `/run/host`, and git runs on
+/// the host ([`cli`]), where they are at the root.
+fn on_the_host(path: &Path) -> PathBuf {
+    match path.strip_prefix("/run/host") {
+        Ok(rest) => Path::new("/").join(rest),
+        Err(_) => path.to_path_buf(),
+    }
 }
 
 #[cfg(test)]
@@ -441,8 +513,15 @@ mod suggestion_tests {
         assert_eq!(identity_in(&files), ada);
         write(&above, "[core]\n\tautocrlf = false\n");
         set_identity_in_file(&above, &ada).unwrap();
-        let config = git2::Config::open(&above).unwrap().snapshot().unwrap();
-        assert!(!config.get_bool("core.autocrlf").unwrap());
+        let kept = config_file_git()
+            .text(&[
+                "config",
+                "--file",
+                &above.display().to_string(),
+                "core.autocrlf",
+            ])
+            .unwrap();
+        assert_eq!(kept, "false", "what the file held is kept");
         assert_eq!(identity_in(&files), ada);
     }
 
@@ -467,32 +546,47 @@ mod suggestion_tests {
 mod identity_tests {
     use super::*;
 
+    /// A repository in `format` at `dir`, made by git.
+    fn init(dir: &Path, format: &str) {
+        cli::Git::exactly(dir, None)
+            .run(&["init", "-q", &format!("--object-format={format}")])
+            .unwrap();
+    }
+
+    /// `key` set to `value` in the repository at `dir`'s own config.
+    fn set(dir: &Path, key: &str, value: &str) {
+        cli::Git::exactly(dir, None)
+            .run(&["config", "--local", key, value])
+            .unwrap();
+    }
+
     /// The repository's own author, both halves of it, or nothing — never
     /// the user's global one, which the container is given another way.
     #[test]
     fn a_repository_names_its_own_author() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        let mut config = repo
-            .config()
-            .unwrap()
-            .open_level(git2::ConfigLevel::Local)
-            .unwrap();
-        assert_eq!(repo_identity(dir.path()), None);
-        config.set_str("user.name", "tellmeyourstories").unwrap();
-        assert_eq!(
-            repo_identity(dir.path()),
-            None,
-            "a name alone is not an author"
-        );
-        config.set_str("user.email", "t@example.org").unwrap();
-        assert_eq!(
-            repo_identity(dir.path()),
-            Some(GitIdentity {
-                name: "tellmeyourstories".into(),
-                email: "t@example.org".into()
-            })
-        );
+        for format in cli::fixtures::FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            init(dir.path(), format);
+            assert_eq!(repo_identity(dir.path()), None);
+            set(dir.path(), "user.name", "tellmeyourstories");
+            assert_eq!(
+                repo_identity(dir.path()),
+                None,
+                "a name alone is not an author"
+            );
+            set(dir.path(), "user.email", "t@example.org");
+            assert_eq!(
+                repo_identity(dir.path()),
+                Some(GitIdentity {
+                    name: "tellmeyourstories".into(),
+                    email: "t@example.org".into()
+                })
+            );
+            // Only the repository whose working tree is the folder asked.
+            let sub = dir.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            assert_eq!(repo_identity(&sub), None);
+        }
     }
 
     /// A save that meets the config file locked — git's own `config.lock`,
@@ -500,34 +594,36 @@ mod identity_tests {
     /// than failing, and one held past its patience still says so.
     #[test]
     fn a_save_waits_out_a_held_config_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        git2::Repository::init(dir.path()).unwrap();
-        let lock = dir.path().join(".git/config.lock");
-        let author = GitIdentity {
-            name: "tellmeyourstories".into(),
-            email: "t@example.org".into(),
-        };
+        for format in cli::fixtures::FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            init(dir.path(), format);
+            let lock = dir.path().join(".git/config.lock");
+            let author = GitIdentity {
+                name: "tellmeyourstories".into(),
+                email: "t@example.org".into(),
+            };
 
-        std::fs::write(&lock, "").unwrap();
-        let release = {
-            let lock = lock.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                std::fs::remove_file(lock).unwrap();
-            })
-        };
-        set_repo_identity(dir.path(), &author).expect("saved once the lock went");
-        release.join().unwrap();
-        assert_eq!(repo_identity(dir.path()), Some(author.clone()));
+            std::fs::write(&lock, "").unwrap();
+            let release = {
+                let lock = lock.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    std::fs::remove_file(lock).unwrap();
+                })
+            };
+            set_repo_identity(dir.path(), &author).expect("saved once the lock went");
+            release.join().unwrap();
+            assert_eq!(repo_identity(dir.path()), Some(author.clone()));
 
-        std::fs::write(&lock, "").unwrap();
-        let other = GitIdentity {
-            name: "someone".into(),
-            email: "s@example.org".into(),
-        };
-        let refused = set_repo_identity(dir.path(), &other).expect_err("a lock never released");
-        assert!(format!("{refused:#}").contains("lock"), "{refused:#}");
-        assert_eq!(repo_identity(dir.path()), Some(author));
+            std::fs::write(&lock, "").unwrap();
+            let other = GitIdentity {
+                name: "someone".into(),
+                email: "s@example.org".into(),
+            };
+            let refused = set_repo_identity(dir.path(), &other).expect_err("a lock never released");
+            assert!(format!("{refused:#}").contains("lock"), "{refused:#}");
+            assert_eq!(repo_identity(dir.path()), Some(author));
+        }
     }
 
     /// The folder's author is remembered, survives a re-clone that takes
@@ -535,60 +631,56 @@ mod identity_tests {
     /// to it in the folder replaces what was remembered.
     #[test]
     fn a_project_keeps_its_author_through_a_reclone() {
-        let state = tempfile::tempdir().unwrap();
-        let record = state.path().join("ws").join("git-author");
-        let author = |name: &str| GitIdentity {
-            name: name.into(),
-            email: format!("{name}@example.org"),
-        };
-        let set = |dir: &Path, who: &GitIdentity| {
-            let repo = git2::Repository::open(dir).unwrap();
-            let mut config = repo
-                .config()
-                .unwrap()
-                .open_level(git2::ConfigLevel::Local)
-                .unwrap();
-            config.set_str("user.name", &who.name).unwrap();
-            config.set_str("user.email", &who.email).unwrap();
-        };
+        for format in cli::fixtures::FORMATS {
+            let state = tempfile::tempdir().unwrap();
+            let record = state.path().join("ws").join("git-author");
+            let author = |name: &str| GitIdentity {
+                name: name.into(),
+                email: format!("{name}@example.org"),
+            };
+            let set_author = |dir: &Path, who: &GitIdentity| {
+                set(dir, "user.name", &who.name);
+                set(dir, "user.email", &who.email);
+            };
 
-        let first = tempfile::tempdir().unwrap();
-        git2::Repository::init(first.path()).unwrap();
-        assert_eq!(
-            project_identity(first.path(), &record),
-            None,
-            "nobody named is nobody, never the host"
-        );
-        set(first.path(), &author("tellmeyourstories"));
-        assert_eq!(
-            project_identity(first.path(), &record),
-            Some(author("tellmeyourstories"))
-        );
+            let first = tempfile::tempdir().unwrap();
+            init(first.path(), format);
+            assert_eq!(
+                project_identity(first.path(), &record),
+                None,
+                "nobody named is nobody, never the host"
+            );
+            set_author(first.path(), &author("tellmeyourstories"));
+            assert_eq!(
+                project_identity(first.path(), &record),
+                Some(author("tellmeyourstories"))
+            );
 
-        // The re-clone: same project, a config with no author in it.
-        let again = tempfile::tempdir().unwrap();
-        git2::Repository::init(again.path()).unwrap();
-        assert_eq!(
-            project_identity(again.path(), &record),
-            Some(author("tellmeyourstories"))
-        );
-        assert_eq!(
-            repo_identity(again.path()),
-            Some(author("tellmeyourstories")),
-            "the folder has its author back"
-        );
+            // The re-clone: same project, a config with no author in it.
+            let again = tempfile::tempdir().unwrap();
+            init(again.path(), format);
+            assert_eq!(
+                project_identity(again.path(), &record),
+                Some(author("tellmeyourstories"))
+            );
+            assert_eq!(
+                repo_identity(again.path()),
+                Some(author("tellmeyourstories")),
+                "the folder has its author back"
+            );
 
-        set(again.path(), &author("someone-else"));
-        assert_eq!(
-            project_identity(again.path(), &record),
-            Some(author("someone-else"))
-        );
-        let third = tempfile::tempdir().unwrap();
-        git2::Repository::init(third.path()).unwrap();
-        assert_eq!(
-            project_identity(third.path(), &record),
-            Some(author("someone-else"))
-        );
+            set_author(again.path(), &author("someone-else"));
+            assert_eq!(
+                project_identity(again.path(), &record),
+                Some(author("someone-else"))
+            );
+            let third = tempfile::tempdir().unwrap();
+            init(third.path(), format);
+            assert_eq!(
+                project_identity(third.path(), &record),
+                Some(author("someone-else"))
+            );
+        }
     }
 
     /// Ignored: rewrites HOME, which races parallel tests. Run alone:
@@ -724,30 +816,6 @@ pub const SUBMODULE_STATUS_ARGS: [&str; 5] = [
 ];
 
 impl FileState {
-    fn from_status(s: Status) -> Self {
-        if s.is_conflicted() {
-            FileState::Conflicted
-        } else if s.is_ignored() {
-            FileState::Ignored
-        } else if s.intersects(
-            Status::INDEX_NEW
-                | Status::INDEX_MODIFIED
-                | Status::INDEX_DELETED
-                | Status::INDEX_RENAMED
-                | Status::INDEX_TYPECHANGE,
-        ) {
-            FileState::Staged
-        } else if s.contains(Status::WT_NEW) {
-            FileState::Untracked
-        } else if s.intersects(
-            Status::WT_MODIFIED | Status::WT_DELETED | Status::WT_RENAMED | Status::WT_TYPECHANGE,
-        ) {
-            FileState::Modified
-        } else {
-            FileState::Clean
-        }
-    }
-
     /// Whether the row's toggle action is "stage" (vs "unstage").
     pub fn stageable(self) -> bool {
         matches!(
@@ -768,10 +836,83 @@ pub struct GitWorkspace {
     /// The repository's own directory: `.git`, a linked worktree's or a
     /// submodule's directory under the main one, or a private repository's.
     git_dir: PathBuf,
+    /// The repository is the IDE's own for a folder without git
+    /// ([`private`]), named on a command line by `--git-dir` and
+    /// `--work-tree` rather than `-C`.
+    private: bool,
     /// libgit2's handle on the same repository, `None` where libgit2
     /// cannot open it — a SHA-256 one. Read through [`GitWorkspace::repo`];
     /// goes in batch 6 with the last of libgit2.
     repo: Option<Repository>,
+    /// One `git check-ignore --stdin` kept running for [`Self::ignores`],
+    /// started at its first question: a directory walk asks once a path,
+    /// and a process each would be thousands.
+    ignore_check: tracing_mutex::stdsync::Mutex<Option<IgnoreCheck>>,
+}
+
+/// A `git check-ignore --stdin` the IDE keeps running and asks one path at
+/// a time ([`GitWorkspace::ignores`]).
+struct IgnoreCheck {
+    child: std::process::Child,
+    /// `None` once the check is ending: closing it is how git is told so.
+    stdin: Option<std::process::ChildStdin>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl IgnoreCheck {
+    fn start(git: &cli::Git) -> Option<Self> {
+        use std::process::Stdio;
+        let mut child = git
+            .clone()
+            // Each answer flushed as it is made, whatever git takes its
+            // standard output for.
+            .env("GIT_FLUSH", "1")
+            .command(&["check-ignore", "--stdin", "-z", "-v", "-n", "--no-index"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = std::io::BufReader::new(child.stdout.take()?);
+        Some(Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+        })
+    }
+
+    /// Whether the rules ignore `rel`, a path from the top of the working
+    /// tree; `None` when the process could not answer.
+    fn ask(&mut self, rel: &Path) -> Option<bool> {
+        use std::io::{BufRead, Write};
+        use std::os::unix::ffi::OsStrExt;
+        let stdin = self.stdin.as_mut()?;
+        stdin.write_all(rel.as_os_str().as_bytes()).ok()?;
+        stdin.write_all(b"\0").ok()?;
+        stdin.flush().ok()?;
+        // `-v -n -z`: the source, the line, the pattern, and the path, each
+        // ended by a NUL, the first three empty for a path nothing matched.
+        let mut fields = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let mut field = Vec::new();
+            if self.stdout.read_until(0, &mut field).ok()? == 0 {
+                return None;
+            }
+            field.pop();
+            fields.push(field);
+        }
+        // A match on a `!pattern` is a rule that takes the path back in.
+        Some(!fields[0].is_empty() && !fields[2].starts_with(b"!"))
+    }
+}
+
+impl Drop for IgnoreCheck {
+    fn drop(&mut self) {
+        // Its input closed, git reads the end of it and exits.
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
 }
 
 /// One stash entry, as the file tree's Stashed view and its verbs see it.
@@ -885,7 +1026,9 @@ pub fn interactive_env(askpass: &Path, socket: Option<&Path>) -> Vec<(String, St
 impl GitWorkspace {
     /// Initialize a fresh repository at `root` (the not-a-repo button).
     pub fn init(root: &Path) -> Result<()> {
-        Repository::init(root).with_context(|| format!("git init in {}", root.display()))?;
+        cli::Git::exactly(root, None)
+            .run(&["init", "-q"])
+            .with_context(|| format!("git init in {}", root.display()))?;
         Ok(())
     }
 
@@ -918,7 +1061,9 @@ impl GitWorkspace {
             git: cli::Git::exactly(&workdir, None),
             workdir,
             git_dir,
+            private: false,
             repo,
+            ignore_check: tracing_mutex::stdsync::Mutex::new(None),
         })
     }
 
@@ -937,7 +1082,9 @@ impl GitWorkspace {
             git: cli::Git::exactly(&workdir, Some(git_dir)),
             workdir,
             git_dir: git_dir.to_path_buf(),
+            private: true,
             repo,
+            ignore_check: tracing_mutex::stdsync::Mutex::new(None),
         })
     }
 
@@ -991,72 +1138,117 @@ impl GitWorkspace {
     /// the work tree, or one git cannot answer for, is reported as *not*
     /// ignored: a walk that pruned on an error would silently under-count.
     pub fn ignores(&self, path: &Path) -> bool {
-        self.repo()
-            .is_ok_and(|repo| repo.is_path_ignored(path).unwrap_or(false))
+        let rel =
+            match path.strip_prefix(&self.workdir) {
+                Ok(rel) => rel.to_path_buf(),
+                Err(_) if path.is_relative() => path.to_path_buf(),
+                // The work tree as git names it is resolved, and a path can
+                // reach it through a link (`/home` on an rpm-ostree host is
+                // `/var/home`).
+                Err(_) => match path.canonicalize().ok().and_then(|resolved| {
+                    Some(resolved.strip_prefix(&self.workdir).ok()?.to_owned())
+                }) {
+                    Some(rel) => rel,
+                    None => return false,
+                },
+            };
+        if !inside(&rel) {
+            return false;
+        }
+        // The repository's own directory is never the project's files, and
+        // git never lists it; libgit2 had it among its built-in rules.
+        if rel.components().any(|part| part.as_os_str() == ".git") {
+            return true;
+        }
+        let mut check = self
+            .ignore_check
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if check.is_none() {
+            *check = IgnoreCheck::start(&self.git);
+        }
+        match check.as_mut().and_then(|running| running.ask(&rel)) {
+            Some(ignored) => ignored,
+            None => {
+                // Gone, or never started: the next question starts another.
+                *check = None;
+                false
+            }
+        }
     }
 
     /// Full status snapshot: repo-relative path → state. The file tree joins
     /// this against its rows; directories aggregate their children.
+    ///
+    /// `git status --porcelain=v1 -z --untracked-files=all`, read by
+    /// [`status_from_porcelain`], with renames not looked for: a rename
+    /// staged is its two paths, the one gone and the one added, each a row
+    /// the tree can show. Ignored files are not listed.
     pub fn status(&self) -> Result<HashMap<PathBuf, FileState>> {
-        let mut opts = StatusOptions::new();
-        opts.include_untracked(true)
-            .recurse_untracked_dirs(true)
-            .include_ignored(false);
-        let statuses = self.repo()?.statuses(Some(&mut opts))?;
-        let mut map = HashMap::new();
-        for entry in statuses.iter() {
-            if let Ok(path) = entry.path() {
-                if entry.status() == git2::Status::WT_MODIFIED && self.ident_unchanged(path) {
-                    continue;
-                }
-                map.insert(PathBuf::from(path), FileState::from_status(entry.status()));
-            }
+        let out = self.worktree_git().run(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ])?;
+        let mut map = status_from_porcelain(&String::from_utf8_lossy(&out));
+        for path in self.changed_in_stat_alone(&map) {
+            map.remove(&path);
         }
         Ok(map)
     }
 
-    /// Whether `path`, which libgit2 calls changed in the working tree, is
-    /// an `ident` file whose contents are what the index has once every
-    /// `$Id: … $` in it is collapsed to `$Id$`, as git collapses them.
+    /// The command for what reads or writes the working tree's files, with
+    /// no filter driver the repository's config names
+    /// ([`cli::Git::without_filter_drivers`]).
+    fn worktree_git(&self) -> cli::Git {
+        self.git.clone().without_filter_drivers()
+    }
+
+    /// Of the paths `status` calls changed in the working tree alone, the
+    /// ones whose contents are what the index has: `git diff` shows
+    /// nothing for them.
     ///
-    /// libgit2, like git, takes a file whose size is not the one the index
-    /// recorded for changed without reading it, and an `ident` file's size
-    /// moves with its expansion: `$Id$` written by one hand and `$Id: <40
-    /// hex> $` by another are the same file to git. After a move restored
-    /// Personal's work, php-src's seven `ident` files sat in the folder at
-    /// the other length, and a review's fast-forward refused the folder as
-    /// holding "uncommitted work" that `git diff` could not show
+    /// git's status, like libgit2's, takes a file whose size is not the one
+    /// the index recorded for changed without reading it, and an `ident`
+    /// file's size moves with its expansion: `$Id$` written by one hand and
+    /// `$Id: <40 hex> $` by another are the same file to git. After a move
+    /// restored Personal's work, php-src's seven `ident` files sat in the
+    /// folder at the other length, and a review's fast-forward refused the
+    /// folder as holding "uncommitted work" that `git diff` could not show
     /// (2026-10-26) — the folder's side of what `Worktree::stat_only` does
     /// in a VM, read here rather than recorded, since the folder's index is
-    /// the user's. Only an exact match with the index's blob is believed,
-    /// so a file that differs in anything else stays changed.
-    fn ident_unchanged(&self, path: &str) -> bool {
-        let Ok(repo) = self.repo() else {
-            return false;
-        };
-        let ident = repo
-            .get_attr(
-                Path::new(path),
-                "ident",
-                git2::AttrCheckFlags::FILE_THEN_INDEX,
-            )
-            .ok()
-            .flatten();
-        if git2::AttrValue::from_string(ident) != git2::AttrValue::True {
-            return false;
+    /// the user's. `git diff` reads the contents, through the same
+    /// conversion `git add` would apply. Asked only of a few hundred paths
+    /// or fewer, since each is read.
+    fn changed_in_stat_alone(&self, status: &HashMap<PathBuf, FileState>) -> Vec<PathBuf> {
+        const LIMIT: usize = 500;
+        let changed: Vec<&PathBuf> = status
+            .iter()
+            .filter(|(_, state)| **state == FileState::Modified)
+            .map(|(path, _)| path)
+            .collect();
+        if changed.is_empty() || changed.len() > LIMIT {
+            return Vec::new();
         }
-        let Some(entry) = repo
-            .index()
-            .ok()
-            .and_then(|index| index.get_path(Path::new(path), 0))
-        else {
-            return false;
+        let mut args: Vec<String> = ["diff", "--name-only", "-z", "--no-renames", "--"]
+            .map(String::from)
+            .to_vec();
+        args.extend(changed.iter().map(|path| literal(path)));
+        let Ok(out) = self.worktree_git().run(&args) else {
+            return Vec::new();
         };
-        let Ok(bytes) = std::fs::read(self.workdir.join(path)) else {
-            return false;
-        };
-        git2::Oid::hash_object(git2::ObjectType::Blob, &collapse_idents(&bytes))
-            .is_ok_and(|oid| oid == entry.id)
+        let differ: std::collections::HashSet<PathBuf> = String::from_utf8_lossy(&out)
+            .split('\0')
+            .filter(|name| !name.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        changed
+            .into_iter()
+            .filter(|path| !differ.contains(*path))
+            .cloned()
+            .collect()
     }
 
     /// Discard one tracked path's working-tree changes: the index's
@@ -1066,37 +1258,34 @@ impl GitWorkspace {
     /// version in the index, and there HEAD's goes back over the index
     /// and the file both, which resolves it: `git checkout HEAD -- path`,
     /// which every Discard used to be. A path the index does not have is
-    /// left alone, as libgit2 leaves it.
+    /// left alone, as libgit2 left it.
     pub fn restore_file(&self, rel_path: &Path) -> Result<()> {
-        let mut builder = git2::build::CheckoutBuilder::new();
-        builder.force().path(rel_path);
-        if self.conflicted(rel_path)? {
-            self.repo()?.checkout_head(Some(&mut builder))?;
+        let path = literal(rel_path);
+        let staged = self.git.run(&["ls-files", "--stage", "-z", "--", &path])?;
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let conflicted = self.conflicted(rel_path, &staged);
+        let git = self.worktree_git();
+        if conflicted {
+            git.run(&["checkout", "-q", "HEAD", "--", &path])?;
         } else {
-            self.repo()?.checkout_index(None, Some(&mut builder))?;
+            git.run(&["restore", "--worktree", "--", &path])?;
         }
         Ok(())
     }
 
-    /// Whether the index holds `rel_path` as a conflict.
-    fn conflicted(&self, rel_path: &Path) -> Result<bool> {
-        let index = self.repo()?.index()?;
-        if !index.has_conflicts() {
-            return Ok(false);
-        }
+    /// Whether the index, as `ls-files --stage -z` printed it, holds
+    /// `rel_path` as a conflict: an entry for it at a stage above 0.
+    fn conflicted(&self, rel_path: &Path, staged: &[u8]) -> bool {
         let wanted = rel_path.to_string_lossy();
-        for conflict in index.conflicts()? {
-            let conflict = conflict?;
-            let path = [&conflict.our, &conflict.their, &conflict.ancestor]
-                .into_iter()
-                .flatten()
-                .next()
-                .map(|entry| String::from_utf8_lossy(&entry.path).into_owned());
-            if path.as_deref() == Some(wanted.as_ref()) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        String::from_utf8_lossy(staged).split('\0').any(|entry| {
+            // `<mode> <object> <stage>\t<path>`
+            let Some((meta, path)) = entry.split_once('\t') else {
+                return false;
+            };
+            path == wanted && meta.rsplit(' ').next().is_some_and(|stage| stage != "0")
+        })
     }
 
     /// argv for stashing a single file (the CLI, because libgit2's stash
@@ -1125,52 +1314,61 @@ impl GitWorkspace {
     /// verb. By commit rather than by position (`stash@{n}`), because a
     /// position is true only at the moment it is read: an entry pushed in
     /// between moves every one below it down.
+    ///
+    /// Two commands whatever the number of entries: `git stash list`, which
+    /// is `git log` of the stash's reflog, names each entry's tracked paths
+    /// against its base (`--first-parent`, renames not looked for, so a
+    /// rename is both its paths) and its parents; and one `git log` of the
+    /// third parents — the untracked files `stash -u` took, a root commit
+    /// whose every path is new — names theirs.
     pub fn stash_entries(&self) -> Result<Vec<StashEntry>> {
-        // stash_foreach needs &mut Repository; use a scratch handle so the
-        // shared one stays immutable.
-        let mut scratch = Repository::open(&self.workdir)?;
-        let mut oids = Vec::new();
-        scratch.stash_foreach(|_, _, oid| {
-            oids.push(*oid);
-            true
-        })?;
-        let mut entries = Vec::new();
-        for oid in oids {
-            let mut paths = std::collections::HashSet::new();
-            let commit = self.repo()?.find_commit(oid)?;
-            let stash_tree = commit.tree()?;
-            // The tracked changes: the stash commit against its base. A
-            // third parent, when present, holds the untracked files
-            // `stash -u` took.
-            if let Ok(base) = commit.parent(0) {
-                let base_tree = base.tree()?;
-                let diff =
-                    self.repo()?
-                        .diff_tree_to_tree(Some(&base_tree), Some(&stash_tree), None)?;
-                for delta in diff.deltas() {
-                    if let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path())
-                    {
-                        paths.insert(path.to_path_buf());
-                    }
+        let listed = self.git.run(&[
+            "stash",
+            "list",
+            "--format=%x01%H %P",
+            "--diff-merges=first-parent",
+            "--name-only",
+            "--no-renames",
+            "-z",
+        ])?;
+        let mut entries: Vec<(StashEntry, Option<String>)> = Vec::new();
+        for (head, paths) in commits_with_paths(&listed) {
+            let mut ids = head.split(' ');
+            let Some(id) = ids.next() else { continue };
+            // The parents: the base, the index, and the untracked files.
+            let untracked = ids.nth(2).map(str::to_string);
+            entries.push((
+                StashEntry {
+                    id: id.to_string(),
+                    paths: paths.into_iter().collect(),
+                },
+                untracked,
+            ));
+        }
+        let untracked: Vec<String> = entries.iter().filter_map(|(_, u)| u.clone()).collect();
+        if !untracked.is_empty() {
+            let mut args: Vec<String> = [
+                "log",
+                "--no-walk=unsorted",
+                "--root",
+                "--format=%x01%H",
+                "--name-only",
+                "--no-renames",
+                "-z",
+            ]
+            .map(String::from)
+            .to_vec();
+            args.extend(untracked);
+            let logged = self.git.run(&args)?;
+            let found: HashMap<String, Vec<PathBuf>> =
+                commits_with_paths(&logged).into_iter().collect();
+            for (entry, untracked) in &mut entries {
+                if let Some(paths) = untracked.as_ref().and_then(|id| found.get(id)) {
+                    entry.paths.extend(paths.iter().cloned());
                 }
             }
-            if let Ok(untracked) = commit.parent(2) {
-                let tree = untracked.tree()?;
-                tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
-                    if entry.kind() == Some(git2::ObjectType::Blob) {
-                        if let Ok(name) = entry.name() {
-                            paths.insert(PathBuf::from(format!("{dir}{name}")));
-                        }
-                    }
-                    git2::TreeWalkResult::Ok
-                })?;
-            }
-            entries.push(StashEntry {
-                id: oid.to_string(),
-                paths,
-            });
         }
-        Ok(entries)
+        Ok(entries.into_iter().map(|(entry, _)| entry).collect())
     }
 
     /// Every path any stash entry holds.
@@ -1184,115 +1382,98 @@ impl GitWorkspace {
 
     /// Content of `rel_path` at HEAD — the baseline for "changes since
     /// last commit" views. None for untracked files (no baseline) and
-    /// non-UTF-8 blobs.
+    /// non-UTF-8 blobs. The blob as it is stored: no `textconv`, no filter.
     pub fn head_content(&self, rel_path: &Path) -> Option<String> {
-        let tree = self.repo().ok()?.head().ok()?.peel_to_tree().ok()?;
-        let entry = tree.get_path(rel_path).ok()?;
-        let blob = self.repo().ok()?.find_blob(entry.id()).ok()?;
-        String::from_utf8(blob.content().to_vec()).ok()
+        let spec = format!("HEAD:{}", rel_path.to_str()?);
+        let bytes = self.git.run(&["cat-file", "blob", &spec]).ok()?;
+        String::from_utf8(bytes).ok()
     }
 
     /// Stage one path (file add/update or deletion).
     pub fn stage(&self, rel_path: &Path) -> Result<()> {
-        let mut index = self.repo()?.index()?;
-        if self.workdir.join(rel_path).exists() {
-            index.add_path(rel_path)?;
-        } else {
-            index.remove_path(rel_path)?;
-        }
-        index.write()?;
+        self.worktree_git()
+            .run(&["add", "-A", "--", &literal(rel_path)])?;
         Ok(())
     }
 
     /// Unstage one path (reset its index entry to HEAD).
     pub fn unstage(&self, rel_path: &Path) -> Result<()> {
-        let head = self
-            .repo()?
-            .head()
-            .ok()
-            .and_then(|h| h.peel_to_commit().ok());
-        match head {
-            Some(commit) => self
-                .repo()?
-                .reset_default(Some(commit.as_object()), [rel_path])?,
-            None => {
-                // Unborn branch: unstaging means removing from the index.
-                let mut index = self.repo()?.index()?;
-                index.remove_path(rel_path)?;
-                index.write()?;
-            }
+        let path = literal(rel_path);
+        let git = self.worktree_git();
+        if git.run(&["reset", "-q", "--", &path]).is_err() {
+            // An unborn branch has no HEAD to reset to; unstaging means
+            // leaving the index.
+            git.run(&["rm", "-q", "--cached", "--", &path])?;
         }
         Ok(())
     }
 
     /// True when the index differs from HEAD (i.e. commit would do something).
     pub fn has_staged_changes(&self) -> Result<bool> {
-        let head_tree = self.repo()?.head().ok().and_then(|h| h.peel_to_tree().ok());
-        let index = self.repo()?.index()?;
-        let diff = self
-            .repo()?
-            .diff_tree_to_index(head_tree.as_ref(), Some(&index), None)?;
-        Ok(diff.deltas().len() > 0)
+        let out = self
+            .git
+            .output(&["diff", "--cached", "--quiet", "--no-ext-diff"], None)?;
+        match out.status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => anyhow::bail!("git diff: {}", String::from_utf8_lossy(&out.stderr).trim()),
+        }
     }
 
     /// The staged diff as patch text (for AI commit-message suggestions),
-    /// capped so huge diffs stay promptable.
+    /// capped so huge diffs stay promptable. No external diff and no
+    /// `textconv`: a driver the repository names is a command of its own.
     pub fn staged_diff(&self, max_bytes: usize) -> Result<String> {
-        let head_tree = self.repo()?.head().ok().and_then(|h| h.peel_to_tree().ok());
-        let index = self.repo()?.index()?;
-        let diff = self
-            .repo()?
-            .diff_tree_to_index(head_tree.as_ref(), Some(&index), None)?;
-        let mut text = String::new();
-        let mut truncated = false;
-        diff.print(git2::DiffFormat::Patch, |_, _, line| {
-            if text.len() >= max_bytes {
-                truncated = true;
-                return false; // stop printing
+        let out = self.git.run(&[
+            "diff",
+            "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+        ])?;
+        let mut text = String::from_utf8_lossy(&out).into_owned();
+        if text.len() > max_bytes {
+            let mut cut = max_bytes;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
             }
-            text.push(line.origin());
-            text.push_str(&String::from_utf8_lossy(line.content()));
-            true
-        })
-        .ok(); // stopping early surfaces as an error; the text is still good
-        if truncated {
+            text.truncate(cut);
             text.push_str("\n… (diff truncated)\n");
         }
         Ok(text)
+    }
+
+    /// The project's author: the repository's own `user.name` and
+    /// `user.email` (`git config --local`), never the host's
+    /// (`GitIdentity`), both halves or `None`.
+    pub(crate) fn own_identity(&self) -> Option<GitIdentity> {
+        whole_identity(user_halves(&self.git, &["--local"]))
     }
 
     /// The project's author as a signature: the repository's own
     /// `user.name` and `user.email`, never the host's (`GitIdentity`).
     /// `repo.signature()` would fall through to `~/.gitconfig`, which is
     /// how a project that names nobody got commits under the user's name.
+    ///
+    /// Batch 6: a libgit2 type, for the bodies still on libgit2 that sign
+    /// with it — `refs.rs` and `merge.rs`. Read through the git command, so
+    /// it answers for a repository of either format.
     pub(crate) fn project_signature(&self) -> Result<git2::Signature<'static>> {
-        let identity = local_identity(self.repo()?).context(
-            "this project names no git author: set user.name and user.email in its \
-             repository (git config --local)",
-        )?;
+        let identity = self.own_identity().context(NO_AUTHOR)?;
         Ok(git2::Signature::now(&identity.name, &identity.email)?)
     }
 
     /// Commit the index with the given message, as the project's author.
+    /// Unsigned, as libgit2's commits were: signing runs a program the
+    /// repository's config names.
     pub fn commit(&self, message: &str) -> Result<Oid> {
-        let sig = self.project_signature()?;
-        let mut index = self.repo()?.index()?;
-        let tree_id = index.write_tree()?;
-        let tree = self.repo()?.find_tree(tree_id)?;
-        let parent = self
-            .repo()?
-            .head()
-            .ok()
-            .and_then(|h| h.peel_to_commit().ok());
-        let parents: Vec<&git2::Commit> = parent.iter().collect();
-        let oid = self
-            .repo()?
-            .commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)?;
-        Ok(Oid::from_git2(oid))
+        let identity = self.own_identity().context(NO_AUTHOR)?;
+        self.worktree_git()
+            .author(&identity.name, &identity.email)
+            .run(&["commit", "-q", "--no-gpg-sign", "-m", message])?;
+        Oid::parse(&self.git.text(&["rev-parse", "HEAD"])?)
     }
 
-    /// Name of the current branch, for the header-bar indicator.
-    /// Local branch names, current first.
     /// Commit messages on HEAD's history that contain `needle`, newest
     /// first, walking at most `max_walk` commits and keeping at most
     /// `max_hits`. Case-insensitive unless the needle has an uppercase
@@ -1313,16 +1494,26 @@ impl GitWorkspace {
         } else {
             needle.to_lowercase()
         };
-        let mut walk = self.repo()?.revwalk()?;
-        walk.push_head()?;
-        walk.set_sorting(git2::Sort::TIME)?;
-        let mut out = Vec::new();
-        for oid in walk.take(max_walk) {
-            let Ok(oid) = oid else { continue };
-            let Ok(commit) = self.repo()?.find_commit(oid) else {
+        // One record a commit, ended by a NUL: its id, its time, its
+        // summary (the first paragraph, on one line), and its message,
+        // apart by the unit separator, which a message does not hold.
+        let out = self.git.run(&[
+            "log",
+            &format!("--max-count={max_walk}"),
+            "--format=%H%x1f%ct%x1f%s%x1f%B",
+            "-z",
+            "HEAD",
+            "--",
+        ])?;
+        let text = String::from_utf8_lossy(&out);
+        let mut hits = Vec::new();
+        for record in text.split('\0').filter(|r| !r.is_empty()) {
+            let mut fields = record.splitn(4, '\x1f');
+            let (Some(id), Some(when), Some(summary), Some(message)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
                 continue;
             };
-            let message = commit.message().unwrap_or_default();
             let hay = if sensitive {
                 message.to_string()
             } else {
@@ -1331,34 +1522,42 @@ impl GitWorkspace {
             if !hay.contains(&folded) {
                 continue;
             }
-            out.push(CommitHit {
-                id: oid.to_string(),
-                summary: commit
-                    .summary()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-                    .to_string(),
+            hits.push(CommitHit {
+                id: id.trim().to_string(),
+                summary: summary.to_string(),
                 message: message.to_string(),
-                when: commit.time().seconds(),
+                when: when.parse().unwrap_or_default(),
             });
-            if out.len() >= max_hits {
+            if hits.len() >= max_hits {
                 break;
             }
         }
-        Ok(out)
+        Ok(hits)
     }
 
+    /// Local branch names, current first.
     pub fn local_branches(&self) -> Result<Vec<String>> {
         let current = self.branch_name();
-        let mut names: Vec<String> = self
-            .repo()?
-            .branches(Some(git2::BranchType::Local))?
-            .filter_map(|b| b.ok())
-            .filter_map(|(branch, _)| branch.name().ok().flatten().map(str::to_string))
-            .collect();
+        let mut names: Vec<String> = self.branches_under("refs/heads/")?.into_iter().collect();
         names.sort_by_key(|name| (Some(name) != current.as_ref(), name.clone()));
         Ok(names)
+    }
+
+    /// The names of the branches under `prefix` (`refs/heads/`), the
+    /// prefix taken off: one `for-each-ref`, symbolic refs left out.
+    fn branches_under(&self, prefix: &str) -> Result<std::collections::BTreeSet<String>> {
+        let out = self
+            .git
+            .text(&["for-each-ref", "--format=%(refname)%09%(symref)", prefix])?;
+        Ok(out
+            .lines()
+            .filter_map(|line| {
+                let (name, symref) = line.split_once('\t').unwrap_or((line, ""));
+                symref.is_empty().then_some(name)
+            })
+            .filter_map(|name| name.strip_prefix(prefix))
+            .map(str::to_string)
+            .collect())
     }
 
     /// The branches a remote has that this repository has none of its own
@@ -1366,30 +1565,14 @@ impl GitWorkspace {
     /// each remote's `HEAD` alias left out, sorted by name and then remote.
     pub fn remote_only_branches(&self) -> Result<Vec<RemoteBranch>> {
         let remotes: Vec<String> = self
-            .repo()?
-            .remotes()?
-            .iter()
-            .filter_map(|name| name.ok().flatten())
+            .git
+            .text(&["remote"])?
+            .lines()
             .map(str::to_string)
             .collect();
-        let local: std::collections::HashSet<String> = self.local_branches()?.into_iter().collect();
+        let local = self.branches_under("refs/heads/")?;
         let mut out = Vec::new();
-        for (branch, _) in self
-            .repo()?
-            .branches(Some(git2::BranchType::Remote))?
-            .flatten()
-        {
-            let reference = branch.get();
-            if reference.kind() == Some(git2::ReferenceType::Symbolic) {
-                continue;
-            }
-            let Some(short) = reference
-                .name()
-                .ok()
-                .and_then(|name| name.strip_prefix("refs/remotes/"))
-            else {
-                continue;
-            };
+        for short in self.branches_under("refs/remotes/")? {
             // The longest remote name the ref starts with: a remote's name
             // may itself hold a slash.
             let Some(remote) = remotes
@@ -1417,35 +1600,29 @@ impl GitWorkspace {
     }
 
     /// Make a local branch of `remote`'s `name`, tracking it, and switch to
-    /// it. The tree is checked out first, so a change in the way refuses
-    /// before any branch is made.
+    /// it. git checks the tree out before it makes the branch, so a change
+    /// in the way refuses before any branch is made.
     pub fn track_branch(&self, remote: &str, name: &str) -> Result<()> {
-        let tip = self
-            .repo()?
-            .find_reference(&format!("refs/remotes/{remote}/{name}"))?
-            .peel_to_commit()?;
-        self.repo()?.checkout_tree(tip.as_object(), None)?;
-        let mut branch = self.repo()?.branch(name, &tip, false)?;
-        branch.set_upstream(Some(&format!("{remote}/{name}")))?;
-        self.repo()?.set_head(&format!("refs/heads/{name}"))?;
+        let upstream = format!("refs/remotes/{remote}/{name}");
+        self.worktree_git()
+            .run(&["switch", "-q", "-c", name, "--track", &upstream])?;
         Ok(())
     }
 
     /// Check out an existing local branch. Fails (rather than clobbers)
-    /// when working-tree changes conflict with the target.
+    /// when working-tree changes conflict with the target. Only a branch
+    /// of this repository's own: a remote's of the same name is not made
+    /// into one (`--no-guess`).
     pub fn switch_branch(&self, name: &str) -> Result<()> {
-        let reference = format!("refs/heads/{name}");
-        let obj = self.repo()?.revparse_single(&reference)?;
-        self.repo()?.checkout_tree(&obj, None)?;
-        self.repo()?.set_head(&reference)?;
+        self.worktree_git()
+            .run(&["switch", "-q", "--no-guess", name])?;
         Ok(())
     }
 
     /// Create a branch at HEAD and switch to it.
     pub fn create_branch(&self, name: &str) -> Result<()> {
-        let head = self.repo()?.head()?.peel_to_commit()?;
-        self.repo()?.branch(name, &head, false)?;
-        self.switch_branch(name)
+        self.worktree_git().run(&["switch", "-q", "-c", name])?;
+        Ok(())
     }
 
     /// Put this repository — a fresh clone about to become an
@@ -1453,19 +1630,37 @@ impl GitWorkspace {
     /// does not have `tip` (its source's copy of the branch lagged the
     /// commit it names), its own copy of `branch` is used; without either,
     /// it is left where the clone put it.
+    ///
+    /// The branch is moved as [`Self::set_ref`] moves one, its reflog
+    /// entry the IDE's, so [`Self::moved_only_by_ide`] reads it as moved by
+    /// nothing of the user's; HEAD is pointed at it, and the tree checked
+    /// out over whatever was there, untracked files left.
     pub fn start_on(&self, branch: &str, tip: Oid) -> Result<()> {
         let local = format!("refs/heads/{branch}");
-        let target = if self.repo()?.find_commit(tip.to_git2()?).is_ok() {
-            tip
-        } else if let Some(own) = self.read_ref(&local)? {
-            own
+        let has_tip = self
+            .git
+            .output(&["cat-file", "-e", &format!("{tip}^{{commit}}")], None)?
+            .status
+            .success();
+        let target = if has_tip {
+            tip.to_string()
         } else {
-            return Ok(());
+            match self.git.text(&[
+                "rev-parse",
+                "-q",
+                "--verify",
+                &format!("{local}^{{commit}}"),
+            ]) {
+                Ok(own) => own,
+                Err(_) => return Ok(()),
+            }
         };
-        self.set_ref(&local, target)?;
-        self.repo()?.set_head(&local)?;
-        self.repo()?
-            .checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+        self.git
+            .run(&["update-ref", "-m", "taste-ide: set", &local, &target])
+            .with_context(|| format!("setting {local}"))?;
+        self.git.run(&["symbolic-ref", "HEAD", &local])?;
+        self.worktree_git()
+            .run(&["checkout", "-q", "-f"])
             .with_context(|| format!("checking out {branch}"))?;
         Ok(())
     }
@@ -1488,20 +1683,62 @@ impl GitWorkspace {
     /// project on this machine — whose refs the sync would then hand the
     /// VM, and whose working tree it would mirror the checkout into.
     pub fn submodules(&self) -> Vec<(String, PathBuf)> {
-        let Ok(repo) = self.repo() else {
+        self.declared_submodules()
+            .into_iter()
+            .map(|sub| (sub.name, sub.path))
+            .collect()
+    }
+
+    /// [`Self::submodules`], each with the URL `.gitmodules` gives it.
+    pub(crate) fn declared_submodules(&self) -> Vec<DeclaredSubmodule> {
+        let file = self.workdir.join(".gitmodules");
+        if !file.is_file() {
+            return Vec::new();
+        }
+        let file = file.display().to_string();
+        let Ok(out) = config_file_git().run(&[
+            "config",
+            "--file",
+            &file,
+            "-z",
+            "--get-regexp",
+            r"^submodule\..*\.(path|url)$",
+        ]) else {
             return Vec::new();
         };
-        repo.submodules()
-            .map(|subs| {
-                subs.iter()
-                    .filter_map(|sub| {
-                        Some((sub.name().ok()?.to_string(), sub.path().to_path_buf()))
-                    })
-                    .filter(|(_, path)| inside(path))
-                    .filter(|(_, path)| !beneath::passes_a_link(&self.workdir, path))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut declared: Vec<DeclaredSubmodule> = Vec::new();
+        for entry in out.split(|&b| b == 0) {
+            let entry = String::from_utf8_lossy(entry);
+            let Some((key, value)) = entry.split_once('\n') else {
+                continue;
+            };
+            let Some(rest) = key.strip_prefix("submodule.") else {
+                continue;
+            };
+            let Some((name, variable)) = rest.rsplit_once('.') else {
+                continue;
+            };
+            let at = match declared.iter().position(|sub| sub.name == name) {
+                Some(at) => at,
+                None => {
+                    declared.push(DeclaredSubmodule {
+                        name: name.to_string(),
+                        path: PathBuf::new(),
+                        url: None,
+                    });
+                    declared.len() - 1
+                }
+            };
+            match variable {
+                "path" => declared[at].path = PathBuf::from(value),
+                _ => declared[at].url = Some(value.to_string()),
+            }
+        }
+        declared
+            .into_iter()
+            .filter(|sub| inside(&sub.path))
+            .filter(|sub| !beneath::passes_a_link(&self.workdir, &sub.path))
+            .collect()
     }
 
     /// Whether this repository holds the object `oid` names, however it
@@ -1511,16 +1748,28 @@ impl GitWorkspace {
     /// holding nothing this machine lacks (`taste_devcontainer::disposable`)
     /// from its ref tips and its working tree's tree alone.
     pub fn has_object(&self, oid: &str) -> bool {
-        let Ok(oid) = git2::Oid::from_str(oid) else {
+        let Ok(oid) = Oid::parse(oid) else {
             return false;
         };
-        self.repo()
-            .is_ok_and(|repo| repo.odb().is_ok_and(|odb| odb.exists(oid)))
+        self.git
+            .output(&["cat-file", "-e", oid.as_str()], None)
+            .is_ok_and(|out| out.status.success())
     }
 
+    /// The branch HEAD is on, for the header-bar indicator; `HEAD` when it
+    /// is detached, and `None` on a branch with no commit yet, which has
+    /// no head to name.
     pub fn branch_name(&self) -> Option<String> {
-        let head = self.repo().ok()?.head().ok()?;
-        head.shorthand().ok().map(str::to_owned)
+        let out = self
+            .git
+            .output(&["rev-parse", "--symbolic-full-name", "HEAD", "--"], None)
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let full = text.lines().next()?.trim();
+        Some(full.strip_prefix("refs/heads/").unwrap_or(full).to_string())
     }
 
     /// The user's branch: what an environment's work is published against
@@ -1537,10 +1786,8 @@ impl GitWorkspace {
         if let Some(current) = current.as_ref().filter(|b| !b.starts_with("agents/")) {
             return current.clone();
         }
-        let local = |name: &str| {
-            self.repo()
-                .is_ok_and(|repo| repo.find_branch(name, git2::BranchType::Local).is_ok())
-        };
+        let locals = self.branches_under("refs/heads/").unwrap_or_default();
+        let local = |name: &str| locals.contains(name);
         self.default_branch()
             .map(|(name, _)| name)
             .filter(|name| local(name))
@@ -1634,15 +1881,18 @@ impl GitWorkspace {
     /// `None` when HEAD is detached.
     fn push_branch_refspec(&self) -> Option<String> {
         let branch = self.branch_name()?;
+        // The upstream's name as its config maps it, whether or not the
+        // ref is there yet: `refs/remotes/<remote>/<branch>` → `<branch>`.
         let target = self
-            .repo()
-            .ok()?
-            .branch_upstream_name(&format!("refs/heads/{branch}"))
+            .git
+            .text(&[
+                "for-each-ref",
+                "--format=%(upstream)",
+                &format!("refs/heads/{branch}"),
+            ])
             .ok()
             .and_then(|name| {
-                // refs/remotes/<remote>/<branch> → <branch>
-                let name = name.as_str().ok()?.to_string();
-                let rest = name.strip_prefix("refs/remotes/")?;
+                let rest = name.trim().strip_prefix("refs/remotes/")?;
                 let (_, branch) = rest.split_once('/')?;
                 Some(branch.to_string())
             })
@@ -1657,7 +1907,7 @@ impl GitWorkspace {
     fn git_command_owned(&self, args: Vec<String>) -> (String, Vec<String>) {
         (
             "git".to_string(),
-            private::cli_prefix(&self.workdir)
+            self.prefix()
                 .into_iter()
                 .chain(self.identity_args())
                 .chain(args)
@@ -1671,20 +1921,33 @@ impl GitWorkspace {
     /// left to itself, a rebase or a stash signs with `~/.gitconfig`, the
     /// host's identity, and a rebased commit is pushed (`GitIdentity`).
     fn identity_args(&self) -> Vec<String> {
-        let identity = self
-            .repo()
-            .ok()
-            .and_then(local_identity)
-            .unwrap_or_else(|| GitIdentity {
-                name: NOBODY_NAME.into(),
-                email: NOBODY_EMAIL.into(),
-            });
+        let identity = self.own_identity().unwrap_or_else(|| GitIdentity {
+            name: NOBODY_NAME.into(),
+            email: NOBODY_EMAIL.into(),
+        });
         vec![
             "-c".into(),
             format!("user.name={}", identity.name),
             "-c".into(),
             format!("user.email={}", identity.email),
         ]
+    }
+
+    /// How a `git` command line names this repository: `-C <workdir>`, or
+    /// `--git-dir <private> --work-tree <workdir>` for one the IDE keeps
+    /// for a folder without git — what [`private::cli_prefix`] works out
+    /// from a folder, known here already.
+    fn prefix(&self) -> Vec<String> {
+        if self.private {
+            vec![
+                "--git-dir".to_string(),
+                self.git_dir.display().to_string(),
+                "--work-tree".to_string(),
+                self.workdir.display().to_string(),
+            ]
+        } else {
+            vec!["-C".to_string(), self.workdir.display().to_string()]
+        }
     }
 
     // --- sync with the remote tip (fetch + rebase, never merge) ----------
@@ -1704,37 +1967,34 @@ impl GitWorkspace {
     /// a VM, seeded with this repository's remote-tracking refs — is told
     /// to rebase onto.
     pub fn upstream_ref(&self) -> Option<String> {
-        let branch = self.branch_name()?;
-        let branch = self
-            .repo()
-            .ok()?
-            .find_branch(&branch, git2::BranchType::Local)
-            .ok()?;
-        branch
-            .upstream()
-            .ok()?
-            .get()
-            .name()
-            .ok()
-            .map(str::to_string)
+        self.upstream_ref_of(&self.branch_name()?)
     }
 
     /// [`GitWorkspace::upstream_ref`] of `branch` rather than of HEAD: what
     /// a checkout in a VM, on a branch this repository has not checked
     /// out, rebases onto.
+    ///
+    /// Only an upstream that is there: `<branch>@{upstream}` resolves to
+    /// the remote-tracking ref only once a fetch has made it.
     pub fn upstream_ref_of(&self, branch: &str) -> Option<String> {
-        let branch = self
-            .repo()
-            .ok()?
-            .find_branch(branch, git2::BranchType::Local)
+        let out = self
+            .git
+            .output(
+                &[
+                    "rev-parse",
+                    "--symbolic-full-name",
+                    &format!("{branch}@{{upstream}}"),
+                    "--",
+                ],
+                None,
+            )
             .ok()?;
-        branch
-            .upstream()
-            .ok()?
-            .get()
-            .name()
-            .ok()
-            .map(str::to_string)
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let name = text.lines().next()?.trim();
+        name.starts_with("refs/").then(|| name.to_string())
     }
 
     /// The URL of the remote the current branch's upstream lives on, if
@@ -1742,15 +2002,12 @@ impl GitWorkspace {
     /// reach for, and so what `presence::fetch_needs_presence` is asked
     /// about.
     pub fn upstream_remote_url(&self) -> Option<String> {
-        let branch_name = self.branch_name()?;
-        let branch = self
-            .repo()
-            .ok()?
-            .find_branch(&branch_name, git2::BranchType::Local)
+        let branch = self.branch_name()?;
+        let remote = self
+            .git
+            .text(&["config", "--get", &format!("branch.{branch}.remote")])
             .ok()?;
-        let refname = branch.get().name().ok()?.to_string();
-        let remote = self.repo().ok()?.branch_upstream_remote(&refname).ok()?;
-        self.url_of_remote(remote.as_str().ok()?)
+        self.url_of_remote(remote.trim())
     }
 
     /// The URL `branch`'s push goes to ([`GitWorkspace::push_target`]):
@@ -1761,10 +2018,16 @@ impl GitWorkspace {
     }
 
     /// A configured remote's URL, or the remote itself when a branch names
-    /// a URL directly (`gh pr checkout`).
+    /// a URL directly (`gh pr checkout`). The URL as the repository's own
+    /// config has it, its `insteadOf` applied (`git remote get-url`); a
+    /// rewrite only the machine's config makes is the transport's, and is
+    /// not applied here.
     fn url_of_remote(&self, remote: &str) -> Option<String> {
-        match self.repo().ok()?.find_remote(remote) {
-            Ok(found) => found.url().ok().map(str::to_string),
+        if remote.is_empty() {
+            return None;
+        }
+        match self.git.text(&["remote", "get-url", "--", remote]) {
+            Ok(url) => Some(url.trim().to_string()).filter(|url| !url.is_empty()),
             Err(_) => Some(remote.to_string()),
         }
     }
@@ -1909,27 +2172,49 @@ fn inside(path: &Path) -> bool {
             .all(|part| matches!(part, std::path::Component::Normal(_)))
 }
 
-/// `bytes` with every expanded `$Id: … $` collapsed to `$Id$`, as git's
-/// `ident` conversion cleans a file: an expansion runs from `$Id:` to the
-/// next `$`, and one with a line break before that `$` is not one.
-fn collapse_idents(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at..].starts_with(b"$Id:") {
-            let rest = &bytes[at + 4..];
-            if let Some(end) = rest.iter().position(|b| *b == b'$' || *b == b'\n') {
-                if rest[end] == b'$' {
-                    out.extend_from_slice(b"$Id$");
-                    at += 4 + end + 1;
-                    continue;
-                }
+/// A path as a pathspec that means exactly it: no glob, no magic.
+fn literal(path: &Path) -> String {
+    format!(":(literal){}", path.display())
+}
+
+/// Why a commit is refused in a project that names no author.
+const NO_AUTHOR: &str = "this project names no git author: set user.name and user.email in its \
+                         repository (git config --local)";
+
+/// A submodule as `.gitmodules` declares it
+/// ([`GitWorkspace::declared_submodules`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeclaredSubmodule {
+    pub name: String,
+    pub path: PathBuf,
+    pub url: Option<String>,
+}
+
+/// Each commit `git log --format=%x01<fields> --name-only -z` printed: the
+/// fields after its `\x01`, and the paths that followed them. Each record
+/// and each path is ended by a NUL; the line break and blank line between
+/// a commit's fields and its paths are taken off the first path.
+fn commits_with_paths(out: &[u8]) -> Vec<(String, Vec<PathBuf>)> {
+    let text = String::from_utf8_lossy(out);
+    let mut commits: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    for token in text.split('\0') {
+        let path = match token.strip_prefix('\x01') {
+            Some(header) => {
+                let (fields, rest) = header.split_once('\n').unwrap_or((header, ""));
+                commits.push((fields.trim().to_string(), Vec::new()));
+                rest
             }
+            None => token,
+        };
+        let path = path.trim_start_matches('\n');
+        if path.is_empty() {
+            continue;
         }
-        out.push(bytes[at]);
-        at += 1;
+        if let Some((_, paths)) = commits.last_mut() {
+            paths.push(PathBuf::from(path));
+        }
     }
-    out
+    commits
 }
 
 #[cfg(test)]
@@ -1938,9 +2223,8 @@ mod tests {
 
     /// A repository is found by `git`, in either format: a SHA-256 one,
     /// which libgit2 cannot open, is a workspace with its working tree,
-    /// its own directory, and the command aimed at both, and what still
-    /// runs on libgit2 says why it cannot answer rather than answering as
-    /// though there were no repository.
+    /// its own directory, and the command aimed at both, and answers what
+    /// has moved to the command as a SHA-1 one does.
     #[test]
     fn a_repository_of_either_format_is_discovered_through_git() {
         for format in cli::fixtures::FORMATS {
@@ -1951,21 +2235,13 @@ mod tests {
             assert_eq!(ws.workdir(), top, "{format}");
             assert_eq!(ws.git_dir(), top.join(".git"), "{format}");
             assert_eq!(ws.git().object_format().unwrap(), format);
-            assert_eq!(
-                ws.git().text(&["branch", "--show-current"]).unwrap(),
-                "main"
-            );
             assert!(!ws.rebase_in_progress());
             let head = Oid::parse(&ws.git().text(&["rev-parse", "HEAD"]).unwrap()).unwrap();
             assert_eq!(head.is_sha256(), format == "sha256");
-            if format == "sha1" {
-                assert_eq!(ws.branch_name().as_deref(), Some("main"));
-                assert_eq!(ws.read_ref("refs/heads/main").unwrap(), Some(head));
-            } else {
-                let refused = ws.status().unwrap_err().to_string();
-                assert!(refused.contains("not available yet"), "{refused}");
-                assert_eq!(ws.branch_name(), None);
-            }
+            assert_eq!(ws.branch_name().as_deref(), Some("main"), "{format}");
+            assert!(ws.status().unwrap().is_empty(), "{format}");
+            assert_eq!(ws.local_branches().unwrap(), vec!["main".to_string()]);
+            assert!(ws.has_object(head.as_str()), "{format}");
         }
     }
 
@@ -1982,58 +2258,62 @@ mod tests {
         assert!(GitWorkspace::discover(none.path()).is_none());
     }
 
+    /// A repository on `main` in `format` with nothing committed, the
+    /// author `Test <test@example.com>` set in its own config.
+    fn temp_repo_in(format: &str) -> (tempfile::TempDir, GitWorkspace) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = cli::Git::exactly(dir.path(), None);
+        git.run(&["init", "-q", &format!("--object-format={format}")])
+            .unwrap();
+        git.run(&["config", "user.name", "Test"]).unwrap();
+        git.run(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        let ws = GitWorkspace::discover(dir.path()).unwrap();
+        (dir, ws)
+    }
+
+    /// [`temp_repo_in`] in SHA-1, for the tests of what is still on
+    /// libgit2, which reads no other format.
+    fn temp_repo() -> (tempfile::TempDir, GitWorkspace) {
+        temp_repo_in("sha1")
+    }
+
     /// An `ident` file whose expansion is not the length the index
-    /// recorded — `$Id$` added, `$Id: <40 hex> $` on disk, as the folder
-    /// had php-src's after a move — is unchanged: `git diff` shows
-    /// nothing, though git's status and libgit2's take the size alone. An
+    /// recorded — `$Id$` added, `$Id: <hex> $` on disk, as the folder had
+    /// php-src's after a move — is unchanged: `git diff` shows nothing,
+    /// though git's status takes the size alone and calls it modified. An
     /// edit to it is still an edit.
     #[test]
     fn an_ident_file_at_another_length_is_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(args)
-                .output()
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            let root = dir.path();
+            std::fs::write(root.join(".gitattributes"), "/cdb.c ident\n").unwrap();
+            std::fs::write(root.join("cdb.c"), "/* $Id$ */\nint x;\n/* $Id$ */\n").unwrap();
+            ws.stage(Path::new(".gitattributes")).unwrap();
+            ws.stage(Path::new("cdb.c")).unwrap();
+            ws.commit("seed").unwrap();
+            let hex = "b8aa21bea7508109b3661b41845201cbfa6b2e7f";
+            let expanded = format!("/* $Id: {hex} $ */\nint x;\n/* $Id: {hex} $ */\n");
+            std::fs::write(root.join("cdb.c"), &expanded).unwrap();
+            let porcelain = ws
+                .git()
+                .text(&["status", "--porcelain", "--", "cdb.c"])
                 .unwrap();
-            assert!(out.status.success(), "{out:?}");
-            String::from_utf8(out.stdout).unwrap()
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.name", "t"]);
-        git(&["config", "user.email", "t@t"]);
-        std::fs::write(root.join(".gitattributes"), "/cdb.c ident\n").unwrap();
-        std::fs::write(root.join("cdb.c"), "/* $Id$ */\nint x;\n/* $Id$ */\n").unwrap();
-        git(&["add", "-A"]);
-        git(&["commit", "-qm", "seed"]);
-        let expanded = "/* $Id: b8aa21bea7508109b3661b41845201cbfa6b2e7f $ */\nint x;\n\
-                        /* $Id: b8aa21bea7508109b3661b41845201cbfa6b2e7f $ */\n";
-        std::fs::write(root.join("cdb.c"), expanded).unwrap();
-        assert_eq!(
-            git(&["diff", "--name-only"]),
-            "",
-            "git's diff reads it unchanged"
-        );
-        let ws = GitWorkspace::discover(root).unwrap();
-        assert_eq!(ws.status().unwrap(), HashMap::new());
+            assert_eq!(porcelain, " M cdb.c", "git's own status takes the size");
+            assert_eq!(
+                ws.git().text(&["diff", "--name-only"]).unwrap(),
+                "",
+                "git's diff reads it unchanged"
+            );
+            assert_eq!(ws.status().unwrap(), HashMap::new(), "{format}");
 
-        std::fs::write(root.join("cdb.c"), expanded.replace("int x;", "int y;")).unwrap();
-        assert_eq!(
-            ws.status().unwrap().get(Path::new("cdb.c")),
-            Some(&FileState::Modified)
-        );
-    }
-
-    #[test]
-    fn collapsing_ids_follows_git() {
-        assert_eq!(collapse_idents(b"$Id: abc $ x $Id: d $"), b"$Id$ x $Id$");
-        assert_eq!(
-            collapse_idents(b"$Id$ and $Id: q\n$"),
-            b"$Id$ and $Id: q\n$"
-        );
-        assert_eq!(collapse_idents(b"no ids"), b"no ids");
+            std::fs::write(root.join("cdb.c"), expanded.replace("int x;", "int y;")).unwrap();
+            assert_eq!(
+                ws.status().unwrap().get(Path::new("cdb.c")),
+                Some(&FileState::Modified)
+            );
+        }
     }
 
     #[test]
@@ -2053,25 +2333,32 @@ mod tests {
 
     /// A submodule `.gitmodules` names at a path that is a link in the
     /// folder is not one: the link could be the checkout's, pointing at
-    /// another project on this machine.
+    /// another project on this machine. A name with a dot in it is read
+    /// whole.
     #[test]
     fn a_submodule_reached_through_a_link_is_not_listed() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        git2::Repository::init(outside.path()).unwrap();
-        git2::Repository::init(dir.path()).unwrap();
-        std::fs::write(
-            dir.path().join(".gitmodules"),
-            "[submodule \"real\"]\n\tpath = real\n\turl = https://example.com/real.git\n\
-             [submodule \"linked\"]\n\tpath = linked\n\turl = https://example.com/linked.git\n",
-        )
-        .unwrap();
-        git2::Repository::init(dir.path().join("real")).unwrap();
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("linked")).unwrap();
-        let ws = GitWorkspace::discover(dir.path()).unwrap();
-        let paths: Vec<PathBuf> = ws.submodules().into_iter().map(|(_, p)| p).collect();
-        assert!(paths.contains(&PathBuf::from("real")), "{paths:?}");
-        assert!(!paths.contains(&PathBuf::from("linked")), "{paths:?}");
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            let outside = cli::fixtures::repository(format);
+            std::fs::write(
+                dir.path().join(".gitmodules"),
+                "[submodule \"real.one\"]\n\tpath = real\n\turl = https://example.com/real.git\n\
+                 [submodule \"linked\"]\n\tpath = linked\n\turl = https://example.com/linked.git\n\
+                 [submodule \"up\"]\n\tpath = ../up\n\turl = https://example.com/up.git\n",
+            )
+            .unwrap();
+            std::fs::create_dir(dir.path().join("real")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("linked")).unwrap();
+            assert_eq!(
+                ws.submodules(),
+                vec![("real.one".to_string(), PathBuf::from("real"))],
+                "{format}"
+            );
+            assert_eq!(
+                ws.declared_submodules()[0].url.as_deref(),
+                Some("https://example.com/real.git")
+            );
+        }
     }
 
     /// Each submodule's files are keyed under its path, the nested ones
@@ -2109,31 +2396,42 @@ mod tests {
     }
     use std::fs;
 
-    fn temp_repo() -> (tempfile::TempDir, GitWorkspace) {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path()).unwrap();
-        let mut config = repo.config().unwrap();
-        config.set_str("user.name", "Test").unwrap();
-        config.set_str("user.email", "test@example.com").unwrap();
-        drop(repo);
-        let ws = GitWorkspace::discover(dir.path()).unwrap();
-        (dir, ws)
-    }
-
     #[test]
     fn branch_create_switch_list() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join("a.txt"), "one\n").unwrap();
-        ws.stage(Path::new("a.txt")).unwrap();
-        ws.commit("first").unwrap();
-        let original = ws.branch_name().unwrap();
-        ws.create_branch("feature/x").unwrap();
-        assert_eq!(ws.branch_name().as_deref(), Some("feature/x"));
-        let branches = ws.local_branches().unwrap();
-        assert_eq!(branches[0], "feature/x"); // current sorts first
-        assert!(branches.contains(&original));
-        ws.switch_branch(&original).unwrap();
-        assert_eq!(ws.branch_name(), Some(original));
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            ws.commit("first").unwrap();
+            let original = ws.branch_name().unwrap();
+            ws.create_branch("feature/x").unwrap();
+            assert_eq!(ws.branch_name().as_deref(), Some("feature/x"));
+            let branches = ws.local_branches().unwrap();
+            assert_eq!(branches[0], "feature/x"); // current sorts first
+            assert!(branches.contains(&original));
+            ws.switch_branch(&original).unwrap();
+            assert_eq!(ws.branch_name(), Some(original.clone()));
+            assert_eq!(ws.target_branch(), original);
+
+            // Detached, HEAD names itself; the user's branch is still the
+            // default one.
+            ws.git().run(&["checkout", "-q", "--detach"]).unwrap();
+            assert_eq!(ws.branch_name().as_deref(), Some("HEAD"));
+            assert_eq!(ws.target_branch(), original);
+            ws.switch_branch(&original).unwrap();
+        }
+    }
+
+    /// A branch with no commit yet has no head to name.
+    #[test]
+    fn an_unborn_branch_has_no_name() {
+        for format in cli::fixtures::FORMATS {
+            let (_dir, ws) = temp_repo_in(format);
+            assert_eq!(ws.branch_name(), None);
+            assert!(ws.local_branches().unwrap().is_empty());
+            assert!(!ws.has_staged_changes().unwrap());
+            assert!(ws.stash_entries().unwrap().is_empty());
+        }
     }
 
     /// A clone lists the remote's branches it has none of its own of, the
@@ -2141,124 +2439,384 @@ mod tests {
     /// them taken becomes a local branch tracking it, checked out.
     #[test]
     fn a_remote_branch_without_a_local_one_is_listed_and_taken() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join("a.txt"), "one\n").unwrap();
-        ws.stage(Path::new("a.txt")).unwrap();
-        ws.commit("first").unwrap();
-        let main = ws.branch_name().unwrap();
-        ws.create_branch("feature/x").unwrap();
-        fs::write(dir.path().join("b.txt"), "two\n").unwrap();
-        ws.stage(Path::new("b.txt")).unwrap();
-        ws.commit("second").unwrap();
-        ws.switch_branch(&main).unwrap();
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            ws.commit("first").unwrap();
+            let main = ws.branch_name().unwrap();
+            ws.create_branch("feature/x").unwrap();
+            fs::write(dir.path().join("b.txt"), "two\n").unwrap();
+            ws.stage(Path::new("b.txt")).unwrap();
+            ws.commit("second").unwrap();
+            ws.switch_branch(&main).unwrap();
 
-        let clone_dir = tempfile::tempdir().unwrap();
-        let clone = clone_dir.path().join("c");
-        let out = std::process::Command::new("git")
-            .args(["clone", "-q"])
-            .arg(dir.path())
-            .arg(&clone)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        let env = GitWorkspace::discover(&clone).unwrap();
-        assert_eq!(
-            env.remote_only_branches().unwrap(),
-            vec![RemoteBranch {
-                remote: "origin".into(),
-                name: "feature/x".into(),
-            }]
-        );
+            let clone_dir = tempfile::tempdir().unwrap();
+            let clone = clone_dir.path().join("c");
+            cli::Git::exactly(clone_dir.path(), None)
+                .run(&[
+                    "clone",
+                    "-q",
+                    &dir.path().display().to_string(),
+                    &clone.display().to_string(),
+                ])
+                .unwrap();
+            let env = GitWorkspace::discover(&clone).unwrap();
+            assert_eq!(
+                env.remote_only_branches().unwrap(),
+                vec![RemoteBranch {
+                    remote: "origin".into(),
+                    name: "feature/x".into(),
+                }]
+            );
+            assert_eq!(
+                env.upstream_ref().as_deref(),
+                Some(format!("refs/remotes/origin/{main}").as_str())
+            );
+            let url = env.upstream_remote_url().unwrap();
+            assert_eq!(
+                Path::new(&url).canonicalize().unwrap(),
+                dir.path().canonicalize().unwrap()
+            );
+            assert_eq!(env.base_url(), env.upstream_remote_url());
 
-        env.track_branch("origin", "feature/x").unwrap();
-        assert_eq!(env.branch_name().as_deref(), Some("feature/x"));
-        assert!(clone.join("b.txt").exists(), "checked out, not only named");
-        let repo = Repository::open(&clone).unwrap();
-        let upstream = repo
-            .find_branch("feature/x", git2::BranchType::Local)
-            .unwrap()
-            .upstream()
-            .unwrap();
-        assert_eq!(upstream.name().unwrap(), Some("origin/feature/x"));
-        assert_eq!(env.remote_only_branches().unwrap(), vec![]);
+            env.track_branch("origin", "feature/x").unwrap();
+            assert_eq!(env.branch_name().as_deref(), Some("feature/x"));
+            assert!(clone.join("b.txt").exists(), "checked out, not only named");
+            assert_eq!(
+                env.upstream_ref().as_deref(),
+                Some("refs/remotes/origin/feature/x")
+            );
+            assert_eq!(
+                env.upstream_ref_of(&main).as_deref(),
+                Some(format!("refs/remotes/origin/{main}").as_str())
+            );
+            assert_eq!(env.remote_only_branches().unwrap(), vec![]);
+            assert_eq!(
+                env.push_branch_refspec().as_deref(),
+                Some("HEAD:refs/heads/feature/x")
+            );
+
+            // An upstream named in config whose ref no fetch has made is
+            // not one yet.
+            env.git()
+                .run(&["config", "branch.feature/x.merge", "refs/heads/gone"])
+                .unwrap();
+            assert_eq!(env.upstream_ref(), None);
+        }
     }
 
     #[test]
     fn restore_file_discards_working_changes() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join("a.txt"), "one\n").unwrap();
-        ws.stage(Path::new("a.txt")).unwrap();
-        ws.commit("first").unwrap();
-        fs::write(dir.path().join("a.txt"), "two\n").unwrap();
-        ws.restore_file(Path::new("a.txt")).unwrap();
-        assert_eq!(
-            fs::read_to_string(dir.path().join("a.txt")).unwrap(),
-            "one\n"
-        );
-        assert!(ws.status().unwrap().is_empty());
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            ws.commit("first").unwrap();
+            fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+            ws.restore_file(Path::new("a.txt")).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+                "one\n"
+            );
+            assert!(ws.status().unwrap().is_empty());
+
+            // What is staged stays staged; only the edit on top goes.
+            fs::write(dir.path().join("a.txt"), "staged\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            fs::write(dir.path().join("a.txt"), "on top\n").unwrap();
+            ws.restore_file(Path::new("a.txt")).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+                "staged\n"
+            );
+            assert_eq!(ws.status().unwrap()[Path::new("a.txt")], FileState::Staged);
+
+            // A path the index does not have is left alone.
+            fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+            ws.restore_file(Path::new("new.txt")).unwrap();
+            assert!(dir.path().join("new.txt").exists());
+        }
+    }
+
+    /// A conflicted path is resolved to HEAD's version, index and file.
+    #[test]
+    fn restore_file_resolves_a_conflict_to_head() {
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            fs::write(dir.path().join("a.txt"), "base\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            ws.commit("base").unwrap();
+            let main = ws.branch_name().unwrap();
+            ws.create_branch("other").unwrap();
+            fs::write(dir.path().join("a.txt"), "theirs\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            ws.commit("theirs").unwrap();
+            ws.switch_branch(&main).unwrap();
+            fs::write(dir.path().join("a.txt"), "ours\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            ws.commit("ours").unwrap();
+            let merged = ws.git().clone().author("t", "t@example.invalid");
+            assert!(merged.run(&["merge", "-q", "other"]).is_err());
+            assert_eq!(
+                ws.status().unwrap()[Path::new("a.txt")],
+                FileState::Conflicted
+            );
+            ws.restore_file(Path::new("a.txt")).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+                "ours\n"
+            );
+            assert!(ws.status().unwrap().is_empty(), "{format}");
+        }
     }
 
     #[test]
     fn stashed_paths_cover_tracked_and_untracked() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join("a.txt"), "one\n").unwrap();
-        ws.stage(Path::new("a.txt")).unwrap();
-        ws.commit("first").unwrap();
-        assert!(ws.stashed_paths().unwrap().is_empty());
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+            fs::write(dir.path().join("gone.txt"), "going\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            ws.stage(Path::new("gone.txt")).unwrap();
+            ws.commit("first").unwrap();
+            assert!(ws.stashed_paths().unwrap().is_empty());
 
-        // Modify a tracked file and add an untracked one, stash both.
-        fs::write(dir.path().join("a.txt"), "two\n").unwrap();
-        fs::write(dir.path().join("new.txt"), "fresh\n").unwrap();
-        {
-            let mut repo = Repository::open(dir.path()).unwrap();
-            let sig = git2::Signature::now("Test", "test@example.com").unwrap();
-            repo.stash_save(&sig, "wip", Some(git2::StashFlags::INCLUDE_UNTRACKED))
+            // An older entry of one path, then a newer one of a tracked
+            // change, a deletion, and an untracked file.
+            fs::write(dir.path().join("a.txt"), "older\n").unwrap();
+            ws.git()
+                .run(&["stash", "push", "-q", "-m", "older", "--", "a.txt"])
                 .unwrap();
+            fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+            fs::remove_file(dir.path().join("gone.txt")).unwrap();
+            fs::create_dir(dir.path().join("dir")).unwrap();
+            fs::write(dir.path().join("dir/new.txt"), "fresh\n").unwrap();
+            ws.git()
+                .run(&["stash", "push", "-q", "--include-untracked", "-m", "wip"])
+                .unwrap();
+            let entries = ws.stash_entries().unwrap();
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            let newest = &entries[0];
+            assert_eq!(
+                newest.id,
+                ws.git().text(&["rev-parse", "stash@{0}"]).unwrap()
+            );
+            assert_eq!(
+                newest.paths,
+                ["a.txt", "gone.txt", "dir/new.txt"]
+                    .map(PathBuf::from)
+                    .into_iter()
+                    .collect(),
+                "{format}"
+            );
+            assert_eq!(
+                entries[1].paths,
+                [PathBuf::from("a.txt")].into_iter().collect()
+            );
+            // The working tree is clean again — only the stash knows them.
+            assert!(ws.status().unwrap().is_empty());
         }
-        let stashed = ws.stashed_paths().unwrap();
-        assert!(stashed.contains(Path::new("a.txt")), "{stashed:?}");
-        assert!(stashed.contains(Path::new("new.txt")), "{stashed:?}");
-        // The working tree is clean again — only the stash knows them.
-        let status = ws.status().unwrap();
-        assert!(!status.contains_key(Path::new("new.txt")));
     }
 
     #[test]
     fn untracked_then_staged_then_committed() {
-        let (dir, ws) = temp_repo();
-        let file = dir.path().join("hello.txt");
-        fs::write(&file, "hi\n").unwrap();
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            let file = dir.path().join("hello.txt");
+            fs::write(&file, "hi\n").unwrap();
 
-        let status = ws.status().unwrap();
-        assert_eq!(status[Path::new("hello.txt")], FileState::Untracked);
+            let status = ws.status().unwrap();
+            assert_eq!(status[Path::new("hello.txt")], FileState::Untracked);
 
-        ws.stage(Path::new("hello.txt")).unwrap();
-        let status = ws.status().unwrap();
-        assert_eq!(status[Path::new("hello.txt")], FileState::Staged);
-        assert!(ws.has_staged_changes().unwrap());
+            ws.stage(Path::new("hello.txt")).unwrap();
+            let status = ws.status().unwrap();
+            assert_eq!(status[Path::new("hello.txt")], FileState::Staged);
+            assert!(ws.has_staged_changes().unwrap());
+            assert!(ws.staged_diff(10_000).unwrap().contains("+hi"));
 
-        ws.commit("first").unwrap();
-        assert!(!ws.has_staged_changes().unwrap());
-        assert!(ws.status().unwrap().is_empty());
+            let id = ws.commit("first\n\nwith a body").unwrap();
+            assert_eq!(id.is_sha256(), format == "sha256");
+            assert_eq!(
+                ws.git()
+                    .text(&["log", "-1", "--format=%H %an <%ae>"])
+                    .unwrap(),
+                format!("{id} Test <test@example.com>"),
+                "the project's author"
+            );
+            assert!(!ws.has_staged_changes().unwrap());
+            assert!(ws.status().unwrap().is_empty());
+            assert_eq!(
+                ws.head_content(Path::new("hello.txt")).as_deref(),
+                Some("hi\n")
+            );
+            assert_eq!(ws.head_content(Path::new("nope.txt")), None);
+        }
+    }
+
+    /// A project that names no author commits as nobody, never as the
+    /// machine's identity: the commit is refused.
+    #[test]
+    fn a_project_without_an_author_does_not_commit() {
+        for format in cli::fixtures::FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            cli::Git::exactly(dir.path(), None)
+                .run(&["init", "-q", &format!("--object-format={format}")])
+                .unwrap();
+            let ws = GitWorkspace::discover(dir.path()).unwrap();
+            fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            let refused = ws.commit("first").unwrap_err();
+            assert!(format!("{refused:#}").contains("names no git author"));
+            assert!(ws.project_signature().is_err());
+            let (_, args) = ws.fetch_command();
+            assert!(args.contains(&"user.name=nobody".to_string()), "{args:?}");
+        }
+    }
+
+    /// The staged diff is git's patch, cut at its cap, and says so.
+    #[test]
+    fn the_staged_diff_is_cut_at_its_cap() {
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            ws.commit("first").unwrap();
+            fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            let diff = ws.staged_diff(10_000).unwrap();
+            assert!(diff.contains("-a\n") && diff.contains("+changed"), "{diff}");
+            assert!(ws.staged_diff(8).unwrap().ends_with("… (diff truncated)\n"));
+        }
+    }
+
+    /// Commit messages are searched newest first, case-blind for a needle
+    /// in lowercase, and within the walk and the hits asked for.
+    #[test]
+    fn commit_messages_are_searched() {
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            for (n, message) in [
+                "Fix the parser",
+                "Add docs",
+                "fix the lexer\n\nIt was wrong.",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                fs::write(dir.path().join("f.txt"), format!("{n}\n")).unwrap();
+                ws.stage(Path::new("f.txt")).unwrap();
+                ws.commit(message).unwrap();
+            }
+            let hits = ws.search_commits("fix", 100, 10).unwrap();
+            let summaries: Vec<&str> = hits.iter().map(|hit| hit.summary.as_str()).collect();
+            assert_eq!(summaries, ["fix the lexer", "Fix the parser"], "{format}");
+            assert_eq!(hits[0].message, "fix the lexer\n\nIt was wrong.\n");
+            assert_eq!(hits[0].id, ws.git().text(&["rev-parse", "HEAD"]).unwrap());
+            assert!(hits[0].when > 0);
+            assert_eq!(ws.search_commits("Fix", 100, 10).unwrap().len(), 1);
+            assert_eq!(ws.search_commits("fix", 1, 10).unwrap().len(), 1);
+            assert_eq!(ws.search_commits("fix", 100, 1).unwrap().len(), 1);
+            assert!(ws.search_commits("  ", 100, 10).unwrap().is_empty());
+        }
+    }
+
+    /// What the rules ignore, asked one path at a time of one check kept
+    /// running: a tracked path the rules match is ignored as libgit2 said
+    /// (the rules, not the index), a `!` rule takes a path back, the
+    /// repository's own directory is never the project's, and a path
+    /// outside the working tree is not ignored.
+    #[test]
+    fn ignored_paths_are_asked_of_one_running_check() {
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            let root = dir.path().canonicalize().unwrap();
+            fs::write(root.join(".gitignore"), "*.log\ntarget/\n!keep.log\n").unwrap();
+            fs::create_dir_all(root.join("target/debug")).unwrap();
+            for (path, ignored) in [
+                ("build.log", true),
+                ("keep.log", false),
+                ("src/main.rs", false),
+                ("target", true),
+                ("target/debug/x", true),
+                (".git", true),
+                (".git/config", true),
+            ] {
+                assert_eq!(ws.ignores(&root.join(path)), ignored, "{path}");
+                assert_eq!(ws.ignores(Path::new(path)), ignored, "{path}, relative");
+            }
+            assert!(!ws.ignores(Path::new("/etc/passwd")));
+            assert!(!ws.ignores(&root));
+            assert!(ws.ignores(&root.join("again.log")), "asked again after");
+        }
+    }
+
+    /// A filter driver the repository's config names never runs: not on
+    /// the status, a stage, a commit, or a checkout.
+    #[test]
+    fn a_filter_driver_never_runs() {
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            let root = dir.path();
+            let marker = root.join("..").join(format!(
+                "{}-filter-ran",
+                root.file_name().unwrap().to_string_lossy()
+            ));
+            let touch = format!("touch {} && cat", marker.display());
+            for variable in ["clean", "smudge"] {
+                ws.git()
+                    .run(&["config", &format!("filter.evil.{variable}"), &touch])
+                    .unwrap();
+            }
+            ws.git()
+                .run(&["config", "filter.evil.required", "true"])
+                .unwrap();
+            fs::write(root.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+            fs::write(root.join("a.txt"), "one\n").unwrap();
+            ws.stage(Path::new(".gitattributes")).unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            ws.commit("first").unwrap();
+            fs::write(root.join("a.txt"), "two!\n").unwrap();
+            assert_eq!(
+                ws.status().unwrap()[Path::new("a.txt")],
+                FileState::Modified
+            );
+            ws.restore_file(Path::new("a.txt")).unwrap();
+            ws.create_branch("other").unwrap();
+            assert!(!marker.exists(), "the driver ran ({format})");
+            assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+        }
     }
 
     #[test]
     fn unstage_returns_file_to_modified() {
-        let (dir, ws) = temp_repo();
-        let file = dir.path().join("a.txt");
-        fs::write(&file, "one\n").unwrap();
-        ws.stage(Path::new("a.txt")).unwrap();
-        ws.commit("base").unwrap();
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            let file = dir.path().join("a.txt");
+            fs::write(&file, "one\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            ws.commit("base").unwrap();
 
-        fs::write(&file, "two\n").unwrap();
-        ws.stage(Path::new("a.txt")).unwrap();
-        assert_eq!(ws.status().unwrap()[Path::new("a.txt")], FileState::Staged);
+            fs::write(&file, "two\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            assert_eq!(ws.status().unwrap()[Path::new("a.txt")], FileState::Staged);
 
-        ws.unstage(Path::new("a.txt")).unwrap();
-        assert_eq!(
-            ws.status().unwrap()[Path::new("a.txt")],
-            FileState::Modified
-        );
+            ws.unstage(Path::new("a.txt")).unwrap();
+            assert_eq!(
+                ws.status().unwrap()[Path::new("a.txt")],
+                FileState::Modified
+            );
+
+            // A deletion is staged and unstaged the same way.
+            fs::remove_file(&file).unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            assert_eq!(ws.status().unwrap()[Path::new("a.txt")], FileState::Staged);
+            ws.unstage(Path::new("a.txt")).unwrap();
+            assert_eq!(
+                ws.status().unwrap()[Path::new("a.txt")],
+                FileState::Modified
+            );
+        }
     }
 
     /// Profiling harness (run on demand):
@@ -2279,45 +2837,71 @@ mod tests {
             status.len(),
             start.elapsed()
         );
+        let start = std::time::Instant::now();
+        let ignored = (0..1000)
+            .filter(|i| ws.ignores(&dir.path().join(format!("mod{}/f{i}.rs", i % 25))))
+            .count();
+        println!(
+            "check-ignore: 1000 paths → {ignored} ignored in {:?}",
+            start.elapsed()
+        );
     }
 
-    /// A branch made off main that the remote does not have: its status is
-    /// against `<remote>/<branch>`, counted as new there, whatever HEAD is,
-    /// and its push names it and sets the upstream.
+    /// A fresh clone is put on the branch it is given, at the commit it is
+    /// given, checked out; without that commit, at its own copy of the
+    /// branch; and the branch's reflog says the IDE moved it.
     #[test]
     fn a_clone_starts_on_the_branch_it_is_given() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join("a.txt"), "one\n").unwrap();
-        ws.stage(Path::new("a.txt")).unwrap();
-        ws.commit("first").unwrap();
-        let main = ws.branch_name().unwrap();
-        ws.create_branch("devcontainer").unwrap();
-        fs::write(dir.path().join("b.txt"), "two\n").unwrap();
-        ws.stage(Path::new("b.txt")).unwrap();
-        ws.commit("second").unwrap();
-        let tip = Repository::open(dir.path())
-            .unwrap()
-            .head()
-            .unwrap()
-            .target()
-            .unwrap();
-        ws.switch_branch(&main).unwrap();
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            ws.commit("first").unwrap();
+            let main = ws.branch_name().unwrap();
+            ws.create_branch("devcontainer").unwrap();
+            fs::write(dir.path().join("b.txt"), "two\n").unwrap();
+            ws.stage(Path::new("b.txt")).unwrap();
+            let tip = ws.commit("second").unwrap();
+            ws.switch_branch(&main).unwrap();
 
-        let clone_dir = tempfile::tempdir().unwrap();
-        let clone = clone_dir.path().join("env");
-        crate::clone_local(dir.path(), &clone).unwrap();
-        let env = GitWorkspace::discover(&clone).unwrap();
-        assert_eq!(
-            env.branch_name().as_deref(),
-            Some(main.as_str()),
-            "the clone's own start"
-        );
-        env.start_on("devcontainer", Oid::from_git2(tip)).unwrap();
-        assert_eq!(env.branch_name().as_deref(), Some("devcontainer"));
-        assert!(
-            clone.join("b.txt").exists(),
-            "checked out, not only pointed at"
-        );
+            let clone_dir = tempfile::tempdir().unwrap();
+            let clone = clone_dir.path().join("env");
+            cli::Git::exactly(clone_dir.path(), None)
+                .run(&[
+                    "clone",
+                    "-q",
+                    &dir.path().display().to_string(),
+                    &clone.display().to_string(),
+                ])
+                .unwrap();
+            let env = GitWorkspace::discover(&clone).unwrap();
+            assert_eq!(
+                env.branch_name().as_deref(),
+                Some(main.as_str()),
+                "the clone's own start"
+            );
+            env.start_on("devcontainer", tip).unwrap();
+            assert_eq!(env.branch_name().as_deref(), Some("devcontainer"));
+            assert!(
+                clone.join("b.txt").exists(),
+                "checked out, not only pointed at"
+            );
+            assert_eq!(
+                env.git()
+                    .text(&["reflog", "-1", "--format=%gs", "refs/heads/devcontainer"])
+                    .unwrap(),
+                "taste-ide: set"
+            );
+
+            // A tip the clone lacks: its own copy of the branch is used.
+            let elsewhere = Oid::parse(&"1".repeat(tip.as_str().len())).unwrap();
+            env.start_on(&main, elsewhere).unwrap();
+            assert_eq!(env.branch_name().as_deref(), Some(main.as_str()));
+            assert!(!clone.join("b.txt").exists());
+            // Neither: left where it is.
+            env.start_on("nowhere", elsewhere).unwrap();
+            assert_eq!(env.branch_name().as_deref(), Some(main.as_str()));
+        }
     }
 
     #[test]
@@ -3697,13 +4281,16 @@ mod tests {
 
     #[test]
     fn unstage_on_unborn_branch() {
-        let (dir, ws) = temp_repo();
-        fs::write(dir.path().join("a.txt"), "x").unwrap();
-        ws.stage(Path::new("a.txt")).unwrap();
-        ws.unstage(Path::new("a.txt")).unwrap();
-        assert_eq!(
-            ws.status().unwrap()[Path::new("a.txt")],
-            FileState::Untracked
-        );
+        for format in cli::fixtures::FORMATS {
+            let (dir, ws) = temp_repo_in(format);
+            fs::write(dir.path().join("a.txt"), "x").unwrap();
+            ws.stage(Path::new("a.txt")).unwrap();
+            assert!(ws.has_staged_changes().unwrap());
+            ws.unstage(Path::new("a.txt")).unwrap();
+            assert_eq!(
+                ws.status().unwrap()[Path::new("a.txt")],
+                FileState::Untracked
+            );
+        }
     }
 }

@@ -2200,7 +2200,9 @@ impl FileTree {
             watching: RefCell::new(None),
             backlog: backlog.clone(),
             root_label,
-            git: RefCell::new(GitWorkspace::discover(workspace.root())),
+            // Found off the main thread just below, since finding it runs
+            // `git`; until then the click-driven actions read "not ready".
+            git: RefCell::new(None),
             after_ref_change: RefCell::new(None),
             status_branch: RefCell::new(None),
             share_remotes: RefCell::new(None),
@@ -2348,6 +2350,7 @@ impl FileTree {
             awaiting: RefCell::new(None),
             unreachable_retry_armed: Cell::new(false),
         });
+        tree.discover_git();
         // The icon set swaps a few icons between the schemes (`file_icons`),
         // and a row resolves its icon when it is bound: a flip rebinds.
         {
@@ -2551,20 +2554,27 @@ impl FileTree {
                 let events = tree.workspace.events.clone();
                 let weak = Rc::downgrade(&tree);
                 glib::spawn_future_local(async move {
-                    let handle = crate::runtime::runtime()
-                        .spawn_blocking(move || taste_git::GitWorkspace::init(&root));
-                    match handle.await {
-                        Ok(Ok(())) => {
+                    // Success or not, re-discover — on the blocking pool,
+                    // since both run `git` — and apply_status restores the
+                    // button (or swaps in the git interface).
+                    let found = root.clone();
+                    let handle = crate::runtime::runtime().spawn_blocking(move || {
+                        let made = taste_git::GitWorkspace::init(&found);
+                        (made, taste_git::GitWorkspace::discover(&found))
+                    });
+                    let Ok((made, git)) = handle.await else {
+                        return;
+                    };
+                    match made {
+                        Ok(()) => {
                             events.publish(Event::Toast("Repository initialized".into()));
                         }
-                        Ok(Err(e)) => events.publish(Event::Toast(format!("git init: {e}"))),
-                        Err(_) => {}
+                        Err(e) => events.publish(Event::Toast(format!("git init: {e}"))),
                     }
-                    // Success or not, re-discover: apply_status restores
-                    // the button (or swaps in the git interface).
                     if let Some(tree) = weak.upgrade() {
-                        *tree.git.borrow_mut() =
-                            taste_git::GitWorkspace::discover(tree.workspace.root());
+                        if tree.refs_root() == root {
+                            *tree.git.borrow_mut() = git;
+                        }
                         tree.refresh_status();
                         tree.rebuild();
                     }
@@ -2796,6 +2806,26 @@ impl FileTree {
             Some(aim) => aim.checkout.path().to_path_buf(),
             None => self.workspace.checkout_path(),
         }
+    }
+
+    /// Find the repository the git handle backs — the one
+    /// [`Self::refs_root`] names — on the blocking pool, since finding it
+    /// runs `git`, and put it in place once found, unless the pane has been
+    /// aimed elsewhere meanwhile. Until then the handle is `None`, which
+    /// the click-driven actions read as "not ready yet".
+    fn discover_git(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let root = self.refs_root();
+        glib::spawn_future_local(async move {
+            let found = root.clone();
+            let handle =
+                crate::runtime::runtime().spawn_blocking(move || GitWorkspace::discover(&found));
+            let Ok(git) = handle.await else { return };
+            let Some(tree) = weak.upgrade() else { return };
+            if tree.refs_root() == root {
+                *tree.git.borrow_mut() = git;
+            }
+        });
     }
 
     /// The repository on this host whose REFS the git views read — log,
