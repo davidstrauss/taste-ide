@@ -60,6 +60,10 @@ fn constraint_env() -> Vec<(&'static str, &'static str)> {
         // Only what a local repository needs: a path, never a network or a
         // command. The transport, which fetches, is not made here.
         ("GIT_ALLOW_PROTOCOL", "file"),
+        // A read never takes the index lock to refresh it, so a status the
+        // IDE asks for cannot make a command the user is running in the
+        // same repository fail on `index.lock`.
+        ("GIT_OPTIONAL_LOCKS", "0"),
         ("LC_ALL", "C"),
     ]
 }
