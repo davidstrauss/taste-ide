@@ -1182,6 +1182,19 @@ moves to the IDE:
   EOF
   chmod 600 "$dir/anthropic.json"
   ```
+- **The sign-in stays a console tab, by decision** (David, 2026-12-06:
+  "I'm okay with the terminal sign-in for now"). VS Code's native sign-in
+  is Anthropic's own extension on Claude Code's private OAuth client, which
+  no documented surface offers anyone else. The adapter's ACP logins
+  (`claude-ai-login`, `console-login`, 0.115.0) are `claude auth login`
+  run in a terminal, and leave a short-lived, refreshing credential in the
+  agent's home, past the proxy, which the IDE could move only by reading
+  the CLI's undocumented credentials file. What remains possible is a
+  native face on `setup-token` itself: run it in a hidden terminal, open
+  the URL it prints through the portal, and take the code in a field of
+  the IDE's own (with `NO_BROWSER` set it prints the URL and waits at
+  "Paste code here if prompted", checked on 2.1.333). That reads one more
+  thing off its screen than the token, and is not built.
 
 ### A custom model, as the proxy's second upstream
 
