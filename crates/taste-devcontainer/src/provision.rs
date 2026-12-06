@@ -862,11 +862,20 @@ pub const GUEST_PODMAN_OOM: (&str, &str) = (
 /// whether the VM may go, and powers it off when it may.
 ///
 /// **While the IDE is here, never.** The IDE holds a connection for as
-/// long as it lives — the keeper's `podman exec` — so that is the sign of
+/// long as it lives — its agents' `podman exec`s — so that is the sign of
 /// it. On this machine podman's connections reach the guest through one
 /// ssh that lives as long as the VM (`podman_forward_argv`), so it is a
 /// client of podman's own socket that counts, not a session; on a cloud
 /// host, where podman runs over ssh, a session on port 22 is one.
+///
+/// **The keeper is not the IDE**, though its attachments are clients just
+/// the same (`taste_serve::keeper`): it writes [`GUEST_KEEPER_MARKER`] once
+/// it holds the folder and has attached, and while that is there the
+/// clients count for nothing, so the rules below run as they would with
+/// no client at all — the agents' busy markers hold the VM up, and the
+/// ceiling counts from the first look that found the marker. A returning
+/// window removes it before it uses the VM
+/// ([`VmSession::keeper_mark`]), a keeper that crashed included.
 ///
 /// **Once it has gone, the work in the VM goes on**, however the IDE left
 /// — closed, crashed, killed, logged out of (David, 2026-12-02: "let
@@ -932,6 +941,7 @@ pub static GUEST_IDLE_OFF_SCRIPT: std::sync::LazyLock<String> = std::sync::LazyL
         .replace("@REASON_MAX@", &taste_core::busy::REASON_MAX.to_string())
         .replace("@GUEST_USER@", GUEST_USER)
         .replace("@SOCKET@", GUEST_PODMAN_SOCKET)
+        .replace("@KEEPER_MARKER@", GUEST_KEEPER_MARKER)
         .replace("@STATE_DIR@", GUEST_IDLE_STATE_DIR)
 });
 
@@ -973,12 +983,59 @@ pub const GUEST_WORKLOAD_CGROUP: &str =
 /// written by [`cloud_ignition`].
 pub const GUEST_CLOUD_FLAG: &str = "/etc/taste/cloud";
 
+/// The keeper's word to the guest that the podman clients it finds are a
+/// keeper's and not the IDE's ([`GUEST_IDLE_OFF_SCRIPT`]): a file in
+/// [`GUEST_USER`]'s runtime directory, which is there for as long as the
+/// podman socket the keeper attaches through is (`core` lingers), is
+/// [`GUEST_USER`]'s own to write over ssh with no sudo and no new guest
+/// configuration — so a VM running when this was written needs only its
+/// script brought up to date ([`VmSession::tune_guest`]) — and is on a
+/// tmpfs, so no boot inherits it from the last. Root only asks whether it
+/// is there, never reads it. What is in it is the keeper's token, so one
+/// keeper's exit never removes the next one's.
+pub const GUEST_KEEPER_MARKER: &str = "/run/user/1000/taste-keeper";
+
 /// Where the idle power-off keeps its state, in the guest.
 pub const GUEST_IDLE_STATE_DIR: &str = "/run/taste-idle";
 
 /// What the idle power-off found at its last look, for the IDE
 /// ([`DetachedStatus`]): `key=value` lines, times in seconds ago.
 pub const GUEST_IDLE_STATE: &str = "/run/taste-idle/state";
+
+/// What [`VmSession::keeper_mark`] does to the guests' [`GUEST_KEEPER_MARKER`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeeperMark {
+    /// A keeper holds the folder and has attached: the marker written,
+    /// holding this token (`<pid>-<started ms>`, digits and dashes).
+    Set(String),
+    /// That keeper is going: the marker removed if it still holds its token
+    /// — a later keeper's is not this one's to remove.
+    Clear(String),
+    /// A window is back: the marker removed whoever wrote it, a keeper that
+    /// crashed included, before the window uses the VM.
+    ClearAny,
+}
+
+/// How long [`VmSession::keeper_mark`] gives each guest.
+pub const KEEPER_MARK_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The shell line, for the guest user's shell, that does `mark` to the
+/// marker at `path`; `None` for a token that is not digits and dashes,
+/// which would not be a keeper's and would not be safe on a command line.
+pub fn keeper_mark_command(path: &str, mark: &KeeperMark) -> Option<String> {
+    let token_ok =
+        |token: &str| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+    Some(match mark {
+        KeeperMark::Set(token) if token_ok(token) => {
+            format!("umask 077 && printf '%s\\n' {token} > {path}.part && mv -f {path}.part {path}")
+        }
+        KeeperMark::Clear(token) if token_ok(token) => {
+            format!("if [ \"$(cat {path} 2>/dev/null)\" = {token} ]; then rm -f {path}; fi")
+        }
+        KeeperMark::ClearAny => format!("rm -f {path}"),
+        KeeperMark::Set(_) | KeeperMark::Clear(_) => return None,
+    })
+}
 
 /// What a guest's idle power-off said at its last look
 /// ([`GUEST_IDLE_STATE`]), read by the IDE over ssh
@@ -987,8 +1044,12 @@ pub const GUEST_IDLE_STATE: &str = "/run/taste-idle/state";
 pub struct DetachedStatus {
     /// A cloud host, whose only rule is the week.
     pub cloud: bool,
-    /// The IDE was here: a client of podman's socket, or an ssh session.
+    /// The IDE was here: a client of podman's socket, or an ssh session,
+    /// and no keeper's marker.
     pub ide_here: bool,
+    /// A keeper's marker was there ([`GUEST_KEEPER_MARKER`]): whatever
+    /// clients there were are a keeper's, so the IDE is gone.
+    pub keeper: bool,
     /// How long ago the IDE left, in seconds; `None` while it is here.
     pub left: Option<u64>,
     /// How long ago the containers last had a busy minute or a fresh
@@ -1021,6 +1082,7 @@ impl DetachedStatus {
                     status.cloud = value == "cloud";
                 }
                 "ide" => status.ide_here = value == "here",
+                "keeper" => status.keeper = value == "here",
                 "left" => status.left = number(),
                 "idle" => status.idle = number().unwrap_or(0),
                 "cpu" => status.cpu = number().map_or(0, |n| n.min(u64::from(u32::MAX)) as u32),
@@ -1093,7 +1155,8 @@ const GUEST_IDLE_OFF_TEMPLATE: &str = r#"#!/bin/sh
 # a change here is a change there.
 #
 # Never while the IDE is here: a client of podman's socket, or an ssh
-# session on port 22 on a cloud host. Once it has gone, a VM on the user's
+# session on port 22 on a cloud host, unless @KEEPER_MARKER@ says the
+# clients are the keeper's, which is not the IDE. Once it has gone, a VM on the user's
 # machine powers off when its containers have been quiet for @QUIET@ s,
 # or @CEILING@ s after the IDE left; a cloud host @CLOUD_CEILING@ s after.
 # Quiet: no fresh busy marker ("<until> <reason>" files in @GUEST_BUSY@
@@ -1141,8 +1204,15 @@ if num "$usage"; then
 fi
 [ "$cpu" -ge @PERMILLE@ ] && echo "$now" > "$dir/busy"
 
-if ss -Htn state established '( sport = :22 )' 2>/dev/null | grep -q . \
-   || ss -Hx state connected src @SOCKET@ 2>/dev/null | grep -q .; then
+# The keeper's attachment is a client too, and is not the IDE: its marker,
+# written by @GUEST_USER@ and only looked at, makes the clients count for
+# nothing.
+keeper=
+[ -f "$root@KEEPER_MARKER@" ] && [ ! -L "$root@KEEPER_MARKER@" ] && keeper=keeper=here
+if [ -z "$keeper" ] && {
+     ss -Htn state established '( sport = :22 )' 2>/dev/null | grep -q . \
+     || ss -Hx state connected src @SOCKET@ 2>/dev/null | grep -q .
+   }; then
   rm -f "$dir/left" "$dir/due"
   busy=$(past busy) || busy=0
   say "ide=here" "cpu=$cpu" "idle=$((now - busy))" "due=no"
@@ -1197,7 +1267,7 @@ if [ "$due" = yes ]; then
 else
   rm -f "$dir/due"
 fi
-say "ide=gone" "left=$away" "cpu=$cpu" "idle=$idle" "quiet=$quiet" "due=$due" "off_in=$off_in"
+say "ide=gone" ${keeper:+"$keeper"} "left=$away" "cpu=$cpu" "idle=$idle" "quiet=$quiet" "due=$due" "off_in=$off_in"
 if [ "$due" = yes ] && [ "$off_in" -eq 0 ]; then
   logger -t taste-idle-off "$why; powering off"
   systemctl poweroff
@@ -3460,6 +3530,72 @@ impl VmSession {
         DetachedStatus::parse(&String::from_utf8_lossy(&output.stdout))
     }
 
+    /// Tell `workspace_root`'s running VMs on this machine, all at once and
+    /// each in at most [`KEEPER_MARK_TIMEOUT`], that a keeper is attached
+    /// — or no longer is — rather than the IDE ([`GUEST_KEEPER_MARKER`]):
+    /// over each one's ssh, as [`GUEST_USER`], which is no client of
+    /// podman's socket. A cloud host is left alone: the keeper attaches to
+    /// none (`EnvironmentRegistry::attach_running`). The VMs it was done
+    /// on; one that did not answer is said in the log, and is otherwise no
+    /// error, since a guest that never hears the marker treats the keeper
+    /// as the IDE, which is how it was before the marker.
+    pub async fn keeper_mark(&self, workspace_root: &Path, mark: &KeeperMark) -> Vec<String> {
+        let Some(command) = keeper_mark_command(GUEST_KEEPER_MARKER, mark) else {
+            tracing::warn!("a keeper's token that is not one: {mark:?}");
+            return Vec::new();
+        };
+        let vms: Vec<Vm> = self
+            .list(workspace_root)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|vm| vm.state == VmState::Running && vm.cloud.is_none())
+            .collect();
+        let mut marks = tokio::task::JoinSet::new();
+        for vm in vms {
+            let command = command.clone();
+            marks.spawn(async move {
+                let keys = Keys::for_workspace(&vm.workspace_root);
+                // One argument: ssh hands the remote side one line, which
+                // the guest user's shell runs.
+                let (program, argv) = keys.ssh_argv(vm.ssh, [command]);
+                let ran = tokio::time::timeout(
+                    KEEPER_MARK_TIMEOUT,
+                    tokio::process::Command::new(&program)
+                        .args(&argv)
+                        .stdin(std::process::Stdio::null())
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+                let said = match &ran {
+                    Ok(Ok(output)) if output.status.success() => None,
+                    Ok(Ok(output)) => {
+                        Some(String::from_utf8_lossy(&output.stderr).trim().to_string())
+                    }
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(_) => Some(format!(
+                        "no answer within {}s",
+                        KEEPER_MARK_TIMEOUT.as_secs()
+                    )),
+                };
+                (vm.domain, said)
+            });
+        }
+        let mut done = Vec::new();
+        while let Some(joined) = marks.join_next().await {
+            let Ok((domain, said)) = joined else {
+                continue;
+            };
+            match said {
+                None => done.push(domain),
+                Some(said) => tracing::warn!("{domain}: the keeper's marker ({mark:?}): {said}"),
+            }
+        }
+        done.sort();
+        done
+    }
+
     /// Bring a running VM up to what a new VM's credentials write — the
     /// stop timeouts, the idle power-off, sshd's limits, the cache
     /// reclaim, the tidy, the masks, the vsock policy, the egress
@@ -5690,6 +5826,17 @@ mod tests {
             }
         }
 
+        /// A keeper's marker there, as the keeper writes it, or not.
+        fn keeper(&self, here: bool) {
+            let marker = self.path(GUEST_KEEPER_MARKER);
+            if here {
+                std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+                std::fs::write(&marker, "4242-1700000000000\n").unwrap();
+            } else {
+                let _ = std::fs::remove_file(&marker);
+            }
+        }
+
         fn cpu(&self, usec: u64) {
             std::fs::write(
                 self.path(&format!("{GUEST_WORKLOAD_CGROUP}/cpu.stat")),
@@ -5850,6 +5997,147 @@ mod tests {
         // ...counted quiet from the last look that found it fresh.
         let (said, _) = guest.look(550 + QUIET);
         assert!(said.markers.is_empty() && said.due, "{said:?}");
+    }
+
+    /// A keeper's attachment is a client of podman's socket, and with its
+    /// marker there it is not the IDE: the guest is gone to its idle
+    /// power-off from the first look that found the marker, and a quiet
+    /// one goes half an hour later.
+    #[test]
+    fn a_keeper_is_not_the_ide() {
+        let guest = IdleGuest::new();
+        guest.ide(true);
+        let (said, _) = guest.look(100);
+        assert!(said.ide_here && !said.keeper, "{said:?}");
+        // The keeper attached and wrote its marker; its exec is a client.
+        guest.keeper(true);
+        let (said, off) = guest.look(160);
+        assert!(!said.ide_here && said.keeper, "{said:?}");
+        assert_eq!(said.left, Some(0), "the IDE left at the first look");
+        assert!(!said.due && !off);
+        assert_eq!(said.off_in, Some(QUIET));
+        // Quiet: due half an hour on, and off after the grace.
+        let (said, off) = guest.look(160 + QUIET - 60);
+        assert!(!said.due && !off, "{said:?}");
+        let (said, off) = guest.look(160 + QUIET);
+        assert!(said.due && !off && said.keeper, "{said:?}");
+        let (said, off) = guest.look(160 + QUIET + GRACE);
+        assert!(said.due && off, "{said:?}");
+        // A link where the marker goes is not one.
+        let guest = IdleGuest::new();
+        guest.ide(true);
+        let marker = guest.path(GUEST_KEEPER_MARKER);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(guest.path("/etc")).unwrap();
+        std::fs::write(guest.path("/etc/hostname"), "x").unwrap();
+        std::os::unix::fs::symlink(guest.path("/etc/hostname"), &marker).unwrap();
+        let (said, _) = guest.look(100);
+        assert!(said.ide_here && !said.keeper, "{said:?}");
+    }
+
+    /// With a keeper's marker there, what holds the guest up is what does
+    /// with no client at all: an agent's busy marker, until the eight
+    /// hours, which count from the first look that found the keeper.
+    #[test]
+    fn under_a_keeper_busy_markers_hold_the_guest_up_until_the_ceiling() {
+        let guest = IdleGuest::new();
+        guest.ide(true);
+        guest.look(500);
+        guest.keeper(true);
+        let far = 500 + 2 * CEILING;
+        guest.marker("agent", &format!("{far} agent turn in primary\n"));
+        let (said, _) = guest.look(560);
+        assert_eq!(said.left, Some(0));
+        let (said, off) = guest.look(560 + QUIET + GRACE + 60);
+        assert!(!said.due && !off && said.keeper, "{said:?}");
+        assert_eq!(said.markers, ["agent turn in primary"]);
+        assert_eq!(said.off_in, Some(CEILING - QUIET - GRACE - 60));
+        let (said, off) = guest.look(560 + CEILING);
+        assert!(said.due && !off, "the ceiling, markers or not: {said:?}");
+        let (said, off) = guest.look(560 + CEILING + GRACE);
+        assert!(said.due && off, "{said:?}");
+    }
+
+    /// With no keeper's marker — none was ever written, or a returning
+    /// window removed it — a client is the IDE, as it always was, and what
+    /// the keeper's stretch had counted is cleared.
+    #[test]
+    fn without_a_keeper_marker_a_client_is_the_ide() {
+        let guest = IdleGuest::new();
+        guest.ide(true);
+        let (said, off) = guest.look(100 + 10 * CEILING);
+        assert!(
+            said.ide_here && !said.keeper && !said.due && !off,
+            "{said:?}"
+        );
+        guest.keeper(true);
+        let (said, _) = guest.look(100 + 10 * CEILING + 60);
+        assert!(!said.ide_here && said.left == Some(0), "{said:?}");
+        let (said, _) = guest.look(100 + 10 * CEILING + 60 + QUIET);
+        assert!(said.due, "{said:?}");
+        // The window back: the marker gone, its client the IDE again.
+        guest.keeper(false);
+        let (said, off) = guest.look(100 + 10 * CEILING + 120 + QUIET);
+        assert!(
+            said.ide_here && said.left.is_none() && !said.due && !off,
+            "{said:?}"
+        );
+        let (said, off) = guest.look(100 + 20 * CEILING);
+        assert!(said.ide_here && !said.due && !off, "{said:?}");
+    }
+
+    /// The lines the keeper and a returning window send the guest user's
+    /// shell, run against a scratch marker: a keeper writes its token,
+    /// removes the marker only while it is its own, and a window removes
+    /// it whoever wrote it; a token that is not digits and dashes is no
+    /// command at all.
+    #[test]
+    fn the_keeper_marker_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("taste-keeper");
+        let path = marker.to_str().unwrap();
+        let run = |mark: &KeeperMark| {
+            let line = keeper_mark_command(path, mark).unwrap();
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&line)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{line}");
+        };
+        let set = |token: &str| KeeperMark::Set(token.into());
+        let clear = |token: &str| KeeperMark::Clear(token.into());
+        run(&set("4242-1700000000000"));
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "4242-1700000000000\n"
+        );
+        assert!(!dir.path().join("taste-keeper.part").exists());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Another keeper's exit leaves it; its own removes it.
+        run(&clear("4141-1600000000000"));
+        assert!(marker.exists(), "not the older keeper's to remove");
+        run(&clear("4242-1700000000000"));
+        assert!(!marker.exists());
+        run(&clear("4242-1700000000000"));
+        // A window removes it whoever wrote it, and nothing is fine too.
+        run(&set("5151-1800000000000"));
+        run(&KeeperMark::ClearAny);
+        assert!(!marker.exists());
+        run(&KeeperMark::ClearAny);
+        // Not a token.
+        for bad in ["", "1; reboot", "$(reboot)", "1 2"] {
+            assert_eq!(keeper_mark_command(path, &set(bad)), None, "{bad}");
+            assert_eq!(keeper_mark_command(path, &clear(bad)), None, "{bad}");
+        }
+        assert_eq!(
+            keeper_mark_command(GUEST_KEEPER_MARKER, &KeeperMark::ClearAny).unwrap(),
+            "rm -f /run/user/1000/taste-keeper"
+        );
     }
 
     /// A cloud host's one rule is the week, however quiet it is.

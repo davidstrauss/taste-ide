@@ -3411,10 +3411,25 @@ impl EnvironmentRegistry {
         // again, for the paths that come here without a reconcile. Not
         // from a probe, which provisions nothing and must not cancel the
         // real window's shutdown of the folder it opened.
+        //
+        // Then a keeper's marker, gone from every running VM before this
+        // window uses one, so the window is the IDE to their idle
+        // power-off again (`provision::GUEST_KEEPER_MARKER`). A window
+        // reconciles only once it holds the folder, which a keeper serving
+        // it let go only after its marker was written
+        // (`taste_serve::keeper`), so nothing writes one after this; and
+        // whoever wrote it, since a keeper that crashed never removed its
+        // own.
         if crate::pool::Pool::provisioning_allowed() {
-            self.pool()
-                .session()
+            let pool = self.pool();
+            pool.session()
                 .settle_deferred_shutdown(&self.workspace_root, None)
+                .await;
+            pool.session()
+                .keeper_mark(
+                    &self.workspace_root,
+                    &crate::provision::KeeperMark::ClearAny,
+                )
                 .await;
         }
         // Where the containers live, before anything asks podman anything.
@@ -4235,6 +4250,20 @@ impl EnvironmentRegistry {
             }
         }
         running
+    }
+
+    /// Tell this workspace's running VMs on this machine that a keeper,
+    /// not a window, is attached to them, or that it is going
+    /// (`VmSession::keeper_mark`): what `taste_serve::keeper` does once it
+    /// has attached, and at its exit. The VMs told.
+    pub async fn keeper_mark(&self, mark: &crate::provision::KeeperMark) -> Vec<String> {
+        if !crate::pool::Pool::provisioning_allowed() {
+            return Vec::new();
+        }
+        self.pool()
+            .session()
+            .keeper_mark(&self.workspace_root, mark)
+            .await
     }
 
     /// Environments whose clone directory survived a restart. The directory

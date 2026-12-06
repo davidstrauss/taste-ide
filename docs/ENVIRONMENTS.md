@@ -3084,7 +3084,12 @@ is shouted, but nothing runs either. The rows say what is missing, and
   holds a podman connection open — a client on podman's socket here,
   where every podman connection rides the one forward that lives as long
   as the VM, and an ssh session on port 22 on a cloud host — and while it
-  is, nothing powers off. Once it has gone, a VM on this machine powers
+  is, nothing powers off. A keeper's connections (`taste-keep`, serving
+  the agents while no window is open) are not the IDE: it writes
+  `/run/user/1000/taste-keeper` in the guest once it has attached
+  (`provision::GUEST_KEEPER_MARKER`), the guest counts the IDE gone while
+  that is there, and a returning window removes it at its reconcile.
+  Once it has gone, a VM on this machine powers
   off when its containers have been **quiet for thirty minutes** since
   the IDE left (`DETACHED_QUIET_OFF`), or **eight hours** after it left
   whatever is running (`DETACHED_CEILING`); a cloud host **a week** after

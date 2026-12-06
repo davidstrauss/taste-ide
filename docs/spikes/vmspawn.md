@@ -392,7 +392,12 @@ guest decides:
   `/tmp/taste-busy/` in a container or `/run/taste-busy/` in the guest,
   read as `core` through `/proc/<pid>/root`) and, failing one, `core`'s
   user manager's cgroup under a twentieth of a CPU for the minute. Its
-  state is `/run/taste-idle/state`, which the launch sweep reads.
+  state is `/run/taste-idle/state`, which the launch sweep reads. A
+  keeper (`taste-keep`, agent-continuity.md phase 5) is a client of
+  podman's socket too, and is not the IDE: it writes
+  `/run/user/1000/taste-keeper` once it has attached, the guest counts the
+  IDE gone while that is there, and a returning window removes it at its
+  reconcile.
 - **The deferred shutdown is a watcher.** Its timer fires every minute; its
   service asks each of the workspace's marked guests whether it is due,
   and re-checks and powers off one that is, and the guest gives it three

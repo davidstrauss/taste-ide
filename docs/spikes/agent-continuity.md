@@ -649,6 +649,34 @@ kept requests — are `taste_serve` code that assumes no host.
     model calls refused after the host's hold). Cloud environments are
     immature (David, 2026-12-02: "don't over-index on how they work now"),
     and remote.md's Path B′ moves this serving into stations anyway.
+- **A keeper is not the IDE to the guest** (2026-12-06). Its
+  attachments are long-lived `podman exec`s over the forwarded socket,
+  and the guest's idle power-off took any client of that socket for the
+  IDE, so a VM the keeper served never began its half hour or its eight
+  hours, and the keeper, which ends only once its attachments do, held
+  the VM's committed memory up indefinitely. Once it holds the lock and
+  has attached, the keeper now writes `provision::GUEST_KEEPER_MARKER`
+  (`/run/user/1000/taste-keeper`, its token, `<pid>-<started ms>`) in
+  each running VM of the workspace on this machine, over ssh as `core`:
+  `core`'s runtime directory is there as long as the podman socket it
+  attaches through is, is `core`'s own to write with no sudo and no new
+  guest configuration (no tmpfiles rule or credential to add, so a VM
+  that predates the change needs only its script), and is a tmpfs, so a
+  boot never inherits a marker. While it is there the guest counts the
+  IDE gone (`ide=gone`, `keeper=here`): the agents' busy markers hold
+  the VM up, the quiet rule applies, and the ceiling counts from the
+  first look that found it. The write is done before the stop is
+  watched, so the lock is let go only after it; the keeper removes the
+  marker as it exits only while it holds its own token, so a draining
+  keeper never removes the next one's; and a returning window removes
+  it, whoever wrote it, at the top of its reconcile beside
+  `settle_deferred_shutdown`, after its stand-down, so a window is never
+  taken for a keeper, a keeper that crashed included. A running VM
+  picks the new script up at a window's next bring-up of it
+  (`VmSession::tune_guest` writes it, and the timer runs the file afresh
+  every minute), with no reboot; until then it ignores the marker, as
+  before. Cloud
+  hosts are untouched: the keeper attaches to none.
 - **Phase 6 needs**: kept entries as cards (`queue::Event::Kept` has
   what was asked and answered; answering one sends a new prompt), and the
   notes `apply_kept` adds made part of the record rather than meta rows

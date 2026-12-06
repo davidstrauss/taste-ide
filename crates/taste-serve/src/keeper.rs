@@ -30,6 +30,19 @@
 //! and whether it is waiting for the lock or serving. A closing IDE that
 //! has handed the lock over waits for "serving" before it goes.
 //!
+//! **It tells the guests it is not the IDE.** Its attachments are clients
+//! of each VM's podman socket, which is what a guest's idle power-off
+//! takes for the IDE being there, so a VM it served never began counting
+//! towards its power-off. Once it holds the lock and has attached, it
+//! writes a marker in each running VM of the workspace on this machine
+//! (`taste_devcontainer::provision::GUEST_KEEPER_MARKER`), and the guest
+//! runs its rules as if no client were there — the agents' busy markers
+//! hold it up, and the eight hours count. It removes its own marker as it
+//! exits, and a returning window removes any at its reconcile. The write
+//! is done before the stop is watched, so the lock is let go only once the
+//! marker is written, and a window, which reconciles only once it holds
+//! the lock, always removes it after.
+//!
 //! **Units** are named `taste-keep-<workspace key>-<scope>-<n>`, where the
 //! scope is a hash of the state directory, so a test's scratch state never
 //! meets the user's own keepers. They are started and stopped through
@@ -45,6 +58,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use taste_core::environment::workspace_key;
+
+use taste_devcontainer::provision::KeeperMark;
 
 use crate::keep::{Ending, Keep, Target, Timing};
 
@@ -226,6 +241,59 @@ fn terminate() -> Option<tokio::signal::unix::Signal> {
     }
 }
 
+/// A future the marks give back.
+pub type MarkFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+
+/// What tells the guests a keeper serves that it, not a window, is
+/// attached (the module's "It tells the guests it is not the IDE").
+pub trait GuestMarks: Send + Sync {
+    /// The keeper holds the lock and has attached: its marker written,
+    /// holding `token`.
+    fn mark<'a>(&'a self, token: &'a str) -> MarkFuture<'a>;
+    /// The keeper is going: its marker removed, if it is still its own.
+    fn unmark<'a>(&'a self, token: &'a str) -> MarkFuture<'a>;
+}
+
+/// The guests of the workspace's running VMs on this machine, told over
+/// their ssh ([`taste_devcontainer::EnvironmentRegistry::keeper_mark`]).
+struct VmMarks(Arc<taste_devcontainer::EnvironmentRegistry>);
+
+impl GuestMarks for VmMarks {
+    fn mark<'a>(&'a self, token: &'a str) -> MarkFuture<'a> {
+        Box::pin(async move {
+            let told = self
+                .0
+                .keeper_mark(&KeeperMark::Set(token.to_string()))
+                .await;
+            tracing::info!("keeper: told {told:?} that a keeper, not the IDE, is attached");
+        })
+    }
+
+    fn unmark<'a>(&'a self, token: &'a str) -> MarkFuture<'a> {
+        Box::pin(async move {
+            let told = self
+                .0
+                .keeper_mark(&KeeperMark::Clear(token.to_string()))
+                .await;
+            tracing::info!("keeper: its marker removed from {told:?}");
+        })
+    }
+}
+
+/// Marks that tell nobody: a keeper serving what it is given, as the
+/// live keeper test's does, attached to no VM.
+pub struct NoMarks;
+
+impl GuestMarks for NoMarks {
+    fn mark<'a>(&'a self, _: &'a str) -> MarkFuture<'a> {
+        Box::pin(async {})
+    }
+
+    fn unmark<'a>(&'a self, _: &'a str) -> MarkFuture<'a> {
+        Box::pin(async {})
+    }
+}
+
 /// [`main`]'s work, on the current runtime.
 pub async fn run(root: PathBuf, timing: Timing) -> Exit {
     let started_ms = now_ms();
@@ -265,6 +333,7 @@ pub async fn run(root: PathBuf, timing: Timing) -> Exit {
         targets,
         lock,
         (started_ms, term),
+        Arc::new(VmMarks(core.environments.clone())),
     )
     .await
 }
@@ -273,10 +342,21 @@ pub async fn run(root: PathBuf, timing: Timing) -> Exit {
 /// running, for the tests: the same [`Keep`], with the server it is given
 /// and this process's proxy, and the lock waited for and let go on a stop
 /// as [`run`] does. `prepare` runs once the lock is held — a standby opens
-/// nothing before then — and gives the server and the targets.
+/// nothing before then — and gives the server and the targets. It tells
+/// no guest anything ([`NoMarks`]).
 pub async fn run_with_targets(
     root: PathBuf,
     timing: Timing,
+    prepare: impl std::future::Future<Output = (Arc<taste_mcp::McpServer>, Vec<Target>)>,
+) -> Exit {
+    run_marked(root, timing, Arc::new(NoMarks), prepare).await
+}
+
+/// [`run_with_targets`], telling `marks` what [`run`] tells the guests.
+pub async fn run_marked(
+    root: PathBuf,
+    timing: Timing,
+    marks: Arc<dyn GuestMarks>,
     prepare: impl std::future::Future<Output = (Arc<taste_mcp::McpServer>, Vec<Target>)>,
 ) -> Exit {
     let started_ms = now_ms();
@@ -295,13 +375,17 @@ pub async fn run_with_targets(
         targets,
         lock,
         (started_ms, term),
+        marks,
     )
     .await
 }
 
 /// Serve `targets` with the lock held: a stop — a returning IDE's
 /// request, or a SIGTERM — lets it go at once and drains. `stop` is when
-/// this keeper started and its SIGTERM, if it watches one.
+/// this keeper started and its SIGTERM, if it watches one; `marks` is told
+/// once it has attached, before the stop is watched — so the lock outlives
+/// the write — and again as it exits.
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     root: PathBuf,
     timing: Timing,
@@ -310,6 +394,7 @@ async fn serve(
     targets: Vec<Target>,
     lock: taste_core::instance::SupervisionLock,
     stop: (u64, Option<tokio::signal::unix::Signal>),
+    marks: Arc<dyn GuestMarks>,
 ) -> Exit {
     let keep = Keep::new(
         crate::queue::Queue::for_workspace(&root),
@@ -321,6 +406,11 @@ async fn serve(
     for target in targets {
         keep.attach(target);
     }
+    // Attached, and the lock held: the guests told it is a keeper, before
+    // anything below can let the lock go — a returning window removes the
+    // marker only once it holds the lock, so always after this write.
+    let token = format!("{}-{}", std::process::id(), stop.0);
+    marks.mark(&token).await;
     say_hello(&root, SERVING, keep.attached());
     let draining = keep.clone();
     let root_for_term = root.clone();
@@ -333,6 +423,7 @@ async fn serve(
         draining.drain();
     });
     let ending = keep.run(move || in_flight(&server, &envs)).await;
+    marks.unmark(&token).await;
     say_goodbye(&root);
     Exit::Served(ending)
 }
