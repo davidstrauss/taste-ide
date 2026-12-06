@@ -32,8 +32,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::Oid;
 use anyhow::{bail, Context, Result};
-use git2::Oid;
 
 use crate::mediate::{PublishMode, PublishOutcome};
 use crate::refs::{BranchInfo, BranchRelation};
@@ -127,7 +127,7 @@ impl GitWorkspace {
     pub fn mergedness(&self, branch: &str, target: &str) -> Result<Mergedness> {
         let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         let exists = self
-            .repo
+            .repo()?
             .find_branch(short, git2::BranchType::Local)
             .is_ok();
         let (rev, checked, note) = if exists {
@@ -271,7 +271,7 @@ impl GitWorkspace {
     /// looks like, and the review list offers both.
     pub fn review_blobs(&self, branch: &str, base: &str, path: &Path) -> Result<ReviewBlobs> {
         let tip = self
-            .repo
+            .repo()?
             .revparse_single(branch)
             .with_context(|| format!("resolving {branch}"))?
             .peel_to_commit()
@@ -279,7 +279,7 @@ impl GitWorkspace {
         // Unrelated histories have no merge base; the honest left side is
         // then the empty tree, i.e. nothing on either side of the file.
         let base_tree = match self.merge_base(branch, base)? {
-            Some(oid) => Some(self.repo.find_commit(oid)?.tree()?),
+            Some(oid) => Some(self.repo()?.find_commit(oid.to_git2()?)?.tree()?),
             None => None,
         };
         let head_tree = tip.tree()?;
@@ -317,7 +317,7 @@ impl GitWorkspace {
                 return Err(e).with_context(|| format!("looking up {} in a tree", path.display()))
             }
         };
-        match self.repo.find_blob(entry.id()) {
+        match self.repo()?.find_blob(entry.id()) {
             Ok(blob) => Ok(Some(blob.content().to_vec())),
             // A submodule or a directory: nothing to show as text.
             Err(_) => Ok(None),
@@ -360,19 +360,19 @@ impl GitWorkspace {
     /// empty tree, which is the honest reading of "everything on it is new".
     pub fn changed_since_base(&self, branch: &str, base: &str) -> Result<Vec<ChangedFile>> {
         let tip = self
-            .repo
+            .repo()?
             .revparse_single(branch)
             .with_context(|| format!("resolving {branch}"))?
             .peel_to_commit()
             .with_context(|| format!("{branch} does not name a commit"))?;
         let merge_base = self.merge_base(branch, base)?;
         let from = match merge_base {
-            Some(oid) => Some(self.repo.find_commit(oid)?.tree()?),
+            Some(oid) => Some(self.repo()?.find_commit(oid.to_git2()?)?.tree()?),
             None => None,
         };
         let to = tip.tree()?;
         let diff = self
-            .repo
+            .repo()?
             .diff_tree_to_tree(from.as_ref(), Some(&to), None)
             .context("diffing the branch against its merge base")?;
 
@@ -499,7 +499,7 @@ impl GitWorkspace {
         target: &str,
     ) -> Result<PublishReadiness> {
         let target_tip = self
-            .repo
+            .repo()?
             .revparse_single(target)
             .and_then(|object| object.peel_to_commit())
             .with_context(|| format!("{target} does not name a commit in the user's checkout"))?
@@ -605,29 +605,37 @@ impl GitWorkspace {
     /// they are: the fetch lands the objects whether or not the ref moved.
     pub fn rebased_publish(&self, old: Oid, new: Oid, target: &str) -> Result<RebasedPublish> {
         let target_tip = self
-            .repo
+            .repo()?
             .revparse_single(target)
             .and_then(|object| object.peel_to_commit())
             .with_context(|| format!("{target} does not name a commit"))?
             .id();
-        if old == target_tip || self.repo.graph_descendant_of(old, target_tip)? {
+        if old == Oid::from_git2(target_tip)
+            || self
+                .repo()?
+                .graph_descendant_of(old.to_git2()?, target_tip)?
+        {
             return Ok(RebasedPublish::NotBehind);
         }
-        if new != target_tip && !self.repo.graph_descendant_of(new, target_tip)? {
+        if new != Oid::from_git2(target_tip)
+            && !self
+                .repo()?
+                .graph_descendant_of(new.to_git2()?, target_tip)?
+        {
             return Ok(RebasedPublish::NotFastForward);
         }
-        let change_of = |tip: Oid| -> Result<Option<Oid>> {
-            let Ok(base) = self.repo.merge_base(tip, target_tip) else {
+        let change_of = |tip: git2::Oid| -> Result<Option<git2::Oid>> {
+            let Ok(base) = self.repo()?.merge_base(tip, target_tip) else {
                 return Ok(None);
             };
-            let base_tree = self.repo.find_commit(base)?.tree()?;
-            let tip_tree = self.repo.find_commit(tip)?.tree()?;
+            let base_tree = self.repo()?.find_commit(base)?.tree()?;
+            let tip_tree = self.repo()?.find_commit(tip)?.tree()?;
             let diff = self
-                .repo
+                .repo()?
                 .diff_tree_to_tree(Some(&base_tree), Some(&tip_tree), None)?;
             Ok(Some(diff.patchid(None)?))
         };
-        match (change_of(old)?, change_of(new)?) {
+        match (change_of(old.to_git2()?)?, change_of(new.to_git2()?)?) {
             (Some(before), Some(after)) if before == after => Ok(RebasedPublish::SameChange),
             (Some(_), Some(_)) => Ok(RebasedPublish::ContentChanged),
             _ => Ok(RebasedPublish::Unrelated),
@@ -671,7 +679,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    fn commit(repo: &git2::Repository, name: &str, content: &str) -> Oid {
+    fn commit(repo: &git2::Repository, name: &str, content: &str) -> git2::Oid {
         let root = repo.workdir().unwrap().to_path_buf();
         fs::write(root.join(name), content).unwrap();
         let mut index = repo.index().unwrap();
@@ -728,10 +736,10 @@ mod tests {
             .publish_env(&clone_path, None, "calm-1", PublishMode::FastForward)
             .unwrap();
         assert_eq!(created.dest_ref, "refs/heads/agents/calm-1");
-        assert_eq!(created.new, first);
+        assert_eq!(created.new, Oid::from_git2(first));
         assert_eq!(
             hub.read_ref("refs/heads/agents/calm-1").unwrap(),
-            Some(first)
+            Some(Oid::from_git2(first))
         );
 
         let second = commit(&clone, "work", "two\n");
@@ -741,7 +749,7 @@ mod tests {
         assert_eq!(moved.dest_ref, created.dest_ref, "the same ref, moved");
         assert_eq!(
             hub.read_ref("refs/heads/agents/calm-1").unwrap(),
-            Some(second)
+            Some(Oid::from_git2(second))
         );
         // ...and exactly one branch exists for this environment.
         let names: Vec<String> = hub
@@ -809,8 +817,14 @@ mod tests {
             .read_ref(&hub.head_ref_name().unwrap())
             .unwrap()
             .unwrap();
-        hub.repo
-            .reference("refs/heads/agents/calm-1/old", base, false, "legacy")
+        hub.repo()
+            .unwrap()
+            .reference(
+                "refs/heads/agents/calm-1/old",
+                base.to_git2().unwrap(),
+                false,
+                "legacy",
+            )
             .unwrap();
 
         let dead: Vec<String> = hub
@@ -942,7 +956,7 @@ mod tests {
             .unwrap();
 
         // Rebased: the same file, the same content, on the new tip.
-        let rebase = |name: &str, content: &str| -> Oid {
+        let rebase = |name: &str, content: &str| -> git2::Oid {
             clone
                 .reference(&format!("refs/heads/{name}"), moved, true, "rebase")
                 .unwrap();
@@ -966,26 +980,39 @@ mod tests {
         }
 
         assert_eq!(
-            hub.rebased_publish(checkpoint, same, &target_short)
-                .unwrap(),
+            hub.rebased_publish(
+                Oid::from_git2(checkpoint),
+                Oid::from_git2(same),
+                &target_short
+            )
+            .unwrap(),
             RebasedPublish::SameChange
         );
         assert_eq!(
-            hub.rebased_publish(checkpoint, edited, &target_short)
-                .unwrap(),
+            hub.rebased_publish(
+                Oid::from_git2(checkpoint),
+                Oid::from_git2(edited),
+                &target_short
+            )
+            .unwrap(),
             RebasedPublish::ContentChanged
         );
         // A rewrite whose old tip already had the target is not the gate's
         // doing, whatever it contains.
         assert_eq!(
-            hub.rebased_publish(same, edited, &target_short).unwrap(),
+            hub.rebased_publish(Oid::from_git2(same), Oid::from_git2(edited), &target_short)
+                .unwrap(),
             RebasedPublish::NotBehind
         );
         // ...and a rewrite that does not land on the target's tip is not
         // the rebase that was asked for.
         assert_eq!(
-            hub.rebased_publish(checkpoint, checkpoint, &target_short)
-                .unwrap(),
+            hub.rebased_publish(
+                Oid::from_git2(checkpoint),
+                Oid::from_git2(checkpoint),
+                &target_short
+            )
+            .unwrap(),
             RebasedPublish::NotFastForward
         );
     }
@@ -1011,7 +1038,7 @@ mod tests {
         let before = hub.mergedness("agents/calm-1", &target_short).unwrap();
         assert!(!before.merged);
         assert_eq!(before.ahead, 1);
-        assert_eq!(before.checked, Some(tip));
+        assert_eq!(before.checked, Some(Oid::from_git2(tip)));
 
         // Merge it: now it is in.
         let merged = hub.merge_branch("agents/calm-1").unwrap();
@@ -1024,7 +1051,7 @@ mod tests {
         // no longer in it, and the fact says so rather than staying true.
         let base = base.expect("the base commit");
         hub_repo
-            .reference(&target, base, true, "reset the target")
+            .reference(&target, base.to_git2().unwrap(), true, "reset the target")
             .unwrap();
         let hub = GitWorkspace::discover(hub_dir.path()).unwrap();
         let regressed = hub.mergedness("agents/calm-1", &target_short).unwrap();
@@ -1082,8 +1109,9 @@ mod tests {
             .collect();
         if git.read_ref(ref_name).unwrap().is_none() {
             if let Some(oid) = git.read_ref("refs/heads/main").unwrap() {
-                git.repo
-                    .reference(ref_name, oid, false, "branch off main")
+                git.repo()
+                    .unwrap()
+                    .reference(ref_name, oid.to_git2().unwrap(), false, "branch off main")
                     .unwrap();
             }
         }
@@ -1205,10 +1233,13 @@ mod tests {
             "logo.bin",
             vec![0x00, 0xff, 0xfe, 0x01],
         )];
-        git.repo
+        git.repo()
+            .unwrap()
             .reference(
                 "refs/heads/agents/one",
-                git.read_ref("refs/heads/main").unwrap().unwrap(),
+                (git.read_ref("refs/heads/main").unwrap().unwrap())
+                    .to_git2()
+                    .unwrap(),
                 false,
                 "branch off main",
             )

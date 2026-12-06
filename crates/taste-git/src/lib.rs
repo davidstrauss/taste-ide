@@ -17,9 +17,11 @@ mod converted;
 pub mod ids;
 pub mod mediate;
 pub mod merge;
+mod oid;
 pub mod sync_ignored;
-/// Object ids, for callers that name commits without depending on git2.
-pub use git2::Oid;
+/// Object ids of either format, for callers that name commits without
+/// depending on a git library.
+pub use oid::Oid;
 pub mod merged;
 pub mod mirror;
 pub mod plan;
@@ -755,9 +757,21 @@ impl FileState {
     }
 }
 
+/// A repository with a working tree, as the IDE works on it: the host's
+/// `git` through [`cli::Git`], and libgit2 beside it for what has not moved
+/// to the command yet (docs/spikes/git-cli.md).
 pub struct GitWorkspace {
-    repo: Repository,
+    /// The command, aimed at this working tree and its repository.
+    git: cli::Git,
+    /// The working tree's top.
     workdir: PathBuf,
+    /// The repository's own directory: `.git`, a linked worktree's or a
+    /// submodule's directory under the main one, or a private repository's.
+    git_dir: PathBuf,
+    /// libgit2's handle on the same repository, `None` where libgit2
+    /// cannot open it — a SHA-256 one. Read through [`GitWorkspace::repo`];
+    /// goes in batch 6 with the last of libgit2.
+    repo: Option<Repository>,
 }
 
 /// One stash entry, as the file tree's Stashed view and its verbs see it.
@@ -869,21 +883,92 @@ pub fn interactive_env(askpass: &Path, socket: Option<&Path>) -> Vec<(String, St
 }
 
 impl GitWorkspace {
-    /// Open the repository containing `root`, if any.
     /// Initialize a fresh repository at `root` (the not-a-repo button).
     pub fn init(root: &Path) -> Result<()> {
         Repository::init(root).with_context(|| format!("git init in {}", root.display()))?;
         Ok(())
     }
 
+    /// The repository `root` is in, with its working tree: the folder's own
+    /// (a bare one is not a workspace), else the IDE's private one for a
+    /// folder without git (`private`), whose working tree it is. Found by
+    /// `git rev-parse`, so a repository libgit2 cannot open — a SHA-256
+    /// one — is found too, and answers whatever has moved to the command.
     pub fn discover(root: &Path) -> Option<Self> {
-        // The folder's own repository, else the IDE's private one for a
-        // folder without git (`private`), whose working tree it is.
-        let repo = Repository::discover(root)
-            .ok()
-            .or_else(|| Repository::open(private::find_private(root)?).ok())?;
-        let workdir = repo.workdir()?.to_path_buf();
-        Some(Self { repo, workdir })
+        Self::discover_own(root).or_else(|| {
+            let git_dir = private::find_private(root)?;
+            Self::private_at(&git_dir)
+        })
+    }
+
+    /// The repository `root` is in by its own `.git`, if any.
+    fn discover_own(root: &Path) -> Option<Self> {
+        let out = cli::Git::exactly(root, None)
+            .run(&["rev-parse", "--show-toplevel", "--absolute-git-dir"])
+            .ok()?;
+        let mut lines = out.split(|&b| b == b'\n').filter(|line| !line.is_empty());
+        let as_path = |line: &[u8]| {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(line))
+        };
+        let workdir = as_path(lines.next()?);
+        let git_dir = as_path(lines.next()?);
+        let repo = Repository::open(&workdir).ok();
+        Some(Self {
+            git: cli::Git::exactly(&workdir, None),
+            workdir,
+            git_dir,
+            repo,
+        })
+    }
+
+    /// The private repository at `git_dir`, its working tree the folder
+    /// its `core.worktree` names.
+    fn private_at(git_dir: &Path) -> Option<Self> {
+        let named = cli::Git::exactly(git_dir, Some(git_dir))
+            .text(&["config", "--get", "core.worktree"])
+            .ok()?;
+        let workdir = git_dir.join(named.trim());
+        if !workdir.is_dir() {
+            return None;
+        }
+        let repo = Repository::open(git_dir).ok();
+        Some(Self {
+            git: cli::Git::exactly(&workdir, Some(git_dir)),
+            workdir,
+            git_dir: git_dir.to_path_buf(),
+            repo,
+        })
+    }
+
+    /// The repository whose working tree is exactly `dir` — never one
+    /// above it, which is what discovery from an uncloned submodule's
+    /// empty directory finds.
+    pub(crate) fn open_at(dir: &Path) -> Option<Self> {
+        let found = Self::discover_own(dir)?;
+        let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        same(&found.workdir, dir).then_some(found)
+    }
+
+    /// The host's `git`, aimed at this working tree and its repository,
+    /// and constrained as every command the IDE runs on this host is.
+    pub fn git(&self) -> &cli::Git {
+        &self.git
+    }
+
+    /// libgit2's handle, for the bodies that have not moved to the command
+    /// yet; refused for a repository libgit2 cannot open. Goes in batch 6.
+    fn repo(&self) -> Result<&Repository> {
+        self.repo.as_ref().with_context(|| {
+            format!(
+                "{}: not available yet for this repository's format, which the IDE's git \
+                 library cannot read",
+                self.workdir.display()
+            )
+        })
     }
 
     pub fn workdir(&self) -> &Path {
@@ -892,7 +977,7 @@ impl GitWorkspace {
 
     /// The repository's own directory: `.git`, or a private repository's.
     pub fn git_dir(&self) -> &Path {
-        self.repo.path()
+        &self.git_dir
     }
 
     /// Whether git ignores this path — the question a directory walk asks
@@ -906,7 +991,8 @@ impl GitWorkspace {
     /// the work tree, or one git cannot answer for, is reported as *not*
     /// ignored: a walk that pruned on an error would silently under-count.
     pub fn ignores(&self, path: &Path) -> bool {
-        self.repo.is_path_ignored(path).unwrap_or(false)
+        self.repo()
+            .is_ok_and(|repo| repo.is_path_ignored(path).unwrap_or(false))
     }
 
     /// Full status snapshot: repo-relative path → state. The file tree joins
@@ -916,7 +1002,7 @@ impl GitWorkspace {
         opts.include_untracked(true)
             .recurse_untracked_dirs(true)
             .include_ignored(false);
-        let statuses = self.repo.statuses(Some(&mut opts))?;
+        let statuses = self.repo()?.statuses(Some(&mut opts))?;
         let mut map = HashMap::new();
         for entry in statuses.iter() {
             if let Ok(path) = entry.path() {
@@ -945,8 +1031,10 @@ impl GitWorkspace {
     /// the user's. Only an exact match with the index's blob is believed,
     /// so a file that differs in anything else stays changed.
     fn ident_unchanged(&self, path: &str) -> bool {
-        let ident = self
-            .repo
+        let Ok(repo) = self.repo() else {
+            return false;
+        };
+        let ident = repo
             .get_attr(
                 Path::new(path),
                 "ident",
@@ -957,8 +1045,7 @@ impl GitWorkspace {
         if git2::AttrValue::from_string(ident) != git2::AttrValue::True {
             return false;
         }
-        let Some(entry) = self
-            .repo
+        let Some(entry) = repo
             .index()
             .ok()
             .and_then(|index| index.get_path(Path::new(path), 0))
@@ -984,16 +1071,16 @@ impl GitWorkspace {
         let mut builder = git2::build::CheckoutBuilder::new();
         builder.force().path(rel_path);
         if self.conflicted(rel_path)? {
-            self.repo.checkout_head(Some(&mut builder))?;
+            self.repo()?.checkout_head(Some(&mut builder))?;
         } else {
-            self.repo.checkout_index(None, Some(&mut builder))?;
+            self.repo()?.checkout_index(None, Some(&mut builder))?;
         }
         Ok(())
     }
 
     /// Whether the index holds `rel_path` as a conflict.
     fn conflicted(&self, rel_path: &Path) -> Result<bool> {
-        let index = self.repo.index()?;
+        let index = self.repo()?.index()?;
         if !index.has_conflicts() {
             return Ok(false);
         }
@@ -1050,7 +1137,7 @@ impl GitWorkspace {
         let mut entries = Vec::new();
         for oid in oids {
             let mut paths = std::collections::HashSet::new();
-            let commit = self.repo.find_commit(oid)?;
+            let commit = self.repo()?.find_commit(oid)?;
             let stash_tree = commit.tree()?;
             // The tracked changes: the stash commit against its base. A
             // third parent, when present, holds the untracked files
@@ -1058,7 +1145,7 @@ impl GitWorkspace {
             if let Ok(base) = commit.parent(0) {
                 let base_tree = base.tree()?;
                 let diff =
-                    self.repo
+                    self.repo()?
                         .diff_tree_to_tree(Some(&base_tree), Some(&stash_tree), None)?;
                 for delta in diff.deltas() {
                     if let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path())
@@ -1099,15 +1186,15 @@ impl GitWorkspace {
     /// last commit" views. None for untracked files (no baseline) and
     /// non-UTF-8 blobs.
     pub fn head_content(&self, rel_path: &Path) -> Option<String> {
-        let tree = self.repo.head().ok()?.peel_to_tree().ok()?;
+        let tree = self.repo().ok()?.head().ok()?.peel_to_tree().ok()?;
         let entry = tree.get_path(rel_path).ok()?;
-        let blob = self.repo.find_blob(entry.id()).ok()?;
+        let blob = self.repo().ok()?.find_blob(entry.id()).ok()?;
         String::from_utf8(blob.content().to_vec()).ok()
     }
 
     /// Stage one path (file add/update or deletion).
     pub fn stage(&self, rel_path: &Path) -> Result<()> {
-        let mut index = self.repo.index()?;
+        let mut index = self.repo()?.index()?;
         if self.workdir.join(rel_path).exists() {
             index.add_path(rel_path)?;
         } else {
@@ -1119,14 +1206,18 @@ impl GitWorkspace {
 
     /// Unstage one path (reset its index entry to HEAD).
     pub fn unstage(&self, rel_path: &Path) -> Result<()> {
-        let head = self.repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let head = self
+            .repo()?
+            .head()
+            .ok()
+            .and_then(|h| h.peel_to_commit().ok());
         match head {
             Some(commit) => self
-                .repo
+                .repo()?
                 .reset_default(Some(commit.as_object()), [rel_path])?,
             None => {
                 // Unborn branch: unstaging means removing from the index.
-                let mut index = self.repo.index()?;
+                let mut index = self.repo()?.index()?;
                 index.remove_path(rel_path)?;
                 index.write()?;
             }
@@ -1136,10 +1227,10 @@ impl GitWorkspace {
 
     /// True when the index differs from HEAD (i.e. commit would do something).
     pub fn has_staged_changes(&self) -> Result<bool> {
-        let head_tree = self.repo.head().ok().and_then(|h| h.peel_to_tree().ok());
-        let index = self.repo.index()?;
+        let head_tree = self.repo()?.head().ok().and_then(|h| h.peel_to_tree().ok());
+        let index = self.repo()?.index()?;
         let diff = self
-            .repo
+            .repo()?
             .diff_tree_to_index(head_tree.as_ref(), Some(&index), None)?;
         Ok(diff.deltas().len() > 0)
     }
@@ -1147,10 +1238,10 @@ impl GitWorkspace {
     /// The staged diff as patch text (for AI commit-message suggestions),
     /// capped so huge diffs stay promptable.
     pub fn staged_diff(&self, max_bytes: usize) -> Result<String> {
-        let head_tree = self.repo.head().ok().and_then(|h| h.peel_to_tree().ok());
-        let index = self.repo.index()?;
+        let head_tree = self.repo()?.head().ok().and_then(|h| h.peel_to_tree().ok());
+        let index = self.repo()?.index()?;
         let diff = self
-            .repo
+            .repo()?
             .diff_tree_to_index(head_tree.as_ref(), Some(&index), None)?;
         let mut text = String::new();
         let mut truncated = false;
@@ -1175,7 +1266,7 @@ impl GitWorkspace {
     /// `repo.signature()` would fall through to `~/.gitconfig`, which is
     /// how a project that names nobody got commits under the user's name.
     pub(crate) fn project_signature(&self) -> Result<git2::Signature<'static>> {
-        let identity = local_identity(&self.repo).context(
+        let identity = local_identity(self.repo()?).context(
             "this project names no git author: set user.name and user.email in its \
              repository (git config --local)",
         )?;
@@ -1183,17 +1274,21 @@ impl GitWorkspace {
     }
 
     /// Commit the index with the given message, as the project's author.
-    pub fn commit(&self, message: &str) -> Result<git2::Oid> {
+    pub fn commit(&self, message: &str) -> Result<Oid> {
         let sig = self.project_signature()?;
-        let mut index = self.repo.index()?;
+        let mut index = self.repo()?.index()?;
         let tree_id = index.write_tree()?;
-        let tree = self.repo.find_tree(tree_id)?;
-        let parent = self.repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let tree = self.repo()?.find_tree(tree_id)?;
+        let parent = self
+            .repo()?
+            .head()
+            .ok()
+            .and_then(|h| h.peel_to_commit().ok());
         let parents: Vec<&git2::Commit> = parent.iter().collect();
         let oid = self
-            .repo
+            .repo()?
             .commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)?;
-        Ok(oid)
+        Ok(Oid::from_git2(oid))
     }
 
     /// Name of the current branch, for the header-bar indicator.
@@ -1218,13 +1313,13 @@ impl GitWorkspace {
         } else {
             needle.to_lowercase()
         };
-        let mut walk = self.repo.revwalk()?;
+        let mut walk = self.repo()?.revwalk()?;
         walk.push_head()?;
         walk.set_sorting(git2::Sort::TIME)?;
         let mut out = Vec::new();
         for oid in walk.take(max_walk) {
             let Ok(oid) = oid else { continue };
-            let Ok(commit) = self.repo.find_commit(oid) else {
+            let Ok(commit) = self.repo()?.find_commit(oid) else {
                 continue;
             };
             let message = commit.message().unwrap_or_default();
@@ -1257,7 +1352,7 @@ impl GitWorkspace {
     pub fn local_branches(&self) -> Result<Vec<String>> {
         let current = self.branch_name();
         let mut names: Vec<String> = self
-            .repo
+            .repo()?
             .branches(Some(git2::BranchType::Local))?
             .filter_map(|b| b.ok())
             .filter_map(|(branch, _)| branch.name().ok().flatten().map(str::to_string))
@@ -1271,7 +1366,7 @@ impl GitWorkspace {
     /// each remote's `HEAD` alias left out, sorted by name and then remote.
     pub fn remote_only_branches(&self) -> Result<Vec<RemoteBranch>> {
         let remotes: Vec<String> = self
-            .repo
+            .repo()?
             .remotes()?
             .iter()
             .filter_map(|name| name.ok().flatten())
@@ -1280,7 +1375,7 @@ impl GitWorkspace {
         let local: std::collections::HashSet<String> = self.local_branches()?.into_iter().collect();
         let mut out = Vec::new();
         for (branch, _) in self
-            .repo
+            .repo()?
             .branches(Some(git2::BranchType::Remote))?
             .flatten()
         {
@@ -1326,13 +1421,13 @@ impl GitWorkspace {
     /// before any branch is made.
     pub fn track_branch(&self, remote: &str, name: &str) -> Result<()> {
         let tip = self
-            .repo
+            .repo()?
             .find_reference(&format!("refs/remotes/{remote}/{name}"))?
             .peel_to_commit()?;
-        self.repo.checkout_tree(tip.as_object(), None)?;
-        let mut branch = self.repo.branch(name, &tip, false)?;
+        self.repo()?.checkout_tree(tip.as_object(), None)?;
+        let mut branch = self.repo()?.branch(name, &tip, false)?;
         branch.set_upstream(Some(&format!("{remote}/{name}")))?;
-        self.repo.set_head(&format!("refs/heads/{name}"))?;
+        self.repo()?.set_head(&format!("refs/heads/{name}"))?;
         Ok(())
     }
 
@@ -1340,16 +1435,16 @@ impl GitWorkspace {
     /// when working-tree changes conflict with the target.
     pub fn switch_branch(&self, name: &str) -> Result<()> {
         let reference = format!("refs/heads/{name}");
-        let obj = self.repo.revparse_single(&reference)?;
-        self.repo.checkout_tree(&obj, None)?;
-        self.repo.set_head(&reference)?;
+        let obj = self.repo()?.revparse_single(&reference)?;
+        self.repo()?.checkout_tree(&obj, None)?;
+        self.repo()?.set_head(&reference)?;
         Ok(())
     }
 
     /// Create a branch at HEAD and switch to it.
     pub fn create_branch(&self, name: &str) -> Result<()> {
-        let head = self.repo.head()?.peel_to_commit()?;
-        self.repo.branch(name, &head, false)?;
+        let head = self.repo()?.head()?.peel_to_commit()?;
+        self.repo()?.branch(name, &head, false)?;
         self.switch_branch(name)
     }
 
@@ -1358,9 +1453,9 @@ impl GitWorkspace {
     /// does not have `tip` (its source's copy of the branch lagged the
     /// commit it names), its own copy of `branch` is used; without either,
     /// it is left where the clone put it.
-    pub fn start_on(&self, branch: &str, tip: git2::Oid) -> Result<()> {
+    pub fn start_on(&self, branch: &str, tip: Oid) -> Result<()> {
         let local = format!("refs/heads/{branch}");
-        let target = if self.repo.find_commit(tip).is_ok() {
+        let target = if self.repo()?.find_commit(tip.to_git2()?).is_ok() {
             tip
         } else if let Some(own) = self.read_ref(&local)? {
             own
@@ -1368,8 +1463,8 @@ impl GitWorkspace {
             return Ok(());
         };
         self.set_ref(&local, target)?;
-        self.repo.set_head(&local)?;
-        self.repo
+        self.repo()?.set_head(&local)?;
+        self.repo()?
             .checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
             .with_context(|| format!("checking out {branch}"))?;
         Ok(())
@@ -1393,8 +1488,10 @@ impl GitWorkspace {
     /// project on this machine — whose refs the sync would then hand the
     /// VM, and whose working tree it would mirror the checkout into.
     pub fn submodules(&self) -> Vec<(String, PathBuf)> {
-        self.repo
-            .submodules()
+        let Ok(repo) = self.repo() else {
+            return Vec::new();
+        };
+        repo.submodules()
             .map(|subs| {
                 subs.iter()
                     .filter_map(|sub| {
@@ -1417,11 +1514,12 @@ impl GitWorkspace {
         let Ok(oid) = git2::Oid::from_str(oid) else {
             return false;
         };
-        self.repo.odb().is_ok_and(|odb| odb.exists(oid))
+        self.repo()
+            .is_ok_and(|repo| repo.odb().is_ok_and(|odb| odb.exists(oid)))
     }
 
     pub fn branch_name(&self) -> Option<String> {
-        let head = self.repo.head().ok()?;
+        let head = self.repo().ok()?.head().ok()?;
         head.shorthand().ok().map(str::to_owned)
     }
 
@@ -1439,7 +1537,10 @@ impl GitWorkspace {
         if let Some(current) = current.as_ref().filter(|b| !b.starts_with("agents/")) {
             return current.clone();
         }
-        let local = |name: &str| self.repo.find_branch(name, git2::BranchType::Local).is_ok();
+        let local = |name: &str| {
+            self.repo()
+                .is_ok_and(|repo| repo.find_branch(name, git2::BranchType::Local).is_ok())
+        };
         self.default_branch()
             .map(|(name, _)| name)
             .filter(|name| local(name))
@@ -1534,7 +1635,8 @@ impl GitWorkspace {
     fn push_branch_refspec(&self) -> Option<String> {
         let branch = self.branch_name()?;
         let target = self
-            .repo
+            .repo()
+            .ok()?
             .branch_upstream_name(&format!("refs/heads/{branch}"))
             .ok()
             .and_then(|name| {
@@ -1569,10 +1671,14 @@ impl GitWorkspace {
     /// left to itself, a rebase or a stash signs with `~/.gitconfig`, the
     /// host's identity, and a rebased commit is pushed (`GitIdentity`).
     fn identity_args(&self) -> Vec<String> {
-        let identity = local_identity(&self.repo).unwrap_or_else(|| GitIdentity {
-            name: NOBODY_NAME.into(),
-            email: NOBODY_EMAIL.into(),
-        });
+        let identity = self
+            .repo()
+            .ok()
+            .and_then(local_identity)
+            .unwrap_or_else(|| GitIdentity {
+                name: NOBODY_NAME.into(),
+                email: NOBODY_EMAIL.into(),
+            });
         vec![
             "-c".into(),
             format!("user.name={}", identity.name),
@@ -1600,7 +1706,8 @@ impl GitWorkspace {
     pub fn upstream_ref(&self) -> Option<String> {
         let branch = self.branch_name()?;
         let branch = self
-            .repo
+            .repo()
+            .ok()?
             .find_branch(&branch, git2::BranchType::Local)
             .ok()?;
         branch
@@ -1617,7 +1724,8 @@ impl GitWorkspace {
     /// out, rebases onto.
     pub fn upstream_ref_of(&self, branch: &str) -> Option<String> {
         let branch = self
-            .repo
+            .repo()
+            .ok()?
             .find_branch(branch, git2::BranchType::Local)
             .ok()?;
         branch
@@ -1636,11 +1744,12 @@ impl GitWorkspace {
     pub fn upstream_remote_url(&self) -> Option<String> {
         let branch_name = self.branch_name()?;
         let branch = self
-            .repo
+            .repo()
+            .ok()?
             .find_branch(&branch_name, git2::BranchType::Local)
             .ok()?;
         let refname = branch.get().name().ok()?.to_string();
-        let remote = self.repo.branch_upstream_remote(&refname).ok()?;
+        let remote = self.repo().ok()?.branch_upstream_remote(&refname).ok()?;
         self.url_of_remote(remote.as_str().ok()?)
     }
 
@@ -1654,7 +1763,7 @@ impl GitWorkspace {
     /// A configured remote's URL, or the remote itself when a branch names
     /// a URL directly (`gh pr checkout`).
     fn url_of_remote(&self, remote: &str) -> Option<String> {
-        match self.repo.find_remote(remote) {
+        match self.repo().ok()?.find_remote(remote) {
             Ok(found) => found.url().ok().map(str::to_string),
             Err(_) => Some(remote.to_string()),
         }
@@ -1700,7 +1809,7 @@ impl GitWorkspace {
 
     /// True while a conflicted rebase is waiting for resolution.
     pub fn rebase_in_progress(&self) -> bool {
-        let git_dir = self.repo.path();
+        let git_dir = &self.git_dir;
         git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists()
     }
 }
@@ -1826,6 +1935,52 @@ fn collapse_idents(bytes: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A repository is found by `git`, in either format: a SHA-256 one,
+    /// which libgit2 cannot open, is a workspace with its working tree,
+    /// its own directory, and the command aimed at both, and what still
+    /// runs on libgit2 says why it cannot answer rather than answering as
+    /// though there were no repository.
+    #[test]
+    fn a_repository_of_either_format_is_discovered_through_git() {
+        for format in cli::fixtures::FORMATS {
+            let repo = cli::fixtures::repository(format);
+            let top = repo.path().canonicalize().unwrap();
+            std::fs::create_dir(top.join("sub")).unwrap();
+            let ws = GitWorkspace::discover(&top.join("sub")).expect(format);
+            assert_eq!(ws.workdir(), top, "{format}");
+            assert_eq!(ws.git_dir(), top.join(".git"), "{format}");
+            assert_eq!(ws.git().object_format().unwrap(), format);
+            assert_eq!(
+                ws.git().text(&["branch", "--show-current"]).unwrap(),
+                "main"
+            );
+            assert!(!ws.rebase_in_progress());
+            let head = Oid::parse(&ws.git().text(&["rev-parse", "HEAD"]).unwrap()).unwrap();
+            assert_eq!(head.is_sha256(), format == "sha256");
+            if format == "sha1" {
+                assert_eq!(ws.branch_name().as_deref(), Some("main"));
+                assert_eq!(ws.read_ref("refs/heads/main").unwrap(), Some(head));
+            } else {
+                let refused = ws.status().unwrap_err().to_string();
+                assert!(refused.contains("not available yet"), "{refused}");
+                assert_eq!(ws.branch_name(), None);
+            }
+        }
+    }
+
+    /// A bare repository has no working tree, so it is not a workspace;
+    /// nor is a folder in no repository at all.
+    #[test]
+    fn a_bare_repository_or_none_is_not_a_workspace() {
+        let bare = tempfile::tempdir().unwrap();
+        cli::Git::exactly(bare.path(), None)
+            .run(&["init", "-q", "--bare"])
+            .unwrap();
+        assert!(GitWorkspace::discover(bare.path()).is_none());
+        let none = tempfile::tempdir().unwrap();
+        assert!(GitWorkspace::discover(none.path()).is_none());
+    }
 
     /// An `ident` file whose expansion is not the length the index
     /// recorded — `$Id$` added, `$Id: <40 hex> $` on disk, as the folder
@@ -2157,7 +2312,7 @@ mod tests {
             Some(main.as_str()),
             "the clone's own start"
         );
-        env.start_on("devcontainer", tip).unwrap();
+        env.start_on("devcontainer", Oid::from_git2(tip)).unwrap();
         assert_eq!(env.branch_name().as_deref(), Some("devcontainer"));
         assert!(
             clone.join("b.txt").exists(),
@@ -2231,13 +2386,13 @@ mod tests {
         fs::write(dir.path().join("b.txt"), "two\n").unwrap();
         ws.stage(Path::new("b.txt")).unwrap();
         ws.commit("second").unwrap();
-        (dir, ws, main, tip)
+        (dir, ws, main, Oid::from_git2(tip))
     }
 
     /// Upstream moves on: a commit on `origin/<main>` this branch lacks.
     fn upstream_moves(dir: &Path, main: &str, from: Oid) -> Oid {
         let repo = Repository::open(dir).unwrap();
-        let parent = repo.find_commit(from).unwrap();
+        let parent = repo.find_commit(from.to_git2().unwrap()).unwrap();
         let sig = git2::Signature::now("Upstream", "u@example.invalid").unwrap();
         let moved = repo
             .commit(
@@ -2256,7 +2411,7 @@ mod tests {
             "fetched",
         )
         .unwrap();
-        moved
+        Oid::from_git2(moved)
     }
 
     /// What `gh pr checkout` writes for a pull request from a fork: the
@@ -2351,12 +2506,7 @@ mod tests {
         std::fs::write(folder.path().join("b.txt"), "personal's\n").unwrap();
         folder_ws.stage(Path::new("b.txt")).unwrap();
         let second = folder_ws.commit("in Personal").unwrap();
-        let first = folder_ws
-            .repo
-            .find_commit(second)
-            .unwrap()
-            .parent_id(0)
-            .unwrap();
+        let first = folder_ws.first_parent(second).unwrap().unwrap();
         folder_ws
             .set_ref(&format!("refs/taste/vm/{main}"), second)
             .unwrap();
@@ -2468,16 +2618,19 @@ mod tests {
         assert!(base == "main" || base == "master", "{base}");
         assert_eq!(ws.target_branch(), base);
 
-        let head = ws.repo.head().unwrap().peel_to_commit().unwrap();
+        let head = ws.repo().unwrap().head().unwrap().peel_to_commit().unwrap();
         for name in ["agents/i-0001", "feature"] {
-            ws.repo.branch(name, &head, false).unwrap();
+            ws.repo().unwrap().branch(name, &head, false).unwrap();
         }
-        ws.repo.set_head("refs/heads/agents/i-0001").unwrap();
+        ws.repo()
+            .unwrap()
+            .set_head("refs/heads/agents/i-0001")
+            .unwrap();
         assert_eq!(ws.target_branch(), base);
-        ws.repo.set_head_detached(head.id()).unwrap();
+        ws.repo().unwrap().set_head_detached(head.id()).unwrap();
         assert_eq!(ws.target_branch(), base);
         // A branch of the user's own is theirs to work on.
-        ws.repo.set_head("refs/heads/feature").unwrap();
+        ws.repo().unwrap().set_head("refs/heads/feature").unwrap();
         assert_eq!(ws.target_branch(), "feature");
     }
 

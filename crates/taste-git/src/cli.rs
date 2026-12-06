@@ -91,6 +91,20 @@ impl Git {
         }
     }
 
+    /// The repository whose working tree is `work_tree`, named exactly as
+    /// given and nothing looked up: `-C work_tree` when `git_dir` is
+    /// `None`, `--git-dir git_dir --work-tree work_tree` when it names a
+    /// repository kept apart from its working tree. What a
+    /// [`crate::GitWorkspace`] holds once it has found both.
+    pub fn exactly(work_tree: &Path, git_dir: Option<&Path>) -> Self {
+        Self {
+            dir: work_tree.to_path_buf(),
+            git_dir: git_dir.map(Path::to_path_buf),
+            author: None,
+            env: Vec::new(),
+        }
+    }
+
     /// Commits made by this one are by `name <email>`, as author and
     /// committer alike.
     pub fn author(mut self, name: &str, email: &str) -> Self {
@@ -229,55 +243,6 @@ impl Git {
     }
 }
 
-/// An object's name in either format the IDE reads: 40 hex digits for
-/// SHA-1, 64 for SHA-256, kept as the hex `git` prints. Two of different
-/// lengths are never equal, which is right: they are names in different
-/// repositories. What `taste_git::Oid` becomes once nothing of libgit2
-/// is left to hand one out (docs/spikes/git-cli.md → "The type that
-/// changes").
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ObjectId(String);
-
-impl ObjectId {
-    /// `text` as a full object name, lowercased; refused unless it is 40
-    /// or 64 hex digits.
-    pub fn parse(text: &str) -> Result<Self> {
-        let text = text.trim();
-        let hex = text.bytes().all(|b| b.is_ascii_hexdigit());
-        if !hex || !matches!(text.len(), 40 | 64) {
-            bail!("{text:?} is not an object name");
-        }
-        Ok(Self(text.to_ascii_lowercase()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// The name of no object, as `update-ref` takes it for "must not exist".
-    pub fn is_zero(&self) -> bool {
-        self.0.bytes().all(|b| b == b'0')
-    }
-
-    /// The first `n` digits, as a short name is printed.
-    pub fn short(&self, n: usize) -> &str {
-        &self.0[..n.min(self.0.len())]
-    }
-}
-
-impl std::fmt::Display for ObjectId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::str::FromStr for ObjectId {
-    type Err = anyhow::Error;
-    fn from_str(text: &str) -> Result<Self> {
-        Self::parse(text)
-    }
-}
-
 /// Whether this process is inside the Flatpak's sandbox.
 fn sandboxed() -> bool {
     Path::new("/.flatpak-info").exists()
@@ -342,22 +307,6 @@ mod tests {
             git.text(&["log", "-1", "--format=%an <%ae>"]).unwrap(),
             "nobody <nobody@localhost>"
         );
-    }
-
-    #[test]
-    fn an_object_name_is_either_length_and_nothing_else() {
-        for format in FORMATS {
-            let repo = repository(format);
-            let head = Git::at(repo.path()).text(&["rev-parse", "HEAD"]).unwrap();
-            let id = ObjectId::parse(&head.to_ascii_uppercase()).unwrap();
-            assert_eq!(id.as_str(), head);
-            assert_eq!(id.short(7), &head[..7]);
-            assert!(!id.is_zero());
-        }
-        assert!(ObjectId::parse(&"0".repeat(64)).unwrap().is_zero());
-        for bad in ["", "abc", &"g".repeat(40), &"a".repeat(41)] {
-            assert!(ObjectId::parse(bad).is_err(), "{bad}");
-        }
     }
 
     /// The machine's own config does not reach a command: a home whose

@@ -712,8 +712,11 @@ impl crate::GitWorkspace {
     /// This working copy's rules: its `info/attributes` and each
     /// `.gitattributes` it has — the index's, and new ones its status shows.
     pub fn sync_rules(&self) -> Rules {
+        let Ok(repo) = self.repo() else {
+            return Rules::default();
+        };
         let mut found: BTreeSet<PathBuf> = BTreeSet::new();
-        if let Ok(index) = self.repo.index() {
+        if let Ok(index) = repo.index() {
             for entry in index.iter() {
                 let path = PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned());
                 if path.file_name().is_some_and(|n| n == ".gitattributes") {
@@ -727,7 +730,7 @@ impl crate::GitWorkspace {
             .include_ignored(false)
             .pathspec(".gitattributes")
             .pathspec("*/.gitattributes");
-        if let Ok(statuses) = self.repo.statuses(Some(&mut opts)) {
+        if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
             for entry in statuses.iter() {
                 if let Ok(path) = entry.path() {
                     if Path::new(path)
@@ -740,7 +743,7 @@ impl crate::GitWorkspace {
             }
         }
         let mut files: Vec<(PathBuf, String)> = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(self.repo.path().join("info/attributes")) {
+        if let Ok(text) = std::fs::read_to_string(repo.path().join("info/attributes")) {
             files.push((PathBuf::new(), text));
         }
         for path in found {
@@ -773,7 +776,10 @@ impl crate::GitWorkspace {
                 opts.pathspec(escape_pathspec(root));
             }
         }
-        let Ok(statuses) = self.repo.statuses(Some(&mut opts)) else {
+        let Ok(repo) = self.repo() else {
+            return Vec::new();
+        };
+        let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -804,7 +810,9 @@ impl crate::GitWorkspace {
     /// Whether `path` is ignored and not synced anyway: what the mirror
     /// leaves alone.
     pub(crate) fn ignored_unsynced(&self, path: &Path, rules: &Rules) -> bool {
-        self.repo.is_path_ignored(path).unwrap_or(true) && !rules.syncs(path)
+        self.repo()
+            .map_or(true, |repo| repo.is_path_ignored(path).unwrap_or(true))
+            && !rules.syncs(path)
     }
 }
 
@@ -844,7 +852,11 @@ impl Carried {
             Some(".gitignore") => return true,
             _ => {}
         }
-        !(self.git.repo.is_path_ignored(rel).unwrap_or(false) && !self.rules.syncs(rel))
+        !(self
+            .git
+            .repo()
+            .is_ok_and(|repo| repo.is_path_ignored(rel).unwrap_or(false))
+            && !self.rules.syncs(rel))
     }
 }
 

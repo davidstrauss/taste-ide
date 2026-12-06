@@ -44,8 +44,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::Oid;
 use anyhow::{bail, Context, Result};
-use git2::{Delta, Oid};
+use git2::Delta;
 
 use crate::GitWorkspace;
 
@@ -83,9 +84,9 @@ struct ScopeRules {
 /// sides hold unchanged stays in the archive until either side changes it,
 /// which comes to the same writes.
 struct RulesSeen {
-    archive: Oid,
-    folder_tree: Oid,
-    target: Oid,
+    archive: git2::Oid,
+    folder_tree: git2::Oid,
+    target: git2::Oid,
     extra: Vec<u8>,
     rules: ScopeRules,
 }
@@ -95,23 +96,30 @@ impl RulesSeen {
     fn holds(
         &self,
         git: &GitWorkspace,
-        archive: Oid,
-        folder_tree: Oid,
-        target: Oid,
+        archive: git2::Oid,
+        folder_tree: git2::Oid,
+        target: git2::Oid,
         extra: &[u8],
     ) -> bool {
         let rule_file = |path: &Path| {
             path.file_name()
                 .is_some_and(|name| name == ".gitignore" || name == ".gitattributes")
         };
-        let untouched = |from: Oid, to: Oid| -> bool {
+        let untouched = |from: git2::Oid, to: git2::Oid| -> bool {
             if from == to {
                 return true;
             }
-            let (Ok(from), Ok(to)) = (git.repo.find_tree(from), git.repo.find_tree(to)) else {
+            let (Ok(from), Ok(to)) = (
+                git.repo().unwrap().find_tree(from),
+                git.repo().unwrap().find_tree(to),
+            ) else {
                 return false;
             };
-            let Ok(diff) = git.repo.diff_tree_to_tree(Some(&from), Some(&to), None) else {
+            let Ok(diff) = git
+                .repo()
+                .unwrap()
+                .diff_tree_to_tree(Some(&from), Some(&to), None)
+            else {
                 return false;
             };
             !diff.deltas().any(|delta| {
@@ -163,6 +171,10 @@ pub use crate::plan::{Resolve, Side};
 /// A path's entry in a working copy, as a tree holds it: its blob and its
 /// mode.
 pub type Entry = (Oid, i32);
+
+/// [`Entry`] as libgit2 names its blob, for the bodies still on libgit2;
+/// goes in batch 6 (docs/spikes/git-cli.md).
+type RawEntry = (git2::Oid, i32);
 
 /// One of the folder's writes for the checkout: the entry, with its bytes,
 /// and what the checkout must still hold at its path for it to land
@@ -218,7 +230,7 @@ impl Head {
             Some(target) => target
                 .strip_prefix("refs/heads/")
                 .map(|b| Head::Branch(b.to_string())),
-            None => Oid::from_str(text).ok().map(Head::Commit),
+            None => Oid::parse(text).ok().map(Head::Commit),
         }
     }
 
@@ -301,9 +313,9 @@ const RETIRED_HELD_FILE: &str = "taste-mirror-held";
 
 /// The commit a snapshot names in its message ("taste snapshot against
 /// <oid>"), if it names one.
-fn snapshot_base(message: &str) -> Option<Oid> {
+fn snapshot_base(message: &str) -> Option<git2::Oid> {
     let rest = message.trim().strip_prefix("taste snapshot against ")?;
-    Oid::from_str(rest.split_whitespace().next()?).ok()
+    git2::Oid::from_str(rest.split_whitespace().next()?).ok()
 }
 
 /// A directory with no file or link anywhere under it: nothing, to git and
@@ -367,6 +379,7 @@ impl GitWorkspace {
         if !git2::Reference::is_valid_name(&local) {
             bail!("{branch} is not a branch name");
         }
+        let (tip, snapshot) = (tip.to_git2()?, snapshot.to_git2()?);
         self.mirror_at(Some(&local), Some(tip), snapshot, resolve, checkout, room)
     }
 
@@ -396,7 +409,14 @@ impl GitWorkspace {
         if self.unborn_branch().as_deref() != Some(branch) {
             bail!("this folder is not on {branch} with no commit yet");
         }
-        self.mirror_at(Some(&local), None, snapshot, resolve, checkout, room)
+        self.mirror_at(
+            Some(&local),
+            None,
+            snapshot.to_git2()?,
+            resolve,
+            checkout,
+            room,
+        )
     }
 
     /// [`Self::mirror_from_within`] for a checkout whose HEAD is detached
@@ -409,6 +429,7 @@ impl GitWorkspace {
         checkout: &dyn CheckoutWriter,
         room: &dyn Fn(u64) -> Option<String>,
     ) -> Result<Mirror> {
+        let (tip, snapshot) = (tip.to_git2()?, snapshot.to_git2()?);
         self.mirror_at(None, Some(tip), snapshot, resolve, checkout, room)
     }
 
@@ -422,8 +443,8 @@ impl GitWorkspace {
     fn mirror_at(
         &self,
         local: Option<&str>,
-        tip: Option<Oid>,
-        snapshot: Oid,
+        tip: Option<git2::Oid>,
+        snapshot: git2::Oid,
         resolve: Option<&Resolve>,
         checkout: &dyn CheckoutWriter,
         room: &dyn Fn(u64) -> Option<String>,
@@ -431,20 +452,20 @@ impl GitWorkspace {
         let branch = local.map(|l| l.trim_start_matches("refs/heads/").to_string());
         let tip_commit = tip
             .map(|tip| {
-                self.repo
+                self.repo()?
                     .find_commit(tip)
                     .with_context(|| format!("finding the checkout's tip {tip}"))
             })
             .transpose()?;
         let snap = self
-            .repo
+            .repo()?
             .find_commit(snapshot)
             .with_context(|| format!("finding the snapshot {snapshot}"))?;
         if let Some(reason) = self.mirror_paused()? {
             return Ok(Mirror::Paused { reason });
         }
         // A list of held paths an earlier version kept; nothing reads it.
-        let _ = std::fs::remove_file(self.repo.path().join(RETIRED_HELD_FILE));
+        let _ = std::fs::remove_file(self.repo()?.path().join(RETIRED_HELD_FILE));
         let target = snap.tree()?;
         let message = snap.message().unwrap_or("");
         let current = match &tip_commit {
@@ -493,13 +514,13 @@ impl GitWorkspace {
         // the folder's own HEAD, which a folder with no uncommitted work
         // matches and one with some does not.
         let archive_tree = match self.read_ref(MIRROR_REF)? {
-            Some(oid) => self.repo.find_commit(oid)?.tree_id(),
-            None => match self.repo.head().ok().and_then(|h| h.peel_to_tree().ok()) {
+            Some(oid) => self.repo()?.find_commit(oid.to_git2()?)?.tree_id(),
+            None => match self.repo()?.head().ok().and_then(|h| h.peel_to_tree().ok()) {
                 Some(tree) => tree.id(),
-                None => self.repo.treebuilder(None)?.write()?,
+                None => self.repo()?.treebuilder(None)?.write()?,
             },
         };
-        let folder_tree = self.worktree_tree()?;
+        let folder_tree = self.worktree_tree()?.to_git2()?;
         // Each side's rules, its own: the folder's from its disk, the
         // checkout's — what it ignores and what syncs anyway — from its
         // snapshot. A path is in scope only where both sides have it so.
@@ -526,12 +547,12 @@ impl GitWorkspace {
                 theirs: {
                     let mut rules = crate::sync_ignored::Rules::default();
                     rules.add_set(crate::sync_ignored::attribute_files_in_tree(
-                        &self.repo,
+                        self.repo()?,
                         target.id(),
                     ));
                     rules
                 },
-                theirs_ignore: crate::sync_ignored::ignores_in_tree(&self.repo, target.id()),
+                theirs_ignore: crate::sync_ignored::ignores_in_tree(self.repo()?, target.id()),
             },
         };
         let (archive, folder, theirs) = if scoped {
@@ -594,7 +615,7 @@ impl GitWorkspace {
             .map(|w| {
                 Ok(Send {
                     change: self.change_for(&w.path, w.entry)?,
-                    expect: w.expect,
+                    expect: w.expect.map(|(id, mode)| (Oid::from_git2(id), mode)),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -617,28 +638,28 @@ impl GitWorkspace {
         // HEAD moved. An index the user staged in, at the tip already, is
         // theirs and stays.
         let on_branch = self.head_ref_name().as_deref() == local;
-        let at_tip = self.repo.head().ok().and_then(|h| h.target()) == tip;
+        let at_tip = self.repo()?.head().ok().and_then(|h| h.target()) == tip;
         // With no tip there is nowhere to move to: the folder is on the
         // branch already ([`Self::mirror_unborn_within`]), with no commit.
         if let (Some(tip), Some(tip_commit), false) = (tip, &tip_commit, on_branch && at_tip) {
             match (local, branch.as_deref()) {
                 (Some(local), Some(branch)) => {
-                    self.set_ref(local, tip)?;
+                    self.set_ref(local, Oid::from_git2(tip))?;
                     if !on_branch {
-                        self.repo
+                        self.repo()?
                             .set_head(local)
                             .with_context(|| format!("switching this folder to {branch}"))?;
                     }
                 }
                 _ => self
-                    .repo
+                    .repo()?
                     .set_head_detached(tip)
                     .with_context(|| format!("detaching this folder at {tip}"))?,
             }
             // The index is the tip's tree: the checkout's changes read as
             // changes here, as they do there. What it has STAGED is not
             // carried — a snapshot holds a working copy, not an index.
-            let mut index = self.repo.index()?;
+            let mut index = self.repo()?.index()?;
             index.read_tree(&tip_commit.tree()?)?;
             index.write()?;
         }
@@ -694,10 +715,10 @@ impl GitWorkspace {
     /// A switch to a branch of the folder's own is not a pause any more:
     /// the folder goes back to Personal's branch (`switched_here`).
     fn mirror_paused(&self) -> Result<Option<String>> {
-        if self.repo.path().join("index.lock").exists() {
+        if self.repo()?.path().join("index.lock").exists() {
             return Ok(Some("git is working in this folder".into()));
         }
-        let what = match self.repo.state() {
+        let what = match self.repo()?.state() {
             git2::RepositoryState::Clean => None,
             git2::RepositoryState::Merge => Some("a merge"),
             git2::RepositoryState::Revert | git2::RepositoryState::RevertSequence => {
@@ -729,7 +750,7 @@ impl GitWorkspace {
         };
         let recorded = self
             .read_ref(MIRROR_REF)?
-            .and_then(|oid| self.repo.find_commit(oid).ok())
+            .and_then(|oid| self.repo().ok()?.find_commit(oid.to_git2().ok()?).ok())
             .and_then(|c| {
                 let message = c.message().ok()?.to_string();
                 Some(
@@ -752,14 +773,15 @@ impl GitWorkspace {
         let Some(tip) = self.read_ref(&local)? else {
             bail!("this folder has no branch {branch}");
         };
-        let tree = self.repo.find_commit(tip)?.tree_id();
+        let tree = self.repo()?.find_commit(tip.to_git2()?)?.tree_id();
         self.record_mirror(tree, &local, "")
     }
 
     /// Record that Personal followed this folder to its detached HEAD at
     /// `tip`, as [`Self::record_switch`] does for a branch.
     pub fn record_switch_detached(&self, tip: Oid) -> Result<()> {
-        let tree = self.repo.find_commit(tip)?.tree_id();
+        let tip = tip.to_git2()?;
+        let tree = self.repo()?.find_commit(tip)?.tree_id();
         self.record_at(tree, None, Some(tip))
     }
 
@@ -767,17 +789,18 @@ impl GitWorkspace {
     /// detached at; `None` for a branch with no commit yet.
     pub fn checked_out(&self) -> Option<Head> {
         match self.head_ref_name() {
-            Some(local) => self.repo.head().ok().and(
+            Some(local) => self.repo().ok()?.head().ok().and(
                 local
                     .strip_prefix("refs/heads/")
                     .map(|b| Head::Branch(b.to_string())),
             ),
             None => self
-                .repo
+                .repo()
+                .ok()?
                 .head()
                 .ok()
                 .and_then(|h| h.target())
-                .map(Head::Commit),
+                .map(|tip| Head::Commit(Oid::from_git2(tip))),
         }
     }
 
@@ -787,7 +810,7 @@ impl GitWorkspace {
         let Some(oid) = self.read_ref(MIRROR_REF)? else {
             return Ok(None);
         };
-        let last = self.repo.find_commit(oid)?;
+        let last = self.repo()?.find_commit(oid.to_git2()?)?;
         let message = last.message().unwrap_or_default();
         let Some(on) = message
             .strip_prefix(RECORDED_ON)
@@ -799,7 +822,7 @@ impl GitWorkspace {
             return Ok(message
                 .lines()
                 .find_map(|line| line.strip_prefix(RECORDED_TIP))
-                .and_then(|tip| Oid::from_str(tip.trim()).ok())
+                .and_then(|tip| Oid::parse(tip).ok())
                 .map(Head::Commit));
         }
         Ok(on
@@ -809,7 +832,12 @@ impl GitWorkspace {
 
     /// [`Self::record_mirror`] for either position: the branch `local`
     /// names, or — `None` — a HEAD detached at `tip`.
-    fn record_at(&self, tree: Oid, local: Option<&str>, tip: Option<Oid>) -> Result<()> {
+    fn record_at(
+        &self,
+        tree: git2::Oid,
+        local: Option<&str>,
+        tip: Option<git2::Oid>,
+    ) -> Result<()> {
         self.record_observed(tree, local, tip, None)
     }
 
@@ -818,10 +846,10 @@ impl GitWorkspace {
     /// ([`Self::recorded_observation`]).
     fn record_observed(
         &self,
-        tree: Oid,
+        tree: git2::Oid,
         local: Option<&str>,
-        tip: Option<Oid>,
-        observed: Option<(Oid, bool)>,
+        tip: Option<git2::Oid>,
+        observed: Option<(git2::Oid, bool)>,
     ) -> Result<()> {
         let observed = observed
             .map(|(snapshot, wrote)| {
@@ -847,27 +875,32 @@ impl GitWorkspace {
     pub fn snapshot_written_over(&self) -> Result<Option<Oid>> {
         Ok(self
             .recorded_observation()?
-            .and_then(|(snapshot, wrote)| wrote.then_some(snapshot)))
+            .and_then(|(snapshot, wrote)| wrote.then_some(Oid::from_git2(snapshot))))
     }
 
     /// The snapshot the pass that last recorded the archive observed the
     /// checkout through, and whether that pass wrote into the checkout.
-    fn recorded_observation(&self) -> Result<Option<(Oid, bool)>> {
+    fn recorded_observation(&self) -> Result<Option<(git2::Oid, bool)>> {
         let Some(oid) = self.read_ref(MIRROR_REF)? else {
             return Ok(None);
         };
-        let last = self.repo.find_commit(oid)?;
+        let last = self.repo()?.find_commit(oid.to_git2()?)?;
         let message = last.message().unwrap_or_default();
         Ok(message
             .lines()
             .find_map(|line| line.strip_prefix(RECORDED_SNAPSHOT))
-            .and_then(|id| Oid::from_str(id.trim()).ok())
+            .and_then(|id| git2::Oid::from_str(id.trim()).ok())
             .map(|id| (id, message.lines().any(|line| line == RECORDED_WROTE))))
     }
 
-    fn record_mirror_detached(&self, tree: Oid, tip: Oid, observed: &str) -> Result<()> {
+    fn record_mirror_detached(
+        &self,
+        tree: git2::Oid,
+        tip: git2::Oid,
+        observed: &str,
+    ) -> Result<()> {
         if self.read_ref(RETIRED_SENT_REF)?.is_some() {
-            if let Ok(mut sent) = self.repo.find_reference(RETIRED_SENT_REF) {
+            if let Ok(mut sent) = self.repo()?.find_reference(RETIRED_SENT_REF) {
                 sent.delete()?;
             }
         }
@@ -875,17 +908,17 @@ impl GitWorkspace {
             "{RECORDED_ON}{DETACHED}\n\nThe folder as the IDE last wrote it.\n\n{RECORDED_TIP}{tip}{observed}"
         );
         if let Some(oid) = self.read_ref(MIRROR_REF)? {
-            let last = self.repo.find_commit(oid)?;
+            let last = self.repo()?.find_commit(oid.to_git2()?)?;
             if last.tree_id() == tree && last.message().ok() == Some(message.as_str()) {
                 return Ok(());
             }
         }
-        let tree = self.repo.find_tree(tree)?;
+        let tree = self.repo()?.find_tree(tree)?;
         let signature = crate::nobody_signature()?;
         let commit = self
-            .repo
+            .repo()?
             .commit(None, &signature, &signature, &message, &tree, &[])?;
-        self.set_ref(MIRROR_REF, commit)
+        self.set_ref(MIRROR_REF, Oid::from_git2(commit))
     }
 
     /// The branch the mirror last recorded the two agreeing on.
@@ -893,7 +926,7 @@ impl GitWorkspace {
         let Some(oid) = self.read_ref(MIRROR_REF)? else {
             return Ok(None);
         };
-        let last = self.repo.find_commit(oid)?;
+        let last = self.repo()?.find_commit(oid.to_git2()?)?;
         Ok(last
             .message()
             .ok()
@@ -909,7 +942,7 @@ impl GitWorkspace {
         let Some(oid) = self.read_ref(MIRROR_REF)? else {
             return Ok(None);
         };
-        let last = self.repo.find_commit(oid)?;
+        let last = self.repo()?.find_commit(oid.to_git2()?)?;
         let message = last.message().unwrap_or_default();
         if message.lines().next() != Some(format!("{RECORDED_ON}refs/heads/{branch}").as_str()) {
             return Ok(None);
@@ -917,7 +950,7 @@ impl GitWorkspace {
         Ok(message
             .lines()
             .find_map(|line| line.strip_prefix(RECORDED_TIP))
-            .and_then(|tip| Oid::from_str(tip.trim()).ok()))
+            .and_then(|tip| Oid::parse(tip).ok()))
     }
 
     /// The paths where any of `others` differs from `base`: every path a
@@ -929,15 +962,15 @@ impl GitWorkspace {
     /// rather than 28,000 paths three times over (2026-10-26).
     fn changed_paths(
         &self,
-        base: Oid,
-        others: &[Oid],
+        base: git2::Oid,
+        others: &[git2::Oid],
     ) -> Result<std::collections::BTreeSet<PathBuf>> {
-        let base = self.repo.find_tree(base)?;
+        let base = self.repo()?.find_tree(base)?;
         let mut paths = std::collections::BTreeSet::new();
         for other in others {
-            let other = self.repo.find_tree(*other)?;
+            let other = self.repo()?.find_tree(*other)?;
             let diff = self
-                .repo
+                .repo()?
                 .diff_tree_to_tree(Some(&base), Some(&other), None)?;
             for delta in diff.deltas() {
                 for file in [delta.old_file(), delta.new_file()] {
@@ -953,10 +986,10 @@ impl GitWorkspace {
     /// [`Self::entries`], for `paths` alone.
     fn entries_at(
         &self,
-        tree: Oid,
+        tree: git2::Oid,
         paths: &std::collections::BTreeSet<PathBuf>,
-    ) -> Result<std::collections::BTreeMap<PathBuf, Entry>> {
-        let tree = self.repo.find_tree(tree)?;
+    ) -> Result<std::collections::BTreeMap<PathBuf, RawEntry>> {
+        let tree = self.repo()?.find_tree(tree)?;
         let mut out = std::collections::BTreeMap::new();
         for path in paths {
             if let Ok(entry) = tree.get_path(path) {
@@ -975,10 +1008,10 @@ impl GitWorkspace {
     /// whole as [`Self::tree_from`] builds it.
     fn tree_updated(
         &self,
-        base: Oid,
-        before: &std::collections::BTreeMap<PathBuf, Entry>,
-        after: &std::collections::BTreeMap<PathBuf, Entry>,
-    ) -> Result<Oid> {
+        base: git2::Oid,
+        before: &std::collections::BTreeMap<PathBuf, RawEntry>,
+        after: &std::collections::BTreeMap<PathBuf, RawEntry>,
+    ) -> Result<git2::Oid> {
         let touched: Vec<&PathBuf> = before
             .keys()
             .chain(after.keys())
@@ -987,7 +1020,7 @@ impl GitWorkspace {
         if touched.is_empty() {
             return Ok(base);
         }
-        let base_tree = self.repo.find_tree(base)?;
+        let base_tree = self.repo()?.find_tree(base)?;
         let mut update = git2::build::TreeUpdateBuilder::new();
         for path in &touched {
             match after.get(*path) {
@@ -999,7 +1032,7 @@ impl GitWorkspace {
                 }
             }
         }
-        if let Ok(tree) = update.create_updated(&self.repo, &base_tree) {
+        if let Ok(tree) = update.create_updated(self.repo()?, &base_tree) {
             return Ok(tree);
         }
         let mut whole = self.entries(base)?;
@@ -1021,7 +1054,7 @@ impl GitWorkspace {
     fn rule_extras(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for file in ["info/exclude", "info/attributes"] {
-            out.extend(std::fs::read(self.repo.path().join(file)).unwrap_or_default());
+            out.extend(std::fs::read(self.git_dir.join(file)).unwrap_or_default());
             out.push(0);
         }
         out
@@ -1031,8 +1064,8 @@ impl GitWorkspace {
     /// path by path. A submodule's pointer is a commit in another
     /// repository, synced as a pair of its own (`taste_devcontainer::peer`),
     /// and is not in it.
-    fn entries(&self, tree: Oid) -> Result<std::collections::BTreeMap<PathBuf, Entry>> {
-        let tree = self.repo.find_tree(tree)?;
+    fn entries(&self, tree: git2::Oid) -> Result<std::collections::BTreeMap<PathBuf, RawEntry>> {
+        let tree = self.repo()?.find_tree(tree)?;
         let mut out = std::collections::BTreeMap::new();
         tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
             if entry.kind() == Some(git2::ObjectType::Blob) {
@@ -1051,11 +1084,11 @@ impl GitWorkspace {
     /// directory's place.
     fn tree_from(
         &self,
-        base: Oid,
-        copy: &std::collections::BTreeMap<PathBuf, Entry>,
-    ) -> Result<Oid> {
+        base: git2::Oid,
+        copy: &std::collections::BTreeMap<PathBuf, RawEntry>,
+    ) -> Result<git2::Oid> {
         let mut index = git2::Index::new()?;
-        let mut add = |path: &[u8], id: Oid, mode: u32| {
+        let mut add = |path: &[u8], id: git2::Oid, mode: u32| {
             index.add(&git2::IndexEntry {
                 ctime: git2::IndexTime::new(0, 0),
                 mtime: git2::IndexTime::new(0, 0),
@@ -1074,7 +1107,7 @@ impl GitWorkspace {
         for (path, (id, mode)) in copy {
             add(path.as_os_str().as_bytes(), *id, *mode as u32)?;
         }
-        let base = self.repo.find_tree(base)?;
+        let base = self.repo()?.find_tree(base)?;
         let mut pointers = Vec::new();
         base.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
             if entry.filemode() == i32::from(git2::FileMode::Commit) {
@@ -1094,16 +1127,16 @@ impl GitWorkspace {
                 add(&path, id, u32::from(git2::FileMode::Commit))?;
             }
         }
-        Ok(index.write_tree_to(&self.repo)?)
+        Ok(index.write_tree_to(self.repo()?)?)
     }
 
     /// The entry at `path` as the checkout should take it: its bytes, its
     /// executable bit, a link as a link, absent as a removal.
-    fn change_for(&self, path: &Path, entry: Option<Entry>) -> Result<Change> {
+    fn change_for(&self, path: &Path, entry: Option<RawEntry>) -> Result<Change> {
         Ok(match entry {
             Some((id, mode)) => Change {
                 path: path.to_path_buf(),
-                content: Some(self.repo.find_blob(id)?.content().to_vec()),
+                content: Some(self.repo()?.find_blob(id)?.content().to_vec()),
                 executable: mode == i32::from(git2::FileMode::BlobExecutable),
                 link: mode == i32::from(git2::FileMode::Link),
             },
@@ -1135,7 +1168,7 @@ impl GitWorkspace {
         let Some(oid) = self.read_ref(MIRROR_REF)? else {
             return Ok(false);
         };
-        let last = self.repo.find_commit(oid)?;
+        let last = self.repo()?.find_commit(oid.to_git2()?)?;
         let message = last.message().unwrap_or_default();
         if message.lines().next() != Some(format!("{RECORDED_ON}{local}").as_str()) {
             return Ok(false);
@@ -1144,11 +1177,11 @@ impl GitWorkspace {
             .lines()
             .find_map(|line| line.strip_prefix(RECORDED_TIP))
         {
-            return Ok(Oid::from_str(tip.trim()).ok() == Some(mine));
+            return Ok(Oid::parse(tip).ok() == Some(mine));
         }
-        let mine_tree = self.repo.find_commit(mine)?.tree()?;
+        let mine_tree = self.repo()?.find_commit(mine.to_git2()?)?.tree()?;
         let diff = self
-            .repo
+            .repo()?
             .diff_tree_to_tree(Some(&mine_tree), Some(&last.tree()?), None)?;
         Ok(diff.deltas().all(|delta| delta.status() == Delta::Added))
     }
@@ -1157,9 +1190,9 @@ impl GitWorkspace {
     /// with the branch the folder is on (`local`), which is how a switch
     /// the user makes here is told from one the checkout made
     /// ([`Self::switched_here`]). What was sent before is agreement now.
-    fn record_mirror(&self, tree: Oid, local: &str, observed: &str) -> Result<()> {
+    fn record_mirror(&self, tree: git2::Oid, local: &str, observed: &str) -> Result<()> {
         if self.read_ref(RETIRED_SENT_REF)?.is_some() {
-            if let Ok(mut sent) = self.repo.find_reference(RETIRED_SENT_REF) {
+            if let Ok(mut sent) = self.repo()?.find_reference(RETIRED_SENT_REF) {
                 sent.delete()?;
             }
         }
@@ -1173,24 +1206,24 @@ impl GitWorkspace {
         let message =
             format!("{RECORDED_ON}{local}\n\nThe folder as the IDE last wrote it.{tip}{observed}");
         if let Some(oid) = self.read_ref(MIRROR_REF)? {
-            let last = self.repo.find_commit(oid)?;
+            let last = self.repo()?.find_commit(oid.to_git2()?)?;
             if last.tree_id() == tree && last.message().ok() == Some(message.as_str()) {
                 return Ok(());
             }
         }
-        let tree = self.repo.find_tree(tree)?;
+        let tree = self.repo()?.find_tree(tree)?;
         let signature = crate::nobody_signature()?;
         let commit = self
-            .repo
+            .repo()?
             .commit(None, &signature, &signature, &message, &tree, &[])?;
-        self.set_ref(MIRROR_REF, commit)
+        self.set_ref(MIRROR_REF, Oid::from_git2(commit))
     }
 
     /// The bytes `writes` would put in the folder: every file whole — the
     /// room a write needs at its peak, since each is staged beside its old
     /// copy before replacing it.
-    fn bytes_of(&self, writes: &[crate::plan::Write<Entry>]) -> Result<u64> {
-        let odb = self.repo.odb()?;
+    fn bytes_of(&self, writes: &[crate::plan::Write<RawEntry>]) -> Result<u64> {
+        let odb = self.repo()?.odb()?;
         let mut bytes = 0u64;
         for (id, _) in writes.iter().filter_map(|w| w.entry) {
             if let Ok((size, _)) = odb.read_header(id) {
@@ -1203,7 +1236,7 @@ impl GitWorkspace {
     /// What the folder's disk holds at `rel` now, as an entry: `Ok(None)`
     /// for nothing there, `Err` for something no entry describes — a
     /// directory, a socket — which no write expects.
-    fn on_disk(&self, rel: &Path) -> Result<Option<Entry>, ()> {
+    fn on_disk(&self, rel: &Path) -> Result<Option<RawEntry>, ()> {
         let absolute = self.workdir.join(rel);
         let meta = match std::fs::symlink_metadata(&absolute) {
             Ok(meta) => meta,
@@ -1212,7 +1245,7 @@ impl GitWorkspace {
         };
         if meta.file_type().is_symlink() {
             let target = std::fs::read_link(&absolute).map_err(|_| ())?;
-            let id = Oid::hash_object(git2::ObjectType::Blob, target.as_os_str().as_bytes())
+            let id = git2::Oid::hash_object(git2::ObjectType::Blob, target.as_os_str().as_bytes())
                 .map_err(|_| ())?;
             return Ok(Some((id, i32::from(git2::FileMode::Link))));
         }
@@ -1229,7 +1262,7 @@ impl GitWorkspace {
         };
         let id = match crate::snapshot::hashed_before(&absolute, &meta) {
             Some(id) => id,
-            None => Oid::hash_file(git2::ObjectType::Blob, &absolute).map_err(|_| ())?,
+            None => git2::Oid::hash_file(git2::ObjectType::Blob, &absolute).map_err(|_| ())?,
         };
         Ok(Some((id, i32::from(mode))))
     }
@@ -1245,9 +1278,9 @@ impl GitWorkspace {
     /// folder, a directory on the way that is a link, and a staging name
     /// planted as one — the checkout chose these paths, and it does not get
     /// to choose where on this host they land. Which landed, in order.
-    fn apply_to_folder(&self, writes: &[crate::plan::Write<Entry>]) -> Result<Vec<bool>> {
+    fn apply_to_folder(&self, writes: &[crate::plan::Write<RawEntry>]) -> Result<Vec<bool>> {
         let mut landed = vec![false; writes.len()];
-        let still = |w: &crate::plan::Write<Entry>| self.on_disk(&w.path) == Ok(w.expect);
+        let still = |w: &crate::plan::Write<RawEntry>| self.on_disk(&w.path) == Ok(w.expect);
         let mut removals: Vec<usize> = (0..writes.len())
             .filter(|i| writes[*i].entry.is_none())
             .collect();
@@ -1256,7 +1289,7 @@ impl GitWorkspace {
         // appeared at the last moment — costs that path, said in the log,
         // and not the pass: it did not land, so the archive does not
         // record it, and the next pass decides it again (P10).
-        let failed = |w: &crate::plan::Write<Entry>, e: anyhow::Error| {
+        let failed = |w: &crate::plan::Write<RawEntry>, e: anyhow::Error| {
             tracing::warn!("not writing {} in the folder: {e:#}", w.path.display());
             false
         };
@@ -1286,7 +1319,7 @@ impl GitWorkspace {
                     remove_empty_dirs(&dir);
                 }
             }
-            let blob = self.repo.find_blob(id)?;
+            let blob = self.repo()?.find_blob(id)?;
             let ready = || still(w);
             let written = if mode == i32::from(git2::FileMode::Link) {
                 crate::beneath::write_link_if(
@@ -1405,7 +1438,7 @@ mod tests {
         folder: &GitWorkspace,
         folder_dir: &Path,
         edit: impl FnOnce(&Path, &GitWorkspace),
-    ) -> (Oid, Oid) {
+    ) -> (git2::Oid, git2::Oid) {
         let vm = tempfile::tempdir().unwrap();
         let repo = git2::Repository::clone(folder_dir.to_str().unwrap(), vm.path()).unwrap();
         let mut config = repo.config().unwrap();
@@ -1414,7 +1447,7 @@ mod tests {
         drop(repo);
         let ws = GitWorkspace::discover(vm.path()).unwrap();
         edit(vm.path(), &ws);
-        let tip = ws.repo.head().unwrap().target().unwrap();
+        let tip = ws.repo().unwrap().head().unwrap().target().unwrap();
         let snap = ws
             .snapshot_worktree("refs/taste/snapshot/primary")
             .unwrap()
@@ -1435,7 +1468,7 @@ mod tests {
             )
             .unwrap();
         let _ = folder;
-        (tip, snap)
+        (tip, snap.to_git2().unwrap())
     }
 
     /// A folder with `a.txt` committed, mirrored once with a checkout that
@@ -1448,8 +1481,14 @@ mod tests {
         let main = ws.branch_name().unwrap();
         let (tip, snap) = checkout_state(&ws, dir.path(), |_, _| {});
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         (dir, ws, main)
     }
@@ -1475,16 +1514,28 @@ mod tests {
         // data/ outright, and a path one side ignores is left on both.
         let (tip, snap) = checkout_state(&ws, dir.path(), checkout);
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         assert!(dir.path().join(".gitattributes").exists());
         assert!(!dir.path().join("data/keep/model.bin").exists());
         // Then what it brings back.
         let (tip, snap) = checkout_state(&ws, dir.path(), checkout);
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("data/keep/model.bin")).unwrap(),
@@ -1498,7 +1549,16 @@ mod tests {
         fs::write(dir.path().join("data/keep/model.bin"), "retrained\n").unwrap();
         let (tip, snap) = checkout_state(&ws, dir.path(), checkout);
         let took = Took::default();
-        done(ws.mirror_from(&main, tip, snap, None, &took).unwrap());
+        done(
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+            )
+            .unwrap(),
+        );
         assert_eq!(
             took.sent(),
             vec![("data/keep/model.bin".into(), Some("retrained\n".into()))]
@@ -1526,8 +1586,14 @@ mod tests {
         });
 
         let pass = done(
-            ws.mirror_from("feature", tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                "feature",
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         assert!(pass.switched, "{pass:?}");
         assert_eq!(ws.branch_name().as_deref(), Some("feature"));
@@ -1552,8 +1618,14 @@ mod tests {
         // Again: nothing to do.
         assert_eq!(
             done(
-                ws.mirror_from("feature", tip, snap, None, &Took::default())
-                    .unwrap()
+                ws.mirror_from(
+                    "feature",
+                    Oid::from_git2(tip),
+                    Oid::from_git2(snap),
+                    None,
+                    &Took::default()
+                )
+                .unwrap()
             ),
             Pass::default()
         );
@@ -1577,8 +1649,14 @@ mod tests {
             vm_ws.commit("second").unwrap();
         });
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         assert!(ws.unmoved_since_mirror(&main).unwrap());
         fs::write(dir.path().join("c.txt"), "mine\n").unwrap();
@@ -1601,10 +1679,15 @@ mod tests {
         // The old format: the folder with an untracked file, no Tip line.
         fs::write(dir.path().join("untracked.txt"), "loose\n").unwrap();
         let tree = ws.worktree_tree().unwrap();
-        let tree = ws.repo.find_tree(tree).unwrap();
+        let tree = ws
+            .repo()
+            .unwrap()
+            .find_tree(tree.to_git2().unwrap())
+            .unwrap();
         let signature = crate::nobody_signature().unwrap();
         let old = ws
-            .repo
+            .repo()
+            .unwrap()
             .commit(
                 None,
                 &signature,
@@ -1614,7 +1697,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-        ws.set_ref(MIRROR_REF, old).unwrap();
+        ws.set_ref(MIRROR_REF, Oid::from_git2(old)).unwrap();
         assert!(ws.unmoved_since_mirror(&main).unwrap());
         fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
         ws.stage(Path::new("a.txt")).unwrap();
@@ -1633,7 +1716,16 @@ mod tests {
             fs::write(vm.join("a.txt"), "the vm moved on\n").unwrap();
         });
         let took = Took::default();
-        let pass = done(ws.mirror_from(&main, tip, snap, None, &took).unwrap());
+        let pass = done(
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+            )
+            .unwrap(),
+        );
         assert_eq!((pass.sent, pass.received, pass.missed), (1, 1, 0));
         assert_eq!(
             took.sent(),
@@ -1654,7 +1746,16 @@ mod tests {
         });
         let took = Took::default();
         assert_eq!(
-            done(ws.mirror_from(&main, tip, snap, None, &took).unwrap()),
+            done(
+                ws.mirror_from(
+                    &main,
+                    Oid::from_git2(tip),
+                    Oid::from_git2(snap),
+                    None,
+                    &took
+                )
+                .unwrap()
+            ),
             Pass::default()
         );
         assert!(took.sent().is_empty());
@@ -1673,7 +1774,16 @@ mod tests {
         };
         let (tip, snap) = checkout_state(&ws, dir.path(), checkout);
         let took = Took::default();
-        let pass = done(ws.mirror_from(&main, tip, snap, None, &took).unwrap());
+        let pass = done(
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+            )
+            .unwrap(),
+        );
         assert_eq!(pass.conflicts, vec![PathBuf::from("a.txt")]);
         assert_eq!(
             took.sent(),
@@ -1696,8 +1806,14 @@ mod tests {
         });
         let took = Took::default();
         let pass = done(
-            ws.mirror_from(&main, tip, snap, Some(&resolve), &took)
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                Some(&resolve),
+                &took,
+            )
+            .unwrap(),
         );
         assert!(pass.conflicts.is_empty(), "{pass:?}");
         assert!(took.sent().is_empty());
@@ -1719,7 +1835,16 @@ mod tests {
         fs::write(dir.path().join("a.txt"), "v1\n").unwrap();
         let (tip, snap) = checkout_state(&ws, dir.path(), |_, _| {});
         let took = Took::default();
-        done(ws.mirror_from(&main, tip, snap, None, &took).unwrap());
+        done(
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+            )
+            .unwrap(),
+        );
         assert_eq!(took.sent(), vec![("a.txt".into(), Some("v1\n".into()))]);
 
         fs::write(dir.path().join("a.txt"), "v2\n").unwrap();
@@ -1727,7 +1852,16 @@ mod tests {
             fs::write(vm.join("a.txt"), "v1\n").unwrap();
         });
         let took = Took::default();
-        let pass = done(ws.mirror_from(&main, tip, snap, None, &took).unwrap());
+        let pass = done(
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+            )
+            .unwrap(),
+        );
         assert!(pass.conflicts.is_empty(), "{pass:?}");
         assert_eq!(took.sent(), vec![("a.txt".into(), Some("v2\n".into()))]);
     }
@@ -1741,8 +1875,14 @@ mod tests {
         fs::write(dir.path().join("activity.qfx"), "statement\n").unwrap();
         let (tip, snap) = checkout_state(&ws, dir.path(), |_, _| {});
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
 
         // Renamed here; the checkout has the file under its first name.
@@ -1751,7 +1891,16 @@ mod tests {
             fs::write(vm.join("activity.qfx"), "statement\n").unwrap();
         });
         let took = Took::default();
-        done(ws.mirror_from(&main, tip, snap, None, &took).unwrap());
+        done(
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+            )
+            .unwrap(),
+        );
         assert_eq!(
             took.sent(),
             vec![
@@ -1765,8 +1914,14 @@ mod tests {
             fs::write(vm.join("amex.qfx"), "statement\n").unwrap();
         });
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         assert!(
             !dir.path().join("activity.qfx").exists(),
@@ -1797,7 +1952,16 @@ mod tests {
         *took.during.borrow_mut() = Some(Box::new(move || {
             fs::write(&saved, "saved meanwhile\n").unwrap();
         }));
-        let pass = done(ws.mirror_from(&main, tip, snap, None, &took).unwrap());
+        let pass = done(
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+            )
+            .unwrap(),
+        );
         assert_eq!((pass.sent, pass.received, pass.missed), (1, 0, 1));
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
@@ -1808,8 +1972,14 @@ mod tests {
             fs::write(vm.join("dropped.txt"), "mine\n").unwrap();
         });
         let pass = done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         assert_eq!(pass.conflicts, vec![PathBuf::from("a.txt")]);
         assert_eq!(
@@ -1821,14 +1991,20 @@ mod tests {
     #[test]
     fn a_branch_the_user_switched_to_here_pauses_the_mirror() {
         let (dir, ws, main) = agreed();
-        let head = ws.repo.head().unwrap().peel_to_commit().unwrap();
-        ws.repo.branch("mine", &head, false).unwrap();
-        ws.repo.set_head("refs/heads/mine").unwrap();
+        let head = ws.repo().unwrap().head().unwrap().peel_to_commit().unwrap();
+        ws.repo().unwrap().branch("mine", &head, false).unwrap();
+        ws.repo().unwrap().set_head("refs/heads/mine").unwrap();
         fs::write(dir.path().join("a.txt"), "on my branch\n").unwrap();
         let (tip, snap) = checkout_state(&ws, dir.path(), |_, _| {});
         assert!(matches!(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default()
+            )
+            .unwrap(),
             Mirror::Paused { .. }
         ));
         assert_eq!(
@@ -1850,29 +2026,50 @@ mod tests {
         let main = ws.branch_name().unwrap();
         let (tip, snap) = checkout_state(&ws, dir.path(), |_, _| {});
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
 
         let (tip2, snap2) = checkout_state(&ws, dir.path(), |vm, vm_ws| {
             fs::write(vm.join("b.txt"), "two\n").unwrap();
             vm_ws.stage(Path::new("b.txt")).unwrap();
             vm_ws.commit("second").unwrap();
-            let commit = vm_ws.repo.find_commit(first).unwrap();
+            let commit = vm_ws
+                .repo()
+                .unwrap()
+                .find_commit(first.to_git2().unwrap())
+                .unwrap();
             vm_ws
-                .repo
+                .repo()
+                .unwrap()
                 .checkout_tree(
                     commit.as_object(),
                     Some(git2::build::CheckoutBuilder::new().force()),
                 )
                 .unwrap();
-            vm_ws.repo.set_head_detached(first).unwrap();
+            vm_ws
+                .repo()
+                .unwrap()
+                .set_head_detached(first.to_git2().unwrap())
+                .unwrap();
             fs::write(vm.join("a.txt"), "edited while detached\n").unwrap();
         });
-        assert_eq!(tip2, first);
+        assert_eq!(tip2, first.to_git2().unwrap());
         done(
-            ws.mirror_detached_within(tip2, snap2, None, &Took::default(), &|_| None)
-                .unwrap(),
+            ws.mirror_detached_within(
+                Oid::from_git2(tip2),
+                Oid::from_git2(snap2),
+                None,
+                &Took::default(),
+                &|_| None,
+            )
+            .unwrap(),
         );
         assert_eq!(ws.checked_out(), Some(Head::Commit(first)));
         assert_eq!(
@@ -1887,8 +2084,14 @@ mod tests {
         // Again: nothing to do, and a detached folder is not a paused one.
         assert_eq!(
             done(
-                ws.mirror_detached_within(tip2, snap2, None, &Took::default(), &|_| None)
-                    .unwrap()
+                ws.mirror_detached_within(
+                    Oid::from_git2(tip2),
+                    Oid::from_git2(snap2),
+                    None,
+                    &Took::default(),
+                    &|_| None
+                )
+                .unwrap()
             ),
             Pass::default()
         );
@@ -1907,15 +2110,30 @@ mod tests {
         };
         let (tip, snap) = checkout_state(&ws, dir.path(), installed);
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         assert!(dir.path().join("dep/sub/x.txt").exists());
 
         fs::write(dir.path().join(".gitignore"), "/dep/\n").unwrap();
         let (tip, snap) = checkout_state(&ws, dir.path(), installed);
         let took = Took::default();
-        done(ws.mirror_from(&main, tip, snap, None, &took).unwrap());
+        done(
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+            )
+            .unwrap(),
+        );
         assert_eq!(
             took.sent(),
             vec![(".gitignore".into(), Some("/dep/\n".into()))]
@@ -1932,9 +2150,11 @@ mod tests {
         );
         assert_eq!(
             Head::parse(&format!("{oid}\n")),
-            Some(Head::Commit(Oid::from_str(oid).unwrap()))
+            Some(Head::Commit(Oid::from_git2(
+                git2::Oid::from_str(oid).unwrap()
+            )))
         );
-        let detached = Head::Commit(Oid::from_str(oid).unwrap());
+        let detached = Head::Commit(Oid::from_git2(git2::Oid::from_str(oid).unwrap()));
         assert_eq!(detached.commitish(), oid);
         assert_eq!(detached.describe(), "the commit 0123456");
     }
@@ -1955,8 +2175,14 @@ mod tests {
         });
         let main = ws.branch_name().unwrap();
         assert_eq!(
-            ws.mirror_from(&main, new_tip, old_snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(new_tip),
+                Oid::from_git2(old_snap),
+                None,
+                &Took::default()
+            )
+            .unwrap(),
             Mirror::Stale
         );
     }
@@ -1971,10 +2197,17 @@ mod tests {
         let asked = std::cell::Cell::new(0u64);
         let took = Took::default();
         let result = ws
-            .mirror_from_within(&main, tip, snap, None, &took, &|bytes| {
-                asked.set(bytes);
-                Some("no room".into())
-            })
+            .mirror_from_within(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+                &|bytes| {
+                    asked.set(bytes);
+                    Some("no room".into())
+                },
+            )
             .unwrap();
         assert_eq!(
             result,
@@ -1997,8 +2230,14 @@ mod tests {
         let main = ws.branch_name().unwrap();
         let (tip, snap) = checkout_state(&ws, dir.path(), |_, _| {});
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
 
         let (tip2, snap2) = checkout_state(&ws, dir.path(), |vm, _| {
@@ -2006,8 +2245,14 @@ mod tests {
             fs::write(vm.join("a"), "a file now\n").unwrap();
         });
         let pass = done(
-            ws.mirror_from(&main, tip2, snap2, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip2),
+                Oid::from_git2(snap2),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         assert_eq!((pass.received, pass.missed), (2, 0), "{pass:?}");
         assert_eq!(
@@ -2033,8 +2278,14 @@ mod tests {
             fs::write(vm.join("e"), "a file there\n").unwrap();
         });
         let pass = done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         assert_eq!((pass.received, pass.missed), (1, 0), "{pass:?}");
         assert_eq!(
@@ -2084,8 +2335,14 @@ mod tests {
         };
         let (tip, snap) = checkout_state(&ws, dir.path(), checkout);
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         assert_eq!(
             fs::read_to_string(dir.path().join(".env")).unwrap(),
@@ -2095,7 +2352,16 @@ mod tests {
         // The rule is gone here too now: the two versions are a conflict.
         let (tip, snap) = checkout_state(&ws, dir.path(), checkout);
         let took = Took::default();
-        let pass = done(ws.mirror_from(&main, tip, snap, None, &took).unwrap());
+        let pass = done(
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+            )
+            .unwrap(),
+        );
         assert_eq!(pass.conflicts, vec![PathBuf::from(".env")]);
         assert!(took.sent().is_empty());
         assert_eq!(
@@ -2123,8 +2389,14 @@ mod tests {
             fs::write(vm.join(".gitignore"), "/ext/\n").unwrap();
         });
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         fs::create_dir_all(dir.path().join("ext")).unwrap();
         fs::write(dir.path().join("ext/notes.txt"), "mine\n").unwrap();
@@ -2133,7 +2405,16 @@ mod tests {
         };
         let (tip, snap) = checkout_state(&ws, dir.path(), ignoring);
         let took = Took::default();
-        done(ws.mirror_from(&main, tip, snap, None, &took).unwrap());
+        done(
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+            )
+            .unwrap(),
+        );
         assert!(took.sent().is_empty(), "ignored for now");
 
         // ...and takes the rule back out.
@@ -2141,14 +2422,29 @@ mod tests {
             fs::write(vm.join(".gitignore"), "").unwrap();
         });
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         let (tip, snap) = checkout_state(&ws, dir.path(), |vm, _| {
             fs::write(vm.join(".gitignore"), "").unwrap();
         });
         let took = Took::default();
-        done(ws.mirror_from(&main, tip, snap, None, &took).unwrap());
+        done(
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &took,
+            )
+            .unwrap(),
+        );
         assert!(
             took.sent().iter().any(|(path, _)| path == "ext/notes.txt"),
             "{:?}",
@@ -2167,12 +2463,28 @@ mod tests {
         let (tip, snap) = checkout_state(&ws, dir.path(), |_, _| {});
         let took = Took::default();
         assert_eq!(
-            done(ws.mirror_from(&main, tip, snap, None, &took).unwrap()).sent,
+            done(
+                ws.mirror_from(
+                    &main,
+                    Oid::from_git2(tip),
+                    Oid::from_git2(snap),
+                    None,
+                    &took
+                )
+                .unwrap()
+            )
+            .sent,
             1
         );
         assert_eq!(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default()
+            )
+            .unwrap(),
             Mirror::Stale
         );
         assert_eq!(
@@ -2185,8 +2497,14 @@ mod tests {
         });
         assert_eq!(
             done(
-                ws.mirror_from(&main, tip, snap, None, &Took::default())
-                    .unwrap()
+                ws.mirror_from(
+                    &main,
+                    Oid::from_git2(tip),
+                    Oid::from_git2(snap),
+                    None,
+                    &Took::default()
+                )
+                .unwrap()
             ),
             Pass::default()
         );
@@ -2204,8 +2522,14 @@ mod tests {
         let main = ws.branch_name().unwrap();
         let (tip, snap) = checkout_state(&ws, dir.path(), |_, _| {});
         done(
-            ws.mirror_from(&main, tip, snap, None, &Took::default())
-                .unwrap(),
+            ws.mirror_from(
+                &main,
+                Oid::from_git2(tip),
+                Oid::from_git2(snap),
+                None,
+                &Took::default(),
+            )
+            .unwrap(),
         );
         assert_eq!(ws.read_ref(RETIRED_SENT_REF).unwrap(), None);
     }
@@ -2289,11 +2613,14 @@ mod tests {
         // The first commit taken here, the passes after it are the usual
         // ones, and find the two already agreeing.
         fetch(&["+refs/heads/*:refs/taste/vm/*"]);
-        let tip = theirs.repo.head().unwrap().target().unwrap();
-        ws.adopt_first_commit(&branch, tip).unwrap();
+        let tip = theirs.repo().unwrap().head().unwrap().target().unwrap();
+        ws.adopt_first_commit(&branch, Oid::from_git2(tip)).unwrap();
         let took = Took::default();
         assert_eq!(
-            done(ws.mirror_from(&branch, tip, snap, None, &took).unwrap()),
+            done(
+                ws.mirror_from(&branch, Oid::from_git2(tip), snap, None, &took)
+                    .unwrap()
+            ),
             Pass::default()
         );
         assert_eq!(
@@ -2307,7 +2634,7 @@ mod tests {
         let oid = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(
             snapshot_base(&format!("taste snapshot against {oid}")),
-            Some(Oid::from_str(oid).unwrap())
+            Some(git2::Oid::from_str(oid).unwrap())
         );
         assert_eq!(
             snapshot_base("taste snapshot against an unborn branch"),
@@ -2327,14 +2654,19 @@ mod tests {
         let root = dir.path();
         fs::write(root.join("a.txt"), "a\n").unwrap();
         fs::write(root.join("b.log"), "kept\n").unwrap();
-        let mut index = ws.repo.index().unwrap();
+        let mut index = ws.repo().unwrap().index().unwrap();
         index.add_path(Path::new("a.txt")).unwrap();
         index.add_path(Path::new("b.log")).unwrap();
         index.write().unwrap();
-        let tree = ws.repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let tree = ws
+            .repo()
+            .unwrap()
+            .find_tree(index.write_tree().unwrap())
+            .unwrap();
         let sig = git2::Signature::now("t", "t@t").unwrap();
         let tip = ws
-            .repo
+            .repo()
+            .unwrap()
             .commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
             .unwrap();
         let branch = ws.branch_name().unwrap();
@@ -2344,13 +2676,19 @@ mod tests {
                 .unwrap()
                 .commit;
             done(
-                ws.mirror_from(&branch, tip, snap, None, &Took::default())
+                ws.mirror_from(&branch, Oid::from_git2(tip), snap, None, &Took::default())
                     .unwrap(),
             );
         };
         let archived = |path: &str| {
             let archive = ws.read_ref(MIRROR_REF).unwrap().unwrap();
-            let tree = ws.repo.find_commit(archive).unwrap().tree().unwrap();
+            let tree = ws
+                .repo()
+                .unwrap()
+                .find_commit(archive.to_git2().unwrap())
+                .unwrap()
+                .tree()
+                .unwrap();
             tree.get_path(Path::new(path)).is_ok()
         };
         pass();
@@ -2391,15 +2729,20 @@ mod tests {
                 fs::write(sub.join(format!("f{f}.c")), format!("int f{d}_{f};\n")).unwrap();
             }
         }
-        let mut index = ws.repo.index().unwrap();
+        let mut index = ws.repo().unwrap().index().unwrap();
         index
             .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
             .unwrap();
         index.write().unwrap();
-        let tree = ws.repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let tree = ws
+            .repo()
+            .unwrap()
+            .find_tree(index.write_tree().unwrap())
+            .unwrap();
         let sig = git2::Signature::now("t", "t@t").unwrap();
         let tip = ws
-            .repo
+            .repo()
+            .unwrap()
             .commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
             .unwrap();
         let branch = ws.branch_name().unwrap();
@@ -2416,14 +2759,14 @@ mod tests {
         let first = snap();
         time("first pass (records the archive)", &mut || {
             done(
-                ws.mirror_from(&branch, tip, first, None, &Took::default())
+                ws.mirror_from(&branch, Oid::from_git2(tip), first, None, &Took::default())
                     .unwrap(),
             );
         });
         let second = snap();
         time("a pass with nothing to do", &mut || {
             done(
-                ws.mirror_from(&branch, tip, second, None, &Took::default())
+                ws.mirror_from(&branch, Oid::from_git2(tip), second, None, &Took::default())
                     .unwrap(),
             );
         });
@@ -2433,15 +2776,21 @@ mod tests {
         time("  the folder's sync rules", &mut || {
             ws.sync_rules();
         });
-        let target = ws.repo.find_commit(second).unwrap().tree_id();
+        let target = ws
+            .repo()
+            .unwrap()
+            .find_commit(second.to_git2().unwrap())
+            .unwrap()
+            .tree_id();
         time("  the snapshot's sync rules", &mut || {
             let mut rules = crate::sync_ignored::Rules::default();
             rules.add_set(crate::sync_ignored::attribute_files_in_tree(
-                &ws.repo, target,
+                ws.repo().unwrap(),
+                target,
             ));
         });
         time("  the snapshot's ignores", &mut || {
-            crate::sync_ignored::ignores_in_tree(&ws.repo, target);
+            crate::sync_ignored::ignores_in_tree(ws.repo().unwrap(), target);
         });
         let mut all = Default::default();
         time("  one tree's entries", &mut || {
@@ -2453,7 +2802,7 @@ mod tests {
                 ws.ignored_unsynced(path, &rules);
             }
         });
-        let ignores = crate::sync_ignored::ignores_in_tree(&ws.repo, target);
+        let ignores = crate::sync_ignored::ignores_in_tree(ws.repo().unwrap(), target);
         time("  every path's scope in the snapshot", &mut || {
             for path in all.keys() {
                 ignores.ignored(path);

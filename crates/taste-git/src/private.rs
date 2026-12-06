@@ -321,6 +321,12 @@ mod tests {
             ws.status().unwrap().is_empty(),
             "the first commit is the folder as it was"
         );
+        assert_eq!(ws.git_dir(), private_dir(folder.path()).unwrap());
+        assert_eq!(
+            Path::new(&ws.git().text(&["rev-parse", "--show-toplevel"]).unwrap()),
+            folder.path().canonicalize().unwrap(),
+            "the runner is aimed at the folder through the private repository"
+        );
         let head = git2::Repository::open(private_dir(folder.path()).unwrap()).unwrap();
         let tree = head.head().unwrap().peel_to_tree().unwrap();
         assert!(tree.get_path(Path::new("notes.txt")).is_ok());
@@ -395,7 +401,13 @@ mod tests {
         let refused = ensure_repository(folder.path()).unwrap_err();
         assert!(format!("{refused:#}").contains("SHA-256"), "{refused:#}");
         assert!(!private_dir(folder.path()).unwrap().exists());
-        assert!(crate::GitWorkspace::discover(folder.path()).is_none());
+        // Found as the user's own repository, through `git`, never as a
+        // stand-in of the IDE's.
+        let ws = crate::GitWorkspace::discover(folder.path()).expect("found by git");
+        assert_eq!(
+            ws.git_dir(),
+            folder.path().canonicalize().unwrap().join(".git")
+        );
         assert_eq!(cli_prefix(folder.path())[0], "-C");
 
         // A stand-in left from before this check is not taken for the

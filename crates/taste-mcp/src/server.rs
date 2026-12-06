@@ -7118,13 +7118,18 @@ mod tests {
 
     /// Commit one file onto `ref_name` without checking it out — the shape
     /// of an agent's work, without needing a working tree.
-    fn commit_on_ref(repo_root: &Path, ref_name: &str, path: &str, content: &str) -> git2::Oid {
+    fn commit_on_ref(
+        repo_root: &Path,
+        ref_name: &str,
+        path: &str,
+        content: &str,
+    ) -> taste_git::Oid {
         let git = GitWorkspace::discover(repo_root).unwrap();
         if git.read_ref(ref_name).unwrap().is_none() {
             let head = git.read_ref("HEAD").unwrap().unwrap();
             git2::Repository::open(repo_root)
                 .unwrap()
-                .reference(ref_name, head, false, "branch")
+                .reference(ref_name, raw(head), false, "branch")
                 .unwrap();
         }
         git.commit_to_ref(
@@ -7137,11 +7142,17 @@ mod tests {
 
     /// Move a ref backwards, so the next commit on it diverges from what
     /// was already published.
-    fn reset_ref(repo_root: &Path, ref_name: &str, to: git2::Oid) {
+    fn reset_ref(repo_root: &Path, ref_name: &str, to: taste_git::Oid) {
         git2::Repository::open(repo_root)
             .unwrap()
-            .reference(ref_name, to, true, "reset")
+            .reference(ref_name, raw(to), true, "reset")
             .unwrap();
+    }
+
+    /// libgit2's name for an object id, for the tests that still make
+    /// repositories with it.
+    fn raw(oid: taste_git::Oid) -> git2::Oid {
+        git2::Oid::from_str(oid.as_str()).unwrap()
     }
 
     /// A test UI that answers every Confirm the same way, and records the

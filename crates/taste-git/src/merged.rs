@@ -15,7 +15,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use tracing_mutex::stdsync::Mutex;
 
-use git2::{BranchType, Oid};
+use crate::Oid;
+use git2::BranchType;
 
 use crate::GitWorkspace;
 
@@ -54,16 +55,23 @@ impl GitWorkspace {
         let remote = self.default_remote();
         let prefix = format!("refs/remotes/{remote}/");
         let named = self
-            .repo
+            .repo()
+            .ok()?
             .find_reference(&format!("{prefix}HEAD"))
             .ok()
             .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
-            .filter(|target| self.repo.find_reference(target).is_ok());
+            .filter(|target| {
+                self.repo()
+                    .is_ok_and(|repo| repo.find_reference(target).is_ok())
+            });
         let tracking = named.or_else(|| {
             ["main", "master"]
                 .iter()
                 .map(|name| format!("{prefix}{name}"))
-                .find(|name| self.repo.find_reference(name).is_ok())
+                .find(|name| {
+                    self.repo()
+                        .is_ok_and(|repo| repo.find_reference(name).is_ok())
+                })
         })?;
         let name = tracking.strip_prefix(&prefix)?.to_string();
         Some((name, tracking))
@@ -79,13 +87,19 @@ impl GitWorkspace {
             return None;
         }
         let tip = self
-            .repo
+            .repo()
+            .ok()?
             .find_branch(branch, BranchType::Local)
             .ok()?
             .get()
             .target()?;
-        let theirs = self.repo.find_reference(&tracking_ref).ok()?.target()?;
-        let (ahead, behind) = self.repo.graph_ahead_behind(tip, theirs).ok()?;
+        let theirs = self
+            .repo()
+            .ok()?
+            .find_reference(&tracking_ref)
+            .ok()?
+            .target()?;
+        let (ahead, behind) = self.repo().ok()?.graph_ahead_behind(tip, theirs).ok()?;
         let gone = self.upstream_gone(branch);
         let how = if ahead == 0 && (behind > 0 || gone) {
             Merged::Contained
@@ -98,7 +112,7 @@ impl GitWorkspace {
         };
         Some(MergedInto {
             branch: branch.to_string(),
-            tip,
+            tip: Oid::from_git2(tip),
             default_branch,
             tracking: tracking_ref
                 .strip_prefix("refs/remotes/")
@@ -122,26 +136,26 @@ impl GitWorkspace {
             return false;
         };
         self.is_named_remote(&remote)
-            && self
-                .repo
-                .find_reference(&format!("refs/remotes/{remote}/{name}"))
-                .is_err()
+            && self.repo().is_ok_and(|repo| {
+                repo.find_reference(&format!("refs/remotes/{remote}/{name}"))
+                    .is_err()
+            })
     }
 
     /// Whether merging `tip` into `base` changes nothing: no conflict, and
     /// the merge's result is `base`'s tree. Done in memory, writing no
     /// object, and remembered per pair, since the file tree asks on every
     /// status refresh and the answer for two commits never changes.
-    fn merges_to_nothing(&self, base: Oid, tip: Oid) -> bool {
-        static SEEN: OnceLock<Mutex<HashMap<(Oid, Oid), bool>>> = OnceLock::new();
+    fn merges_to_nothing(&self, base: git2::Oid, tip: git2::Oid) -> bool {
+        static SEEN: OnceLock<Mutex<HashMap<(git2::Oid, git2::Oid), bool>>> = OnceLock::new();
         let seen = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
         if let Some(known) = seen.lock().unwrap().get(&(base, tip)) {
             return *known;
         }
         let answer = (|| -> Option<bool> {
-            let ours = self.repo.find_commit(base).ok()?;
-            let theirs = self.repo.find_commit(tip).ok()?;
-            let merged = self.repo.merge_commits(&ours, &theirs, None).ok()?;
+            let ours = self.repo().ok()?.find_commit(base).ok()?;
+            let theirs = self.repo().ok()?.find_commit(tip).ok()?;
+            let merged = self.repo().ok()?.merge_commits(&ours, &theirs, None).ok()?;
             if merged.has_conflicts() {
                 return Some(false);
             }

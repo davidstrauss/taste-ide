@@ -56,8 +56,8 @@ use std::path::PathBuf;
 /// and in the script the checkout runs (`script_avoiding`).
 pub(crate) const UNBORN_SNAPSHOT: &str = "taste snapshot against an unborn branch";
 
+use crate::Oid;
 use anyhow::{bail, Context, Result};
-use git2::Oid;
 
 use crate::GitWorkspace;
 
@@ -92,7 +92,7 @@ impl GitWorkspace {
         self.check_ref_writable(name)?;
 
         let head = self
-            .repo
+            .repo()?
             .head()
             .ok()
             .and_then(|head| head.peel_to_commit().ok());
@@ -101,8 +101,8 @@ impl GitWorkspace {
         let expected = self.read_ref(name)?;
         let previous = match expected {
             Some(oid) => Some(
-                self.repo
-                    .find_commit(oid)
+                self.repo()?
+                    .find_commit(oid.to_git2()?)
                     .with_context(|| format!("{name} does not point at a commit"))?,
             ),
             None => None,
@@ -121,23 +121,29 @@ impl GitWorkspace {
         // folder's mirror at Stale until the next edit (review,
         // 2026-09-23).
         if let Some(previous) = &previous {
-            if previous.tree_id() == tree_id
+            if previous.tree_id() == tree_id.to_git2()?
                 && previous.message().ok().map(str::trim) == Some(message.as_str())
             {
                 return Ok(Snapshot {
-                    commit: previous.id(),
+                    commit: Oid::from_git2(previous.id()),
                     wrote: false,
                 });
             }
         }
 
-        let tree = self.repo.find_tree(tree_id)?;
+        let tree = self.repo()?.find_tree(tree_id.to_git2()?)?;
         // Parent: HEAD, never the previous snapshot (see the module's
         // docs: a chain kept every version of every synced file).
         let parent = head.as_ref();
-        let commit = self.commit_tree_to_ref(name, expected, parent, &tree, &message)?;
+        let commit = self.commit_tree_to_ref(
+            name,
+            expected.map(Oid::to_git2).transpose()?,
+            parent,
+            &tree,
+            &message,
+        )?;
         Ok(Snapshot {
-            commit,
+            commit: Oid::from_git2(commit),
             wrote: true,
         })
     }
@@ -154,15 +160,15 @@ impl GitWorkspace {
         // the empty one is the honest base for a repository whose first
         // commit has not happened.
         let head = self
-            .repo
+            .repo()?
             .head()
             .ok()
             .and_then(|head| head.peel_to_commit().ok());
         let base_tree = match &head {
             Some(commit) => commit.tree().context("reading HEAD's tree")?,
             None => {
-                let empty = self.repo.treebuilder(None)?.write()?;
-                self.repo.find_tree(empty)?
+                let empty = self.repo()?.treebuilder(None)?.write()?;
+                self.repo()?.find_tree(empty)?
             }
         };
 
@@ -176,7 +182,7 @@ impl GitWorkspace {
         // bytes are not HEAD's though status calls it unchanged
         // (`crate::converted`): its bytes are hashed, as the checkout's
         // snapshot hashes them.
-        let converted = crate::converted::changed(&self.repo, &self.workdir, &base_tree, &paths)
+        let converted = crate::converted::changed(self.repo()?, &self.workdir, &base_tree, &paths)
             .context("finding the files git converts")?;
         paths.extend(converted);
         paths.sort();
@@ -220,9 +226,9 @@ impl GitWorkspace {
                 clear.remove(rel);
             }
             let cleared = clear
-                .create_updated(&self.repo, &base_tree)
+                .create_updated(self.repo()?, &base_tree)
                 .context("clearing the directories the working copy replaced")?;
-            self.repo.find_tree(cleared)?
+            self.repo()?.find_tree(cleared)?
         };
         // What was inside them is gone with them.
         let paths: Vec<PathBuf> = paths
@@ -234,7 +240,7 @@ impl GitWorkspace {
             })
             .collect();
 
-        let odb = self.repo.odb().context("opening the object database")?;
+        let odb = self.repo()?.odb().context("opening the object database")?;
         let mut builder = git2::build::TreeUpdateBuilder::new();
         for rel in &paths {
             let absolute = self.workdir.join(rel);
@@ -262,7 +268,7 @@ impl GitWorkspace {
                     let target = std::fs::read_link(&absolute)
                         .with_context(|| format!("reading the link {}", absolute.display()))?;
                     let blob = self
-                        .repo
+                        .repo()?
                         .blob(target.as_os_str().as_bytes())
                         .context("writing a symlink into the object database")?;
                     builder.upsert(rel, blob, git2::FileMode::Link);
@@ -282,7 +288,7 @@ impl GitWorkspace {
                     let blob = known
                         .map(|oid| Ok(Some(oid)))
                         .unwrap_or_else(|| {
-                            (|| -> Result<Option<Oid>> {
+                            (|| -> Result<Option<git2::Oid>> {
                                 let mut file = match std::fs::File::open(&absolute) {
                                     Ok(file) => file,
                                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -290,7 +296,7 @@ impl GitWorkspace {
                                     }
                                     Err(e) => return Err(e.into()),
                                 };
-                                let mut writer = self.repo.blob_writer(None)?;
+                                let mut writer = self.repo()?.blob_writer(None)?;
                                 std::io::copy(&mut file, &mut writer)?;
                                 let oid = writer.commit()?;
                                 remember_hashed(&absolute, &meta, oid);
@@ -320,9 +326,9 @@ impl GitWorkspace {
         }
 
         let tree_id = builder
-            .create_updated(&self.repo, &base_tree)
+            .create_updated(self.repo()?, &base_tree)
             .context("building the snapshot tree")?;
-        Ok(tree_id)
+        Ok(Oid::from_git2(tree_id))
     }
 }
 
@@ -361,13 +367,13 @@ impl Stamp {
 /// changed within the last two seconds is not remembered, since a write in
 /// the same tick as the hash would leave its stat as it was.
 static HASHED: std::sync::LazyLock<
-    tracing_mutex::stdsync::Mutex<std::collections::HashMap<PathBuf, (Stamp, Oid)>>,
+    tracing_mutex::stdsync::Mutex<std::collections::HashMap<PathBuf, (Stamp, git2::Oid)>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// How many files [`HASHED`] remembers before it starts over.
 const HASHED_MAX: usize = 500_000;
 
-pub(crate) fn hashed_before(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<Oid> {
+pub(crate) fn hashed_before(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<git2::Oid> {
     let hashed = HASHED.lock().unwrap_or_else(|e| e.into_inner());
     hashed
         .get(path)
@@ -375,7 +381,7 @@ pub(crate) fn hashed_before(path: &std::path::Path, meta: &std::fs::Metadata) ->
         .map(|(_, oid)| *oid)
 }
 
-fn remember_hashed(path: &std::path::Path, meta: &std::fs::Metadata, oid: Oid) {
+fn remember_hashed(path: &std::path::Path, meta: &std::fs::Metadata, oid: git2::Oid) {
     let settled = meta
         .modified()
         .ok()
@@ -609,14 +615,17 @@ pub fn parse_script_output(stdout: &str) -> Result<Snapshot> {
     let mut words = last.split_whitespace();
     let commit = words
         .next()
-        .and_then(|w| Oid::from_str(w).ok())
+        .and_then(|w| git2::Oid::from_str(w).ok())
         .with_context(|| format!("the snapshot script's last line is not a commit: {last:?}"))?;
     let wrote = match words.next() {
         Some("wrote") => true,
         Some("unchanged") => false,
         other => bail!("the snapshot script's last line is not understood: {other:?}"),
     };
-    Ok(Snapshot { commit, wrote })
+    Ok(Snapshot {
+        commit: Oid::from_git2(commit),
+        wrote,
+    })
 }
 
 /// Whether a restore may write over a working tree that has changes of its
@@ -666,8 +675,8 @@ impl GitWorkspace {
             bail!("{name} has no snapshot to restore");
         };
         let commit = self
-            .repo
-            .find_commit(oid)
+            .repo()?
+            .find_commit(oid.to_git2()?)
             .with_context(|| format!("{name} does not point at a commit"))?;
         let tree = commit.tree().context("reading the snapshot's tree")?;
 
@@ -699,7 +708,7 @@ impl GitWorkspace {
             // The index stays at HEAD, which is what makes the restored
             // work read as uncommitted rather than as staged.
             .update_index(false);
-        self.repo
+        self.repo()?
             .checkout_tree(tree.as_object(), Some(&mut checkout))
             .with_context(|| format!("writing {name}'s tree into the working tree"))?;
 
@@ -745,11 +754,15 @@ mod tests {
 
         let ws = GitWorkspace::discover(root).unwrap();
         assert!(ws.status().unwrap().is_empty(), "status calls it unchanged");
-        let tree = ws.repo.find_tree(ws.worktree_tree().unwrap()).unwrap();
+        let tree = ws
+            .repo()
+            .unwrap()
+            .find_tree(ws.worktree_tree().unwrap().to_git2().unwrap())
+            .unwrap();
         let entry = tree.get_path(Path::new("cdb.c")).unwrap();
         assert_eq!(
             entry.id(),
-            Oid::hash_object(git2::ObjectType::Blob, &bytes).unwrap()
+            git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).unwrap()
         );
     }
 
@@ -968,7 +981,11 @@ mod tests {
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(second.wrote);
         let repo = git2::Repository::open(root).unwrap();
-        let tree = repo.find_commit(second.commit).unwrap().tree().unwrap();
+        let tree = repo
+            .find_commit(second.commit.to_git2().unwrap())
+            .unwrap()
+            .tree()
+            .unwrap();
         let read = |path: &str| {
             let entry = tree.get_path(Path::new(path)).expect(path);
             repo.find_blob(entry.id()).unwrap().content().to_vec()
@@ -1002,17 +1019,25 @@ mod tests {
         };
         write("one");
         let ws = GitWorkspace::discover(root).unwrap();
-        let blob_in = |tree: Oid| {
-            let tree = ws.repo.find_tree(tree).unwrap();
+        let blob_in = |tree: git2::Oid| {
+            let tree = ws.repo().unwrap().find_tree(tree).unwrap();
             let entry = tree.get_path(Path::new("data/a.db")).unwrap();
-            ws.repo.find_blob(entry.id()).unwrap().content().to_vec()
+            ws.repo()
+                .unwrap()
+                .find_blob(entry.id())
+                .unwrap()
+                .content()
+                .to_vec()
         };
         let first = ws.worktree_tree().unwrap();
-        assert_eq!(blob_in(first), b"one");
+        assert_eq!(blob_in(first.to_git2().unwrap()), b"one");
         assert!(hashed_before(&file, &std::fs::symlink_metadata(&file).unwrap()).is_some());
         assert_eq!(ws.worktree_tree().unwrap(), first, "unchanged, from memory");
         write("two");
-        assert_eq!(blob_in(ws.worktree_tree().unwrap()), b"two");
+        assert_eq!(
+            blob_in(ws.worktree_tree().unwrap().to_git2().unwrap()),
+            b"two"
+        );
     }
 
     /// The VM's snapshot keeps the synced files' index between runs: a
@@ -1054,7 +1079,11 @@ mod tests {
         std::fs::write(root.join("data/c.txt"), "c1").unwrap();
         let second = run();
         let repo = git2::Repository::open(root).unwrap();
-        let tree = repo.find_commit(second.commit).unwrap().tree().unwrap();
+        let tree = repo
+            .find_commit(second.commit.to_git2().unwrap())
+            .unwrap()
+            .tree()
+            .unwrap();
         let read = |path: &str| {
             tree.get_path(Path::new(path))
                 .ok()
@@ -1112,7 +1141,7 @@ mod tests {
             parse_script_output(&String::from_utf8_lossy(&out.stdout)).unwrap()
         };
         let repo = git2::Repository::open(root).unwrap();
-        let read = |commit: Oid, path: &str| {
+        let read = |commit: git2::Oid, path: &str| {
             let tree = repo.find_commit(commit).unwrap().tree().unwrap();
             tree.get_path(Path::new(path))
                 .ok()
@@ -1121,9 +1150,12 @@ mod tests {
         std::fs::write(root.join("a.txt"), "a2\n").unwrap();
         let first = run();
         assert!(root.join(".git/taste-snapshot-cache").exists());
-        assert_eq!(read(first.commit, "a.txt").as_deref(), Some(&b"a2\n"[..]));
         assert_eq!(
-            read(first.commit, "junk.o").as_deref(),
+            read(first.commit.to_git2().unwrap(), "a.txt").as_deref(),
+            Some(&b"a2\n"[..])
+        );
+        assert_eq!(
+            read(first.commit.to_git2().unwrap(), "junk.o").as_deref(),
             Some(&b"junk\n"[..])
         );
 
@@ -1135,8 +1167,11 @@ mod tests {
         // Changed again, by a write of the same length.
         std::fs::write(root.join("a.txt"), "a3\n").unwrap();
         let second = run();
-        assert_eq!(read(second.commit, "a.txt").as_deref(), Some(&b"a3\n"[..]));
-        assert_eq!(read(second.commit, "junk.o"), None);
+        assert_eq!(
+            read(second.commit.to_git2().unwrap(), "a.txt").as_deref(),
+            Some(&b"a3\n"[..])
+        );
+        assert_eq!(read(second.commit.to_git2().unwrap(), "junk.o"), None);
 
         // Unchanged: nothing written, and the same tree.
         let third = run();
@@ -1254,8 +1289,10 @@ mod tests {
         let scripted = parse_script_output(&String::from_utf8_lossy(&out.stdout)).unwrap();
         assert!(scripted.wrote);
 
-        let tree_of = |oid: Oid| repo.find_commit(oid).unwrap().tree_id();
-        let scripted_tree = repo.find_tree(tree_of(scripted.commit)).unwrap();
+        let tree_of = |oid: git2::Oid| repo.find_commit(oid).unwrap().tree_id();
+        let scripted_tree = repo
+            .find_tree(tree_of(scripted.commit.to_git2().unwrap()))
+            .unwrap();
         let eml = scripted_tree
             .get_path(Path::new("target/keep/message.eml"))
             .expect("the CRLF file is in the script's snapshot");
@@ -1279,14 +1316,14 @@ mod tests {
             );
         }
         assert_eq!(
-            tree_of(scripted.commit),
-            tree_of(library.commit),
+            tree_of(scripted.commit.to_git2().unwrap()),
+            tree_of(library.commit.to_git2().unwrap()),
             "the script and the library must snapshot the same tree"
         );
         // Both chain on HEAD for the first snapshot...
         let head = repo.head().unwrap().peel_to_commit().unwrap().id();
         assert_eq!(
-            repo.find_commit(scripted.commit)
+            repo.find_commit(scripted.commit.to_git2().unwrap())
                 .unwrap()
                 .parent_id(0)
                 .unwrap(),
@@ -1399,8 +1436,14 @@ mod tests {
     }
 
     /// The paths in a snapshot's tree, sorted.
-    fn listing(ws: &GitWorkspace, commit: Oid) -> Vec<String> {
-        let tree = ws.repo.find_commit(commit).unwrap().tree().unwrap();
+    fn listing(ws: &GitWorkspace, commit: git2::Oid) -> Vec<String> {
+        let tree = ws
+            .repo()
+            .unwrap()
+            .find_commit(commit)
+            .unwrap()
+            .tree()
+            .unwrap();
         let mut out = Vec::new();
         tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
             if entry.kind() == Some(git2::ObjectType::Blob) {
@@ -1413,10 +1456,16 @@ mod tests {
         out
     }
 
-    fn content(ws: &GitWorkspace, commit: Oid, path: &str) -> String {
-        let tree = ws.repo.find_commit(commit).unwrap().tree().unwrap();
+    fn content(ws: &GitWorkspace, commit: git2::Oid, path: &str) -> String {
+        let tree = ws
+            .repo()
+            .unwrap()
+            .find_commit(commit)
+            .unwrap()
+            .tree()
+            .unwrap();
         let entry = tree.get_path(Path::new(path)).unwrap();
-        let blob = ws.repo.find_blob(entry.id()).unwrap();
+        let blob = ws.repo().unwrap().find_blob(entry.id()).unwrap();
         String::from_utf8(blob.content().to_vec()).unwrap()
     }
 
@@ -1437,7 +1486,7 @@ mod tests {
         let snap = ws.snapshot_worktree(REF).unwrap();
         assert!(snap.wrote);
         assert_eq!(
-            listing(&ws, snap.commit),
+            listing(&ws, snap.commit.to_git2().unwrap()),
             vec![
                 ".gitignore",
                 "nested/deep.txt",
@@ -1446,7 +1495,10 @@ mod tests {
             ],
             "ignored paths must not appear, and the tree is the whole checkout"
         );
-        assert_eq!(content(&ws, snap.commit, "tracked.txt"), "modified\n");
+        assert_eq!(
+            content(&ws, snap.commit.to_git2().unwrap(), "tracked.txt"),
+            "modified\n"
+        );
     }
 
     /// Deletions are part of what status shows, so they are part of the
@@ -1456,7 +1508,10 @@ mod tests {
         let (dir, ws) = temp_repo();
         fs::remove_file(dir.path().join("tracked.txt")).unwrap();
         let snap = ws.snapshot_worktree(REF).unwrap();
-        assert!(listing(&ws, snap.commit).is_empty(), "the file was deleted");
+        assert!(
+            listing(&ws, snap.commit.to_git2().unwrap()).is_empty(),
+            "the file was deleted"
+        );
     }
 
     /// Nothing is staged, nothing moves, and the user's own view is
@@ -1512,8 +1567,19 @@ mod tests {
         let third = ws.snapshot_worktree(REF).unwrap();
         assert!(third.wrote);
         assert_ne!(third.commit, first.commit);
-        let commit = ws.repo.find_commit(third.commit).unwrap();
-        let head = ws.repo.head().unwrap().peel_to_commit().unwrap().id();
+        let commit = ws
+            .repo()
+            .unwrap()
+            .find_commit(third.commit.to_git2().unwrap())
+            .unwrap();
+        let head = ws
+            .repo()
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id();
         assert_eq!(commit.parent_ids().collect::<Vec<_>>(), vec![head]);
     }
 
@@ -1526,8 +1592,12 @@ mod tests {
         let head = ws.read_ref("HEAD").unwrap().unwrap();
 
         let snap = ws.snapshot_worktree(REF).unwrap();
-        let commit = ws.repo.find_commit(snap.commit).unwrap();
-        assert_eq!(commit.parent_id(0).unwrap(), head);
+        let commit = ws
+            .repo()
+            .unwrap()
+            .find_commit(snap.commit.to_git2().unwrap())
+            .unwrap();
+        assert_eq!(commit.parent_id(0).unwrap(), head.to_git2().unwrap());
         assert!(
             commit.message().unwrap().contains(&head.to_string()),
             "the message names the commit the working copy sat on"
@@ -1542,10 +1612,14 @@ mod tests {
         fs::remove_file(dir.path().join("tracked.txt")).unwrap();
         fs::create_dir_all(dir.path().join("tracked.txt")).unwrap();
         fs::write(dir.path().join("tracked.txt/inside"), "now a directory\n").unwrap();
-        let tree = ws.repo.find_tree(ws.worktree_tree().unwrap()).unwrap();
+        let tree = ws
+            .repo()
+            .unwrap()
+            .find_tree(ws.worktree_tree().unwrap().to_git2().unwrap())
+            .unwrap();
         let entry = tree.get_path(Path::new("tracked.txt/inside")).unwrap();
         assert_eq!(
-            ws.repo.find_blob(entry.id()).unwrap().content(),
+            ws.repo().unwrap().find_blob(entry.id()).unwrap().content(),
             b"now a directory\n"
         );
         assert_eq!(
@@ -1564,7 +1638,13 @@ mod tests {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
         let snap = ws.snapshot_worktree(REF).unwrap();
-        let tree = ws.repo.find_commit(snap.commit).unwrap().tree().unwrap();
+        let tree = ws
+            .repo()
+            .unwrap()
+            .find_commit(snap.commit.to_git2().unwrap())
+            .unwrap()
+            .tree()
+            .unwrap();
         let entry = tree.get_path(Path::new("run.sh")).unwrap();
         assert_eq!(entry.filemode(), i32::from(git2::FileMode::BlobExecutable));
     }
@@ -1580,10 +1660,16 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.path().join("link")).unwrap();
 
         let snap = ws.snapshot_worktree(REF).unwrap();
-        let tree = ws.repo.find_commit(snap.commit).unwrap().tree().unwrap();
+        let tree = ws
+            .repo()
+            .unwrap()
+            .find_commit(snap.commit.to_git2().unwrap())
+            .unwrap()
+            .tree()
+            .unwrap();
         let entry = tree.get_path(Path::new("link")).unwrap();
         assert_eq!(entry.filemode(), i32::from(git2::FileMode::Link));
-        let blob = ws.repo.find_blob(entry.id()).unwrap();
+        let blob = ws.repo().unwrap().find_blob(entry.id()).unwrap();
         assert_eq!(
             String::from_utf8(blob.content().to_vec()).unwrap(),
             outside.display().to_string(),
@@ -1650,7 +1736,14 @@ mod tests {
         assert!(restored.uncommitted >= 2, "{restored:?}");
         assert_eq!(
             ws.read_ref("HEAD").unwrap(),
-            ws.repo.head().unwrap().resolve().unwrap().target(),
+            ws.repo()
+                .unwrap()
+                .head()
+                .unwrap()
+                .resolve()
+                .unwrap()
+                .target()
+                .map(Oid::from_git2),
             "HEAD did not move"
         );
     }

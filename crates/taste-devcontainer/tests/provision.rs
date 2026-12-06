@@ -754,8 +754,9 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
     let snapshot_ref = peer
         .find_reference(&taste_git::snapshot_ref(env_id.as_str()))
         .expect("the snapshot ref was fetched into the peer");
-    assert_eq!(snapshot_ref.target().unwrap(), snapshot.commit);
-    let tree = peer.find_commit(snapshot.commit).unwrap().tree().unwrap();
+    let commit = git2::Oid::from_str(snapshot.commit.as_str()).unwrap();
+    assert_eq!(snapshot_ref.target().unwrap(), commit);
+    let tree = peer.find_commit(commit).unwrap().tree().unwrap();
     assert!(tree.get_path(Path::new("work.txt")).is_ok());
     assert!(tree
         .get_path(Path::new(".devcontainer/devcontainer.json"))

@@ -150,8 +150,8 @@ mod tests {
 
     #[test]
     fn what_moved_is_what_differs() {
-        let a = taste_git::Oid::from_str("1111111111111111111111111111111111111111").unwrap();
-        let b = taste_git::Oid::from_str("2222222222222222222222222222222222222222").unwrap();
+        let a = taste_git::Oid::parse("1111111111111111111111111111111111111111").unwrap();
+        let b = taste_git::Oid::parse("2222222222222222222222222222222222222222").unwrap();
         let before = vec![
             ("refs/remotes/origin/main".to_string(), a),
             ("refs/remotes/origin/gone".to_string(), a),

@@ -30,8 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tracing_mutex::stdsync::Mutex;
 
+use crate::Oid;
 use anyhow::Result;
-use git2::{BranchType, Oid};
+use git2::BranchType;
 
 use crate::{GitWorkspace, SyncStatus};
 
@@ -182,7 +183,7 @@ impl PushTarget {
 /// for a branch asked about and absent. Process-wide, because the
 /// repository handles that read it are opened per refresh; lost with the
 /// process, and asked again by the first fetch of the next.
-type RemoteTips = Mutex<HashMap<(String, String), Option<Oid>>>;
+type RemoteTips = Mutex<HashMap<(String, String), Option<git2::Oid>>>;
 
 fn remote_tips() -> &'static RemoteTips {
     static TIPS: OnceLock<RemoteTips> = OnceLock::new();
@@ -195,7 +196,7 @@ pub fn record_remote_tip(url: &str, branch: &str, ls_remote_stdout: &str) {
     let wanted = format!("refs/heads/{branch}");
     let tip = ls_remote_stdout.lines().find_map(|line| {
         let (oid, name) = line.split_once('\t')?;
-        (name.trim() == wanted).then(|| Oid::from_str(oid.trim()).ok())?
+        (name.trim() == wanted).then(|| git2::Oid::from_str(oid.trim()).ok())?
     });
     remote_tips()
         .lock()
@@ -203,7 +204,7 @@ pub fn record_remote_tip(url: &str, branch: &str, ls_remote_stdout: &str) {
         .insert((url.to_string(), branch.to_string()), tip);
 }
 
-fn remote_tip(url: &str, branch: &str) -> Option<Option<Oid>> {
+fn remote_tip(url: &str, branch: &str) -> Option<Option<git2::Oid>> {
     remote_tips()
         .lock()
         .unwrap()
@@ -213,11 +214,14 @@ fn remote_tip(url: &str, branch: &str) -> Option<Option<Oid>> {
 
 impl GitWorkspace {
     pub(crate) fn config_string(&self, key: &str) -> Option<String> {
-        self.repo.config().ok()?.get_string(key).ok()
+        self.repo().ok()?.config().ok()?.get_string(key).ok()
     }
 
     pub(crate) fn is_named_remote(&self, remote: &str) -> bool {
-        self.repo.find_remote(remote).is_ok()
+        let Ok(repo) = self.repo() else {
+            return false;
+        };
+        repo.find_remote(remote).is_ok()
     }
 
     /// Where `branch` pushes, as `git push` with no arguments would send
@@ -262,7 +266,11 @@ impl GitWorkspace {
     /// A full ref name.
     pub fn base_ref_of(&self, branch: &str) -> Option<String> {
         let target = self.push_target(branch);
-        let local = self.repo.find_branch(branch, BranchType::Local).ok()?;
+        let local = self
+            .repo()
+            .ok()?
+            .find_branch(branch, BranchType::Local)
+            .ok()?;
         if let Ok(upstream) = local.upstream() {
             let name = upstream.get().name().ok()?.to_string();
             return (Some(&name) != target.tracking_ref().as_ref()).then_some(name);
@@ -274,7 +282,8 @@ impl GitWorkspace {
         // The upstream names a URL: the remote this repository was cloned
         // from has the default branch it is a contribution to.
         let head = self
-            .repo
+            .repo()
+            .ok()?
             .find_reference(&format!("refs/remotes/{}/HEAD", self.default_remote()))
             .ok()?;
         head.symbolic_target().ok().flatten().map(str::to_string)
@@ -294,19 +303,19 @@ impl GitWorkspace {
         const REMOTE: &str = "personal";
         const FETCH: &str = "+refs/taste/vm/*:refs/remotes/personal/*";
         let url = folder.to_string_lossy().to_string();
-        match self.repo.find_remote(REMOTE) {
+        match self.repo()?.find_remote(REMOTE) {
             Ok(remote) if remote.url().ok() == Some(url.as_str()) => {}
-            Ok(_) => self.repo.remote_set_url(REMOTE, &url)?,
+            Ok(_) => self.repo()?.remote_set_url(REMOTE, &url)?,
             Err(_) => {
-                self.repo.remote_with_fetch(REMOTE, &url, FETCH)?;
+                self.repo()?.remote_with_fetch(REMOTE, &url, FETCH)?;
             }
         }
         self.update_refs_from(folder, &[FETCH])?;
         if self
-            .repo
+            .repo()?
             .find_reference(&format!("refs/remotes/{REMOTE}/{branch}"))
             .is_err()
-            || self.repo.find_branch(branch, BranchType::Local).is_err()
+            || self.repo()?.find_branch(branch, BranchType::Local).is_err()
         {
             return Ok(false);
         }
@@ -317,7 +326,7 @@ impl GitWorkspace {
             (None, _) | (Some("origin"), None) => {}
             _ => return Ok(false),
         }
-        let mut config = self.repo.config()?;
+        let mut config = self.repo()?.config()?;
         if let Some(remote) = &remote {
             config.set_str(&format!("branch.{branch}.pushRemote"), remote)?;
         }
@@ -375,7 +384,10 @@ impl GitWorkspace {
     /// does, and nothing there sets one (David, 2026-10-20: "I don't even
     /// want the agent to be able to set it; I just want it to be correct").
     pub fn tracking_config(&self) -> Vec<(String, String)> {
-        let Ok(config) = self.repo.config() else {
+        let Ok(repo) = self.repo() else {
+            return Vec::new();
+        };
+        let Ok(config) = repo.config() else {
             return Vec::new();
         };
         let Ok(local) = config.open_level(git2::ConfigLevel::Local) else {
@@ -407,7 +419,7 @@ impl GitWorkspace {
     /// target is a named remote that has the branch. A full ref name.
     pub fn own_target_of(&self, branch: &str) -> Option<String> {
         let tracking = self.push_target(branch).tracking_ref()?;
-        self.repo.find_reference(&tracking).ok()?;
+        self.repo().ok()?.find_reference(&tracking).ok()?;
         Some(tracking)
     }
 
@@ -437,20 +449,20 @@ impl GitWorkspace {
     /// [`GitWorkspace::canonical_ref_of`] before the branch's own push
     /// target is ruled out.
     fn canonical_candidate(&self, branch: &str) -> Option<String> {
+        let repo = self.repo().ok()?;
         let candidate = self.base_ref_of(branch).or_else(|| {
             let remote = self.default_remote();
-            self.repo
-                .find_reference(&format!("refs/remotes/{remote}/HEAD"))
+            repo.find_reference(&format!("refs/remotes/{remote}/HEAD"))
                 .ok()
                 .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
                 .or_else(|| {
                     ["main", "master"]
                         .iter()
                         .map(|name| format!("refs/remotes/{remote}/{name}"))
-                        .find(|name| self.repo.find_reference(name).is_ok())
+                        .find(|name| repo.find_reference(name).is_ok())
                 })
         })?;
-        self.repo.find_reference(&candidate).ok()?;
+        repo.find_reference(&candidate).ok()?;
         Some(candidate)
     }
 
@@ -459,9 +471,10 @@ impl GitWorkspace {
     /// already rebased onto it reads nothing new, whatever the hashes.
     pub fn canonical_of(&self, branch: &str) -> Option<Canonical> {
         let full = self.canonical_ref_of(branch)?;
-        let there = self.repo.find_reference(&full).ok()?.target()?;
+        let there = self.repo().ok()?.find_reference(&full).ok()?.target()?;
         let tip = self
-            .repo
+            .repo()
+            .ok()?
             .find_branch(branch, BranchType::Local)
             .ok()?
             .get()
@@ -476,7 +489,7 @@ impl GitWorkspace {
             }
             // Too far apart to compare change by change: by commit.
             None => {
-                let (own, new) = self.repo.graph_ahead_behind(tip, there).ok()?;
+                let (own, new) = self.repo().ok()?.graph_ahead_behind(tip, there).ok()?;
                 (self.commits_between(there, &[tip], new), own)
             }
         };
@@ -491,15 +504,23 @@ impl GitWorkspace {
 
     /// The commits `from` has that none of `hide` do, newest first, as a
     /// card lists them; `count` is how many there are, already counted.
-    fn commits_between(&self, from: Oid, hide: &[Oid], count: usize) -> crate::CommitList {
-        let Ok(mut walk) = self.repo.revwalk() else {
+    fn commits_between(
+        &self,
+        from: git2::Oid,
+        hide: &[git2::Oid],
+        count: usize,
+    ) -> crate::CommitList {
+        let Ok(repo) = self.repo() else {
+            return crate::CommitList::default();
+        };
+        let Ok(mut walk) = repo.revwalk() else {
             return crate::CommitList::default();
         };
         if walk.push(from).is_err() || hide.iter().any(|oid| walk.hide(*oid).is_err()) {
             return crate::CommitList::default();
         }
         let _ = walk.set_sorting(git2::Sort::TIME);
-        let listed: Vec<Oid> = walk
+        let listed: Vec<git2::Oid> = walk
             .filter_map(Result::ok)
             .take(crate::COMMIT_LIST_CAP)
             .collect();
@@ -508,7 +529,11 @@ impl GitWorkspace {
 
     /// `oids`, up to [`crate::COMMIT_LIST_CAP`] of them, as a card lists
     /// them, out of `count`.
-    fn commit_list(&self, oids: impl IntoIterator<Item = Oid>, count: usize) -> crate::CommitList {
+    fn commit_list(
+        &self,
+        oids: impl IntoIterator<Item = git2::Oid>,
+        count: usize,
+    ) -> crate::CommitList {
         let commits: Vec<crate::CommitLine> = oids
             .into_iter()
             .take(crate::COMMIT_LIST_CAP)
@@ -520,8 +545,8 @@ impl GitWorkspace {
         }
     }
 
-    fn commit_line(&self, oid: Oid) -> Option<crate::CommitLine> {
-        let commit = self.repo.find_commit(oid).ok()?;
+    fn commit_line(&self, oid: git2::Oid) -> Option<crate::CommitLine> {
+        let commit = self.repo().ok()?.find_commit(oid).ok()?;
         let message = String::from_utf8_lossy(commit.message_bytes()).to_string();
         let (summary, body) = match message.split_once('\n') {
             Some((summary, body)) => (summary.trim().to_string(), body.trim().to_string()),
@@ -542,19 +567,30 @@ impl GitWorkspace {
     /// a divergence may be its own rewrite ([`PullPlan::Rewritten`]).
     /// `None` for a branch or target that does not resolve.
     pub fn pull_plan_onto(&self, branch: &str, target: &str, own: bool) -> Option<PullPlan> {
-        let theirs_tip = self.repo.find_reference(target).ok()?.target()?;
+        let theirs_tip = self.repo().ok()?.find_reference(target).ok()?.target()?;
         let mine_tip = self
-            .repo
+            .repo()
+            .ok()?
             .find_branch(branch, BranchType::Local)
             .ok()?
             .get()
             .target()?;
-        let (mine, theirs) = self.repo.graph_ahead_behind(mine_tip, theirs_tip).ok()?;
+        let (mine, theirs) = self
+            .repo()
+            .ok()?
+            .graph_ahead_behind(mine_tip, theirs_tip)
+            .ok()?;
         Some(match (mine, theirs) {
             (_, 0) => PullPlan::UpToDate,
             (0, theirs) => PullPlan::FastForward { theirs },
             (mine, theirs) => match own
-                .then(|| self.rewrite_dropping(branch, mine_tip, theirs_tip))
+                .then(|| {
+                    self.rewrite_dropping(
+                        branch,
+                        Oid::from_git2(mine_tip),
+                        Oid::from_git2(theirs_tip),
+                    )
+                })
                 .flatten()
             {
                 Some(carried) => PullPlan::Rewritten {
@@ -571,12 +607,12 @@ impl GitWorkspace {
     /// b's, only a's)`, newest first. `None` when either side is past
     /// [`DIVERGENCE_LIMIT`], which is no comparison anyone should be told
     /// the answer to by change.
-    fn diverged(&self, a: Oid, b: Oid) -> Option<(Vec<Oid>, Vec<Oid>)> {
-        let only = |from: Oid, hide: Oid| -> Option<Vec<Oid>> {
-            let mut walk = self.repo.revwalk().ok()?;
+    fn diverged(&self, a: git2::Oid, b: git2::Oid) -> Option<(Vec<git2::Oid>, Vec<git2::Oid>)> {
+        let only = |from: git2::Oid, hide: git2::Oid| -> Option<Vec<git2::Oid>> {
+            let mut walk = self.repo().ok()?.revwalk().ok()?;
             walk.push(from).ok()?;
             walk.hide(hide).ok()?;
-            let commits: Vec<Oid> = walk
+            let commits: Vec<git2::Oid> = walk
                 .take(DIVERGENCE_LIMIT + 1)
                 .filter_map(Result::ok)
                 .collect();
@@ -587,12 +623,12 @@ impl GitWorkspace {
 
     /// How many of `commits` make a change none of `against` does: merges
     /// passed over, having no change of their own to compare.
-    fn unmatched(&self, commits: &[Oid], against: &[Oid]) -> usize {
+    fn unmatched(&self, commits: &[git2::Oid], against: &[git2::Oid]) -> usize {
         self.unmatched_of(commits, against).len()
     }
 
     /// The commits [`Self::unmatched`] counts, in the order given.
-    fn unmatched_of(&self, commits: &[Oid], against: &[Oid]) -> Vec<Oid> {
+    fn unmatched_of(&self, commits: &[git2::Oid], against: &[git2::Oid]) -> Vec<git2::Oid> {
         let theirs: std::collections::HashSet<Change> = against
             .iter()
             .filter_map(|oid| self.change_of(*oid))
@@ -608,9 +644,11 @@ impl GitWorkspace {
             .collect()
     }
 
-    fn is_merge(&self, oid: Oid) -> bool {
-        self.repo
-            .find_commit(oid)
+    fn is_merge(&self, oid: git2::Oid) -> bool {
+        let Ok(repo) = self.repo() else {
+            return false;
+        };
+        repo.find_commit(oid)
             .is_ok_and(|commit| commit.parent_count() > 1)
     }
 
@@ -637,6 +675,7 @@ impl GitWorkspace {
     /// reaches the folder's reflog as the IDE moving the branch, so it
     /// reads the same here.
     pub fn rewrite_dropping(&self, branch: &str, tip: Oid, there: Oid) -> Option<Carried> {
+        let (tip, there) = (tip.to_git2().ok()?, there.to_git2().ok()?);
         let (theirs, mine) = self.diverged(tip, there)?;
         if theirs.is_empty() || mine.is_empty() {
             return None;
@@ -663,26 +702,27 @@ impl GitWorkspace {
     /// [`HELD_LOOKBACK`] entries, since this is asked at every refresh of
     /// the sync counts; and a yes is kept, a reflog only gaining entries
     /// until it is expired.
-    fn has_held(&self, branch: &str, there: Oid) -> bool {
+    fn has_held(&self, branch: &str, there: git2::Oid) -> bool {
+        let Ok(repo) = self.repo() else {
+            return false;
+        };
         thread_local! {
             static HELD: std::cell::RefCell<
-                std::collections::HashSet<(std::path::PathBuf, String, Oid)>,
+                std::collections::HashSet<(std::path::PathBuf, String, git2::Oid)>,
             > = std::cell::RefCell::new(std::collections::HashSet::new());
         }
-        let key = (self.repo.path().to_path_buf(), branch.to_string(), there);
+        let key = (repo.path().to_path_buf(), branch.to_string(), there);
         if HELD.with(|held| held.borrow().contains(&key)) {
             return true;
         }
-        let held = self
-            .repo
+        let held = repo
             .reflog(&format!("refs/heads/{branch}"))
             .ok()
             .is_some_and(|log| {
                 log.iter().take(HELD_LOOKBACK).any(|entry| {
                     let at = entry.id_new();
                     at == there
-                        || (!at.is_zero()
-                            && self.repo.graph_descendant_of(at, there).unwrap_or(false))
+                        || (!at.is_zero() && repo.graph_descendant_of(at, there).unwrap_or(false))
                 })
             });
         if held {
@@ -698,12 +738,18 @@ impl GitWorkspace {
     /// deleted that `tip` keeps is missing too: its deletion is a change.
     /// With no common ancestor, or a merge that cannot be made, every file
     /// the remote has that `tip` does not have alike is differing.
-    fn carried(&self, tip: Oid, there: Oid, theirs: &[Oid], mine: &[Oid]) -> Carried {
+    fn carried(
+        &self,
+        tip: git2::Oid,
+        there: git2::Oid,
+        theirs: &[git2::Oid],
+        mine: &[git2::Oid],
+    ) -> Carried {
         // Asked at every refresh of the sync counts, several a second on a
         // checkout in a VM, about the same two tips: a merge and its diffs
         // once per pair.
         thread_local! {
-            static KNOWN: std::cell::RefCell<HashMap<(Oid, Oid), Carried>> =
+            static KNOWN: std::cell::RefCell<HashMap<(git2::Oid, git2::Oid), Carried>> =
                 std::cell::RefCell::new(HashMap::new());
         }
         if let Some(known) = KNOWN.with(|known| known.borrow().get(&(tip, there)).cloned()) {
@@ -722,8 +768,8 @@ impl GitWorkspace {
     }
 
     /// A commit's author's email, lower-cased, and name, and its summary.
-    fn authored(&self, oid: Oid) -> Option<(String, String, String)> {
-        self.repo.find_commit(oid).ok().map(|commit| {
+    fn authored(&self, oid: git2::Oid) -> Option<(String, String, String)> {
+        self.repo().ok()?.find_commit(oid).ok().map(|commit| {
             let author = commit.author();
             (
                 author.email().unwrap_or_default().to_lowercase(),
@@ -740,13 +786,16 @@ impl GitWorkspace {
 
     /// This branch's authors: who wrote `mine`, and the project's author
     /// here — the repository's own `user.email`, never the host's.
-    fn our_authors(&self, mine: &[Oid]) -> std::collections::HashSet<String> {
+    fn our_authors(&self, mine: &[git2::Oid]) -> std::collections::HashSet<String> {
+        let Ok(repo) = self.repo() else {
+            return std::collections::HashSet::new();
+        };
         let mut ours: std::collections::HashSet<String> = mine
             .iter()
             .filter_map(|oid| self.authored(*oid))
             .map(|(email, _, _)| email)
             .collect();
-        if let Some(identity) = crate::local_identity(&self.repo) {
+        if let Some(identity) = crate::local_identity(repo) {
             ours.insert(identity.email.to_lowercase());
         }
         ours
@@ -758,6 +807,9 @@ impl GitWorkspace {
     /// 2026-10-22: "consider if new remote commits or content appears to
     /// be from a different author"). Empty past [`DIVERGENCE_LIMIT`].
     pub(crate) fn others_there(&self, tip: Oid, there: Oid) -> Vec<(String, usize)> {
+        let (Ok(tip), Ok(there)) = (tip.to_git2(), there.to_git2()) else {
+            return Vec::new();
+        };
         let Some((theirs, mine)) = self.diverged(tip, there) else {
             return Vec::new();
         };
@@ -779,9 +831,12 @@ impl GitWorkspace {
     /// it, and whether each is by someone other than this branch's authors
     /// (`mine`'s, and `user.email`). At most [`ATTRIBUTED`] of `theirs`
     /// are read.
-    fn attribute(&self, carried: &mut Carried, theirs: &[Oid], mine: &[Oid]) {
+    fn attribute(&self, carried: &mut Carried, theirs: &[git2::Oid], mine: &[git2::Oid]) {
+        let Ok(repo) = self.repo() else {
+            return;
+        };
         let ours = self.our_authors(mine);
-        let author = |oid: Oid| self.authored(oid);
+        let author = |oid: git2::Oid| self.authored(oid);
         if carried.details.is_empty() {
             return;
         }
@@ -792,7 +847,7 @@ impl GitWorkspace {
             .collect();
         let mut by_path: HashMap<String, Vec<(String, String, bool)>> = HashMap::new();
         for oid in theirs.iter().take(ATTRIBUTED) {
-            let Ok(commit) = self.repo.find_commit(*oid) else {
+            let Ok(commit) = repo.find_commit(*oid) else {
                 continue;
             };
             if commit.parent_count() > 1 {
@@ -803,10 +858,7 @@ impl GitWorkspace {
             };
             let parent = commit.parent(0).ok().and_then(|p| p.tree().ok());
             let Ok(tree) = commit.tree() else { continue };
-            let Ok(diff) = self
-                .repo
-                .diff_tree_to_tree(parent.as_ref(), Some(&tree), None)
-            else {
+            let Ok(diff) = repo.diff_tree_to_tree(parent.as_ref(), Some(&tree), None) else {
                 continue;
             };
             for delta in diff.deltas() {
@@ -830,20 +882,22 @@ impl GitWorkspace {
     }
 
     /// [`Self::carried`], worked out.
-    fn carried_now(&self, tip: Oid, there: Oid) -> Carried {
-        let tree = |oid: Oid| self.repo.find_commit(oid).ok().and_then(|c| c.tree().ok());
+    fn carried_now(&self, tip: git2::Oid, there: git2::Oid) -> Carried {
+        let Ok(repo) = self.repo() else {
+            return Carried::default();
+        };
+        let tree = |oid: git2::Oid| repo.find_commit(oid).ok().and_then(|c| c.tree().ok());
         let (Some(ours), Some(theirs)) = (tree(tip), tree(there)) else {
             return Carried::default();
         };
-        let merged = self
-            .repo
+        let merged = repo
             .merge_base(tip, there)
             .ok()
             .and_then(tree)
-            .and_then(|base| self.repo.merge_trees(&base, &ours, &theirs, None).ok());
+            .and_then(|base| repo.merge_trees(&base, &ours, &theirs, None).ok());
         let Some(merged) = merged else {
             return Carried {
-                differing: differing_files(&self.repo, &ours, &theirs),
+                differing: differing_files(repo, &ours, &theirs),
                 ..Carried::default()
             };
         };
@@ -872,7 +926,7 @@ impl GitWorkspace {
         }
         // The merge's side of each missing file, for its diff: `None` for
         // one the remote deleted.
-        let mut merged_ids: HashMap<String, Option<Oid>> = HashMap::new();
+        let mut merged_ids: HashMap<String, Option<git2::Oid>> = HashMap::new();
         // Every file the clean part of the merge leaves, against `tip`'s.
         let mut seen = std::collections::BTreeSet::new();
         for entry in merged.iter() {
@@ -923,15 +977,15 @@ impl GitWorkspace {
 
     /// The diff merging the remote's change into `ours` would apply to
     /// `path`, whose merged content is `theirs` (`None`: deleted there).
-    fn missing_detail(&self, path: &str, ours: &git2::Tree, theirs: Option<Oid>) -> String {
+    fn missing_detail(&self, path: &str, ours: &git2::Tree, theirs: Option<git2::Oid>) -> String {
         let old = ours.get_path(Path::new(path)).ok().map(|entry| entry.id());
         self.blob_diff(path, old, theirs)
     }
 
     /// The unified diff from blob `old` to blob `new` of `path` (`None`:
     /// no file), from its first hunk, capped.
-    fn blob_diff(&self, path: &str, old: Option<Oid>, new: Option<Oid>) -> String {
-        let blob = |oid: Oid| self.repo.find_blob(oid).ok();
+    fn blob_diff(&self, path: &str, old: Option<git2::Oid>, new: Option<git2::Oid>) -> String {
+        let blob = |oid: git2::Oid| self.repo().ok()?.find_blob(oid).ok();
         let old = old.and_then(blob);
         let new = new.and_then(blob);
         let (old, new) = (
@@ -965,6 +1019,9 @@ impl GitWorkspace {
     /// The conflicting regions of a file both sides changed, as git marks
     /// them, two lines either side, "this branch" against "there".
     fn conflict_detail(&self, conflict: &git2::IndexConflict) -> String {
+        let Ok(repo) = self.repo() else {
+            return String::new();
+        };
         let (Some(ours), Some(theirs)) = (&conflict.our, &conflict.their) else {
             return match (&conflict.our, &conflict.their) {
                 (None, _) => "Deleted in this branch, changed there.".to_string(),
@@ -975,8 +1032,7 @@ impl GitWorkspace {
         options.our_label("this branch").their_label("there");
         let merged = match &conflict.ancestor {
             Some(ancestor) => {
-                self.repo
-                    .merge_file_from_index(ancestor, ours, theirs, Some(&mut options))
+                repo.merge_file_from_index(ancestor, ours, theirs, Some(&mut options))
             }
             // Made on both sides, with nothing to merge from: this branch's
             // version against theirs.
@@ -1035,9 +1091,9 @@ impl GitWorkspace {
     /// for a merge. Kept by oid, which fixes a commit's content: a branch
     /// far behind its base compares the same thousand commits at every
     /// refresh.
-    fn change_of(&self, oid: Oid) -> Option<Change> {
+    fn change_of(&self, oid: git2::Oid) -> Option<Change> {
         thread_local! {
-            static CHANGES: std::cell::RefCell<std::collections::HashMap<Oid, Option<Change>>> =
+            static CHANGES: std::cell::RefCell<std::collections::HashMap<git2::Oid, Option<Change>>> =
                 std::cell::RefCell::new(std::collections::HashMap::new());
         }
         if let Some(known) = CHANGES.with(|cache| cache.borrow().get(&oid).cloned()) {
@@ -1045,7 +1101,7 @@ impl GitWorkspace {
         }
         let change = match self.patch_id(oid) {
             Some(id) => Some(Change::Patch(id)),
-            None => self.repo.find_commit(oid).ok().and_then(|commit| {
+            None => self.repo().ok()?.find_commit(oid).ok().and_then(|commit| {
                 (commit.parent_count() <= 1).then(|| {
                     Change::Empty(
                         commit.message_bytes().to_vec(),
@@ -1068,15 +1124,16 @@ impl GitWorkspace {
     /// two commits whose diffs are the same, whatever their parents,
     /// messages, or dates. `None` for a merge, and for a commit that changes
     /// nothing, which has no change to be the same as another's.
-    fn patch_id(&self, oid: Oid) -> Option<Oid> {
-        let commit = self.repo.find_commit(oid).ok()?;
+    fn patch_id(&self, oid: git2::Oid) -> Option<git2::Oid> {
+        let commit = self.repo().ok()?.find_commit(oid).ok()?;
         let parent = match commit.parent_count() {
             0 => None,
             1 => Some(commit.parent(0).ok()?.tree().ok()?),
             _ => return None,
         };
         let diff = self
-            .repo
+            .repo()
+            .ok()?
             .diff_tree_to_tree(parent.as_ref(), Some(&commit.tree().ok()?), None)
             .ok()?;
         if diff.deltas().len() == 0 {
@@ -1117,7 +1174,7 @@ impl GitWorkspace {
     /// and no FETCH_HEAD.
     pub fn fetch_push_tip_command(&self, target: &PushTarget) -> Option<(String, Vec<String>)> {
         let tip = remote_tip(&target.remote, &target.branch)??;
-        if self.repo.find_commit(tip).is_ok() {
+        if self.repo().ok()?.find_commit(tip).is_ok() {
             return None;
         }
         Some(self.git_command_owned(vec![
@@ -1137,7 +1194,8 @@ impl GitWorkspace {
     /// asked — it is what no remote's refs reach. `behind` is against the
     /// base when there is one, and the push target otherwise.
     pub fn sync_status_of(&self, branch: &str) -> Result<SyncStatus> {
-        let Ok(local) = self.repo.find_branch(branch, BranchType::Local) else {
+        let repo = self.repo()?;
+        let Ok(local) = repo.find_branch(branch, BranchType::Local) else {
             return Ok(SyncStatus::no_upstream());
         };
         let Some(tip) = local.get().target() else {
@@ -1157,20 +1215,16 @@ impl GitWorkspace {
             .then(|| remote_tip(&target.remote, &target.branch))
             .flatten();
         let there = match target.tracking_ref() {
-            Some(name) => self
-                .repo
-                .find_reference(&name)
-                .ok()
-                .and_then(|r| r.target()),
+            Some(name) => repo.find_reference(&name).ok().and_then(|r| r.target()),
             None => observed.flatten(),
         };
         // A tip named but not here — a URL whose fetch has not landed —
         // cannot be counted against.
-        let there = there.filter(|oid| self.repo.find_commit(*oid).is_ok());
+        let there = there.filter(|oid| repo.find_commit(*oid).is_ok());
         let base = self.base_ref_of(branch);
         let base_tip = base
             .as_deref()
-            .and_then(|name| self.repo.find_reference(name).ok())
+            .and_then(|name| repo.find_reference(name).ok())
             .and_then(|r| r.target());
 
         let mut status = SyncStatus {
@@ -1181,7 +1235,7 @@ impl GitWorkspace {
         };
         match there {
             Some(there) => {
-                let (ahead, behind_target) = self.repo.graph_ahead_behind(tip, there)?;
+                let (ahead, behind_target) = repo.graph_ahead_behind(tip, there)?;
                 status.ahead = ahead;
                 status.behind = behind_target;
                 status.own_behind = behind_target;
@@ -1191,7 +1245,11 @@ impl GitWorkspace {
                     // rewritten here: nothing to catch up with, and the
                     // push is what replaces them.
                     if ahead > 0 {
-                        status.rewritten = self.rewrite_dropping(branch, tip, there);
+                        status.rewritten = self.rewrite_dropping(
+                            branch,
+                            Oid::from_git2(tip),
+                            Oid::from_git2(there),
+                        );
                         if status.rewritten.is_some() {
                             status.own_behind = 0;
                             if base.is_none() {
@@ -1202,7 +1260,7 @@ impl GitWorkspace {
                 }
             }
             None => {
-                let mut walk = self.repo.revwalk()?;
+                let mut walk = repo.revwalk()?;
                 walk.push(tip)?;
                 // What ANY remote's refs reach is hidden, not only the push
                 // remote's: a fork shares its parent's history, and a URL
@@ -1221,7 +1279,7 @@ impl GitWorkspace {
             }
         }
         if let Some(base_tip) = base_tip {
-            status.behind = self.repo.graph_ahead_behind(tip, base_tip)?.1;
+            status.behind = repo.graph_ahead_behind(tip, base_tip)?.1;
         }
         // The pull request's own count: what the push sends that the
         // canonical branch does not already have — a branch just rebased
@@ -1233,9 +1291,9 @@ impl GitWorkspace {
         let canonical_tip = status
             .canonical
             .as_ref()
-            .and_then(|canonical| self.repo.find_reference(&canonical.full).ok())
+            .and_then(|canonical| repo.find_reference(&canonical.full).ok())
             .and_then(|r| r.target());
-        let mut walk = self.repo.revwalk()?;
+        let mut walk = repo.revwalk()?;
         walk.push(tip)?;
         if let Some(there) = there {
             walk.hide(there)?;
@@ -1245,7 +1303,7 @@ impl GitWorkspace {
         if let Some(canonical_tip) = canonical_tip {
             walk.hide(canonical_tip)?;
         }
-        let sends: Vec<Oid> = walk.filter_map(Result::ok).collect();
+        let sends: Vec<git2::Oid> = walk.filter_map(Result::ok).collect();
         status.own_ahead = if status.canonical.is_some() {
             sends.len()
         } else {
@@ -1261,7 +1319,7 @@ impl GitWorkspace {
         // Whose the commits there are, whether a pull would bring them or a
         // push replace them.
         if let Some(there) = there.filter(|_| status.replaces.is_some()) {
-            status.others_there = self.others_there(tip, there);
+            status.others_there = self.others_there(Oid::from_git2(tip), Oid::from_git2(there));
         }
         Ok(status)
     }
@@ -1349,13 +1407,14 @@ impl GitWorkspace {
         &self,
         branch: &str,
     ) -> std::result::Result<Vec<SubmodulePush>, String> {
-        let Ok(tip) = self.repo.revparse_single(&format!("refs/heads/{branch}")) else {
+        let repo = self.repo().map_err(|e| e.to_string())?;
+        let Ok(tip) = repo.revparse_single(&format!("refs/heads/{branch}")) else {
             return Ok(Vec::new());
         };
         let Ok(tree) = tip.peel_to_tree() else {
             return Ok(Vec::new());
         };
-        let Ok(submodules) = self.repo.submodules() else {
+        let Ok(submodules) = repo.submodules() else {
             return Ok(Vec::new());
         };
         let mut pushes = Vec::new();
@@ -1371,7 +1430,7 @@ impl GitWorkspace {
             let Ok(sub) = submodule.open() else {
                 continue;
             };
-            let holds = |tip: Option<Oid>| {
+            let holds = |tip: Option<git2::Oid>| {
                 tip.is_some_and(|tip| {
                     tip == recorded || sub.graph_descendant_of(tip, recorded).unwrap_or(false)
                 })
@@ -1453,31 +1512,28 @@ impl GitWorkspace {
     /// what a pull of them changes beyond the branch's own files, read from
     /// the merge base with `branch` to `target`. Both are full ref names.
     pub fn submodule_moves(&self, branch: &str, target: &str) -> Vec<PathBuf> {
+        let Ok(repo) = self.repo() else {
+            return Vec::new();
+        };
         let tip = |name: &str| {
-            self.repo
-                .find_reference(name)
+            repo.find_reference(name)
                 .ok()
                 .and_then(|r| r.peel_to_commit().ok())
         };
         let (Some(mine), Some(theirs)) = (tip(branch), tip(target)) else {
             return Vec::new();
         };
-        let Ok(base) = self.repo.merge_base(mine.id(), theirs.id()) else {
+        let Ok(base) = repo.merge_base(mine.id(), theirs.id()) else {
             return Vec::new();
         };
         if base == theirs.id() {
             return Vec::new();
         }
-        let (Ok(base), Ok(theirs)) = (
-            self.repo.find_commit(base).and_then(|c| c.tree()),
-            theirs.tree(),
-        ) else {
+        let (Ok(base), Ok(theirs)) = (repo.find_commit(base).and_then(|c| c.tree()), theirs.tree())
+        else {
             return Vec::new();
         };
-        let Ok(diff) = self
-            .repo
-            .diff_tree_to_tree(Some(&base), Some(&theirs), None)
-        else {
+        let Ok(diff) = repo.diff_tree_to_tree(Some(&base), Some(&theirs), None) else {
             return Vec::new();
         };
         diff.deltas()
@@ -1531,7 +1587,7 @@ pub fn without_secret(url: &str) -> String {
 /// ([`GitWorkspace::change_of`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Change {
-    Patch(Oid),
+    Patch(git2::Oid),
     /// A commit that changes nothing: its message and author's email.
     Empty(Vec<u8>, Vec<u8>),
 }

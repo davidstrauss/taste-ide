@@ -28,8 +28,8 @@
 
 use std::path::PathBuf;
 
+use crate::Oid;
 use anyhow::{bail, Context, Result};
-use git2::Oid;
 
 use crate::{FileState, GitWorkspace};
 
@@ -116,7 +116,7 @@ impl GitWorkspace {
     /// whose first commit has not happened — or `None` when HEAD names a
     /// commit or nothing at all.
     pub fn unborn_branch(&self) -> Option<String> {
-        if self.repo.head().is_ok() {
+        if self.repo().ok()?.head().is_ok() {
             return None;
         }
         self.head_ref_name()?
@@ -136,15 +136,15 @@ impl GitWorkspace {
     /// one the folder had deleted — and the mirror sends the folder's
     /// changes to the checkout first (2026-10-04: a project's first commit,
     /// made in Personal, deleted its ten files there and then here).
-    pub fn adopt_first_commit(&self, branch: &str, commit: git2::Oid) -> Result<()> {
+    pub fn adopt_first_commit(&self, branch: &str, commit: Oid) -> Result<()> {
         let head = self
             .head_ref_name()
             .context("HEAD names no branch, so there is nothing to bring the commit to")?;
-        if head != format!("refs/heads/{branch}") || self.repo.head().is_ok() {
+        if head != format!("refs/heads/{branch}") || self.repo()?.head().is_ok() {
             bail!("{branch} is not this folder's branch-without-commits");
         }
-        let tree = self.repo.find_commit(commit)?.tree()?;
-        let mut index = self.repo.index()?;
+        let tree = self.repo()?.find_commit(commit.to_git2()?)?.tree()?;
+        let mut index = self.repo()?.index()?;
         index.read_tree(&tree)?;
         index.write()?;
         let mut missing: Vec<(PathBuf, git2::Oid, i32)> = Vec::new();
@@ -161,7 +161,7 @@ impl GitWorkspace {
         // not get to choose where on this host they are written — not out
         // of the folder, and not through a link an earlier entry made.
         for (rel, id, mode) in missing {
-            let blob = self.repo.find_blob(id)?;
+            let blob = self.repo()?.find_blob(id)?;
             if mode == i32::from(git2::FileMode::Link) {
                 use std::os::unix::ffi::OsStrExt;
                 crate::beneath::write_link(
@@ -178,9 +178,9 @@ impl GitWorkspace {
                 )?;
             }
         }
-        self.repo.reference(
+        self.repo()?.reference(
             &head,
-            commit,
+            commit.to_git2()?,
             true,
             "taste-ide: the branch's first commit, brought into the folder",
         )?;
@@ -204,12 +204,12 @@ impl GitWorkspace {
             bail!("{branch} is the branch you are on");
         }
         let ours = self
-            .repo
+            .repo()?
             .head()
             .and_then(|h| h.peel_to_commit())
             .context("the current branch has no commits yet")?;
         let theirs = self
-            .repo
+            .repo()?
             .find_reference(&theirs_ref)
             .and_then(|r| r.peel_to_commit())
             .with_context(|| format!("{branch} does not name a commit"))?;
@@ -217,22 +217,22 @@ impl GitWorkspace {
         let unchanged = |status| MergeOutcome {
             branch: branch.to_string(),
             status,
-            head: ours.id(),
+            head: Oid::from_git2(ours.id()),
             conflicts: Vec::new(),
             behind: 0,
         };
-        if ours.id() == theirs.id() || self.repo.graph_descendant_of(ours.id(), theirs.id())? {
+        if ours.id() == theirs.id() || self.repo()?.graph_descendant_of(ours.id(), theirs.id())? {
             return Ok(unchanged(MergeStatus::AlreadyUpToDate));
         }
-        if self.repo.merge_base(ours.id(), theirs.id()).is_err() {
+        if self.repo()?.merge_base(ours.id(), theirs.id()).is_err() {
             bail!("{branch} shares no history with the current branch");
         }
-        let fast_forward = self.repo.graph_descendant_of(theirs.id(), ours.id())?;
+        let fast_forward = self.repo()?.graph_descendant_of(theirs.id(), ours.id())?;
         if policy == MergePolicy::FastForwardOnly && !fast_forward {
             // Decided before the dirty check and before any tree is built:
             // the answer is about history, and nothing about the working
             // tree changes it.
-            let (_, behind) = self.repo.graph_ahead_behind(theirs.id(), ours.id())?;
+            let (_, behind) = self.repo()?.graph_ahead_behind(theirs.id(), ours.id())?;
             return Ok(MergeOutcome {
                 behind,
                 ..unchanged(MergeStatus::NotFastForward)
@@ -248,7 +248,7 @@ impl GitWorkspace {
         // The whole merge, computed in the object database. Conflicts are
         // discovered here, where discovering them costs nothing.
         let mut merged = self
-            .repo
+            .repo()?
             .merge_commits(&ours, &theirs, None)
             .with_context(|| format!("merging {branch}"))?;
         if merged.has_conflicts() {
@@ -264,7 +264,7 @@ impl GitWorkspace {
             return Ok(MergeOutcome {
                 branch: branch.to_string(),
                 status: MergeStatus::Conflicted,
-                head: ours.id(),
+                head: Oid::from_git2(ours.id()),
                 conflicts,
                 behind: 0,
             });
@@ -280,11 +280,11 @@ impl GitWorkspace {
             theirs.tree_id()
         } else {
             merged
-                .write_tree_to(&self.repo)
+                .write_tree_to(self.repo()?)
                 .context("writing the merged tree")?
         };
         let in_the_way =
-            self.untracked_in_the_way(&ours.tree()?, &self.repo.find_tree(target_tree)?)?;
+            self.untracked_in_the_way(&ours.tree()?, &self.repo()?.find_tree(target_tree)?)?;
         if !in_the_way.is_empty() {
             bail!(
                 "files of this folder's own that git does not track are where {branch} has \
@@ -304,7 +304,7 @@ impl GitWorkspace {
         // Fast-forward: their tip descends from ours, so the merge commit
         // would only add noise. Move the ref and check it out.
         let status = if fast_forward {
-            self.repo
+            self.repo()?
                 .reference(
                     &head_ref,
                     theirs.id(),
@@ -314,11 +314,11 @@ impl GitWorkspace {
                 .with_context(|| format!("advancing {head_ref}"))?;
             MergeStatus::FastForward
         } else {
-            let tree = self.repo.find_tree(target_tree)?;
+            let tree = self.repo()?.find_tree(target_tree)?;
             // The project's author: this is the user's merge, in the
             // project's repository, exactly like a commit from the composer.
             let sig = self.project_signature()?;
-            self.repo
+            self.repo()?
                 .commit(
                     Some(&head_ref),
                     &sig,
@@ -335,14 +335,14 @@ impl GitWorkspace {
         // safe precisely because the dirty check above passed.
         let mut checkout = git2::build::CheckoutBuilder::new();
         checkout.force();
-        self.repo
+        self.repo()?
             .checkout_head(Some(&mut checkout))
             .context("checking out the merged tree")?;
-        let head = self.repo.head()?.peel_to_commit()?.id();
+        let head = self.repo()?.head()?.peel_to_commit()?.id();
         Ok(MergeOutcome {
             branch: branch.to_string(),
             status,
-            head,
+            head: Oid::from_git2(head),
             conflicts: Vec::new(),
             behind: 0,
         })
@@ -503,9 +503,13 @@ mod tests {
 
         let git = GitWorkspace::discover(folder.path()).unwrap();
         assert_eq!(git.unborn_branch().as_deref(), Some("main"));
-        git.adopt_first_commit("main", commit).unwrap();
+        git.adopt_first_commit("main", Oid::from_git2(commit))
+            .unwrap();
         assert_eq!(git.unborn_branch(), None);
-        assert_eq!(git.read_ref("refs/heads/main").unwrap(), Some(commit));
+        assert_eq!(
+            git.read_ref("refs/heads/main").unwrap(),
+            Some(Oid::from_git2(commit))
+        );
         assert_eq!(
             std::fs::read_to_string(folder.path().join("Taskfile.yml")).unwrap(),
             "version: 3\n"
@@ -545,7 +549,8 @@ mod tests {
             odb.write(object.kind(), object.data()).unwrap();
         }
         let git = GitWorkspace::discover(folder.path()).unwrap();
-        git.adopt_first_commit("main", commit).unwrap();
+        git.adopt_first_commit("main", Oid::from_git2(commit))
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(folder.path().join("a.txt")).unwrap(),
             "mine\n"
@@ -554,7 +559,10 @@ mod tests {
 
     fn branch_with(git: &GitWorkspace, name: &str, files: &[(&str, &str)]) {
         let head = git.read_ref("refs/heads/main").unwrap().unwrap();
-        git.repo.reference(name, head, true, "branch").unwrap();
+        git.repo()
+            .unwrap()
+            .reference(name, head.to_git2().unwrap(), true, "branch")
+            .unwrap();
         let changes: Vec<RefFile> = files
             .iter()
             .map(|(p, c)| RefFile::write(*p, c.as_bytes().to_vec()))
@@ -594,7 +602,13 @@ mod tests {
         assert_eq!(outcome.status, MergeStatus::Merged);
         assert!(dir.path().join("theirs.txt").exists());
         assert!(dir.path().join("ours.txt").exists());
-        let tip = git.repo.head().unwrap().peel_to_commit().unwrap();
+        let tip = git
+            .repo()
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
         assert_eq!(tip.parent_count(), 2, "a merge commit has both parents");
     }
 
@@ -612,17 +626,25 @@ mod tests {
         std::fs::write(dir.path().join("ours.txt"), "o\n").unwrap();
         git.stage(Path::new("ours.txt")).unwrap();
         git.commit("mine").unwrap();
-        let before = git.repo.head().unwrap().peel_to_commit().unwrap().id();
+        let before = git
+            .repo()
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id();
 
         let refused = git.fast_forward_branch("agents/one/topic").unwrap();
         assert_eq!(refused.status, MergeStatus::NotFastForward);
         assert_eq!(refused.behind, 1);
         assert!(!refused.clean());
         assert!(!refused.advanced());
-        assert_eq!(refused.head, before, "HEAD did not move");
+        assert_eq!(refused.head, Oid::from_git2(before), "HEAD did not move");
         assert!(!dir.path().join("theirs.txt").exists(), "nothing landed");
         assert_eq!(
-            git.repo
+            git.repo()
+                .unwrap()
                 .head()
                 .unwrap()
                 .peel_to_commit()
@@ -650,14 +672,27 @@ mod tests {
         std::fs::write(dir.path().join("base.txt"), "ours\n").unwrap();
         git.stage(Path::new("base.txt")).unwrap();
         git.commit("mine").unwrap();
-        let before = git.repo.head().unwrap().peel_to_commit().unwrap().id();
+        let before = git
+            .repo()
+            .unwrap()
+            .head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .id();
 
         let outcome = git.merge_branch("agents/one/topic").unwrap();
         assert_eq!(outcome.status, MergeStatus::Conflicted);
         assert!(!outcome.clean());
         assert_eq!(outcome.conflicts, vec![PathBuf::from("base.txt")]);
         assert_eq!(
-            git.repo.head().unwrap().peel_to_commit().unwrap().id(),
+            git.repo()
+                .unwrap()
+                .head()
+                .unwrap()
+                .peel_to_commit()
+                .unwrap()
+                .id(),
             before,
             "HEAD must not move"
         );
@@ -679,8 +714,14 @@ mod tests {
     fn an_already_merged_branch_is_a_no_op() {
         let (_dir, git) = hub();
         let head = git.read_ref("refs/heads/main").unwrap().unwrap();
-        git.repo
-            .reference("refs/heads/agents/one/topic", head, false, "at base")
+        git.repo()
+            .unwrap()
+            .reference(
+                "refs/heads/agents/one/topic",
+                head.to_git2().unwrap(),
+                false,
+                "at base",
+            )
             .unwrap();
         let outcome = git.merge_branch("agents/one/topic").unwrap();
         assert_eq!(outcome.status, MergeStatus::AlreadyUpToDate);
@@ -713,7 +754,7 @@ mod tests {
         );
         std::fs::write(dir.path().join(".git/info/exclude"), "data.log\n").unwrap();
         std::fs::write(dir.path().join("data.log"), "mine, ignored\n").unwrap();
-        let head = git.repo.head().unwrap().target();
+        let head = git.repo().unwrap().head().unwrap().target();
         let error = git
             .fast_forward_branch("agents/one/topic")
             .unwrap_err()
@@ -723,7 +764,11 @@ mod tests {
             std::fs::read_to_string(dir.path().join("data.log")).unwrap(),
             "mine, ignored\n"
         );
-        assert_eq!(git.repo.head().unwrap().target(), head, "nothing moved");
+        assert_eq!(
+            git.repo().unwrap().head().unwrap().target(),
+            head,
+            "nothing moved"
+        );
     }
 
     #[test]

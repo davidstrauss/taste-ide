@@ -23,8 +23,8 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::Oid;
 use anyhow::{bail, Context, Result};
-use git2::Oid;
 
 use crate::GitWorkspace;
 
@@ -126,10 +126,10 @@ struct PublishPlan<'a> {
     staging: &'a str,
     dest_ref: &'a str,
     /// Destination tip as read before the fetch.
-    old: Option<Oid>,
+    old: Option<git2::Oid>,
     /// Source tip as read before the fetch; a mismatch afterwards means the
     /// agent committed mid-publish.
-    source_tip: Oid,
+    source_tip: git2::Oid,
     mode: PublishMode,
 }
 
@@ -215,13 +215,13 @@ impl GitWorkspace {
             .id();
 
         let old = self.read_ref(dest_ref)?;
-        if old == Some(source_tip) {
+        if old == Some(Oid::from_git2(source_tip)) {
             // Nothing to fetch: the hub already has this tip under this name.
             return Ok(PublishOutcome {
                 dest_ref: dest_ref.to_string(),
                 status: PublishStatus::Unchanged,
                 old,
-                new: source_tip,
+                new: Oid::from_git2(source_tip),
             });
         }
 
@@ -233,11 +233,11 @@ impl GitWorkspace {
             source_ref: &source_ref,
             staging: &staging,
             dest_ref,
-            old,
+            old: old.map(Oid::to_git2).transpose()?,
             source_tip,
             mode,
         });
-        if let Ok(mut reference) = self.repo.find_reference(&staging) {
+        if let Ok(mut reference) = self.repo()?.find_reference(&staging) {
             let _ = reference.delete();
         }
         result
@@ -257,7 +257,7 @@ impl GitWorkspace {
         // Anonymous: an env clone must never accumulate remote config
         // pointing at host paths its container cannot see.
         let mut remote = self
-            .repo
+            .repo()?
             .remote_anonymous(&source_path.to_string_lossy())
             .with_context(|| format!("anonymous remote for {}", source_path.display()))?;
         let mut options = git2::FetchOptions::new();
@@ -267,7 +267,7 @@ impl GitWorkspace {
             .with_context(|| format!("fetching {source_ref} from {}", source_path.display()))?;
 
         let new = self
-            .repo
+            .repo()?
             .find_reference(staging)
             .and_then(|r| r.peel_to_commit())
             .context("fetched tip did not land in the staging ref")?
@@ -279,13 +279,13 @@ impl GitWorkspace {
         let message = format!("taste publish from {}", source_path.display());
         let status = match old {
             None => {
-                self.repo
+                self.repo()?
                     .reference(dest_ref, new, false, &message)
                     .with_context(|| format!("creating {dest_ref}"))?;
                 PublishStatus::Created
             }
-            Some(old_oid) if self.repo.graph_descendant_of(new, old_oid)? => {
-                self.repo
+            Some(old_oid) if self.repo()?.graph_descendant_of(new, old_oid)? => {
+                self.repo()?
                     .reference_matching(dest_ref, new, true, old_oid, &message)
                     .with_context(|| format!("advancing {dest_ref}"))?;
                 PublishStatus::FastForward
@@ -293,7 +293,7 @@ impl GitWorkspace {
             Some(old_oid) => match mode {
                 PublishMode::FastForward => PublishStatus::Diverged,
                 PublishMode::Force => {
-                    self.repo
+                    self.repo()?
                         .reference_matching(dest_ref, new, true, old_oid, &message)
                         .with_context(|| format!("force-updating {dest_ref}"))?;
                     PublishStatus::Forced
@@ -303,8 +303,8 @@ impl GitWorkspace {
         Ok(PublishOutcome {
             dest_ref: dest_ref.to_string(),
             status,
-            old,
-            new,
+            old: old.map(Oid::from_git2),
+            new: Oid::from_git2(new),
         })
     }
 
@@ -341,15 +341,15 @@ impl GitWorkspace {
         let mut updates = Vec::new();
         {
             let mut remote = self
-                .repo
+                .repo()?
                 .remote_anonymous(&source_path.to_string_lossy())
                 .with_context(|| format!("anonymous remote for {}", source_path.display()))?;
             let mut callbacks = git2::RemoteCallbacks::new();
             callbacks.update_tips(|name, old, new| {
                 updates.push(RefUpdate {
                     name: name.to_string(),
-                    old: (!old.is_zero()).then_some(old),
-                    new,
+                    old: (!old.is_zero()).then_some(Oid::from_git2(old)),
+                    new: Oid::from_git2(new),
                 });
                 true
             });
@@ -371,7 +371,8 @@ impl GitWorkspace {
             .unwrap_or_default()
             .iter()
             .filter_map(|name| {
-                self.repo
+                self.repo()
+                    .ok()?
                     .find_remote(name)
                     .ok()?
                     .url()
@@ -403,7 +404,7 @@ impl GitWorkspace {
     /// Configured remote names (read-only; nothing here creates remotes).
     pub fn remotes(&self) -> Result<Vec<String>> {
         Ok(self
-            .repo
+            .repo()?
             .remotes()?
             .iter()
             .filter_map(|name| name.ok().flatten())
@@ -413,14 +414,14 @@ impl GitWorkspace {
 
     /// URL of a configured remote, if it has one.
     pub fn remote_url(&self, name: &str) -> Result<Option<String>> {
-        let remote = self.repo.find_remote(name)?;
+        let remote = self.repo()?.find_remote(name)?;
         Ok(remote.url().ok().map(str::to_string))
     }
 
     /// Full ref name HEAD points at, for the "don't move the checked-out
     /// branch" guards. `None` when HEAD is detached or unborn-and-unnamed.
     pub(crate) fn head_ref_name(&self) -> Option<String> {
-        let head = self.repo.find_reference("HEAD").ok()?;
+        let head = self.repo().ok()?.find_reference("HEAD").ok()?;
         // Symbolic even on an unborn branch, which is exactly the case a
         // publish onto refs/heads/main must still refuse.
         head.symbolic_target().ok().flatten().map(str::to_string)
@@ -455,7 +456,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
-    fn commit(repo: &git2::Repository, name: &str, content: &str) -> Oid {
+    fn commit(repo: &git2::Repository, name: &str, content: &str) -> git2::Oid {
         let root = repo.workdir().unwrap().to_path_buf();
         fs::write(root.join(name), content).unwrap();
         let mut index = repo.index().unwrap();
@@ -532,9 +533,12 @@ mod tests {
             .unwrap();
         assert_eq!(created.status, PublishStatus::Created);
         assert_eq!(created.old, None);
-        assert_eq!(created.new, first);
+        assert_eq!(created.new, Oid::from_git2(first));
         assert!(created.updated());
-        assert_eq!(hub.read_ref(AGENT_REF).unwrap(), Some(first));
+        assert_eq!(
+            hub.read_ref(AGENT_REF).unwrap(),
+            Some(Oid::from_git2(first))
+        );
 
         let again = hub
             .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
@@ -547,9 +551,12 @@ mod tests {
             .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
             .unwrap();
         assert_eq!(ff.status, PublishStatus::FastForward);
-        assert_eq!(ff.old, Some(first));
-        assert_eq!(ff.new, second);
-        assert_eq!(hub.read_ref(AGENT_REF).unwrap(), Some(second));
+        assert_eq!(ff.old, Some(Oid::from_git2(first)));
+        assert_eq!(ff.new, Oid::from_git2(second));
+        assert_eq!(
+            hub.read_ref(AGENT_REF).unwrap(),
+            Some(Oid::from_git2(second))
+        );
     }
 
     #[test]
@@ -577,7 +584,7 @@ mod tests {
         assert!(!diverged.updated());
         assert_eq!(
             hub.read_ref(AGENT_REF).unwrap(),
-            Some(first),
+            Some(Oid::from_git2(first)),
             "divergence must not clobber"
         );
 
@@ -585,8 +592,11 @@ mod tests {
             .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::Force)
             .unwrap();
         assert_eq!(forced.status, PublishStatus::Forced);
-        assert_eq!(forced.old, Some(first));
-        assert_eq!(hub.read_ref(AGENT_REF).unwrap(), Some(rewritten));
+        assert_eq!(forced.old, Some(Oid::from_git2(first)));
+        assert_eq!(
+            hub.read_ref(AGENT_REF).unwrap(),
+            Some(Oid::from_git2(rewritten))
+        );
     }
 
     #[test]
@@ -729,7 +739,7 @@ mod tests {
         assert_eq!(
             env.read_ref("refs/remotes/origin/agents/env-1/topic")
                 .unwrap(),
-            Some(hub_tip)
+            Some(Oid::from_git2(hub_tip))
         );
 
         // Untouched: checked-out branch, working tree, index.

@@ -17,8 +17,8 @@
 //! its repository as a parameter, and blocks: callers wrap it in
 //! `spawn_blocking`.
 
+use crate::Oid;
 use anyhow::{bail, Context, Result};
-use git2::Oid;
 
 use crate::GitWorkspace;
 
@@ -99,8 +99,8 @@ impl GitWorkspace {
     /// Where a ref points, or `None` when it does not exist. Symbolic refs
     /// resolve.
     pub fn read_ref(&self, name: &str) -> Result<Option<Oid>> {
-        match self.repo.find_reference(name) {
-            Ok(reference) => Ok(reference.resolve()?.target()),
+        match self.repo()?.find_reference(name) {
+            Ok(reference) => Ok(reference.resolve()?.target().map(Oid::from_git2)),
             Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {name}")),
         }
@@ -115,9 +115,10 @@ impl GitWorkspace {
     /// Errors are errors, never "absent": a failure to look is not a
     /// licence to overwrite, and the caller must retry rather than assume
     /// the ref is not there.
-    fn read_ref_uncached(&self, name: &str) -> Result<Option<Oid>> {
-        let repo = git2::Repository::open(self.repo.path())
-            .with_context(|| format!("re-opening {} to read {name}", self.repo.path().display()))?;
+    fn read_ref_uncached(&self, name: &str) -> Result<Option<git2::Oid>> {
+        self.repo()?;
+        let repo = git2::Repository::open(&self.git_dir)
+            .with_context(|| format!("re-opening {} to read {name}", self.git_dir.display()))?;
         let target = match repo.find_reference(name) {
             Ok(reference) => reference.resolve()?.target(),
             Err(e) if e.code() == git2::ErrorCode::NotFound => None,
@@ -166,10 +167,11 @@ impl GitWorkspace {
         message: &str,
     ) -> Result<Oid> {
         self.check_ref_writable(name)?;
+        let expected = expected.map(Oid::to_git2).transpose()?;
 
         let parent = match expected {
             Some(oid) => Some(
-                self.repo
+                self.repo()?
                     .find_commit(oid)
                     .with_context(|| format!("{name} does not point at a commit"))?,
             ),
@@ -178,8 +180,8 @@ impl GitWorkspace {
         let base_tree = match &parent {
             Some(commit) => commit.tree()?,
             None => {
-                let empty = self.repo.treebuilder(None)?.write()?;
-                self.repo.find_tree(empty)?
+                let empty = self.repo()?.treebuilder(None)?.write()?;
+                self.repo()?.find_tree(empty)?
             }
         };
 
@@ -190,7 +192,7 @@ impl GitWorkspace {
             }
             match &change.content {
                 Some(bytes) => {
-                    let blob = self.repo.blob(bytes)?;
+                    let blob = self.repo()?.blob(bytes)?;
                     builder.upsert(&change.path, blob, git2::FileMode::Blob);
                 }
                 None => {
@@ -206,11 +208,12 @@ impl GitWorkspace {
             }
         }
         let tree_id = builder
-            .create_updated(&self.repo, &base_tree)
+            .create_updated(self.repo()?, &base_tree)
             .with_context(|| format!("building the tree for {name}"))?;
-        let tree = self.repo.find_tree(tree_id)?;
+        let tree = self.repo()?.find_tree(tree_id)?;
 
         self.commit_tree_to_ref(name, expected, parent.as_ref(), &tree, message)
+            .map(Oid::from_git2)
     }
 
     /// Whether this ref may be written at all: a full ref name, and not the
@@ -237,17 +240,17 @@ impl GitWorkspace {
     pub(crate) fn commit_tree_to_ref(
         &self,
         name: &str,
-        expected: Option<Oid>,
+        expected: Option<git2::Oid>,
         parent: Option<&git2::Commit<'_>>,
         tree: &git2::Tree<'_>,
         message: &str,
-    ) -> Result<Oid> {
+    ) -> Result<git2::Oid> {
         let signature = self.ref_signature()?;
         let parents: Vec<&git2::Commit> = parent.into_iter().collect();
         // `None` for the ref: this commit lands nowhere until the
         // compare-and-swap below says it may.
         let commit = self
-            .repo
+            .repo()?
             .commit(None, &signature, &signature, message, tree, &parents)
             .with_context(|| format!("committing to {name}"))?;
         self.swap_ref(name, expected, commit, message)?;
@@ -259,8 +262,8 @@ impl GitWorkspace {
     pub(crate) fn swap_ref(
         &self,
         name: &str,
-        expected: Option<Oid>,
-        commit: Oid,
+        expected: Option<git2::Oid>,
+        commit: git2::Oid,
         message: &str,
     ) -> Result<()> {
         // The compare-and-swap, under the ref's own lock.
@@ -283,7 +286,7 @@ impl GitWorkspace {
         //    ref write, and it is the difference between a compare-and-swap
         //    and a coin toss.
         let mut tx = self
-            .repo
+            .repo()?
             .transaction()
             .with_context(|| format!("locking {name}"))?;
         tx.lock_ref(name)
@@ -308,12 +311,13 @@ impl GitWorkspace {
             return Ok(None);
         };
         let commit = self
-            .repo
-            .find_commit(oid)
+            .repo()?
+            .find_commit(oid.to_git2()?)
             .with_context(|| format!("{name} does not point at a commit"))?;
         let tree = commit.tree()?;
         let mut entries = Vec::new();
         let mut walk_error = None;
+        let repo = self.repo()?;
         tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
             if entry.kind() != Some(git2::ObjectType::Blob) {
                 return git2::TreeWalkResult::Ok;
@@ -321,10 +325,10 @@ impl GitWorkspace {
             let Some(entry_name) = entry.name().ok() else {
                 return git2::TreeWalkResult::Ok;
             };
-            match self.repo.find_blob(entry.id()) {
+            match repo.find_blob(entry.id()) {
                 Ok(blob) => entries.push(RefTreeEntry {
                     path: format!("{dir}{entry_name}"),
-                    oid: entry.id(),
+                    oid: Oid::from_git2(entry.id()),
                     size: blob.content().len(),
                 }),
                 Err(e) => {
@@ -350,11 +354,11 @@ impl GitWorkspace {
         let Some(oid) = self.read_ref(name)? else {
             return Ok(None);
         };
-        let tree = self.repo.find_commit(oid)?.tree()?;
+        let tree = self.repo()?.find_commit(oid.to_git2()?)?.tree()?;
         let Ok(entry) = tree.get_path(std::path::Path::new(path)) else {
             return Ok(None);
         };
-        let Ok(blob) = self.repo.find_blob(entry.id()) else {
+        let Ok(blob) = self.repo()?.find_blob(entry.id()) else {
             return Ok(None);
         };
         Ok(Some(blob.content().to_vec()))
@@ -362,7 +366,7 @@ impl GitWorkspace {
 
     /// Raw bytes of a blob, for entries a listing already named.
     pub fn read_blob(&self, oid: Oid) -> Result<Vec<u8>> {
-        Ok(self.repo.find_blob(oid)?.content().to_vec())
+        Ok(self.repo()?.find_blob(oid.to_git2()?)?.content().to_vec())
     }
 
     /// Delete a ref, ignoring one that is already gone.
@@ -373,8 +377,8 @@ impl GitWorkspace {
         if !git2::Reference::is_valid_name(name) || !name.starts_with("refs/") {
             bail!("{name} is not a valid ref name");
         }
-        self.repo
-            .reference(name, oid, true, "taste-ide: set")
+        self.repo()?
+            .reference(name, oid.to_git2()?, true, "taste-ide: set")
             .with_context(|| format!("setting {name}"))?;
         Ok(())
     }
@@ -393,11 +397,11 @@ impl GitWorkspace {
         let Some(now) = self.read_ref(name)? else {
             return Ok(false);
         };
-        let Ok(reflog) = self.repo.reflog(name) else {
+        let Ok(reflog) = self.repo()?.reflog(name) else {
             return Ok(false);
         };
         Ok(reflog.get(0).is_some_and(|entry| {
-            entry.id_new() == now
+            Oid::from_git2(entry.id_new()) == now
                 && entry
                     .message()
                     .ok()
@@ -410,20 +414,20 @@ impl GitWorkspace {
     /// snapshot commit's first parent is the HEAD it was taken on.
     pub fn first_parent(&self, commit: Oid) -> Result<Option<Oid>> {
         let commit = self
-            .repo
-            .find_commit(commit)
+            .repo()?
+            .find_commit(commit.to_git2()?)
             .with_context(|| format!("finding commit {commit}"))?;
-        Ok(commit.parent_id(0).ok())
+        Ok(commit.parent_id(0).ok().map(Oid::from_git2))
     }
 
     /// Every ref under `prefix` (a namespace such as `refs/taste/vm/`),
     /// with what it points at, sorted by name.
     pub fn refs_under(&self, prefix: &str) -> Result<Vec<(String, Oid)>> {
         let mut out = Vec::new();
-        for reference in self.repo.references_glob(&format!("{prefix}*"))? {
+        for reference in self.repo()?.references_glob(&format!("{prefix}*"))? {
             let reference = reference?;
             if let (Some(name), Some(oid)) = (reference.name().ok(), reference.target()) {
-                out.push((name.to_string(), oid));
+                out.push((name.to_string(), Oid::from_git2(oid)));
             }
         }
         out.sort();
@@ -438,12 +442,19 @@ impl GitWorkspace {
     /// `refs/taste/moved/<vm>/`.
     pub fn pin_uncontained(&self, from: &str, to: &str) -> Result<usize> {
         let mut pinned = 0;
+        let repo = self.repo()?;
         for (name, oid) in self.refs_under(from)? {
             let branch = &name[from.len()..];
             let contained = self
                 .read_ref(&format!("refs/heads/{branch}"))?
                 .is_some_and(|tip| {
-                    tip == oid || self.repo.graph_descendant_of(tip, oid).unwrap_or(false)
+                    tip == oid
+                        || match (tip.to_git2(), oid.to_git2()) {
+                            (Ok(tip), Ok(oid)) => {
+                                repo.graph_descendant_of(tip, oid).unwrap_or(false)
+                            }
+                            _ => false,
+                        }
                 });
             if !contained {
                 self.set_ref(&format!("{to}{branch}"), oid)?;
@@ -457,7 +468,7 @@ impl GitWorkspace {
         if self.head_ref_name().as_deref() == Some(name) {
             bail!("refusing to delete the checked-out branch {name}");
         }
-        match self.repo.find_reference(name) {
+        match self.repo()?.find_reference(name) {
             Ok(mut reference) => {
                 reference.delete()?;
                 Ok(())
@@ -472,7 +483,7 @@ impl GitWorkspace {
     /// them. An empty prefix means every local branch.
     pub fn branches_matching(&self, prefix: &str) -> Result<Vec<BranchInfo>> {
         let mut out = Vec::new();
-        for branch in self.repo.branches(Some(git2::BranchType::Local))? {
+        for branch in self.repo()?.branches(Some(git2::BranchType::Local))? {
             let (branch, _) = branch?;
             let Some(name) = branch.name()?.map(str::to_string) else {
                 continue; // non-UTF-8 branch name
@@ -485,7 +496,7 @@ impl GitWorkspace {
             };
             out.push(BranchInfo {
                 name,
-                oid: tip.id(),
+                oid: Oid::from_git2(tip.id()),
                 last_commit_time: tip.time().seconds(),
                 summary: tip.summary().ok().flatten().unwrap_or("").to_string(),
             });
@@ -503,8 +514,8 @@ impl GitWorkspace {
     pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<Oid>> {
         let a = self.resolve_commit(a)?;
         let b = self.resolve_commit(b)?;
-        match self.repo.merge_base(a, b) {
-            Ok(oid) => Ok(Some(oid)),
+        match self.repo()?.merge_base(a, b) {
+            Ok(oid) => Ok(Some(Oid::from_git2(oid))),
             Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
             Err(e) => Err(e).context("computing the merge base"),
         }
@@ -521,7 +532,7 @@ impl GitWorkspace {
     pub fn ahead_behind(&self, rev: &str, base: &str) -> Result<(usize, usize)> {
         let rev = self.resolve_commit(rev)?;
         let base = self.resolve_commit(base)?;
-        Ok(self.repo.graph_ahead_behind(rev, base)?)
+        Ok(self.repo()?.graph_ahead_behind(rev, base)?)
     }
 
     /// Merge base and ahead/behind in one call — a whole review-inbox row.
@@ -534,9 +545,9 @@ impl GitWorkspace {
         })
     }
 
-    fn resolve_commit(&self, rev: &str) -> Result<Oid> {
+    fn resolve_commit(&self, rev: &str) -> Result<git2::Oid> {
         Ok(self
-            .repo
+            .repo()?
             .revparse_single(rev)
             .with_context(|| format!("resolving {rev}"))?
             .peel_to_commit()
@@ -574,12 +585,17 @@ mod tests {
             .commit(None, &sig, &sig, "second", &tree, &[&parent])
             .unwrap();
         let ws = crate::GitWorkspace::discover(dir.path()).unwrap();
-        ws.set_ref("refs/heads/main", second).unwrap();
-        ws.set_ref("refs/heads/topic", first).unwrap();
+        ws.set_ref("refs/heads/main", Oid::from_git2(second))
+            .unwrap();
+        ws.set_ref("refs/heads/topic", Oid::from_git2(first))
+            .unwrap();
         // Behind the folder's main: contained. Ahead of topic: not.
-        ws.set_ref("refs/taste/vm/main", first).unwrap();
-        ws.set_ref("refs/taste/vm/topic", second).unwrap();
-        ws.set_ref("refs/taste/vm/agents/i-0001", first).unwrap();
+        ws.set_ref("refs/taste/vm/main", Oid::from_git2(first))
+            .unwrap();
+        ws.set_ref("refs/taste/vm/topic", Oid::from_git2(second))
+            .unwrap();
+        ws.set_ref("refs/taste/vm/agents/i-0001", Oid::from_git2(first))
+            .unwrap();
         assert_eq!(
             ws.pin_uncontained("refs/taste/vm/", "refs/taste/moved/vm1/")
                 .unwrap(),
@@ -588,11 +604,11 @@ mod tests {
         assert_eq!(ws.read_ref("refs/taste/moved/vm1/main").unwrap(), None);
         assert_eq!(
             ws.read_ref("refs/taste/moved/vm1/topic").unwrap(),
-            Some(second)
+            Some(Oid::from_git2(second))
         );
         assert_eq!(
             ws.read_ref("refs/taste/moved/vm1/agents/i-0001").unwrap(),
-            Some(first)
+            Some(Oid::from_git2(first))
         );
     }
 
@@ -609,7 +625,8 @@ mod tests {
             .commit(Some("HEAD"), &sig, &sig, "first", &tree, &[])
             .unwrap();
         let ws = crate::GitWorkspace::discover(dir.path()).unwrap();
-        ws.set_ref("refs/heads/side", first).unwrap();
+        ws.set_ref("refs/heads/side", Oid::from_git2(first))
+            .unwrap();
         assert!(ws.moved_only_by_ide("refs/heads/side").unwrap());
         let parent = repo.find_commit(first).unwrap();
         repo.commit(
@@ -687,8 +704,8 @@ mod tests {
 
         // Parent chain, oldest last.
         let repo = git2::Repository::open(dir.path()).unwrap();
-        let tip = repo.find_commit(second).unwrap();
-        assert_eq!(tip.parent(0).unwrap().id(), first);
+        let tip = repo.find_commit(second.to_git2().unwrap()).unwrap();
+        assert_eq!(tip.parent(0).unwrap().id(), first.to_git2().unwrap());
         assert_eq!(tip.parent(0).unwrap().parent_count(), 0);
 
         // HEAD, index and working tree are exactly as they were.
@@ -726,9 +743,12 @@ mod tests {
             .unwrap();
 
         let repo = git2::Repository::open(dir.path()).unwrap();
-        let tip = repo.find_commit(c).unwrap();
-        assert_eq!(tip.parent(0).unwrap().id(), b);
-        assert_eq!(tip.parent(0).unwrap().parent(0).unwrap().id(), a);
+        let tip = repo.find_commit(c.to_git2().unwrap()).unwrap();
+        assert_eq!(tip.parent(0).unwrap().id(), b.to_git2().unwrap());
+        assert_eq!(
+            tip.parent(0).unwrap().parent(0).unwrap().id(),
+            a.to_git2().unwrap()
+        );
 
         // Every write is still in the tree: nobody clobbered anybody.
         let tree = first_handle.read_tree_at_ref(REF).unwrap().unwrap();
@@ -751,8 +771,14 @@ mod tests {
             .commit_to_ref(REF, &[RefFile::write("b", "b")], "b")
             .unwrap();
         assert!(
-            repo.reference_matching(REF, first, true, first, "stale")
-                .is_err(),
+            repo.reference_matching(
+                REF,
+                first.to_git2().unwrap(),
+                true,
+                first.to_git2().unwrap(),
+                "stale"
+            )
+            .is_err(),
             "a write expecting the old tip must fail"
         );
         assert_eq!(ws.read_ref(REF).unwrap(), Some(other));
@@ -874,7 +900,7 @@ mod tests {
         let agents = ws.branches_matching("agents/").unwrap();
         assert_eq!(agents.len(), 2, "{agents:?}");
         assert_eq!(agents[0].name, "agents/env-2/beta", "newest first");
-        assert_eq!(agents[0].oid, tips[1]);
+        assert_eq!(agents[0].oid, Oid::from_git2(tips[1]));
         assert_eq!(agents[0].summary, "work on agents/env-2/beta");
         assert_eq!(agents[0].last_commit_time, 1_700_000_100);
         assert_eq!(agents[1].name, "agents/env-1/alpha");
@@ -909,11 +935,11 @@ mod tests {
 
         assert_eq!(
             ws.merge_base("agents/env-1/topic", &base_branch).unwrap(),
-            Some(fork_point)
+            Some(Oid::from_git2(fork_point))
         );
         assert_eq!(
             ws.merge_base_with("agents/env-1/topic").unwrap(),
-            Some(fork_point),
+            Some(Oid::from_git2(fork_point)),
             "merge_base_with is against HEAD"
         );
         assert_eq!(
@@ -921,7 +947,7 @@ mod tests {
             (2, 1)
         );
         let relation = ws.relation_to("agents/env-1/topic", &base_branch).unwrap();
-        assert_eq!(relation.merge_base, Some(fork_point));
+        assert_eq!(relation.merge_base, Some(Oid::from_git2(fork_point)));
         assert_eq!((relation.ahead, relation.behind), (2, 1));
 
         // Unrelated histories have no merge base and are all-ahead.

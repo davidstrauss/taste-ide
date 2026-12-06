@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use git2::Oid;
+use crate::Oid;
 
 use crate::GitWorkspace;
 
@@ -53,7 +53,7 @@ impl GitWorkspace {
     /// reads it; a path the index does not record as a submodule, or holds
     /// in conflict, is left out.
     pub fn submodules_to_set_up(&self) -> Vec<SubmoduleSetup> {
-        let Ok(mut index) = self.repo.index() else {
+        let Ok(mut index) = self.repo().and_then(|repo| Ok(repo.index()?)) else {
             return Vec::new();
         };
         // As it is on disk now, whatever this handle read before.
@@ -67,16 +67,21 @@ impl GitWorkspace {
                     return None;
                 }
                 let need = need_of(&self.workdir.join(&path), entry.id)?;
-                let url = self.repo.find_submodule(&name).ok().and_then(|sub| {
-                    sub.url()
-                        .ok()
-                        .flatten()
-                        .map(|url| crate::transport::aligned(base.as_deref(), url))
-                });
+                let url = self
+                    .repo()
+                    .ok()?
+                    .find_submodule(&name)
+                    .ok()
+                    .and_then(|sub| {
+                        sub.url()
+                            .ok()
+                            .flatten()
+                            .map(|url| crate::transport::aligned(base.as_deref(), url))
+                    });
                 Some(SubmoduleSetup {
                     path,
                     need,
-                    pin: entry.id,
+                    pin: Oid::from_git2(entry.id),
                     url,
                 })
             })
@@ -104,7 +109,9 @@ impl GitWorkspace {
             SubmoduleNeed::Advance => {
                 let inner = GitWorkspace::open_at(&self.workdir.join(path))?;
                 let pin = setup.pin.to_string();
-                let on_branch = inner.repo.head().is_ok_and(|h| h.is_branch());
+                let on_branch = inner
+                    .repo()
+                    .is_ok_and(|repo| repo.head().is_ok_and(|h| h.is_branch()));
                 Some(if on_branch {
                     inner.git_command(&["merge", "--ff-only", "--quiet", &pin])
                 } else {
@@ -124,20 +131,11 @@ impl GitWorkspace {
         args.extend(["fetch", "--all", "--prune"].map(String::from));
         Some(inner.git_command_owned(args))
     }
-
-    /// The repository whose working tree is exactly `dir` — never one
-    /// above it, which is what discovery from an uncloned submodule's empty
-    /// directory finds.
-    fn open_at(dir: &Path) -> Option<GitWorkspace> {
-        let repo = git2::Repository::open(dir).ok()?;
-        let workdir = repo.workdir()?.to_path_buf();
-        Some(GitWorkspace { repo, workdir })
-    }
 }
 
 /// What the submodule cloned (or not) at `dir` needs to hold `pin`, if
 /// anything it can be given without a decision.
-fn need_of(dir: &Path, pin: Oid) -> Option<SubmoduleNeed> {
+fn need_of(dir: &Path, pin: git2::Oid) -> Option<SubmoduleNeed> {
     if !dir.join(".git").exists() {
         return Some(SubmoduleNeed::Clone);
     }
