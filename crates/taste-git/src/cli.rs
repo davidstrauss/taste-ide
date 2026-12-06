@@ -298,7 +298,7 @@ impl Git {
 }
 
 /// Whether this process is inside the Flatpak's sandbox.
-fn sandboxed() -> bool {
+pub(crate) fn sandboxed() -> bool {
     Path::new("/.flatpak-info").exists()
 }
 

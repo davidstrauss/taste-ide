@@ -440,20 +440,14 @@ impl GitWorkspace {
         Ok(refs)
     }
 
-    /// Every configured remote's fetch URL: what a `fetch --all` reaches.
-    /// As `git remote -v` gives them, with the `insteadOf` rewrites of the
-    /// repository's own config applied — never the machine's, which this
-    /// runner does not read (`crate::cli`).
+    /// Every configured remote's fetch URL: what a `fetch --all` contacts.
+    /// As `git remote -v` gives them under the user's config, as the
+    /// transport runs the fetch: the `insteadOf` rewrites of the user's own
+    /// `~/.gitconfig` applied beside the repository's
+    /// ([`crate::transport::UserGit`]), since these are what the keys a
+    /// fetch is offered are chosen for.
     pub fn remote_urls(&self) -> Vec<String> {
-        let Ok(listing) = self.git.text(&["remote", "-v"]) else {
-            return Vec::new();
-        };
-        listing
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .filter_map(|(_, rest)| rest.strip_suffix(" (fetch)"))
-            .map(str::to_string)
-            .collect()
+        self.user_git().fetch_urls()
     }
 
     /// Every URL the file tree's Fetch reaches: each remote's (`fetch

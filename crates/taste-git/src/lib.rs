@@ -1951,24 +1951,27 @@ impl GitWorkspace {
 
     /// The URL `branch`'s push goes to ([`GitWorkspace::push_target`]):
     /// what a push reaches for, and so what presence and the askpass are
-    /// asked about.
+    /// asked about. `pushInsteadOf` applied, as the push applies it.
     pub fn push_url_of(&self, branch: &str) -> Option<String> {
-        self.url_of_remote(&self.push_target(branch).remote)
+        let target = self.push_target(branch);
+        self.user_git().push_url(&target.remote, target.named)
     }
 
-    /// A configured remote's URL, or the remote itself when a branch names
-    /// a URL directly (`gh pr checkout`). The URL as the repository's own
-    /// config has it, its `insteadOf` applied (`git remote get-url`); a
-    /// rewrite only the machine's config makes is the transport's, and is
-    /// not applied here.
+    /// The URL a fetch from `remote` contacts — a configured remote's, or
+    /// the remote itself when a branch names a URL directly (`gh pr
+    /// checkout`) — as the transport sees it: every `insteadOf` applied,
+    /// the user's own config's included. Read through
+    /// [`transport::UserGit`] rather than this repository's runner, which
+    /// reads no machine config, because the URL the keys are chosen for has
+    /// to be the one the fetch actually contacts (David, 2026-12-06).
     fn url_of_remote(&self, remote: &str) -> Option<String> {
-        if remote.is_empty() {
-            return None;
-        }
-        match self.git.text(&["remote", "get-url", "--", remote]) {
-            Ok(url) => Some(url.trim().to_string()).filter(|url| !url.is_empty()),
-            Err(_) => Some(remote.to_string()),
-        }
+        self.user_git().fetch_url(remote)
+    }
+
+    /// This repository as the transport runs git on it, with the user's
+    /// config ([`transport::UserGit`]): for where a fetch or a push goes.
+    pub(crate) fn user_git(&self) -> transport::UserGit {
+        transport::UserGit::new(self.prefix())
     }
 
     /// The URL this repository is fetched from: the current branch's
