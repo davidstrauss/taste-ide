@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use git2::Repository;
 
 pub mod beneath;
 pub mod cli;
@@ -76,33 +75,6 @@ pub struct GitIdentity {
 pub const NOBODY_NAME: &str = "nobody";
 /// [`NOBODY_NAME`]'s email.
 pub const NOBODY_EMAIL: &str = "nobody@localhost";
-
-/// [`NOBODY_NAME`] as a signature.
-///
-/// Batch 6: a libgit2 type, kept for the bodies still on libgit2 that sign
-/// with it — `mirror.rs` and `refs.rs`. The git command is given
-/// [`NOBODY_NAME`] and [`NOBODY_EMAIL`] instead ([`cli::Git::author`]).
-pub fn nobody_signature() -> Result<git2::Signature<'static>> {
-    Ok(git2::Signature::now(NOBODY_NAME, NOBODY_EMAIL)?)
-}
-
-/// The identity `repo` sets in its own config — the local level only, so
-/// no global, XDG, or system file can answer for it.
-///
-/// Batch 6: takes libgit2's handle, for `relation.rs`, which still has one;
-/// everything in this file asks [`GitWorkspace::own_identity`] instead.
-fn local_identity(repo: &git2::Repository) -> Option<GitIdentity> {
-    let config = repo
-        .config()
-        .ok()?
-        .open_level(git2::ConfigLevel::Local)
-        .ok()?
-        .snapshot()
-        .ok()?;
-    let name = config.get_string("user.name").ok()?;
-    let email = config.get_string("user.email").ok()?;
-    (!name.trim().is_empty() && !email.trim().is_empty()).then_some(GitIdentity { name, email })
-}
 
 /// The git that reads and writes a config file by its path, run from the
 /// root so that no repository around it is found or asked about.
@@ -840,10 +812,6 @@ pub struct GitWorkspace {
     /// ([`private`]), named on a command line by `--git-dir` and
     /// `--work-tree` rather than `-C`.
     private: bool,
-    /// libgit2's handle on the same repository, `None` where libgit2
-    /// cannot open it — a SHA-256 one. Read through [`GitWorkspace::repo`];
-    /// goes in batch 6 with the last of libgit2.
-    repo: Option<Repository>,
     /// One `git check-ignore --stdin` kept running for [`Self::ignores`],
     /// started at its first question: a directory walk asks once a path,
     /// and a process each would be thousands.
@@ -1056,13 +1024,11 @@ impl GitWorkspace {
         };
         let workdir = as_path(lines.next()?);
         let git_dir = as_path(lines.next()?);
-        let repo = Repository::open(&workdir).ok();
         Some(Self {
             git: cli::Git::exactly(&workdir, None),
             workdir,
             git_dir,
             private: false,
-            repo,
             ignore_check: tracing_mutex::stdsync::Mutex::new(None),
         })
     }
@@ -1077,13 +1043,11 @@ impl GitWorkspace {
         if !workdir.is_dir() {
             return None;
         }
-        let repo = Repository::open(git_dir).ok();
         Some(Self {
             git: cli::Git::exactly(&workdir, Some(git_dir)),
             workdir,
             git_dir: git_dir.to_path_buf(),
             private: true,
-            repo,
             ignore_check: tracing_mutex::stdsync::Mutex::new(None),
         })
     }
@@ -1104,18 +1068,6 @@ impl GitWorkspace {
     /// and constrained as every command the IDE runs on this host is.
     pub fn git(&self) -> &cli::Git {
         &self.git
-    }
-
-    /// libgit2's handle, for the bodies that have not moved to the command
-    /// yet; refused for a repository libgit2 cannot open. Goes in batch 6.
-    fn repo(&self) -> Result<&Repository> {
-        self.repo.as_ref().with_context(|| {
-            format!(
-                "{}: not available yet for this repository's format, which the IDE's git \
-                 library cannot read",
-                self.workdir.display()
-            )
-        })
     }
 
     pub fn workdir(&self) -> &Path {
@@ -1448,19 +1400,6 @@ impl GitWorkspace {
     /// (`GitIdentity`), both halves or `None`.
     pub(crate) fn own_identity(&self) -> Option<GitIdentity> {
         whole_identity(user_halves(&self.git, &["--local"]))
-    }
-
-    /// The project's author as a signature: the repository's own
-    /// `user.name` and `user.email`, never the host's (`GitIdentity`).
-    /// `repo.signature()` would fall through to `~/.gitconfig`, which is
-    /// how a project that names nobody got commits under the user's name.
-    ///
-    /// Batch 6: a libgit2 type, for the bodies still on libgit2 that sign
-    /// with it — `refs.rs` and `merge.rs`. Read through the git command, so
-    /// it answers for a repository of either format.
-    pub(crate) fn project_signature(&self) -> Result<git2::Signature<'static>> {
-        let identity = self.own_identity().context(NO_AUTHOR)?;
-        Ok(git2::Signature::now(&identity.name, &identity.email)?)
     }
 
     /// Commit the index with the given message, as the project's author.
@@ -2220,6 +2159,7 @@ fn commits_with_paths(out: &[u8]) -> Vec<(String, Vec<PathBuf>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use git2::Repository;
 
     /// A repository is found by `git`, in either format: a SHA-256 one,
     /// which libgit2 cannot open, is a workspace with its working tree,
@@ -2668,7 +2608,7 @@ mod tests {
             ws.stage(Path::new("a.txt")).unwrap();
             let refused = ws.commit("first").unwrap_err();
             assert!(format!("{refused:#}").contains("names no git author"));
-            assert!(ws.project_signature().is_err());
+            assert!(ws.own_identity().is_none());
             let (_, args) = ws.fetch_command();
             assert!(args.contains(&"user.name=nobody".to_string()), "{args:?}");
         }
@@ -3202,19 +3142,16 @@ mod tests {
         assert!(base == "main" || base == "master", "{base}");
         assert_eq!(ws.target_branch(), base);
 
-        let head = ws.repo().unwrap().head().unwrap().peel_to_commit().unwrap();
+        let git = |args: &[&str]| ws.git().run(args).unwrap();
         for name in ["agents/i-0001", "feature"] {
-            ws.repo().unwrap().branch(name, &head, false).unwrap();
+            git(&["branch", name]);
         }
-        ws.repo()
-            .unwrap()
-            .set_head("refs/heads/agents/i-0001")
-            .unwrap();
+        git(&["symbolic-ref", "HEAD", "refs/heads/agents/i-0001"]);
         assert_eq!(ws.target_branch(), base);
-        ws.repo().unwrap().set_head_detached(head.id()).unwrap();
+        git(&["checkout", "-q", "--detach"]);
         assert_eq!(ws.target_branch(), base);
         // A branch of the user's own is theirs to work on.
-        ws.repo().unwrap().set_head("refs/heads/feature").unwrap();
+        git(&["symbolic-ref", "HEAD", "refs/heads/feature"]);
         assert_eq!(ws.target_branch(), "feature");
     }
 

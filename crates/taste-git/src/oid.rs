@@ -99,15 +99,16 @@ impl Oid {
         &digits[..n.min(digits.len())]
     }
 
-    /// libgit2's name for a name of ours. Batch 6 removes this with the
-    /// last of libgit2 (docs/spikes/git-cli.md); until then it is how a
-    /// body still on libgit2 takes a name from a caller.
+    /// libgit2's name for a name of ours. Only the tests still
+    /// build fixtures with libgit2; batch 6 converts them and removes this.
+    #[cfg(test)]
     pub(crate) fn from_git2(oid: git2::Oid) -> Oid {
         Oid::parse(&oid.to_string()).expect("libgit2 prints a SHA-1 name")
     }
 
     /// Ours as libgit2's, refused for a SHA-256 name, which libgit2 cannot
     /// hold. Batch 6 removes this with the last of libgit2.
+    #[cfg(test)]
     pub(crate) fn to_git2(self) -> Result<git2::Oid> {
         if self.is_sha256() {
             bail!(

@@ -532,14 +532,6 @@ pub(crate) fn hashed_before_oid(path: &Path, meta: &std::fs::Metadata) -> Option
         .map(|(_, oid)| *oid)
 }
 
-/// [`hashed_before_oid`], as libgit2 names it.
-// batch 6: called from mirror.rs, whose own hashing is still libgit2's; a
-// SHA-256 name is none of libgit2's, so there it answers nothing and the
-// caller hashes the file itself.
-pub(crate) fn hashed_before(path: &Path, meta: &std::fs::Metadata) -> Option<git2::Oid> {
-    hashed_before_oid(path, meta).and_then(|oid| oid.to_git2().ok())
-}
-
 fn remember_hashed(path: &Path, meta: &std::fs::Metadata, oid: Oid) {
     let settled = meta
         .modified()
