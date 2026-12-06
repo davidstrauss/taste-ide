@@ -3117,17 +3117,37 @@ impl Editor {
     ) {
         let step_key = key.to_string();
         let key = PathBuf::from(format!("doc:{env}")).join(key);
-        if let Some(existing) = self.surfaces.borrow().get(&key) {
-            self.tabs().set_selected_page(&existing.tab);
-            return;
-        }
+        // Open already: in front, as it is — unless what the step holds
+        // now is more than the tab shows (a response opened while it was
+        // still streaming), which is drawn again in the tab's place, or
+        // the tab would keep the response cut where it was first opened.
+        let stale = match self.surfaces.borrow().get(&key) {
+            Some(existing) => match &existing.kind {
+                SurfaceKind::Doc(page, _) if !page.doc.same_content(&doc) => {
+                    Some(existing.tab.clone())
+                }
+                _ => {
+                    self.tabs().set_selected_page(&existing.tab);
+                    return;
+                }
+            },
+            None => None,
+        };
+        let position = stale.as_ref().map(|tab| {
+            let position = self.tabs().page_position(tab);
+            self.tabs().close_page(tab);
+            position
+        });
         let events = self.workspace.events.clone();
         let on_link: Rc<dyn Fn(&str)> = Rc::new(move |url: &str| {
             events.publish(taste_core::Event::OpenUrlRequested(url.to_string()));
         });
         let page = crate::chatdoc::DocPage::new(&doc, on_link);
         page.show_source(self.doc_source.get());
-        let tab = self.tabs().append(&page.widget);
+        let tab = match position {
+            Some(position) => self.tabs().insert(&page.widget, position),
+            None => self.tabs().append(&page.widget),
+        };
         tab.set_title(&if env.is_primary() {
             doc.title()
         } else {

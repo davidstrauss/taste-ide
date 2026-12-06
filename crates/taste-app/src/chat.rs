@@ -900,6 +900,31 @@ fn form_answered(
     }
 }
 
+/// What a more line says: how many lines the transcript does not show,
+/// or, with none hidden, only that the editor shows it whole.
+fn more_label(hidden: usize) -> String {
+    if hidden == 0 {
+        // Nothing clipped: the whole of it, in another form.
+        "open in the editor".to_string()
+    } else {
+        format!(
+            "… {hidden} more line{} · open in the editor",
+            if hidden == 1 { "" } else { "s" }
+        )
+    }
+}
+
+/// The dim line that opens a step's document, before it is told what to
+/// open.
+fn open_line_button(label: &str, tooltip: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .label(label)
+        .tooltip_text(tooltip)
+        .css_classes(["flat", "open-more"])
+        .halign(gtk::Align::Start)
+        .build()
+}
+
 /// The replies a restored conversation's last question offered, read back
 /// from its `suggest_replies` call's input: they reach a live chat as the
 /// IDE's own event, which nothing replays, so a question left unanswered
@@ -9428,27 +9453,34 @@ impl ChatPane {
 
     /// "… N more lines · open in the editor", as the line that does so.
     fn more_button(&self, key: &str, hidden: usize, tooltip: &str, doc: Document) -> gtk::Button {
-        let label = if hidden == 0 {
-            // Nothing clipped: the whole of it, in another form.
-            "open in the editor".to_string()
-        } else {
-            format!(
-                "… {hidden} more line{} · open in the editor",
-                if hidden == 1 { "" } else { "s" }
-            )
-        };
-        self.open_line(key, &label, tooltip, doc)
+        self.open_line(key, &more_label(hidden), tooltip, doc)
+    }
+
+    /// [`Self::more_button`] for a document read when the line is
+    /// clicked rather than when it is made: what it opens may grow after
+    /// the line is said (a response still streaming).
+    fn more_button_with(
+        &self,
+        key: &str,
+        hidden: usize,
+        tooltip: &str,
+        doc: Rc<dyn Fn() -> Document>,
+    ) -> gtk::Button {
+        let button = open_line_button(&more_label(hidden), tooltip);
+        let hook = self.on_open_document.borrow().clone();
+        let key = key.to_string();
+        button.connect_clicked(move |_| {
+            if let Some(hook) = &hook {
+                hook(&key, doc());
+            }
+        });
+        button
     }
 
     /// [`Self::more_button`] saying something else: the same dim line,
     /// opening `doc`.
     fn open_line(&self, key: &str, label: &str, tooltip: &str, doc: Document) -> gtk::Button {
-        let button = gtk::Button::builder()
-            .label(label)
-            .tooltip_text(tooltip)
-            .css_classes(["flat", "open-more"])
-            .halign(gtk::Align::Start)
-            .build();
+        let button = open_line_button(label, tooltip);
         let open = self.opener(key, doc);
         button.connect_clicked(move |_| open());
         button

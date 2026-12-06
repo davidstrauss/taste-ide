@@ -52,6 +52,11 @@ pub(super) struct AnswerView {
     /// Drawn at least once: a row built, or bound as the list scrolls to
     /// it, shows its text at once; only the updates after wait a frame.
     drawn: Cell<bool>,
+    /// The whole answer as it stands, which its more line opens: read when
+    /// the line is clicked, since the line is said anew only when what it
+    /// hides changes, and a stream's last words often add no line (a
+    /// response opened from it ended mid-word, 2026-12-06).
+    text: RefCell<String>,
 }
 
 /// A row's piece of the rail, as [`ChatPane::on_rail`] built it.
@@ -632,6 +637,7 @@ impl ChatPane {
             pending: RefCell::new(None),
             queued: Cell::new(false),
             drawn: Cell::new(false),
+            text: RefCell::new(String::new()),
         });
         self.fill_answer(&view, row.id, answer);
         (self.on_rail(&body, rail, row.dot), view)
@@ -660,6 +666,9 @@ impl ChatPane {
         // The whole as well when the head is less: its code blocks copy
         // the blocks whole (`Incremental::set_clipped`).
         let whole = (hidden > 0).then(|| text.to_string());
+        if *view.text.borrow() != text {
+            *view.text.borrow_mut() = text.to_string();
+        }
         if answer.done || !view.drawn.replace(true) {
             view.pending.borrow_mut().take();
             draw_answer(&view.doc, &head, whole.as_deref());
@@ -687,16 +696,22 @@ impl ChatPane {
             }
             if hidden > 0 {
                 let key = self.row_doc(id, "response");
-                view.more.append(&self.more_button(
+                let weak = Rc::downgrade(view);
+                view.more.append(&self.more_button_with(
                     &key,
                     hidden,
                     "Open the whole response in the editor",
-                    Document::Text {
-                        title: stamp_now(),
-                        body: text.to_string(),
-                        markdown: true,
-                        role: crate::chatdoc::TextRole::Response,
-                    },
+                    Rc::new(move || {
+                        Document::Text {
+                            title: stamp_now(),
+                            body: weak
+                                .upgrade()
+                                .map(|view| view.text.borrow().clone())
+                                .unwrap_or_default(),
+                            markdown: true,
+                            role: crate::chatdoc::TextRole::Response,
+                        }
+                    }),
                 ));
             }
         }

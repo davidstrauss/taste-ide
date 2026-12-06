@@ -78,6 +78,29 @@ pub struct Edit {
 }
 
 impl Document {
+    /// Whether `other` shows the same thing: a text's title is the moment
+    /// its opener was made, so two openers of one unchanged response
+    /// differ by it and nothing else.
+    pub fn same_content(&self, other: &Document) -> bool {
+        match (self, other) {
+            (
+                Document::Text {
+                    body,
+                    markdown,
+                    role,
+                    ..
+                },
+                Document::Text {
+                    body: other_body,
+                    markdown: other_markdown,
+                    role: other_role,
+                    ..
+                },
+            ) => body == other_body && markdown == other_markdown && role == other_role,
+            _ => self == other,
+        }
+    }
+
     /// The tab's title: what this is, in a few words.
     pub fn title(&self) -> String {
         match self {
@@ -151,6 +174,10 @@ pub struct DocPage {
     /// message from the chat agent"). The editor's mode menu switches
     /// them, the way it switches a Markdown file's Preview and Edit.
     faces: Option<gtk::Stack>,
+    /// What the page shows: a step opened again with more in it (a
+    /// response that went on streaming after it was first opened) is drawn
+    /// again rather than left as it was (`Document::same_content`).
+    pub doc: Document,
 }
 
 /// A face of a rendered document page (`DocPage::faces`).
@@ -188,6 +215,7 @@ impl DocPage {
                 widget: faces.clone().upcast(),
                 icon: doc.icon(),
                 faces: Some(faces),
+                doc: doc.clone(),
             });
         }
         let content: gtk::Widget = match doc {
@@ -255,6 +283,7 @@ impl DocPage {
             widget: page_scroller(&content, sideways).upcast(),
             icon: doc.icon(),
             faces: None,
+            doc: doc.clone(),
         })
     }
 
@@ -1459,6 +1488,26 @@ pub fn apply_scheme(buffer: &sourceview5::Buffer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two openers of one response differ by the moment each was made, and
+    /// are the same document; a response that went on streaming is not.
+    #[test]
+    fn a_text_is_the_same_whatever_its_title() {
+        let text = |title: &str, body: &str| Document::Text {
+            title: title.into(),
+            body: body.into(),
+            markdown: true,
+            role: TextRole::Response,
+        };
+        assert!(text("12:01", "Both are u").same_content(&text("12:02", "Both are u")));
+        assert!(!text("12:01", "Both are u").same_content(&text("12:01", "Both are useful.")));
+        let command = Document::Command {
+            command: "ls".into(),
+            output: "a".into(),
+        };
+        assert!(command.same_content(&command.clone()));
+        assert!(!command.same_content(&text("12:01", "ls")));
+    }
 
     #[test]
     fn clipping_lines_counts_what_it_left_out() {
