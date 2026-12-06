@@ -23,18 +23,26 @@
 //! pathspecs in the snapshot script, [`SNAPSHOT_LINES`]); on this host,
 //! [`Rules`], which reads the same lines with gitignore's matcher, since
 //! the rules there sometimes come from a tree not yet in the folder, which
-//! libgit2's attribute lookup cannot read. A test holds the two to the same
-//! answers. Neither walks every ignored file: each line's literal directory
+//! a lookup in the folder's own attributes cannot read. A test holds the
+//! two to the same answers. What is ignored on this host is git's to say
+//! (`git check-ignore`, `git ls-files --ignored`), through `crate::cli`, so
+//! a folder in either object format is read alike. Neither walks every
+//! ignored file: each line's literal directory
 //! bounds the walk ([`root_of`]), so `build/keep/** taste-sync` reads
 //! `build/keep` and not the rest of `build`. A line with no directory in it
 //! (`*.onnx taste-sync`) applies at any depth, so it walks every ignored
 //! file under its `.gitattributes`.
 
 use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use anyhow::{bail, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::Match;
+
+use crate::cli;
+use crate::Oid;
 
 /// The attribute's name.
 pub const ATTR: &str = "taste-sync";
@@ -635,26 +643,56 @@ impl Rules {
     }
 }
 
-/// The `.gitattributes` files in `tree`, as [`Rules::add_set`] takes them.
-pub fn attribute_files_in_tree(repo: &git2::Repository, tree: git2::Oid) -> Vec<(PathBuf, String)> {
-    let mut files = Vec::new();
-    let Ok(tree) = repo.find_tree(tree) else {
-        return files;
+/// The `.gitattributes` and `.gitignore` files `tree` holds, from one
+/// listing of it and one read of their blobs: the first as
+/// [`Rules::add_set`] takes them, the second as [`Ignores`]. A tree is
+/// what the checkout's rules come from — its snapshot, which this host has
+/// and whose working copy it cannot see — and git's own listing of it is
+/// as true in either object format.
+pub fn tree_rules(git: &cli::Git, tree: Oid) -> Result<(Vec<(PathBuf, String)>, Ignores)> {
+    let entries = crate::mirror::tree_entries(git, tree)?;
+    let named = |name: &str| -> Vec<(PathBuf, Oid)> {
+        entries
+            .iter()
+            .filter(|(path, _)| path.file_name().is_some_and(|n| n == name))
+            .map(|(path, (id, _))| {
+                (
+                    path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                    *id,
+                )
+            })
+            .collect()
     };
-    let _ = tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
-        if entry.name().ok() == Some(".gitattributes")
-            && entry.kind() == Some(git2::ObjectType::Blob)
-        {
-            if let Ok(blob) = repo.find_blob(entry.id()) {
-                files.push((
-                    PathBuf::from(dir.trim_end_matches('/')),
-                    String::from_utf8_lossy(blob.content()).into_owned(),
-                ));
-            }
+    let (attributes, ignores) = (named(".gitattributes"), named(".gitignore"));
+    let ids: Vec<Oid> = attributes
+        .iter()
+        .chain(&ignores)
+        .map(|(_, id)| *id)
+        .collect();
+    let mut blobs = crate::mirror::read_blobs(git, &ids)?.into_iter();
+    let mut text =
+        || String::from_utf8_lossy(&blobs.next().flatten().unwrap_or_default()).into_owned();
+    let attributes = attributes
+        .into_iter()
+        .map(|(dir, _)| (dir, text()))
+        .collect();
+    let mut files: Vec<(PathBuf, Gitignore)> = Vec::new();
+    for (dir, _) in ignores {
+        let mut builder = GitignoreBuilder::new("");
+        for line in text().lines() {
+            let _ = builder.add_line(None, line);
         }
-        git2::TreeWalkResult::Ok
-    });
-    files
+        if let Ok(matcher) = builder.build() {
+            files.push((dir, matcher));
+        }
+    }
+    files.sort_by_key(|(base, _)| std::cmp::Reverse(base.components().count()));
+    Ok((attributes, Ignores { files }))
+}
+
+/// The `.gitattributes` files in `tree`, as [`Rules::add_set`] takes them.
+pub fn attribute_files_in_tree(git: &cli::Git, tree: Oid) -> Result<Vec<(PathBuf, String)>> {
+    Ok(tree_rules(git, tree)?.0)
 }
 
 /// The `.gitignore` files a tree carries, as matchers, deepest first: what
@@ -685,65 +723,38 @@ impl Ignores {
 }
 
 /// Every `.gitignore` in `tree`, as [`Ignores`].
-pub fn ignores_in_tree(repo: &git2::Repository, tree: git2::Oid) -> Ignores {
-    let mut files: Vec<(PathBuf, Gitignore)> = Vec::new();
-    let Ok(tree) = repo.find_tree(tree) else {
-        return Ignores::default();
-    };
-    let _ = tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
-        if entry.name().ok() == Some(".gitignore") && entry.kind() == Some(git2::ObjectType::Blob) {
-            if let Ok(blob) = repo.find_blob(entry.id()) {
-                let mut builder = GitignoreBuilder::new("");
-                for line in String::from_utf8_lossy(blob.content()).lines() {
-                    let _ = builder.add_line(None, line);
-                }
-                if let Ok(matcher) = builder.build() {
-                    files.push((PathBuf::from(dir.trim_end_matches('/')), matcher));
-                }
-            }
-        }
-        git2::TreeWalkResult::Ok
-    });
-    files.sort_by_key(|(base, _)| std::cmp::Reverse(base.components().count()));
-    Ignores { files }
+pub fn ignores_in_tree(git: &cli::Git, tree: Oid) -> Result<Ignores> {
+    Ok(tree_rules(git, tree)?.1)
 }
 
 impl crate::GitWorkspace {
     /// This working copy's rules: its `info/attributes` and each
-    /// `.gitattributes` it has — the index's, and new ones its status shows.
+    /// `.gitattributes` it has — the index's, and new ones git would show
+    /// as untracked — listed by one `git ls-files`.
     pub fn sync_rules(&self) -> Rules {
-        let Ok(repo) = self.repo() else {
-            return Rules::default();
+        let listed = self.git().run(&[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ":(glob)**/.gitattributes",
+        ]);
+        let found: BTreeSet<PathBuf> = match listed {
+            Ok(out) => crate::mirror::records(&out)
+                .map(crate::mirror::path_of)
+                .collect(),
+            Err(e) => {
+                tracing::warn!(
+                    "{}: listing the .gitattributes files: {e:#}",
+                    self.workdir.display()
+                );
+                BTreeSet::new()
+            }
         };
-        let mut found: BTreeSet<PathBuf> = BTreeSet::new();
-        if let Ok(index) = repo.index() {
-            for entry in index.iter() {
-                let path = PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned());
-                if path.file_name().is_some_and(|n| n == ".gitattributes") {
-                    found.insert(path);
-                }
-            }
-        }
-        let mut opts = git2::StatusOptions::new();
-        opts.include_untracked(true)
-            .recurse_untracked_dirs(true)
-            .include_ignored(false)
-            .pathspec(".gitattributes")
-            .pathspec("*/.gitattributes");
-        if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
-            for entry in statuses.iter() {
-                if let Ok(path) = entry.path() {
-                    if Path::new(path)
-                        .file_name()
-                        .is_some_and(|n| n == ".gitattributes")
-                    {
-                        found.insert(PathBuf::from(path));
-                    }
-                }
-            }
-        }
         let mut files: Vec<(PathBuf, String)> = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(repo.path().join("info/attributes")) {
+        if let Ok(text) = std::fs::read_to_string(self.git_dir.join("info/attributes")) {
             files.push((PathBuf::new(), text));
         }
         for path in found {
@@ -760,42 +771,51 @@ impl crate::GitWorkspace {
     }
 
     /// The ignored files `rules` sync, relative: what they add to this
-    /// working copy. At most [`MAX_SYNCED_FILES`].
+    /// working copy. At most [`MAX_SYNCED_FILES`]. One `git ls-files` of
+    /// what is ignored under each of the rules' roots, every file named
+    /// rather than an ignored directory whole.
     pub(crate) fn synced_ignored_files(&self, rules: &Rules) -> Vec<PathBuf> {
         if rules.is_empty() {
             return Vec::new();
         }
-        let mut opts = git2::StatusOptions::new();
-        opts.include_untracked(true)
-            .include_ignored(true)
-            .recurse_ignored_dirs(true)
-            .recurse_untracked_dirs(true)
-            .exclude_submodules(true);
+        let mut args: Vec<String> = [
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+        ]
+        .map(String::from)
+        .to_vec();
         if !rules.roots().contains(Path::new("")) {
+            args.push("--".into());
             for root in rules.roots() {
-                opts.pathspec(escape_pathspec(root));
+                args.push(format!(":(literal){}", root.to_string_lossy()));
             }
         }
-        let Ok(repo) = self.repo() else {
-            return Vec::new();
+        let out = match self.git().run(&args) {
+            Ok(out) => out,
+            Err(e) => {
+                tracing::warn!(
+                    "{}: listing the ignored files that sync: {e:#}",
+                    self.workdir.display()
+                );
+                return Vec::new();
+            }
         };
-        let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for entry in statuses.iter() {
-            if !entry.status().contains(git2::Status::IGNORED) {
+        let mut found = Vec::new();
+        for record in crate::mirror::records(&out) {
+            // A directory git did not enter — another repository inside
+            // this one — is none of the files.
+            if record.ends_with(b"/") {
                 continue;
             }
-            let Ok(path) = entry.path() else {
-                continue;
-            };
-            let path = Path::new(path);
-            if !rules.syncs(path) {
+            let path = crate::mirror::path_of(record);
+            if !rules.syncs(&path) {
                 continue;
             }
-            out.push(path.to_path_buf());
-            if out.len() >= MAX_SYNCED_FILES {
+            found.push(path);
+            if found.len() >= MAX_SYNCED_FILES {
                 tracing::warn!(
                     "{}: past {MAX_SYNCED_FILES} ignored files set to {ATTR}; the rest is not \
                      synced",
@@ -804,15 +824,122 @@ impl crate::GitWorkspace {
                 break;
             }
         }
-        out
+        found
     }
 
     /// Whether `path` is ignored and not synced anyway: what the mirror
-    /// leaves alone.
+    /// leaves alone. A path git cannot be asked about is left alone too.
+    /// One path's answer, for the tests; a pass asks about all of its
+    /// paths at once ([`Self::ignored_unsynced_among`]).
+    #[cfg(test)]
     pub(crate) fn ignored_unsynced(&self, path: &Path, rules: &Rules) -> bool {
-        self.repo()
-            .map_or(true, |repo| repo.is_path_ignored(path).unwrap_or(true))
-            && !rules.syncs(path)
+        self.ignored_unsynced_among([path], rules)
+            .map_or(true, |ignored| ignored.contains(path))
+    }
+
+    /// Which of `paths` are ignored and not synced anyway, asked of git in
+    /// one `check-ignore` for them all — a pass asks it about every path
+    /// it holds. By the rules alone (`--no-index`), whether the folder
+    /// tracks the path or not, as the checkout's are read from its
+    /// snapshot ([`Ignores`]): a tracked file a rule covers is out of
+    /// scope on both sides alike.
+    pub(crate) fn ignored_unsynced_among<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a Path>,
+        rules: &Rules,
+    ) -> Result<BTreeSet<PathBuf>> {
+        let mut asking = Asking::new(&self.workdir);
+        let mut asked: Vec<(&Path, Option<PathBuf>)> = Vec::new();
+        let mut questions: BTreeSet<PathBuf> = BTreeSet::new();
+        for path in paths {
+            if rules.syncs(path) {
+                continue;
+            }
+            let question = asking.about(path);
+            if let Some(question) = &question {
+                questions.insert(question.clone());
+            }
+            asked.push((path, question));
+        }
+        let mut input = Vec::new();
+        for question in &questions {
+            input.extend_from_slice(question.as_os_str().as_bytes());
+            input.push(0);
+        }
+        let ignored: BTreeSet<PathBuf> = if input.is_empty() {
+            BTreeSet::new()
+        } else {
+            let output = crate::mirror::feed(
+                self.git(),
+                &["check-ignore", "-z", "--stdin", "--no-index"],
+                input,
+            )?;
+            // One when nothing is ignored, which is an answer too.
+            if !matches!(output.status.code(), Some(0 | 1)) {
+                bail!(
+                    "git check-ignore: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            crate::mirror::records(&output.stdout)
+                .map(crate::mirror::path_of)
+                .collect()
+        };
+        Ok(asked
+            .into_iter()
+            .filter(|(_, question)| question.as_ref().is_none_or(|q| ignored.contains(q)))
+            .map(|(path, _)| path.to_path_buf())
+            .collect())
+    }
+}
+
+/// What git is asked about a path, to learn whether it is ignored here.
+/// `check-ignore` stops at a path that goes through a link in the working
+/// tree ("beyond a symbolic link") and at one that is not a plain path
+/// under it, and either would stop the question for every path asked with
+/// it — so a path through a link is asked about as the link, which is all
+/// git sees of it here, and one that is not plain is answered as ignored,
+/// which keeps it out of the mirror's scope: the checkout named it, and no
+/// write goes there anyway (`crate::beneath`).
+struct Asking<'a> {
+    root: &'a Path,
+    links: std::collections::HashMap<PathBuf, bool>,
+}
+
+impl<'a> Asking<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            links: Default::default(),
+        }
+    }
+
+    /// The path to ask git about for `path`; `None` for one that is not a
+    /// plain path under the root.
+    fn about(&mut self, path: &Path) -> Option<PathBuf> {
+        let plain = path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !plain || path.as_os_str().is_empty() {
+            return None;
+        }
+        let mut leading = PathBuf::new();
+        let mut parts = path.components().peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                break;
+            }
+            leading.push(part);
+            let root = self.root;
+            let link = *self.links.entry(leading.clone()).or_insert_with(|| {
+                std::fs::symlink_metadata(root.join(&leading))
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            });
+            if link {
+                return Some(leading);
+            }
+        }
+        Some(path.to_path_buf())
     }
 }
 
@@ -824,9 +951,14 @@ impl crate::GitWorkspace {
 /// php-src built in its own tree kept the folder out of step with
 /// Personal, and every pass that followed found nothing to carry
 /// (2026-10-26).
+///
+/// A watcher asks about each change as it comes, so the question goes to
+/// one `git check-ignore` kept running for the watcher's life, a path at a
+/// time, rather than to a process a path.
 pub struct Carried {
     git: crate::GitWorkspace,
     rules: Rules,
+    ignores: crate::mirror::Coprocess,
 }
 
 impl Carried {
@@ -834,73 +966,183 @@ impl Carried {
     pub fn open(root: &Path) -> Option<Self> {
         let git = crate::GitWorkspace::discover(root)?;
         let rules = git.sync_rules();
-        Some(Self { git, rules })
+        let ignores = crate::mirror::Coprocess::new(
+            git.git(),
+            &[
+                "check-ignore",
+                "-z",
+                "--stdin",
+                "--no-index",
+                "--verbose",
+                "--non-matching",
+            ],
+        );
+        Some(Self {
+            git,
+            rules,
+            ignores,
+        })
     }
 
     /// Whether a change at `rel`, relative to the root, is one the mirror
     /// carries. A `.gitignore` or a `.gitattributes` always is — the rules
-    /// themselves — and a `.gitattributes` is read again here, since the
-    /// sync's lines live there; libgit2 reads a changed `.gitignore` again
-    /// itself. A path git cannot judge counts, since a pass too many costs
-    /// time and a pass too few leaves the folder behind.
+    /// themselves — and each is read again here: the sync's lines live in
+    /// the second, and git reads the first once a directory, so the
+    /// `check-ignore` that read the old one is let go and the next question
+    /// starts another. A path git cannot judge counts, since a pass too
+    /// many costs time and a pass too few leaves the folder behind.
     pub fn carries(&mut self, rel: &Path) -> bool {
         match rel.file_name().and_then(|name| name.to_str()) {
             Some(".gitattributes") => {
                 self.rules = self.git.sync_rules();
                 return true;
             }
-            Some(".gitignore") => return true,
+            Some(".gitignore") => {
+                self.ignores.stop();
+                return true;
+            }
             _ => {}
         }
-        !(self
-            .git
-            .repo()
-            .is_ok_and(|repo| repo.is_path_ignored(rel).unwrap_or(false))
-            && !self.rules.syncs(rel))
+        !(self.ignored(rel) && !self.rules.syncs(rel))
     }
-}
 
-/// A path as a libgit2 pathspec that matches it, and what is under it,
-/// literally.
-fn escape_pathspec(path: &Path) -> String {
-    let mut out = String::new();
-    for c in path.to_string_lossy().chars() {
-        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
+    /// Whether git ignores `rel` here, by the rules alone; `false` when it
+    /// cannot say.
+    fn ignored(&mut self, rel: &Path) -> bool {
+        let Some(question) = Asking::new(self.git.workdir()).about(rel) else {
+            return false;
+        };
+        let mut line = question.as_os_str().as_bytes().to_vec();
+        line.push(0);
+        // Four fields a path, with --verbose and --non-matching: the file
+        // the deciding pattern is in, its line, the pattern, and the path;
+        // the first three empty when no pattern matches. A negated pattern
+        // (`!keep.log`) decides that the path is not ignored.
+        let pattern = self.ignores.ask(&line, |out| {
+            let mut fields = Vec::new();
+            for _ in 0..4 {
+                let mut field = Vec::new();
+                std::io::BufRead::read_until(out, 0, &mut field)?;
+                if field.pop() != Some(0) {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                fields.push(field);
+            }
+            Ok(fields.swap_remove(2))
+        });
+        pattern.is_ok_and(|pattern| !pattern.is_empty() && pattern[0] != b'!')
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::fixtures::FORMATS;
+
+    /// An empty repository in `format`, made by `git`.
+    fn init(format: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        cli::Git::exactly(dir.path(), None)
+            .run(&["init", "-q", &format!("--object-format={format}")])
+            .unwrap();
+        dir
+    }
 
     /// What git ignores is no change to carry, unless it is set to sync;
     /// what it tracks is, wherever it is — `build/` among them.
     #[test]
     fn the_mirror_carries_what_is_tracked_or_synced() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        git2::Repository::init(root).unwrap();
-        std::fs::write(root.join(".gitignore"), "*.o\n/out/\n").unwrap();
-        std::fs::write(root.join(".gitattributes"), "/out/keep/** taste-sync\n").unwrap();
-        let mut carried = Carried::open(root).unwrap();
-        assert!(carried.carries(Path::new("main/php.c")));
-        assert!(carried.carries(Path::new("build/gen_stub.php")));
-        assert!(!carried.carries(Path::new("main/php.o")));
-        assert!(!carried.carries(Path::new("out/a.bin")));
-        assert!(carried.carries(Path::new("out/keep/a.bin")));
-        assert!(carried.carries(Path::new(".gitignore")));
-        // A sync line added later is read when its file changes.
-        std::fs::write(
-            root.join(".gitattributes"),
-            "/out/keep/** taste-sync\n*.o taste-sync\n",
-        )
-        .unwrap();
-        assert!(carried.carries(Path::new(".gitattributes")));
-        assert!(carried.carries(Path::new("main/php.o")));
+        for format in FORMATS {
+            let dir = init(format);
+            let root = dir.path();
+            std::fs::write(root.join(".gitignore"), "*.o\n/out/\n!keep.o\n").unwrap();
+            std::fs::write(root.join(".gitattributes"), "/out/keep/** taste-sync\n").unwrap();
+            let mut carried = Carried::open(root).unwrap();
+            assert!(carried.carries(Path::new("main/php.c")), "{format}");
+            assert!(carried.carries(Path::new("build/gen_stub.php")));
+            assert!(!carried.carries(Path::new("main/php.o")));
+            assert!(carried.carries(Path::new("main/keep.o")), "negated");
+            assert!(!carried.carries(Path::new("out/a.bin")));
+            assert!(carried.carries(Path::new("out/keep/a.bin")));
+            assert!(carried.carries(Path::new(".gitignore")));
+            // A sync line added later is read when its file changes.
+            std::fs::write(
+                root.join(".gitattributes"),
+                "/out/keep/** taste-sync\n*.o taste-sync\n",
+            )
+            .unwrap();
+            assert!(carried.carries(Path::new(".gitattributes")));
+            assert!(carried.carries(Path::new("main/php.o")));
+            // And an ignore rule added later, when its file changes.
+            assert!(carried.carries(Path::new("notes.tmp")));
+            std::fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
+            assert!(carried.carries(Path::new(".gitignore")));
+            assert!(!carried.carries(Path::new("notes.tmp")), "{format}");
+        }
+    }
+
+    /// A path through a link in the working tree, which git will not be
+    /// asked about, is asked about as the link — and stops nothing else
+    /// asked with it; one that is not a plain path under the root is left
+    /// out of scope.
+    #[test]
+    fn a_path_through_a_link_is_asked_about_as_the_link() {
+        for format in FORMATS {
+            let dir = init(format);
+            let root = dir.path();
+            std::fs::write(root.join(".gitignore"), "*.o\nhidden\n").unwrap();
+            std::fs::create_dir_all(root.join("real")).unwrap();
+            std::os::unix::fs::symlink("real", root.join("open")).unwrap();
+            std::os::unix::fs::symlink("real", root.join("hidden")).unwrap();
+            let ws = crate::GitWorkspace::discover(root).unwrap();
+            let paths = ["a.o", "open/x.c", "hidden/x.c", "b.c", "../up.c", "c.o"].map(Path::new);
+            let ignored = ws.ignored_unsynced_among(paths, &Rules::default()).unwrap();
+            assert_eq!(
+                ignored,
+                ["../up.c", "a.o", "c.o", "hidden/x.c"]
+                    .map(PathBuf::from)
+                    .into(),
+                "{format}"
+            );
+            let mut carried = Carried::open(root).unwrap();
+            assert!(carried.carries(Path::new("open/x.c")));
+            assert!(!carried.carries(Path::new("hidden/x.c")));
+            assert!(!carried.carries(Path::new("a.o")), "asked after both");
+        }
+    }
+
+    /// The rules a tree carries, read from the tree alone: its
+    /// `.gitattributes` lines, and its `.gitignore` files, deepest deciding.
+    #[test]
+    fn a_trees_rules_are_read_from_the_tree() {
+        for format in FORMATS {
+            let dir = init(format);
+            let root = dir.path();
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+            std::fs::write(root.join("sub/.gitignore"), "!keep.log\n").unwrap();
+            std::fs::write(root.join("sub/.gitattributes"), "/out/** taste-sync\n").unwrap();
+            let git = cli::Git::exactly(root, None);
+            git.run(&["add", "-A"]).unwrap();
+            let tree = Oid::parse(&git.text(&["write-tree"]).unwrap()).unwrap();
+            // Gone from the disk: the tree is what is read.
+            std::fs::remove_dir_all(root.join("sub")).unwrap();
+            let (attributes, ignores) = tree_rules(&git, tree).unwrap();
+            assert_eq!(
+                attributes,
+                [(PathBuf::from("sub"), "/out/** taste-sync\n".to_string())],
+                "{format}"
+            );
+            assert!(ignores.ignored(Path::new("x.log")));
+            assert!(!ignores.ignored(Path::new("sub/keep.log")));
+            assert!(ignores.ignored(Path::new("sub/other.log")));
+            let mut rules = Rules::default();
+            rules.add_set(attribute_files_in_tree(&git, tree).unwrap());
+            assert!(rules.syncs(Path::new("sub/out/model.bin")));
+            assert!(ignores_in_tree(&git, tree)
+                .unwrap()
+                .ignored(Path::new("a/b.log")));
+        }
     }
 
     fn rules(files: &[(&str, &str)]) -> Rules {
@@ -1071,17 +1313,8 @@ mod tests {
     /// directory pattern that does not reach inside.
     #[test]
     fn the_rules_answer_as_git_does() {
-        if std::process::Command::new("git")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            eprintln!("SKIP: no git");
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = init("sha1");
         let root = dir.path();
-        git2::Repository::init(root).unwrap();
         let top = "/data/keep/** taste-sync\n/x.log taste-sync\n/data/a\\*b taste-sync\n\
                    *.onnx taste-sync\n\"/my dir/**\" taste-sync\n/data/keep/no/** -taste-sync\n\
                    /v/** taste-sync=1\nbuild/ taste-sync\n";
@@ -1107,13 +1340,10 @@ mod tests {
             "v/x",
             "build/x",
         ];
-        let out = std::process::Command::new("git")
-            .current_dir(root)
-            .args(["-c", "core.quotePath=false", "check-attr", ATTR, "--"])
-            .args(paths)
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&out.stdout);
+        let mut args = vec!["-c", "core.quotePath=false", "check-attr", ATTR, "--"];
+        args.extend(paths);
+        let out = cli::Git::exactly(root, None).run(&args).unwrap();
+        let said = String::from_utf8_lossy(&out);
         for (path, line) in paths.iter().zip(said.lines()) {
             let git = line.ends_with(": set");
             assert_eq!(ours.syncs(Path::new(path)), git, "{path}: git says {line}");
@@ -1124,33 +1354,57 @@ mod tests {
     /// ignored files they add: only those set, and nothing else ignored.
     #[test]
     fn a_working_copy_lists_the_ignored_files_it_syncs() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        git2::Repository::init(root).unwrap();
-        std::fs::write(root.join(".gitignore"), "data/\nsub/out/\n").unwrap();
-        std::fs::write(root.join(".gitattributes"), "/data/keep/** taste-sync\n").unwrap();
-        std::fs::create_dir_all(root.join("data/keep/deep")).unwrap();
-        std::fs::create_dir_all(root.join("sub/out")).unwrap();
-        std::fs::write(root.join("sub/.gitattributes"), "/out/*.bin taste-sync\n").unwrap();
-        for file in [
-            "data/keep/a",
-            "data/keep/deep/b",
-            "data/other",
-            "sub/out/w.bin",
-            "sub/out/x.o",
-        ] {
-            std::fs::write(root.join(file), "x").unwrap();
+        for format in FORMATS {
+            let dir = init(format);
+            let root = dir.path();
+            std::fs::write(root.join(".gitignore"), "data/\nsub/out/\n").unwrap();
+            std::fs::write(root.join(".gitattributes"), "/data/keep/** taste-sync\n").unwrap();
+            std::fs::create_dir_all(root.join("data/keep/deep")).unwrap();
+            std::fs::create_dir_all(root.join("sub/out")).unwrap();
+            std::fs::write(root.join("sub/.gitattributes"), "/out/*.bin taste-sync\n").unwrap();
+            for file in [
+                "data/keep/a",
+                "data/keep/deep/b",
+                "data/other",
+                "sub/out/w.bin",
+                "sub/out/x.o",
+            ] {
+                std::fs::write(root.join(file), "x").unwrap();
+            }
+            let ws = crate::GitWorkspace::discover(root).unwrap();
+            let rules = ws.sync_rules();
+            let mut files = ws.synced_ignored_files(&rules);
+            files.sort();
+            assert_eq!(
+                files,
+                ["data/keep/a", "data/keep/deep/b", "sub/out/w.bin"].map(PathBuf::from),
+                "{format}"
+            );
+            assert!(ws.ignored_unsynced(Path::new("data/other"), &rules));
+            assert!(!ws.ignored_unsynced(Path::new("data/keep/a"), &rules));
+            assert!(!ws.ignored_unsynced(Path::new("sub/out/w.bin"), &rules));
+            // A tracked file a rule covers is ignored by the rules, as the
+            // checkout's side reads them: out of scope on both alike.
+            std::fs::write(root.join("tracked.log"), "x").unwrap();
+            cli::Git::exactly(root, None)
+                .run(&["add", "-f", "tracked.log"])
+                .unwrap();
+            std::fs::write(root.join(".gitignore"), "data/\nsub/out/\n*.log\n").unwrap();
+            assert!(
+                ws.ignored_unsynced(Path::new("tracked.log"), &rules),
+                "{format}"
+            );
+            // A root the rules name under the folder's own `info/attributes`.
+            std::fs::create_dir_all(root.join(".git/info")).unwrap();
+            std::fs::write(
+                root.join(".git/info/attributes"),
+                "/data/other taste-sync\n",
+            )
+            .unwrap();
+            let rules = ws.sync_rules();
+            assert!(ws
+                .synced_ignored_files(&rules)
+                .contains(&PathBuf::from("data/other")));
         }
-        let ws = crate::GitWorkspace::discover(root).unwrap();
-        let rules = ws.sync_rules();
-        let mut files = ws.synced_ignored_files(&rules);
-        files.sort();
-        assert_eq!(
-            files,
-            ["data/keep/a", "data/keep/deep/b", "sub/out/w.bin"].map(PathBuf::from)
-        );
-        assert!(ws.ignored_unsynced(Path::new("data/other"), &rules));
-        assert!(!ws.ignored_unsynced(Path::new("data/keep/a"), &rules));
-        assert!(!ws.ignored_unsynced(Path::new("sub/out/w.bin"), &rules));
     }
 }
