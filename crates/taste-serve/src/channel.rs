@@ -89,6 +89,7 @@ async fn serve_task_report(
                 }) else {
                     break;
                 };
+                let adhoc = taste_core::tasks::Adhoc::from_report(&message["adhoc"]);
                 let header = report_header(&message, event == Some("start"));
                 let earlier: Vec<String> = message["text"]
                     .as_str()
@@ -99,10 +100,10 @@ async fn serve_task_report(
                 if event == Some("ended") {
                     let code = message["code"].as_i64().map(|c| c as i32);
                     let cut = message["cut"].as_bool().unwrap_or(false);
-                    board.record_ended(&env, name, header, &earlier, code, cut);
+                    board.record_ended(&env, name, header, &earlier, code, cut, adhoc);
                     return;
                 }
-                stop = Some(board.begin_external(&env, name, header));
+                stop = Some(board.begin_external(&env, name, header, adhoc));
                 if !earlier.is_empty() {
                     board.external_lines(&env, name, &earlier);
                 }
@@ -167,7 +168,11 @@ fn report_header(message: &serde_json::Value, fresh: bool) -> String {
         Some("ended") => Some("its last run, which ended while the IDE was closed"),
         _ => Some("still running from before the IDE opened; the start of its output may be gone"),
     };
-    let mut header = format!("$ task {}", args.join(" "));
+    // An ad hoc run's line is its own command, not a task's.
+    let mut header = match taste_core::tasks::Adhoc::from_report(&message["adhoc"]) {
+        Some(adhoc) => adhoc.header(),
+        None => format!("$ task {}", args.join(" ")),
+    };
     for part in [from, found].into_iter().flatten() {
         header.push_str(" — ");
         header.push_str(part);

@@ -17395,6 +17395,8 @@ fn tool_headline(title: &str, input: Option<&serde_json::Value>) -> Option<Strin
         }
         "task_list" => "List the project's tasks".into(),
         "task_run" => about("Run task", "Run a task", "name"),
+        "task_run_command" => about("Run", "Run a command as a task", "name"),
+        "task_watch" => about("Watch", "Watch running work as a task", "name"),
         "task_output" => about("Read the output of task", "Read a task's output", "name"),
         "task_stop" => about("Stop task", "Stop a task", "name"),
         "flatpak_status" => "Read the Flatpak build's state".into(),

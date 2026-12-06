@@ -1523,10 +1523,40 @@ if (args[0] === '--taste-announce') {
     c.on('close', one);
     c.end(JSON.stringify({ ev: 'ended', name: run.meta.name, args: run.meta.args,
       origin: run.meta.origin, started: run.meta.started, code: run.exit.code,
-      cut: !!run.exit.cut, text: tailOf(run.dir) }) + '\n');
+      cut: !!run.exit.cut, adhoc: run.meta.adhoc || undefined, text: tailOf(run.dir) }) + '\n');
   };
   one();
   return;
+}
+// `--taste-forget NAME`: the IDE's Remove on an ad hoc run's row — its
+// journal goes, so no later attach tells of it again. Only an ad hoc run
+// that has ended: a task's runs, and anything still going, stay.
+if (args[0] === '--taste-forget') {
+  let entries = [];
+  try { entries = fs.readdirSync(JOURNAL); } catch (e) {}
+  for (const e of entries) {
+    const d = path.join(JOURNAL, e);
+    const m = readJson(path.join(d, 'meta.json'));
+    if (m && m.name === args[1] && m.adhoc && fs.existsSync(path.join(d, 'exit'))) {
+      try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) {}
+    }
+  }
+  return;
+}
+// `--taste-run NAME COMMAND` and `--taste-watch NAME OUTPUT WAIT`: a run
+// that is no task of the Taskfile's, put on the user's Tasks list by an
+// agent (`taste_core::tasks::Adhoc`). The first runs COMMAND in sh as the
+// run. The second watches work already going: OUTPUT's stdout and stderr
+// are the run's output, and WAIT exiting is the run's end, with its exit
+// status — OUTPUT is ended a second after, since a log's `tail -f` never
+// ends on its own. Both are journaled, reported, kept awake, and stopped
+// as a task's run is; a watch's stop ends the watching, not the work.
+let adhoc = null;
+if (args[0] === '--taste-run' && args.length === 3) adhoc = { command: args[2] };
+else if (args[0] === '--taste-watch' && args.length === 4) adhoc = { output: args[2], wait: args[3] };
+else if (args[0] === '--taste-run' || args[0] === '--taste-watch') {
+  process.stderr.write('task: ' + args[0] + ' takes a name and ' + (args[0] === '--taste-run' ? 'a command' : 'two commands') + '\n');
+  process.exit(2);
 }
 const own = path.resolve(path.dirname(sock), 'bin');
 const runs = (p) => { try { fs.accessSync(p, fs.constants.X_OK); return fs.statSync(p).isFile(); } catch (e) { return false; } };
@@ -1548,15 +1578,15 @@ const ide = () => {
   } catch (e) {}
   return null;
 };
-const real = find('task') || find('go-task') || ide();
-if (!real) {
+const real = adhoc ? null : (find('task') || find('go-task') || ide());
+if (!adhoc && !real) {
   process.stderr.write('task: Task is not installed in this environment\n');
   process.exit(127);
 }
 const meta = new Set(['--list', '-l', '--list-all', '-a', '--version', '--help', '-h', '--init', '-i',
   '--summary', '--completion', '--status', '--dry', '-n', '--json', '--experiments']);
-let name = 'default';
-for (const a of args) {
+let name = adhoc ? args[1] : 'default';
+for (const a of adhoc ? [] : args) {
   if (a === '--') break;
   if (meta.has(a)) { name = null; break; }
   if (!a.startsWith('-')) { name = a; break; }
@@ -1599,11 +1629,12 @@ try {
     if (e === mark) continue;
     const d = path.join(JOURNAL, e);
     const m = readJson(path.join(d, 'meta.json'));
-    if (m && m.name === name && fs.existsSync(path.join(d, 'exit'))) {
+    if (m && m.name === name && !m.adhoc === !adhoc && fs.existsSync(path.join(d, 'exit'))) {
       try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) {}
     }
   }
-  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ name, args, origin, started }));
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(
+    { name, args: adhoc ? [] : args, origin, started, adhoc: adhoc || undefined }));
   journal = fs.openSync(path.join(dir, 'out'), 'a');
 } catch (e) { journal = null; }
 const keep = (d) => {
@@ -1632,7 +1663,8 @@ const busy = () => {
       fs.chmodSync(BUSY, 0o1777);
     }
     const until = Math.floor(require('os').uptime()) + @BUSYTTL@;
-    fs.writeFileSync(busyFile, until + ' task ' + name + ' (' + origin + ')\n');
+    const what = adhoc ? (adhoc.wait ? 'watching ' : 'running ') : 'task ';
+    fs.writeFileSync(busyFile, until + ' ' + what + name + ' (' + origin + ')\n');
   } catch (e) {}
 };
 busy();
@@ -1653,8 +1685,8 @@ const connect = (hello) => {
   c.on('error', () => {});
   c.on('close', () => {
     if (conn === c) conn = null;
-    if (!ended) setTimeout(() => connect({ ev: 'resume', name, args, origin, started,
-      text: tailOf(dir) }), 2000).unref();
+    if (!ended) setTimeout(() => connect({ ev: 'resume', name, args: adhoc ? [] : args, origin,
+      started, adhoc: adhoc || undefined, text: tailOf(dir) }), 2000).unref();
   });
   c.on('data', (d) => {
     if (!child || stopping || !d.toString().includes('stop')) return;
@@ -1664,7 +1696,7 @@ const connect = (hello) => {
   });
 };
 let stopping = false;
-connect({ ev: 'start', name, args, origin });
+connect({ ev: 'start', name, args: adhoc ? [] : args, origin, adhoc: adhoc || undefined });
 const env = Object.assign({}, process.env, { TASTE_TASK_RUN: mark });
 // Colour when there is a terminal to show it, and when the IDE is the one
 // showing the output: its task tab draws it.
@@ -1672,11 +1704,36 @@ if (process.stdout.isTTY || origin === 'board' || origin === 'agent') {
   env.FORCE_COLOR = env.FORCE_COLOR || '1';
   env.CLICOLOR_FORCE = env.CLICOLOR_FORCE || '1';
 }
-child = spawn(real, args, { stdio: ['inherit', 'pipe', 'pipe'], env });
-for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
-  const text = new StringDecoder('utf8');
-  from.on('data', (d) => { to.write(d); keep(d); send({ ev: 'out', text: text.write(d) }); });
+// An ad hoc run's input is nobody's: it is started detached, by the IDE.
+const input = adhoc ? 'ignore' : 'inherit';
+// A watch's OUTPUT, in a process group of its own so its end reaches
+// whatever its shell started (`tail -f` under `sh -c`).
+let feed = null;
+if (adhoc && adhoc.command) {
+  child = spawn('sh', ['-c', adhoc.command], { stdio: [input, 'pipe', 'pipe'], env });
+} else if (adhoc) {
+  feed = spawn('sh', ['-c', adhoc.output], { stdio: ['ignore', 'pipe', 'pipe'], env, detached: true });
+  feed.on('error', () => {});
+  child = spawn('sh', ['-c', adhoc.wait], { stdio: ['ignore', 'pipe', 'pipe'], env });
+} else {
+  child = spawn(real, args, { stdio: [input, 'pipe', 'pipe'], env });
 }
+for (const p of feed ? [feed, child] : [child]) {
+  for (const [from, to] of [[p.stdout, process.stdout], [p.stderr, process.stderr]]) {
+    const text = new StringDecoder('utf8');
+    from.on('data', (d) => { to.write(d); keep(d); send({ ev: 'out', text: text.write(d) }); });
+  }
+}
+// The watched work over: OUTPUT is given a second for its last lines, then
+// ended, and the run ends once it has gone (or two seconds after that).
+const quiet = (then) => {
+  if (!feed || feed.exitCode !== null || feed.signalCode !== null) { then(); return; }
+  let once = false;
+  const go = () => { if (!once) { once = true; then(); } };
+  feed.on('close', go);
+  setTimeout(() => { try { process.kill(-feed.pid, 'SIGTERM'); } catch (e) {} }, 1000);
+  setTimeout(go, 3000);
+};
 // A terminal's Ctrl+C reaches the task itself; a signal sent to this
 // process alone is passed on.
 process.on('SIGINT', () => { if (!interactive) child.kill('SIGINT'); });
@@ -1692,11 +1749,11 @@ child.on('error', (e) => {
   finish(127);
   process.exit(127);
 });
-child.on('close', (code, signal) => {
+child.on('close', (code, signal) => quiet(() => {
   finish(code == null ? null : code);
   const done = () => process.exit(code == null ? 128 + (require('os').constants.signals[signal] || 1) : code);
   if (conn) conn.end(done); else done();
-});
+}));
 "#;
 
 // --- the IDE's side --------------------------------------------------------
@@ -2640,6 +2697,154 @@ mod tests {
         let serve = told.iter().find(|t| t["name"] == "serve").unwrap();
         assert_eq!(serve["cut"], true, "{serve}");
         assert_eq!(serve["text"], "listening\n");
+    }
+
+    /// An agent's ad hoc runs through the same reporter: `--taste-run` runs
+    /// its command as the run and says it is ad hoc; `--taste-watch` takes
+    /// its output from one command and its end, and exit status, from the
+    /// other, ending the first; the journal tells of both at an attach; and
+    /// `--taste-forget` removes an ended one's journal, a task's left alone.
+    #[test]
+    fn an_adhoc_run_and_a_watch_are_reported_as_themselves() {
+        use std::io::BufRead;
+        use std::os::unix::net::UnixListener;
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            println!("no node here — skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let busy = dir.path().join("busy");
+        let sock = dir.path().join("tasks.sock");
+        let reporter = dir.path().join("task-report.js");
+        std::fs::write(&reporter, task_reporter()).unwrap();
+        let log = dir.path().join("work.log");
+        std::fs::write(&log, "compiling\n").unwrap();
+        let wrapper = |args: &[&str]| {
+            let mut command = std::process::Command::new("node");
+            command
+                .arg(&reporter)
+                .arg(&sock)
+                .args(args)
+                .env("TASTE_TASK_JOURNAL", &journal)
+                .env("TASTE_TASK_BUSY", &busy)
+                .env("TASTE_TASK_ORIGIN", "agent")
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            command
+        };
+        let listener = UnixListener::bind(&sock).unwrap();
+        let accept = || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            std::io::BufReader::new(stream)
+        };
+        let events = |conn: &mut std::io::BufReader<std::os::unix::net::UnixStream>| {
+            let mut all = Vec::new();
+            loop {
+                let mut line = String::new();
+                if conn.read_line(&mut line).unwrap_or(0) == 0 {
+                    return all;
+                }
+                let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let last = event["ev"] == "exit";
+                all.push(event);
+                if last {
+                    return all;
+                }
+            }
+        };
+        let said = |all: &[serde_json::Value]| -> String {
+            all.iter()
+                .filter(|e| e["ev"] == "out")
+                .filter_map(|e| e["text"].as_str())
+                .collect()
+        };
+
+        let mut run = wrapper(&["--taste-run", "build", "echo built; exit 3"])
+            .spawn()
+            .unwrap();
+        let all = events(&mut accept());
+        assert_eq!(all[0]["ev"], "start");
+        assert_eq!(all[0]["name"], "build");
+        assert_eq!(all[0]["adhoc"]["command"], "echo built; exit 3");
+        assert!(said(&all).contains("built"), "{all:?}");
+        assert_eq!(all.last().unwrap()["code"], 3);
+        assert_eq!(run.wait().unwrap().code(), Some(3));
+
+        // The watch: a log followed for good, and the work's end a second on.
+        let started = std::time::Instant::now();
+        let follow = format!("tail -n +1 -f {}", log.display());
+        let mut watch = wrapper(&["--taste-watch", "deploy", &follow, "sleep 1; exit 0"])
+            .spawn()
+            .unwrap();
+        let all = events(&mut accept());
+        assert_eq!(all[0]["adhoc"]["output"], follow.as_str());
+        assert_eq!(all[0]["adhoc"]["wait"], "sleep 1; exit 0");
+        assert!(said(&all).contains("compiling"), "{all:?}");
+        assert_eq!(all.last().unwrap()["code"], 0);
+        assert!(watch.wait().unwrap().success());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "the watch outlived its work: {:?}",
+            started.elapsed()
+        );
+        let tails = std::process::Command::new("pgrep")
+            .args(["-f", &format!("tail -n \\+1 -f {}", log.display())])
+            .output();
+        if let Ok(tails) = tails {
+            assert!(tails.stdout.is_empty(), "its tail -f was left running");
+        }
+
+        // A task's run beside them, ended, for --taste-forget to leave.
+        let task = journal.join("999999-2");
+        std::fs::create_dir_all(&task).unwrap();
+        std::fs::write(
+            task.join("meta.json"),
+            r#"{"name":"build","args":["build"],"origin":"terminal","started":1}"#,
+        )
+        .unwrap();
+        std::fs::write(task.join("exit"), r#"{"code":0}"#).unwrap();
+        let mut announce = wrapper(&["--taste-announce"]).spawn().unwrap();
+        let mut told = Vec::new();
+        for _ in 0..2 {
+            let mut conn = accept();
+            let mut line = String::new();
+            conn.read_line(&mut line).unwrap();
+            told.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+        }
+        assert!(announce.wait().unwrap().success());
+        // One per name: the newer build (the ad hoc one) and the watch.
+        let deploy = told.iter().find(|t| t["name"] == "deploy").unwrap();
+        assert_eq!(deploy["adhoc"]["wait"], "sleep 1; exit 0", "{told:?}");
+        let build = told.iter().find(|t| t["name"] == "build").unwrap();
+        assert_eq!(build["adhoc"]["command"], "echo built; exit 3", "{told:?}");
+
+        let journaled = |name: &str, adhoc: bool| {
+            std::fs::read_dir(&journal)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| std::fs::read_to_string(e.path().join("meta.json")).ok())
+                .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m).ok())
+                .filter(|m| m["name"] == name && m["adhoc"].is_object() == adhoc)
+                .count()
+        };
+        assert_eq!(journaled("build", true), 1);
+        assert!(wrapper(&["--taste-forget", "build"])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(journaled("build", true), 0, "the ad hoc run's journal went");
+        assert_eq!(journaled("build", false), 1, "the task's run stayed");
+        assert_eq!(journaled("deploy", true), 1);
     }
 
     /// Whether node is where the tests run; the host's tests are skipped

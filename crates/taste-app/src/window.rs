@@ -499,6 +499,38 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             }
         });
     }
+    {
+        // An ad hoc row's Remove: off the board, its tab closed, and its
+        // journal in the container removed, so the next window is not
+        // told of it again (the wrapper's `--taste-forget`).
+        let editor = editor.clone();
+        let environments = environments.clone();
+        let task_runs = task_runs.clone();
+        filetree.set_on_forget_task(move |env, name| {
+            if !task_runs.forget(&env, &name) {
+                return;
+            }
+            editor.close_task(&env, &name);
+            let Some(supervisor) = environments.get(&env) else {
+                return;
+            };
+            let Some(paths) = supervisor.channel_paths() else {
+                return;
+            };
+            let wrapper = paths.task_wrapper.join("task").display().to_string();
+            let spec = supervisor
+                .exec()
+                .resolve(&wrapper, &["--taste-forget", &name], false);
+            runtime().spawn_blocking(move || {
+                let _ = std::process::Command::new(&spec.program)
+                    .args(&spec.args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+        });
+    }
     // A connection to a forwarded port starts the service the project's
     // config links to it, when nothing serves the port yet
     // (`taste_devcontainer::activation`, `activate_service`).
@@ -2329,15 +2361,15 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         std::collections::HashMap::new()
                     } else {
                         filetree
-                            .task_rows()
+                            .task_names()
                             .into_iter()
-                            .map(|row| {
+                            .map(|name| {
                                 let hits = task_runs_for_tick
-                                    .lines(&env, &row.info.name)
+                                    .lines(&env, &name)
                                     .iter()
                                     .filter(|line| standing.matches(line))
                                     .count();
-                                (row.info.name, hits)
+                                (name, hits)
                             })
                             .collect()
                     };
@@ -2362,11 +2394,11 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 filetree.set_log_activity(&samples);
                 // ...and the Tasks rows': what each task's runs have said.
                 let task_samples = filetree
-                    .task_rows()
+                    .task_names()
                     .into_iter()
-                    .map(|row| {
-                        let samples = log_activity.task_samples(&env, &row.info.name);
-                        (row.info.name, samples)
+                    .map(|name| {
+                        let samples = log_activity.task_samples(&env, &name);
+                        (name, samples)
                     })
                     .collect();
                 filetree.set_task_activity(task_samples);
@@ -3228,6 +3260,33 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         // ghost row alone.
         if std::env::var("TASTE_PROBE_TASKS").ok().as_deref() != Some("none") {
             filetree.seed_tasks_for_probe();
+        }
+        // `TASTE_PROBE_TASKS=adhoc`: an agent's ad hoc runs above them —
+        // a command running and a watch that ended — on the board itself,
+        // so the rows are the ones a real run draws.
+        if std::env::var("TASTE_PROBE_TASKS").as_deref() == Ok("adhoc") {
+            use taste_core::tasks::Adhoc;
+            let primary = taste_core::environment::EnvironmentId::primary();
+            let board = &workspace.tasks;
+            let deploy = Adhoc::Watch {
+                output: "tail -n +1 -f /var/log/deploy.log".into(),
+                wait: "tail --pid=4120 -f /dev/null".into(),
+            };
+            board.begin_external(&primary, "deploy", deploy.header(), Some(deploy));
+            board.external_lines(&primary, "deploy", &["deploy: rolled out 3/3".into()]);
+            board.end_external(&primary, "deploy", Some(0));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let build = Adhoc::Command {
+                command: "cargo build --workspace --release".into(),
+            };
+            board.begin_external(&primary, "release-build", build.header(), Some(build));
+            board.external_lines(
+                &primary,
+                "release-build",
+                &["   Compiling taste-core".into()],
+            );
+            // Before the window listens to the bus, so said here.
+            filetree.set_adhoc_tasks(board.adhoc_runs(&primary));
         }
         // `task`: a task's output in front, its row lit in the section.
         // After the probe's file has loaded — a file's tab is selected when
@@ -4885,10 +4944,17 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         if filetree.aimed_environment() == env {
                             let board = workspace.tasks.clone();
                             filetree.update_task_states(|task| board.state(&env, task));
+                            // An ad hoc run's row is the board's to say,
+                            // come, changed, or removed.
+                            let was_adhoc = filetree.has_adhoc_task(&name);
+                            filetree.set_adhoc_tasks(board.adhoc_runs(&env));
                             // A run of a task the list does not have — one
                             // an agent just added to an included Taskfile,
                             // say — is when its row is wanted: listed again.
-                            if !filetree.task_rows().iter().any(|row| row.info.name == name) {
+                            if !was_adhoc
+                                && !board.is_adhoc(&env, &name)
+                                && !filetree.task_rows().iter().any(|row| row.info.name == name)
+                            {
                                 refresh_tasks_for_events();
                             }
                         }
@@ -7101,6 +7167,8 @@ async fn list_tasks_once(
     task_runs: &taste_core::tasks::TaskBoard,
 ) {
     let env = filetree.aimed_environment();
+    // The ad hoc runs are the board's, and need no listing.
+    filetree.set_adhoc_tasks(task_runs.adhoc_runs(&env));
     let Some(supervisor) = environments.get(&env) else {
         return;
     };

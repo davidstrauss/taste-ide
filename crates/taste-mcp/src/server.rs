@@ -469,7 +469,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 31;
+pub const GUIDANCE_REVISION: u32 = 32;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -600,6 +600,17 @@ fn compose_guidance(env: &EnvironmentId, memory: Option<&str>) -> String {
              folder's menu, and its play button asks for each variable its `requires` names. \
              FILE_<EXT> is a file of one type, offered only on files with that extension in \
              any case: FILE_RS on `.rs`, FILE_TAR_GZ on `.tar.gz`.\n\n\
+             LONG-RUNNING WORK. Run anything that takes more than a few seconds — a build, a \
+             test suite, a server, a migration, a download — where the user sees it: with \
+             task_run when the Taskfile has a task for it, else with task_run_command, which \
+             puts the command on the user's Tasks list under a name you give it, with its \
+             output, and writes nothing to the Taskfile. Do not run such work through \
+             ide_exec or your own shell: the user cannot see what is busy there. When the \
+             user asks about work already running that is on no list (a process started \
+             earlier, a job, a deploy), call task_watch to put it on their list before you \
+             answer: `output_command` prints its log (`tail -n +1 -f build.log`), \
+             `wait_command` exits when it ends (`tail --pid=PID -f /dev/null`). Then answer \
+             from task_output, and let wait tell you when it ends.\n\n\
              WAITING. To wait for something, call wait, never sleep: name the tasks \
              (`tasks`) or ide_exec handles (`commands`) to wait for, and `seconds` as the \
              longest to wait. It returns as soon as one of them finishes, when the time is \
@@ -1713,6 +1724,95 @@ impl McpServer {
         taste_core::nudge::WOKEN
     }
 
+    /// `task_run_command` and `task_watch`: an ad hoc run on the user's
+    /// Tasks list (`taste_core::tasks::Adhoc`). A run of a command waits
+    /// as `task_run` does, and is stopped if the call ends before it
+    /// answers; a watch answers after its first seconds, so a wrong output
+    /// command shows in the answer, and runs on as the agent's.
+    async fn task_adhoc(&self, env: &EnvironmentId, tool: &str, args: &Value) -> Result<Value> {
+        use taste_core::tasks::{Adhoc, RunState};
+        let text = |key: &str| {
+            args[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .with_context(|| format!("{tool} needs `{key}`"))
+        };
+        let name = text("name")?;
+        let watch = tool == "task_watch";
+        let adhoc = if watch {
+            Adhoc::Watch {
+                output: text("output_command")?,
+                wait: text("wait_command")?,
+            }
+        } else {
+            Adhoc::Command {
+                command: text("command")?,
+            }
+        };
+        let supervisor = self.supervisor(env)?;
+        let Some(paths) = supervisor.channel_paths() else {
+            anyhow::bail!(
+                "{name} was not started: this environment's channel to the IDE is not up, so \
+                 nothing could show it on the Tasks list. Call environment to see where it stands."
+            );
+        };
+        // A name the Taskfile has is that task's row; the two would be one.
+        let exec = supervisor.exec().clone();
+        let files = supervisor.files();
+        let root = supervisor.checkout().path().to_path_buf();
+        let listing =
+            tokio::task::spawn_blocking(move || taste_core::tasks::list(&exec, &files, &root))
+                .await?;
+        if let taste_core::tasks::Listing::Tasks { tasks, .. } = &listing {
+            if tasks.iter().any(|task| task.name == name) {
+                anyhow::bail!(
+                    "{name} is a task in the Taskfile: run it with task_run, or give this \
+                     another name"
+                );
+            }
+        }
+        let board = &self.workspace.tasks;
+        if board.state(env, &name) != RunState::Idle && !board.is_adhoc(env, &name) {
+            anyhow::bail!("{name} is a task's name here; give this another name");
+        }
+        board
+            .start_adhoc(
+                env,
+                &name,
+                adhoc,
+                supervisor.exec(),
+                &paths.task_wrapper.join("task"),
+            )
+            .map_err(|why| anyhow::anyhow!("{name} was not started: {why}"))?;
+        let (wait, mut owned) = if watch {
+            (3, StopTaskOnDrop(None))
+        } else {
+            (
+                tasks::wait_secs(args["wait_seconds"].as_u64(), 60, WAIT_MAX_SECS),
+                StopTaskOnDrop(Some((board.clone(), env.clone(), name.clone()))),
+            )
+        };
+        let woke = self
+            .wait_for(env, std::time::Duration::from_secs(wait), || {
+                board.state(env, &name) != RunState::Running
+            })
+            .await;
+        owned.0 = None;
+        let mut report = task_report(board, env, &name, 100);
+        if watch && board.state(env, &name) == RunState::Running {
+            report["next"] = json!(format!(
+                "on the user's Tasks list until wait_command exits: wait with tasks \
+                 [\"{name}\"] returns then; task_output reads its output"
+            ));
+        }
+        if woke == Woke::Message {
+            report["next"] = json!(self.woken_by_message(env));
+        }
+        Ok(report)
+    }
+
     /// `wait`: the first of the tasks finishing, the commands exiting, the
     /// time passing, or the user's message, and where everything it
     /// watched stands — so a wait called again every few minutes is the
@@ -2447,6 +2547,45 @@ impl McpServer {
                     "wait_seconds": { "type": "integer", "description": "how long to wait for it to finish (0 returns at once)" }
                 },
                 "required": ["name"]
+            }),
+        ));
+        // Runs that are no task of the Taskfile's, on the user's Tasks list
+        // all the same (`taste_core::tasks::Adhoc`), so what is busy is
+        // seen there whoever started it.
+        tools.push(tool(
+            "task_run_command",
+            "Run a long command (a build, a test suite, a server) as a task of its own, \
+             without writing it to the Taskfile: it goes at the top of the user's Tasks \
+             list under `name`, with its output, and runs on when the IDE closes. Waits \
+             up to `wait_seconds` (default 60, at most 120) and returns the state and \
+             the output's last lines. Then: task_output, task_stop, and wait with \
+             tasks [name], as for any task.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "a short name for the list: letters, digits, `.`, `_`, `-` (e.g. build, e2e)" },
+                    "command": { "type": "string", "description": "a shell command line, run by sh in the checkout" },
+                    "wait_seconds": { "type": "integer", "description": "how long to wait for it to finish (0 returns at once)" }
+                },
+                "required": ["name", "command"]
+            }),
+        ));
+        tools.push(tool(
+            "task_watch",
+            "Put work that is already running, and on no list, on the user's Tasks list \
+             to watch: a process started earlier, a job, a deploy. `output_command` \
+             prints its log on stdout, and may follow it (`tail -n +1 -f build.log`); \
+             `wait_command` exits when the work ends (`tail --pid=1234 -f /dev/null`), \
+             and its exit status is the row's. Returns the first seconds of output. \
+             task_stop ends the watching, not the work.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "a short name for the list: letters, digits, `.`, `_`, `-`" },
+                    "output_command": { "type": "string", "description": "a shell command line that prints the work's output" },
+                    "wait_command": { "type": "string", "description": "a shell command line that exits when the work ends" }
+                },
+                "required": ["name", "output_command", "wait_command"]
             }),
         ));
         tools.push(tool(
@@ -4050,7 +4189,21 @@ impl McpServer {
                     taste_core::tasks::list(&exec, &files, &root)
                 })
                 .await?;
-                Ok(match listing {
+                // The ad hoc runs on the list too, as the user sees them.
+                let adhoc: Vec<Value> = self
+                    .workspace
+                    .tasks
+                    .adhoc_runs(env)
+                    .iter()
+                    .map(|run| {
+                        json!({
+                            "name": run.name,
+                            "runs": run.adhoc.summary(),
+                            "state": task_state_word(run.state),
+                        })
+                    })
+                    .collect();
+                let mut listed = match listing {
                     taste_core::tasks::Listing::NoTaskfile => json!({
                         "taskfile": false,
                         "tasks": [],
@@ -4069,7 +4222,11 @@ impl McpServer {
                             "cannot_run": cannot_run,
                         })
                     }
-                })
+                };
+                if !adhoc.is_empty() {
+                    listed["commands"] = json!(adhoc);
+                }
+                Ok(listed)
             }
             "task_run" => {
                 let name = args["name"]
@@ -4120,6 +4277,7 @@ impl McpServer {
                     "why": "This connection does not come through an environment's container, so there is no VM here to keep running.",
                 }))
             }
+            "task_run_command" | "task_watch" => self.task_adhoc(env, name, &args).await,
             "task_output" => {
                 let name = args["name"]
                     .as_str()
@@ -6326,8 +6484,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "1f8e337ea236849ac66bca92e3ac4874ec0126d85ef35f66f30e3607c4af5452";
-        const AT_REVISION: u32 = 31;
+            "1ad3c065c4a9f41fd074dc7babed3a9bab6991b924e9e6307e7fc56593a8bbcd";
+        const AT_REVISION: u32 = 32;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"

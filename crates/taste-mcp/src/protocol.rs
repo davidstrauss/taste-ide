@@ -252,6 +252,9 @@ pub fn effect(tool: &str) -> Effect {
         "keep_awake" | "keep_awake_release" => Effect::Write,
         "task_stop" => Effect::Write,
         "task_run" => Effect::Destructive,
+        // A command line run, or two to watch with: `ide_exec` by another
+        // name, so they ask as it does.
+        "task_run_command" | "task_watch" => Effect::Destructive,
         // The removal (i-0022). A clone can be the only copy of an agent's
         // unmerged work, and it does not come back. It refuses on the facts
         // before it takes anyone's word, and puts the question to the user
@@ -336,6 +339,8 @@ pub fn reach_named(tool: &str) -> Option<Reach> {
         | "task_list"
         | "task_output"
         | "task_run"
+        | "task_run_command"
+        | "task_watch"
         | "task_stop"
         | "wait"
         | "chat_status"
@@ -430,7 +435,10 @@ fn must_ask(tool: &str) -> bool {
 /// `every_tool_says_what_it_does` fails until it does.
 pub fn is_ide_tool(tool: &str) -> bool {
     effect(tool) != Effect::Destructive
-        || matches!(tool, "ide_exec" | "task_run" | "environment_destroy")
+        || matches!(
+            tool,
+            "ide_exec" | "task_run" | "task_run_command" | "task_watch" | "environment_destroy"
+        )
 }
 
 /// Whether the IDE answers this tool's permission request itself, with a

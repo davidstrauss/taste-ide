@@ -2934,6 +2934,22 @@ impl Editor {
         self.sync_toggle_to_selection();
     }
 
+    /// Close a task's output tab, when one is open: its ad hoc run was
+    /// taken off the list, and a tab of it would outlive its row.
+    pub fn close_task(&self, env: &taste_core::environment::EnvironmentId, name: &str) {
+        let tab = self
+            .surfaces
+            .borrow()
+            .get(&task_key(env, name))
+            .map(|surface| surface.tab.clone());
+        if let Some(tab) = tab {
+            match self.view_of(&tab) {
+                Some(view) => view.close_page(&tab),
+                None => self.tabs().close_page(&tab),
+            }
+        }
+    }
+
     /// Whether a task's last run failed, for its tab's Prompt Agent.
     pub fn set_task_failed(
         &self,

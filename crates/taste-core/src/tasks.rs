@@ -184,6 +184,96 @@ impl RunState {
     }
 }
 
+/// A run that is no task of the Taskfile's: work an agent put on the
+/// user's Tasks list so the user sees what is busy (David, 2026-12-06: "a
+/// way for the agent to put something long-running into a virtual
+/// Taskfile task without actually writing it to a Taskfile"). It is shown
+/// at the top of the list, and its row's one button stops it while it
+/// runs and removes it once it has ended. It runs through the same
+/// wrapper in the container as a task does (`taste_devcontainer::channel`'s
+/// reporter, `--taste-run` and `--taste-watch`), so it is journaled there,
+/// keeps the VM up while it runs, and outlives the IDE as a task's run does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Adhoc {
+    /// A shell command line, run as the run (`task_run_command`).
+    Command { command: String },
+    /// Work already running elsewhere, watched (`task_watch`): `output`
+    /// prints its log on stdout, which is the run's output, and `wait`
+    /// exits when the work ends, its exit status the run's. A stop ends
+    /// the watching, never the work, since nothing here knows how.
+    Watch { output: String, wait: String },
+}
+
+impl Adhoc {
+    /// The wrapper's arguments for a run of this named `name`.
+    pub fn wrapper_args(&self, name: &str) -> Vec<String> {
+        match self {
+            Adhoc::Command { command } => {
+                vec!["--taste-run".into(), name.into(), command.clone()]
+            }
+            Adhoc::Watch { output, wait } => vec![
+                "--taste-watch".into(),
+                name.into(),
+                output.clone(),
+                wait.clone(),
+            ],
+        }
+    }
+
+    /// As the wrapper's report carries it: `{"command": …}` or
+    /// `{"output": …, "wait": …}`.
+    pub fn from_report(value: &serde_json::Value) -> Option<Self> {
+        let text = |key: &str| value[key].as_str().map(str::to_string);
+        match (text("command"), text("output"), text("wait")) {
+            (Some(command), None, None) => Some(Adhoc::Command { command }),
+            (None, Some(output), Some(wait)) => Some(Adhoc::Watch { output, wait }),
+            _ => None,
+        }
+    }
+
+    /// Its output's first line, as a task's is `$ task NAME`.
+    pub fn header(&self) -> String {
+        match self {
+            Adhoc::Command { command } => format!("$ {command}"),
+            Adhoc::Watch { output, wait } => {
+                format!("$ {output} — watched until `{wait}` exits")
+            }
+        }
+    }
+
+    /// What it is, in a few words, for its row and for `task_list`.
+    pub fn summary(&self) -> String {
+        match self {
+            Adhoc::Command { command } => command.clone(),
+            Adhoc::Watch { output, .. } => format!("watching: {output}"),
+        }
+    }
+
+    pub fn is_watch(&self) -> bool {
+        matches!(self, Adhoc::Watch { .. })
+    }
+}
+
+/// An ad hoc run as the board has it, for the Tasks section's top rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdhocRun {
+    pub name: String,
+    pub adhoc: Adhoc,
+    pub state: RunState,
+}
+
+/// Whether `name` will do for an ad hoc run: what a task's name is made
+/// of, short, and nothing a shell, a tab's key, or the list's namespaces
+/// (`:`) would read as more than a name.
+pub fn adhoc_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        && !name.starts_with(['-', '.'])
+}
+
 /// What the section shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Listing {
@@ -564,6 +654,10 @@ struct Run {
     /// and goes to the container directly too, through `stopper`.
     pending: bool,
     stopper: Option<crate::exec::Stopper>,
+    /// What it is when it is no task of the Taskfile's ([`Adhoc`]).
+    adhoc: Option<Adhoc>,
+    /// When the board first had it, for the order ad hoc rows stand in.
+    since: std::time::SystemTime,
 }
 
 /// Every task run in the workspace, by environment and name — the user's
@@ -685,7 +779,7 @@ impl TaskBoard {
             return Err(format!("{name} is already running"));
         }
         if let Some(wrapper) = wrapper {
-            return self.start_detached(&runtime, key, &args, exec, by_agent, wrapper);
+            return self.start_detached(&runtime, key, &args, exec, by_agent, wrapper, None);
         }
         let (program, argv) = task_command(&args);
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -718,6 +812,8 @@ impl TaskBoard {
                 stop: Some(stop.clone()),
                 pending: false,
                 stopper: None,
+                adhoc: None,
+                since: std::time::SystemTime::now(),
             },
         );
         self.publish_lines(&key, vec![first]);
@@ -812,6 +908,93 @@ impl TaskBoard {
         Ok(())
     }
 
+    /// Run `adhoc` as `name`, an agent's run that is no task of the
+    /// Taskfile's ([`Adhoc`]), through the environment's `task` wrapper,
+    /// which is required: without the channel up the run would end with
+    /// the IDE, and the point of it is a row the user can watch whatever
+    /// the IDE does. Refused while a run of that name is under way.
+    pub fn start_adhoc(
+        &self,
+        env: &EnvironmentId,
+        name: &str,
+        adhoc: Adhoc,
+        exec: &ExecContext,
+        wrapper: &std::path::Path,
+    ) -> Result<(), String> {
+        if !adhoc_name_ok(name) {
+            return Err(format!(
+                "`{name}` is not a name for it: up to 64 letters, digits, `.`, `_`, and `-`"
+            ));
+        }
+        if !exec.has_exec_target() {
+            return Err("no container is running to run it in".to_string());
+        }
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| "no runtime to run it on (the caller must be in one)".to_string())?;
+        if self.state(env, name) == RunState::Running {
+            return Err(format!("{name} is already running"));
+        }
+        let args = adhoc.wrapper_args(name);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let key = (env.clone(), name.to_string());
+        self.start_detached(&runtime, key, &args, exec, true, wrapper, Some(adhoc))
+    }
+
+    /// Whether the board's run of `name` is an ad hoc one.
+    pub fn is_adhoc(&self, env: &EnvironmentId, name: &str) -> bool {
+        self.runs
+            .lock()
+            .unwrap()
+            .get(&(env.clone(), name.to_string()))
+            .is_some_and(|run| run.adhoc.is_some())
+    }
+
+    /// `env`'s ad hoc runs, the newest first.
+    pub fn adhoc_runs(&self, env: &EnvironmentId) -> Vec<AdhocRun> {
+        let runs = self.runs.lock().unwrap();
+        let mut found: Vec<(std::time::SystemTime, AdhocRun)> = runs
+            .iter()
+            .filter(|((at, _), _)| at == env)
+            .filter_map(|((_, name), run)| {
+                Some((
+                    run.since,
+                    AdhocRun {
+                        name: name.clone(),
+                        adhoc: run.adhoc.clone()?,
+                        state: run.state,
+                    },
+                ))
+            })
+            .collect();
+        found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        found.into_iter().map(|(_, run)| run).collect()
+    }
+
+    /// Take an ad hoc run that has ended off the list: the user's Remove.
+    /// A run still going, or a task's, is left as it is. Its journal in
+    /// the container is the caller's to remove (the wrapper's
+    /// `--taste-forget`), or a reopened IDE is told of it again.
+    pub fn forget(&self, env: &EnvironmentId, name: &str) -> bool {
+        let key = (env.clone(), name.to_string());
+        let removed = {
+            let mut runs = self.runs.lock().unwrap();
+            let gone = runs
+                .get(&key)
+                .is_some_and(|run| run.adhoc.is_some() && run.state != RunState::Running);
+            if gone {
+                runs.remove(&key);
+            }
+            gone
+        };
+        if removed {
+            self.events.publish(Event::TaskState {
+                env: env.clone(),
+                name: name.to_string(),
+            });
+        }
+        removed
+    }
+
     /// A run started somewhere other than this board — the user's terminal,
     /// an agent's shell — as the IDE's `task` wrapper in that environment
     /// reports it (`taste_devcontainer::channel`, `Service::Tasks`): shown
@@ -825,6 +1008,7 @@ impl TaskBoard {
         env: &EnvironmentId,
         name: &str,
         header: String,
+        adhoc: Option<Adhoc>,
     ) -> Arc<tokio::sync::Notify> {
         let key = (env.clone(), name.to_string());
         // The board's own run, reported by the wrapper it was started
@@ -848,6 +1032,8 @@ impl TaskBoard {
                 stop: Some(stop.clone()),
                 pending: false,
                 stopper: None,
+                adhoc,
+                since: std::time::SystemTime::now(),
             },
         );
         self.publish_lines(&key, vec![header]);
@@ -891,6 +1077,7 @@ impl TaskBoard {
     /// [`Self::start`] through the environment's `task` wrapper, detached
     /// from the IDE: `podman exec -d`, the wrapper told whose run it is,
     /// and the run waiting for the wrapper's report to take it over.
+    #[allow(clippy::too_many_arguments)]
     fn start_detached(
         &self,
         runtime: &tokio::runtime::Handle,
@@ -899,6 +1086,7 @@ impl TaskBoard {
         exec: &ExecContext,
         by_agent: bool,
         wrapper: &std::path::Path,
+        adhoc: Option<Adhoc>,
     ) -> Result<(), String> {
         let origin = if by_agent { "agent" } else { "board" };
         let wrapper = wrapper.display().to_string();
@@ -926,9 +1114,15 @@ impl TaskBoard {
                 stop: Some(Arc::new(tokio::sync::Notify::new())),
                 pending: true,
                 stopper: spec.stopper.clone(),
+                adhoc: adhoc.clone(),
+                since: std::time::SystemTime::now(),
             },
         );
-        self.publish_lines(&key, vec![format!("$ task {}", shown_args(args))]);
+        let header = match &adhoc {
+            Some(adhoc) => adhoc.header(),
+            None => format!("$ task {}", shown_args(args)),
+        };
+        self.publish_lines(&key, vec![header]);
         self.events.publish(Event::TaskState {
             env: key.0.clone(),
             name: key.1.clone(),
@@ -1002,6 +1196,7 @@ impl TaskBoard {
     /// already has a run of that task — anything the board knows is newer.
     /// `cut` is a run whose journal has no end, its wrapper gone: the
     /// container stopped under it.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_ended(
         &self,
         env: &EnvironmentId,
@@ -1010,6 +1205,7 @@ impl TaskBoard {
         lines: &[String],
         code: Option<i32>,
         cut: bool,
+        adhoc: Option<Adhoc>,
     ) {
         let key = (env.clone(), name.to_string());
         let (state, last) = match code {
@@ -1034,6 +1230,8 @@ impl TaskBoard {
                     stop: None,
                     pending: false,
                     stopper: None,
+                    adhoc,
+                    since: std::time::SystemTime::now(),
                 },
             );
         }
@@ -1104,12 +1302,14 @@ mod tests {
                     stop: Some(Arc::new(tokio::sync::Notify::new())),
                     pending: true,
                     stopper: None,
+                    adhoc: None,
+                    since: std::time::SystemTime::now(),
                 },
             );
         };
         pending("dev");
         pending("vite");
-        board.begin_external(&env, "vite", "$ task vite".into());
+        board.begin_external(&env, "vite", "$ task vite".into(), None);
 
         for name in ["dev", "vite"] {
             board.give_up_unreported(&(env.clone(), name.to_string()));
@@ -1126,7 +1326,7 @@ mod tests {
         );
         assert_eq!(board.state(&env, "vite"), RunState::Running);
 
-        board.begin_external(&env, "dev", "$ task dev (late)".into());
+        board.begin_external(&env, "dev", "$ task dev (late)".into(), None);
         assert_eq!(board.state(&env, "dev"), RunState::Running);
     }
 
@@ -1358,5 +1558,82 @@ mod tests {
             None,
         );
         assert!(refused.is_err());
+    }
+
+    /// An ad hoc run is reported as itself, listed newest first, and
+    /// taken off the list only once it has ended; a task's run is never
+    /// taken off by it.
+    #[test]
+    fn an_adhoc_run_is_listed_and_removed_once_ended() {
+        let board = TaskBoard::new(EventBus::new());
+        let env = EnvironmentId::primary();
+        let build = Adhoc::Command {
+            command: "cargo build".into(),
+        };
+        let deploy = Adhoc::Watch {
+            output: "tail -f deploy.log".into(),
+            wait: "tail --pid=7 -f /dev/null".into(),
+        };
+        board.begin_external(&env, "build", build.header(), Some(build.clone()));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        board.begin_external(&env, "deploy", deploy.header(), Some(deploy.clone()));
+        board.begin_external(&env, "lint", "$ task lint".into(), None);
+        let runs = board.adhoc_runs(&env);
+        let names: Vec<&str> = runs.iter().map(|run| run.name.as_str()).collect();
+        assert_eq!(names, ["deploy", "build"]);
+        assert_eq!(runs[0].adhoc, deploy);
+        assert!(board.is_adhoc(&env, "build") && !board.is_adhoc(&env, "lint"));
+        assert_eq!(board.lines(&env, "build")[0], "$ cargo build");
+
+        assert!(!board.forget(&env, "build"), "a running one stays");
+        board.end_external(&env, "build", Some(0));
+        board.end_external(&env, "lint", Some(0));
+        assert!(!board.forget(&env, "lint"), "a task's run is not ad hoc");
+        assert!(board.forget(&env, "build"));
+        assert_eq!(board.state(&env, "build"), RunState::Idle);
+        assert_eq!(board.adhoc_runs(&env).len(), 1);
+
+        // One that ended while no IDE listened comes back ad hoc too.
+        board.record_ended(
+            &env,
+            "build",
+            build.header(),
+            &[],
+            Some(1),
+            false,
+            Some(build),
+        );
+        assert_eq!(board.adhoc_runs(&env).len(), 2);
+    }
+
+    /// The wrapper's report and the tools' names, as the two sides read them.
+    #[test]
+    fn an_adhoc_run_reads_back_from_its_report() {
+        let command = Adhoc::Command {
+            command: "make -j8".into(),
+        };
+        let watch = Adhoc::Watch {
+            output: "journalctl -fu x".into(),
+            wait: "sleep 1".into(),
+        };
+        assert_eq!(
+            Adhoc::from_report(&serde_json::json!({ "command": "make -j8" })),
+            Some(command.clone())
+        );
+        assert_eq!(
+            Adhoc::from_report(
+                &serde_json::json!({ "output": "journalctl -fu x", "wait": "sleep 1" })
+            ),
+            Some(watch.clone())
+        );
+        assert_eq!(Adhoc::from_report(&serde_json::Value::Null), None);
+        assert_eq!(command.wrapper_args("b")[..2], ["--taste-run", "b"]);
+        assert_eq!(watch.wrapper_args("w").len(), 4);
+        for good in ["build", "e2e-tests", "v1.2_rc"] {
+            assert!(adhoc_name_ok(good), "{good}");
+        }
+        for bad in ["", "-x", ".x", "a b", "dev:init", "a/b", &"x".repeat(65)] {
+            assert!(!adhoc_name_ok(bad), "{bad}");
+        }
     }
 }

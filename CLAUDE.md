@@ -396,7 +396,10 @@ title bar's cloud — the folder's sync and the Google Cloud connection,
 one badge — in that state with its popover open;
 `TASTE_PROBE_PORTS=none` leaves the Ports section empty, for its ghost row;
 `TASTE_PROBE_TASKS=none` leaves the Tasks section empty the same way (it
-otherwise poses more tasks than fit, namespaced ones among them),
+otherwise poses more tasks than fit, namespaced ones among them), and
+`=adhoc` puts an agent's ad hoc runs above them on the board itself — a
+command running, its Stop, and a watch that ended, its Remove
+(`taste_core::tasks::Adhoc`),
 and `TASTE_PROBE_VIEW=task` opens a task's output in front, its row lit
 (with `TASTE_PROBE_TASKS=failed`, the failed one's, wearing Prompt Agent);
 `TASTE_PROBE_RESOURCES=vm` (with `TASTE_PROBE_VIEW=consolidated-console`)

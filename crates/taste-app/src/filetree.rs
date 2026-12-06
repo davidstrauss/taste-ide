@@ -42,6 +42,29 @@ pub struct TaskRow {
 }
 type OpenPortCallback = Box<dyn Fn(taste_core::environment::EnvironmentId, u16)>;
 
+/// A Tasks row's leading light given up to a spinner: a run under way
+/// spins where its light will be, since amber is this window's word for a
+/// warning and a running task is not one (David, 2026-09-23: "Show a
+/// spinner when it's running, not yellow status").
+fn spin_in_lead(item: &gtk::ListBoxRow) {
+    let Some(slot) = item
+        .child()
+        .and_then(|line| line.first_child())
+        .and_downcast::<gtk::Box>()
+    else {
+        return;
+    };
+    while let Some(child) = slot.first_child() {
+        slot.remove(&child);
+    }
+    let spinner = crate::spinner::image(12);
+    spinner.set_valign(gtk::Align::Center);
+    spinner.set_tooltip_text(Some("Running"));
+    spinner.set_hexpand(true);
+    spinner.set_halign(gtk::Align::Center);
+    slot.append(&spinner);
+}
+
 /// The hits of an outline line and everything under it.
 fn subtree_hits(outline: &[crate::tasks::OutlineEntry], at: usize, hits: &[usize]) -> usize {
     let depth = outline[at].depth;
@@ -740,6 +763,11 @@ pub struct FileTree {
     tasks_results: Rc<crate::results::ResultsPanel>,
     on_open_task: RefCell<Option<TaskCallback>>,
     on_run_task: RefCell<Option<RunTaskCallback>>,
+    /// The ad hoc runs an agent put on the list (`taste_core::tasks::Adhoc`),
+    /// newest first: the rows above the Taskfile's, each with one button —
+    /// Stop while it runs, Remove once it has ended.
+    adhoc_tasks: RefCell<Vec<taste_core::tasks::AdhocRun>>,
+    on_forget_task: RefCell<Option<TaskCallback>>,
     /// Per published host port, the row's in and out sparklines, for the
     /// tick to feed; and the last readings, so a redrawn row starts from
     /// them (David, 2026-09-21: "proper ingress/egress sparklines for
@@ -2292,6 +2320,8 @@ impl FileTree {
             tasks_results,
             on_open_task: RefCell::new(None),
             on_run_task: RefCell::new(None),
+            adhoc_tasks: RefCell::new(Vec::new()),
+            on_forget_task: RefCell::new(None),
             port_sparklines: RefCell::new(HashMap::new()),
             port_traffic_seed: RefCell::new(HashMap::new()),
             task_sparklines: RefCell::new(HashMap::new()),
@@ -3793,6 +3823,46 @@ impl FileTree {
         *self.on_run_task.borrow_mut() = Some(Box::new(f));
     }
 
+    /// An ad hoc row's Remove: take that ended run off the list.
+    pub fn set_on_forget_task(
+        &self,
+        f: impl Fn(taste_core::environment::EnvironmentId, String) + 'static,
+    ) {
+        *self.on_forget_task.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// The ad hoc runs of the environment the panes are aimed at, newest
+    /// first (`TaskBoard::adhoc_runs`). Redrawn only when they changed.
+    pub fn set_adhoc_tasks(self: &Rc<Self>, runs: Vec<taste_core::tasks::AdhocRun>) {
+        if *self.adhoc_tasks.borrow() == runs {
+            return;
+        }
+        *self.adhoc_tasks.borrow_mut() = runs;
+        self.render_tasks();
+    }
+
+    /// Whether `name` is one of the ad hoc rows.
+    pub fn has_adhoc_task(&self, name: &str) -> bool {
+        self.adhoc_tasks.borrow().iter().any(|run| run.name == name)
+    }
+
+    /// Every row's run name, ad hoc and Taskfile alike, for the window's
+    /// counts of their hits and activity.
+    pub fn task_names(&self) -> Vec<String> {
+        self.adhoc_tasks
+            .borrow()
+            .iter()
+            .map(|run| run.name.clone())
+            .chain(
+                self.tasks
+                    .borrow()
+                    .0
+                    .iter()
+                    .map(|row| row.info.name.clone()),
+            )
+            .collect()
+    }
+
     /// The Tasks section's rows: the tasks with their last runs, why they
     /// cannot be run when they cannot, and whether there is a Taskfile.
     pub fn set_tasks(
@@ -3877,6 +3947,37 @@ impl FileTree {
                 open.contains(&above.join(":"))
             })
         };
+        // The ad hoc runs first, flat: what an agent has busy, above what
+        // the Taskfile offers.
+        let adhoc = self.adhoc_tasks.borrow().clone();
+        let mut total = total;
+        for run in &adhoc {
+            let summary = run.adhoc.summary();
+            let hits = if query.is_empty() {
+                0
+            } else {
+                query.ranges(&run.name).len()
+                    + query.ranges(&summary).len()
+                    + self.task_hits.borrow().get(&run.name).copied().unwrap_or(0)
+            };
+            total += hits;
+            let item = self.adhoc_row(run, &summary, hits);
+            if let Some(child) = item.child() {
+                child.set_margin_start(ROW_INSET);
+            }
+            row_names.push(Some(run.name.clone()));
+            if !query.is_empty() && hits == 0 {
+                if query.ghost {
+                    item.add_css_class("search-dim");
+                    kept_height += 40;
+                } else {
+                    item.set_visible(false);
+                }
+            } else {
+                kept_height += 40;
+            }
+            self.tasks_list.append(&item);
+        }
         let states: Vec<crate::tasks::RunState> = rows.iter().map(|row| row.state).collect();
         for (at, entry) in outline.iter().enumerate() {
             // Whether this line or anything under it answers the query: a
@@ -4126,21 +4227,7 @@ impl FileTree {
         // one (David, 2026-09-23: "Show a spinner when it's running, not
         // yellow status").
         if running && fold.is_none() {
-            if let Some(slot) = item
-                .child()
-                .and_then(|line| line.first_child())
-                .and_downcast::<gtk::Box>()
-            {
-                while let Some(child) = slot.first_child() {
-                    slot.remove(&child);
-                }
-                let spinner = crate::spinner::image(12);
-                spinner.set_valign(gtk::Align::Center);
-                spinner.set_tooltip_text(Some("Running"));
-                spinner.set_hexpand(true);
-                spinner.set_halign(gtk::Align::Center);
-                slot.append(&spinner);
-            }
+            spin_in_lead(&item);
         }
         // A heading that is a task: its arrow folds what is under it, in
         // the slot a leaf's light takes — its state is in its subtitle —
@@ -4169,6 +4256,89 @@ impl FileTree {
                 slot.append(&arrow);
                 self.make_fold_target(&slot, path, open, below);
             }
+        }
+        item
+    }
+
+    /// An ad hoc run's row: its light (a spinner while it runs), its name,
+    /// its state and what it runs, its hits and sparkline as a task's, and
+    /// one button — Stop while it runs, Remove once it has ended (David,
+    /// 2026-12-06: "the only action being stopping (if running) and
+    /// deletion (if not)"). A watch's Stop ends the watching, and says so.
+    fn adhoc_row(
+        self: &Rc<Self>,
+        run: &taste_core::tasks::AdhocRun,
+        summary: &str,
+        hits: usize,
+    ) -> gtk::ListBoxRow {
+        let running = run.state == crate::tasks::RunState::Running;
+        let (icon, tooltip) = match (running, run.adhoc.is_watch()) {
+            (true, false) => ("media-playback-stop-symbolic", format!("Stop {}", run.name)),
+            (true, true) => (
+                "media-playback-stop-symbolic",
+                format!("Stop watching {} (the work itself goes on)", run.name),
+            ),
+            (false, _) => (
+                "user-trash-symbolic",
+                format!("Remove {} from the list", run.name),
+            ),
+        };
+        let button = gtk::Button::builder()
+            .icon_name(icon)
+            .tooltip_text(tooltip)
+            .css_classes(["flat", "circular"])
+            .valign(gtk::Align::Center)
+            .build();
+        {
+            let weak = Rc::downgrade(self);
+            let name = run.name.clone();
+            button.connect_clicked(move |_| {
+                let Some(tree) = weak.upgrade() else { return };
+                if running {
+                    // The window's run hook stops a run that is running.
+                    tree.run_task(&name, Vec::new());
+                } else {
+                    let env = tree.aimed_environment();
+                    let hook = tree.on_forget_task.borrow();
+                    if let Some(hook) = hook.as_ref() {
+                        hook(env, name.clone());
+                    }
+                }
+            });
+        }
+        let subtitle = match run.state.words() {
+            "" => summary.to_string(),
+            words => format!("{words} · {summary}"),
+        };
+        let trailing = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        trailing.set_valign(gtk::Align::Center);
+        if hits > 0 {
+            trailing.append(&crate::search::hit_badge(hits));
+        }
+        let sparkline = crate::sparkline::Sparkline::new();
+        sparkline.widget.set_can_target(true);
+        let samples = self
+            .task_activity
+            .borrow()
+            .get(&run.name)
+            .copied()
+            .unwrap_or([0; taste_core::activity::BUCKETS]);
+        Self::show_task_activity(&sparkline, &samples);
+        trailing.append(&sparkline.widget);
+        self.task_sparklines
+            .borrow_mut()
+            .insert(run.name.clone(), sparkline);
+        trailing.append(&button);
+        let item = section_row(
+            Some(crate::tasks::dot(run.state)),
+            None,
+            &run.name,
+            &subtitle,
+            Some(trailing.upcast_ref()),
+        );
+        item.set_tooltip_text(Some(&run.adhoc.header()));
+        if running {
+            spin_in_lead(&item);
         }
         item
     }
