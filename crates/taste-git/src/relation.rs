@@ -550,6 +550,9 @@ impl GitWorkspace {
         LocalConfig::read(self.git()).get(key).map(str::to_string)
     }
 
+    /// Read whole by its callers now (`LocalConfig`); the tests ask it
+    /// one remote at a time.
+    #[cfg(test)]
     pub(crate) fn is_named_remote(&self, remote: &str) -> bool {
         LocalConfig::read(self.git()).is_named_remote(remote)
     }
