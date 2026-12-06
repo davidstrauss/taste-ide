@@ -121,15 +121,30 @@ mod tests {
 
     /// The check, between whose two readings `meanwhile` changes the
     /// counters as the kernel would; what it printed.
+    ///
+    /// `meanwhile` runs once the first reading is taken, which is when the
+    /// script's `sleep` between the two has started — never after a fixed
+    /// wait, which a loaded machine outran: the script started late, both
+    /// its readings saw the changed counters, and it let nothing go
+    /// (2026-12-06, twice under the full suite beside a running VM).
     fn run(root: &Path, meanwhile: impl FnOnce() + Send + 'static) -> Vec<String> {
-        let child = std::process::Command::new("sh")
+        let mut child = std::process::Command::new("sh")
             .args(["-c", SCRIPT, "check"])
             .arg(root)
-            .arg("1")
+            .arg("2")
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Until it sleeps, or has ended without sleeping, which a check
+        // that found nothing to read does.
+        while !sleeping_child(child.id()) && child.try_wait().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the check never reached the gap between its readings"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         meanwhile();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());
@@ -137,6 +152,18 @@ mod tests {
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    /// Whether `pid` has a `sleep` running under it: the check between its
+    /// two readings.
+    fn sleeping_child(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .any(|child| {
+                std::fs::read_to_string(format!("/proc/{child}/comm"))
+                    .is_ok_and(|name| name.trim() == "sleep")
+            })
     }
 
     #[test]
