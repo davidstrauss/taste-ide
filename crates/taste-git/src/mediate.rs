@@ -7,11 +7,17 @@
 //!   No container ever writes git it does not own, and nothing here talks to
 //!   a real remote. The only thing in this crate that reaches GitHub is
 //!   [`GitWorkspace::push_command`], which the *user* triggers.
-//! - **libgit2, never a `git` subprocess.** libgit2 runs no hooks, so
-//!   fetching from an untrusted repository — which every repository here is —
-//!   executes none of its code. A `git fetch` against the same paths would
-//!   run the other side's hooks; that is precisely the host-boundary crossing
-//!   the design refuses. Shelling out from this module is a design change.
+//! - **The host's `git`, constrained, and none of the other side's code.**
+//!   Every command here is made by [`crate::cli::Git`]: no hooks, no
+//!   fsmonitor, no machine config, no protocol but a path. A fetch from a
+//!   local path runs `git upload-pack` in the source repository, which
+//!   every repository here is to be distrusted as, and upload-pack is
+//!   git's own server for untrusted repositories: it honours none of their
+//!   hooks and none of their config that runs a command
+//!   (git-upload-pack(1), SECURITY). libgit2 did this until 2026-12-06,
+//!   for the same reason, and read SHA-1 only (docs/spikes/git-cli.md);
+//!   the tests plant hooks and `uploadpack.packObjectsHook` on both sides
+//!   and hold the command to running none of them.
 //! - **The main checkout is the hub.** env → hub is publish
 //!   ([`GitWorkspace::publish_from`], called on the hub); hub → env is update
 //!   ([`GitWorkspace::update_refs_from`], called on the env clone). There is
@@ -126,10 +132,10 @@ struct PublishPlan<'a> {
     staging: &'a str,
     dest_ref: &'a str,
     /// Destination tip as read before the fetch.
-    old: Option<git2::Oid>,
+    old: Option<Oid>,
     /// Source tip as read before the fetch; a mismatch afterwards means the
     /// agent committed mid-publish.
-    source_tip: git2::Oid,
+    source_tip: Oid,
     mode: PublishMode,
 }
 
@@ -153,6 +159,18 @@ fn as_branch_ref(name: &str) -> String {
         format!("refs/heads/{name}")
     }
 }
+
+/// The options every fetch between two local repositories runs with: no
+/// tags, no `FETCH_HEAD`, no submodules, and no maintenance afterwards —
+/// one ref set moved, and nothing else of either repository touched.
+const LOCAL_FETCH: &[&str] = &[
+    "fetch",
+    "--quiet",
+    "--no-tags",
+    "--no-write-fetch-head",
+    "--no-recurse-submodules",
+    "--no-auto-gc",
+];
 
 impl GitWorkspace {
     /// Publish: fetch exactly one branch from a local repository into this
@@ -188,7 +206,7 @@ impl GitWorkspace {
         dest_ref: &str,
         mode: PublishMode,
     ) -> Result<PublishOutcome> {
-        if !git2::Reference::is_valid_name(dest_ref) || !dest_ref.starts_with("refs/") {
+        if !dest_ref.starts_with("refs/") || !valid_ref_name(&self.git, dest_ref) {
             bail!("{dest_ref} is not a valid destination ref name");
         }
         if let Some(head) = self.head_ref_name() {
@@ -200,28 +218,24 @@ impl GitWorkspace {
         let source_path = source_repo
             .canonicalize()
             .with_context(|| format!("resolving {}", source_repo.display()))?;
-        let source = git2::Repository::open(&source_path)
+        let source = crate::clone::open_exactly(&source_path)
             .with_context(|| format!("opening source repository {}", source_path.display()))?;
         let source_ref = as_branch_ref(source_branch);
-        let source_tip = source
-            .find_reference(&source_ref)
-            .and_then(|r| r.peel_to_commit())
-            .with_context(|| {
-                format!(
-                    "{source_ref} does not name a commit in {}",
-                    source_path.display()
-                )
-            })?
-            .id();
+        let source_tip = crate::merge::commit_at(&source, &source_ref)?.with_context(|| {
+            format!(
+                "{source_ref} does not name a commit in {}",
+                source_path.display()
+            )
+        })?;
 
-        let old = self.read_ref(dest_ref)?;
-        if old == Some(Oid::from_git2(source_tip)) {
+        let old = crate::merge::ref_target(&self.git, dest_ref)?;
+        if old == Some(source_tip) {
             // Nothing to fetch: the hub already has this tip under this name.
             return Ok(PublishOutcome {
                 dest_ref: dest_ref.to_string(),
                 status: PublishStatus::Unchanged,
                 old,
-                new: Oid::from_git2(source_tip),
+                new: source_tip,
             });
         }
 
@@ -233,13 +247,13 @@ impl GitWorkspace {
             source_ref: &source_ref,
             staging: &staging,
             dest_ref,
-            old: old.map(Oid::to_git2).transpose()?,
+            old,
             source_tip,
             mode,
         });
-        if let Ok(mut reference) = self.repo()?.find_reference(&staging) {
-            let _ = reference.delete();
-        }
+        // Gone whether the publish went through or not; a staging ref the
+        // fetch never made is not an error.
+        let _ = self.git.output(&["update-ref", "-d", &staging], None);
         result
     }
 
@@ -253,48 +267,50 @@ impl GitWorkspace {
             source_tip,
             mode,
         } = *plan;
+        // From the path, never a named remote: an env clone must never
+        // accumulate remote config pointing at host paths its container
+        // cannot see.
         let refspec = format!("+{source_ref}:{staging}");
-        // Anonymous: an env clone must never accumulate remote config
-        // pointing at host paths its container cannot see.
-        let mut remote = self
-            .repo()?
-            .remote_anonymous(&source_path.to_string_lossy())
-            .with_context(|| format!("anonymous remote for {}", source_path.display()))?;
-        let mut options = git2::FetchOptions::new();
-        options.download_tags(git2::AutotagOption::None);
-        remote
-            .fetch(&[refspec.as_str()], Some(&mut options), None)
+        let source_arg = source_path.to_string_lossy();
+        let mut fetch: Vec<&str> = LOCAL_FETCH.to_vec();
+        fetch.extend(["--", &source_arg, &refspec]);
+        self.git
+            .run(&fetch)
             .with_context(|| format!("fetching {source_ref} from {}", source_path.display()))?;
 
-        let new = self
-            .repo()?
-            .find_reference(staging)
-            .and_then(|r| r.peel_to_commit())
-            .context("fetched tip did not land in the staging ref")?
-            .id();
+        let new = crate::merge::commit_at(&self.git, staging)?
+            .context("fetched tip did not land in the staging ref")?;
         if new != source_tip {
             bail!("source branch moved during publish ({source_tip} → {new})");
         }
 
+        // Each move names the value it expects the ref to hold, so a ref
+        // someone else moved since it was read is refused, not overwritten;
+        // the empty value is "must not exist yet".
         let message = format!("taste publish from {}", source_path.display());
+        let move_from = |expected: &str| {
+            self.git.run(&[
+                "update-ref",
+                "-m",
+                &message,
+                dest_ref,
+                new.as_str(),
+                expected,
+            ])
+        };
         let status = match old {
             None => {
-                self.repo()?
-                    .reference(dest_ref, new, false, &message)
-                    .with_context(|| format!("creating {dest_ref}"))?;
+                move_from("").with_context(|| format!("creating {dest_ref}"))?;
                 PublishStatus::Created
             }
-            Some(old_oid) if self.repo()?.graph_descendant_of(new, old_oid)? => {
-                self.repo()?
-                    .reference_matching(dest_ref, new, true, old_oid, &message)
-                    .with_context(|| format!("advancing {dest_ref}"))?;
+            Some(old_oid) if crate::merge::is_ancestor(&self.git, old_oid, new)? => {
+                move_from(old_oid.as_str()).with_context(|| format!("advancing {dest_ref}"))?;
                 PublishStatus::FastForward
             }
             Some(old_oid) => match mode {
                 PublishMode::FastForward => PublishStatus::Diverged,
                 PublishMode::Force => {
-                    self.repo()?
-                        .reference_matching(dest_ref, new, true, old_oid, &message)
+                    move_from(old_oid.as_str())
                         .with_context(|| format!("force-updating {dest_ref}"))?;
                     PublishStatus::Forced
                 }
@@ -303,8 +319,8 @@ impl GitWorkspace {
         Ok(PublishOutcome {
             dest_ref: dest_ref.to_string(),
             status,
-            old: old.map(Oid::from_git2),
-            new: Oid::from_git2(new),
+            old,
+            new,
         })
     }
 
@@ -317,7 +333,9 @@ impl GitWorkspace {
     /// agent has checked out or disturb its working tree. Stale tracking refs
     /// are pruned, so a branch deleted in the hub stops showing up here.
     ///
-    /// Returns only the refs that actually moved.
+    /// Returns only the refs that actually moved: those under the
+    /// refspecs' destinations, read before the fetch and after it and
+    /// compared.
     pub fn update_refs_from(
         &self,
         source_repo: &Path,
@@ -330,55 +348,111 @@ impl GitWorkspace {
             .canonicalize()
             .with_context(|| format!("resolving {}", source_repo.display()))?;
         // A folder the IDE tracks privately is fetched from that repository.
-        let source_path = match git2::Repository::open(&source_path) {
+        let source_path = match crate::clone::open_exactly(&source_path) {
             Ok(_) => source_path,
             Err(_) => crate::private::find_private(&source_path).unwrap_or(source_path),
         };
         // Opening it proves it is a repository before we fetch from it.
-        git2::Repository::open(&source_path)
+        crate::clone::open_exactly(&source_path)
             .with_context(|| format!("opening source repository {}", source_path.display()))?;
 
-        let mut updates = Vec::new();
-        {
-            let mut remote = self
-                .repo()?
-                .remote_anonymous(&source_path.to_string_lossy())
-                .with_context(|| format!("anonymous remote for {}", source_path.display()))?;
-            let mut callbacks = git2::RemoteCallbacks::new();
-            callbacks.update_tips(|name, old, new| {
-                updates.push(RefUpdate {
-                    name: name.to_string(),
-                    old: (!old.is_zero()).then_some(Oid::from_git2(old)),
-                    new: Oid::from_git2(new),
-                });
-                true
+        let destinations: Vec<&str> = refspecs
+            .iter()
+            .filter_map(|spec| spec.trim_start_matches('+').split_once(':'))
+            .map(|(_, dst)| dst)
+            .collect();
+        let before = self.refs_at(&destinations)?;
+        let source_arg = source_path.to_string_lossy();
+        let mut fetch: Vec<&str> = LOCAL_FETCH.to_vec();
+        fetch.extend(["--prune", "--", &source_arg]);
+        fetch.extend(refspecs.iter().copied());
+        self.git
+            .run(&fetch)
+            .with_context(|| format!("fetching from {}", source_path.display()))?;
+        let after = self.refs_at(&destinations)?;
+
+        let mut names: Vec<&String> = before.keys().chain(after.keys()).collect();
+        names.sort();
+        names.dedup();
+        Ok(names
+            .into_iter()
+            .filter_map(|name| {
+                let old = before.get(name).copied();
+                let new = after.get(name).copied();
+                (old != new).then(|| RefUpdate {
+                    name: name.clone(),
+                    old,
+                    // A ref pruned away goes to the name of no object, in
+                    // the format of the one it held.
+                    new: new.unwrap_or_else(|| old.map_or(Oid::ZERO_SHA1, |o| o.zero_like())),
+                })
+            })
+            .collect())
+    }
+
+    /// The refs a fetch to the destinations `patterns` (a refspec's right
+    /// side, `*` its one glob) may write, each where it points. Symbolic
+    /// ones are left out, as a fetch writes none of them:
+    /// `refs/remotes/origin/HEAD` follows `origin/main` without being
+    /// moved, and an update reports what moved.
+    fn refs_at(&self, patterns: &[&str]) -> Result<std::collections::HashMap<String, Oid>> {
+        // Listed by the directory each glob sits in and matched here, since
+        // `for-each-ref`'s own glob does not cross a `/` and a tracking
+        // ref's name may hold several (`origin/agents/env-1/topic`).
+        let wanted: Vec<(&str, bool)> = patterns
+            .iter()
+            .map(|pattern| match pattern.split_once('*') {
+                Some((prefix, _)) => (prefix, true),
+                None => (*pattern, false),
+            })
+            .collect();
+        let mut args = vec![
+            "for-each-ref".to_string(),
+            "--format=%(objectname) %(refname) %(symref)".to_string(),
+        ];
+        for (prefix, glob) in &wanted {
+            args.push(if *glob {
+                prefix[..prefix.rfind('/').map_or(0, |at| at + 1)].to_string()
+            } else {
+                prefix.to_string()
             });
-            let mut options = git2::FetchOptions::new();
-            options.remote_callbacks(callbacks);
-            options.prune(git2::FetchPrune::On);
-            options.download_tags(git2::AutotagOption::None);
-            remote
-                .fetch(refspecs, Some(&mut options), None)
-                .with_context(|| format!("fetching from {}", source_path.display()))?;
         }
-        updates.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(updates)
+        let mut refs = std::collections::HashMap::new();
+        for line in self.git.text(&args)?.lines() {
+            let mut fields = line.split(' ');
+            let (Some(oid), Some(name)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if fields.next().is_some_and(|symref| !symref.is_empty()) {
+                continue;
+            }
+            let matched = wanted.iter().any(|(prefix, glob)| {
+                if *glob {
+                    name.starts_with(prefix)
+                } else {
+                    name == *prefix
+                }
+            });
+            if matched {
+                refs.insert(name.to_string(), Oid::parse(oid)?);
+            }
+        }
+        Ok(refs)
     }
 
     /// Every configured remote's fetch URL: what a `fetch --all` reaches.
+    /// As `git remote -v` gives them, with the `insteadOf` rewrites of the
+    /// repository's own config applied — never the machine's, which this
+    /// runner does not read (`crate::cli`).
     pub fn remote_urls(&self) -> Vec<String> {
-        self.remotes()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|name| {
-                self.repo()
-                    .ok()?
-                    .find_remote(name)
-                    .ok()?
-                    .url()
-                    .ok()
-                    .map(str::to_string)
-            })
+        let Ok(listing) = self.git.text(&["remote", "-v"]) else {
+            return Vec::new();
+        };
+        listing
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter_map(|(_, rest)| rest.strip_suffix(" (fetch)"))
+            .map(str::to_string)
             .collect()
     }
 
@@ -401,31 +475,43 @@ impl GitWorkspace {
         urls
     }
 
-    /// Configured remote names (read-only; nothing here creates remotes).
+    /// Configured remote names, sorted as `git remote` lists them
+    /// (read-only; nothing here creates remotes).
     pub fn remotes(&self) -> Result<Vec<String>> {
         Ok(self
-            .repo()?
-            .remotes()?
-            .iter()
-            .filter_map(|name| name.ok().flatten())
+            .git
+            .text(&["remote"])?
+            .lines()
+            .filter(|name| !name.is_empty())
             .map(str::to_string)
             .collect())
     }
 
-    /// URL of a configured remote, if it has one.
+    /// URL of a configured remote, if it has one; an error for a name no
+    /// remote has.
     pub fn remote_url(&self, name: &str) -> Result<Option<String>> {
-        let remote = self.repo()?.find_remote(name)?;
-        Ok(remote.url().ok().map(str::to_string))
+        if !self.remotes()?.iter().any(|remote| remote == name) {
+            bail!("no remote named {name}");
+        }
+        let out = self.git.output(&["remote", "get-url", name], None)?;
+        let url = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        Ok((out.status.success() && !url.is_empty()).then_some(url))
     }
 
     /// Full ref name HEAD points at, for the "don't move the checked-out
     /// branch" guards. `None` when HEAD is detached or unborn-and-unnamed.
     pub(crate) fn head_ref_name(&self) -> Option<String> {
-        let head = self.repo().ok()?.find_reference("HEAD").ok()?;
         // Symbolic even on an unborn branch, which is exactly the case a
         // publish onto refs/heads/main must still refuse.
-        head.symbolic_target().ok().flatten().map(str::to_string)
+        let name = self.git.text(&["symbolic-ref", "-q", "HEAD"]).ok()?;
+        (!name.is_empty()).then_some(name)
     }
+}
+
+/// Whether git takes `name` as a ref name (`git check-ref-format`).
+fn valid_ref_name(git: &crate::cli::Git, name: &str) -> bool {
+    git.output(&["check-ref-format", name], None)
+        .is_ok_and(|out| out.status.success())
 }
 
 /// A fetch refspec is safe here only if it writes somewhere that is not a
@@ -451,36 +537,45 @@ fn check_tracking_refspec(spec: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::fixtures::FORMATS;
+    use crate::cli::Git;
     use crate::clone_local;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
-    fn commit(repo: &git2::Repository, name: &str, content: &str) -> git2::Oid {
-        let root = repo.workdir().unwrap().to_path_buf();
-        fs::write(root.join(name), content).unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(Path::new(name)).unwrap();
-        index.write().unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let sig = git2::Signature::now("Test", "test@example.invalid").unwrap();
-        let parents: Vec<git2::Commit> = repo
-            .head()
-            .ok()
-            .and_then(|h| h.peel_to_commit().ok())
-            .into_iter()
-            .collect();
-        let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
-        repo.commit(Some("HEAD"), &sig, &sig, name, &tree, &parent_refs)
-            .unwrap()
+    /// The command, aimed at `dir`, committing as a test author.
+    fn git_in(dir: &Path) -> Git {
+        Git::exactly(dir, None).author("Test", "test@example.invalid")
     }
 
-    /// A hub with one commit, plus an env clone of it.
-    fn hub_and_clone() -> (tempfile::TempDir, GitWorkspace, tempfile::TempDir, PathBuf) {
+    /// `name` written with `content` and committed on whatever is checked
+    /// out; the new tip.
+    fn commit(dir: &Path, name: &str, content: &str) -> Oid {
+        fs::write(dir.join(name), content).unwrap();
+        let git = git_in(dir);
+        git.run(&["add", name]).unwrap();
+        git.run(&["commit", "-q", "-m", name]).unwrap();
+        Oid::parse(&git.text(&["rev-parse", "HEAD"]).unwrap()).unwrap()
+    }
+
+    fn current_branch(dir: &Path) -> String {
+        git_in(dir).text(&["branch", "--show-current"]).unwrap()
+    }
+
+    fn ref_of(ws: &GitWorkspace, name: &str) -> Option<Oid> {
+        crate::merge::ref_target(ws.git(), name).unwrap()
+    }
+
+    /// A hub in `format` with one commit, plus an env clone of it.
+    fn hub_and_clone(
+        format: &str,
+    ) -> (tempfile::TempDir, GitWorkspace, tempfile::TempDir, PathBuf) {
         let hub_dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(hub_dir.path()).unwrap();
-        commit(&repo, "base", "base\n");
-        drop(repo);
+        git_in(hub_dir.path())
+            .run(&["init", "-q", &format!("--object-format={format}")])
+            .unwrap();
+        commit(hub_dir.path(), "base", "base\n");
         let clone_dir = tempfile::tempdir().unwrap();
         let clone_path = clone_dir.path().join("env/repo");
         clone_local(hub_dir.path(), &clone_path).unwrap();
@@ -488,29 +583,67 @@ mod tests {
         (hub_dir, hub, clone_dir, clone_path)
     }
 
+    /// The remotes, each one's URL, and every fetch URL, as git keeps
+    /// them; an unknown remote is an error rather than a URL-less one.
+    #[test]
+    fn remotes_and_their_urls_are_read_as_git_has_them() {
+        for format in FORMATS {
+            let repo = crate::cli::fixtures::repository(format);
+            let git = git_in(repo.path());
+            git.run(&["remote", "add", "origin", "git@github.com:example/app.git"])
+                .unwrap();
+            git.run(&["remote", "add", "fork", "ssh://git@example.org/me/app.git"])
+                .unwrap();
+            let ws = GitWorkspace::discover(repo.path()).unwrap();
+            assert_eq!(ws.remotes().unwrap(), ["fork", "origin"], "{format}");
+            assert_eq!(
+                ws.remote_url("origin").unwrap().as_deref(),
+                Some("git@github.com:example/app.git")
+            );
+            assert!(ws.remote_url("upstream").is_err());
+            assert_eq!(
+                ws.remote_urls(),
+                [
+                    "ssh://git@example.org/me/app.git",
+                    "git@github.com:example/app.git",
+                ]
+            );
+            assert_eq!(ws.head_ref_name().as_deref(), Some("refs/heads/main"));
+            git.run(&["checkout", "-q", "--detach"]).unwrap();
+            assert_eq!(ws.head_ref_name(), None, "a detached HEAD names no branch");
+        }
+    }
+
+    /// The parent's remotes and a submodule's, each URL once. On SHA-1
+    /// only for now: the submodules are listed by `GitWorkspace::submodules`
+    /// (lib.rs), which reads them through libgit2 until its own batch.
     #[test]
     fn a_fetch_reaches_every_remote_and_each_submodules_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-        commit(&repo, "base", "base\n");
+        let repo = crate::cli::fixtures::repository("sha1");
+        let git = git_in(repo.path());
         // No upstream for the branch: what a fetch reaches is still every
         // remote, which is what the keys are prepared for.
-        repo.remote("origin", "git@github.com:example/app.git")
+        git.run(&["remote", "add", "origin", "git@github.com:example/app.git"])
             .unwrap();
-        repo.remote("fork", "ssh://git@example.org/me/app.git")
+        git.run(&["remote", "add", "fork", "ssh://git@example.org/me/app.git"])
             .unwrap();
-        let mut sub = repo
-            .submodule("git@github.com:example/lib.git", Path::new("lib"), true)
+        fs::write(
+            repo.path().join(".gitmodules"),
+            "[submodule \"lib\"]\n\tpath = lib\n\turl = git@github.com:example/lib.git\n",
+        )
+        .unwrap();
+        let lib = repo.path().join("lib");
+        fs::create_dir(&lib).unwrap();
+        let sub = git_in(&lib);
+        sub.run(&["init", "-q"]).unwrap();
+        sub.run(&["remote", "add", "origin", "git@github.com:example/lib.git"])
             .unwrap();
-        let sub_repo = sub.open().unwrap();
         // The same URL as the parent's fork: listed once.
-        sub_repo
-            .remote("mine", "ssh://git@example.org/me/app.git")
+        sub.run(&["remote", "add", "mine", "ssh://git@example.org/me/app.git"])
             .unwrap();
-        sub.add_finalize().ok();
-        let git = GitWorkspace::discover(dir.path()).unwrap();
+        let ws = GitWorkspace::discover(repo.path()).unwrap();
         assert_eq!(
-            git.fetch_urls(),
+            ws.fetch_urls(),
             [
                 "ssh://git@example.org/me/app.git",
                 "git@github.com:example/app.git",
@@ -523,127 +656,141 @@ mod tests {
 
     #[test]
     fn publish_creates_then_is_unchanged_then_fast_forwards() {
-        let (_hub_dir, hub, _clone_dir, clone_path) = hub_and_clone();
-        let clone = git2::Repository::open(&clone_path).unwrap();
-        let first = commit(&clone, "work", "one\n");
-        let branch = clone.head().unwrap().shorthand().unwrap().to_string();
+        for format in FORMATS {
+            let (_hub_dir, hub, _clone_dir, clone_path) = hub_and_clone(format);
+            let first = commit(&clone_path, "work", "one\n");
+            let branch = current_branch(&clone_path);
 
-        let created = hub
-            .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
-            .unwrap();
-        assert_eq!(created.status, PublishStatus::Created);
-        assert_eq!(created.old, None);
-        assert_eq!(created.new, Oid::from_git2(first));
-        assert!(created.updated());
-        assert_eq!(
-            hub.read_ref(AGENT_REF).unwrap(),
-            Some(Oid::from_git2(first))
-        );
+            let created = hub
+                .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
+                .unwrap();
+            assert_eq!(created.status, PublishStatus::Created, "{format}");
+            assert_eq!(created.old, None);
+            assert_eq!(created.new, first);
+            assert!(created.updated());
+            assert_eq!(ref_of(&hub, AGENT_REF), Some(first));
 
-        let again = hub
-            .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
-            .unwrap();
-        assert_eq!(again.status, PublishStatus::Unchanged);
-        assert!(!again.updated());
+            let again = hub
+                .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
+                .unwrap();
+            assert_eq!(again.status, PublishStatus::Unchanged);
+            assert!(!again.updated());
 
-        let second = commit(&clone, "work", "two\n");
-        let ff = hub
-            .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
-            .unwrap();
-        assert_eq!(ff.status, PublishStatus::FastForward);
-        assert_eq!(ff.old, Some(Oid::from_git2(first)));
-        assert_eq!(ff.new, Oid::from_git2(second));
-        assert_eq!(
-            hub.read_ref(AGENT_REF).unwrap(),
-            Some(Oid::from_git2(second))
-        );
+            let second = commit(&clone_path, "work", "two\n");
+            let ff = hub
+                .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
+                .unwrap();
+            assert_eq!(ff.status, PublishStatus::FastForward);
+            assert_eq!(ff.old, Some(first));
+            assert_eq!(ff.new, second);
+            assert_eq!(ref_of(&hub, AGENT_REF), Some(second));
+        }
     }
 
     #[test]
     fn publish_reports_divergence_and_force_overwrites() {
-        let (_hub_dir, hub, _clone_dir, clone_path) = hub_and_clone();
-        let clone = git2::Repository::open(&clone_path).unwrap();
-        let branch = clone.head().unwrap().shorthand().unwrap().to_string();
-        let first = commit(&clone, "work", "one\n");
-        hub.publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
-            .unwrap();
+        for format in FORMATS {
+            let (_hub_dir, hub, _clone_dir, clone_path) = hub_and_clone(format);
+            let branch = current_branch(&clone_path);
+            let first = commit(&clone_path, "work", "one\n");
+            hub.publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
+                .unwrap();
 
-        // Rewrite history in the clone: reset to base, commit differently.
-        let base = clone.find_commit(first).unwrap().parent(0).unwrap();
-        clone
-            .reset(base.as_object(), git2::ResetType::Hard, None)
-            .unwrap();
-        let rewritten = commit(&clone, "work", "rewritten\n");
-        assert_ne!(rewritten, first);
+            // Rewrite history in the clone: reset to base, commit
+            // differently.
+            git_in(&clone_path)
+                .run(&["reset", "-q", "--hard", "HEAD~1"])
+                .unwrap();
+            let rewritten = commit(&clone_path, "work", "rewritten\n");
+            assert_ne!(rewritten, first);
 
-        let diverged = hub
-            .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
-            .unwrap();
-        assert_eq!(diverged.status, PublishStatus::Diverged);
-        assert!(diverged.needs_force());
-        assert!(!diverged.updated());
-        assert_eq!(
-            hub.read_ref(AGENT_REF).unwrap(),
-            Some(Oid::from_git2(first)),
-            "divergence must not clobber"
-        );
+            let diverged = hub
+                .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
+                .unwrap();
+            assert_eq!(diverged.status, PublishStatus::Diverged, "{format}");
+            assert!(diverged.needs_force());
+            assert!(!diverged.updated());
+            assert_eq!(
+                ref_of(&hub, AGENT_REF),
+                Some(first),
+                "divergence must not clobber"
+            );
 
-        let forced = hub
-            .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::Force)
-            .unwrap();
-        assert_eq!(forced.status, PublishStatus::Forced);
-        assert_eq!(forced.old, Some(Oid::from_git2(first)));
-        assert_eq!(
-            hub.read_ref(AGENT_REF).unwrap(),
-            Some(Oid::from_git2(rewritten))
-        );
+            let forced = hub
+                .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::Force)
+                .unwrap();
+            assert_eq!(forced.status, PublishStatus::Forced);
+            assert_eq!(forced.old, Some(first));
+            assert_eq!(ref_of(&hub, AGENT_REF), Some(rewritten));
+        }
     }
 
     #[test]
     fn publish_rejects_a_missing_source_branch() {
-        let (_hub_dir, hub, _clone_dir, clone_path) = hub_and_clone();
-        let err = hub
-            .publish_from(
-                &clone_path,
-                "no-such-topic",
-                AGENT_REF,
-                PublishMode::FastForward,
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("refs/heads/no-such-topic"), "{err}");
-        assert_eq!(hub.read_ref(AGENT_REF).unwrap(), None);
+        for format in FORMATS {
+            let (_hub_dir, hub, _clone_dir, clone_path) = hub_and_clone(format);
+            let err = hub
+                .publish_from(
+                    &clone_path,
+                    "no-such-topic",
+                    AGENT_REF,
+                    PublishMode::FastForward,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("refs/heads/no-such-topic"), "{err}");
+            assert_eq!(ref_of(&hub, AGENT_REF), None);
+        }
+    }
+
+    /// A source that is a folder inside a repository rather than one is
+    /// refused, not read as the repository around it.
+    #[test]
+    fn publish_rejects_a_source_that_is_not_a_repository_of_its_own() {
+        for format in FORMATS {
+            let (_hub_dir, hub, _clone_dir, clone_path) = hub_and_clone(format);
+            let inside = clone_path.join("sub");
+            fs::create_dir(&inside).unwrap();
+            let branch = current_branch(&clone_path);
+            assert!(
+                hub.publish_from(&inside, &branch, AGENT_REF, PublishMode::FastForward)
+                    .is_err(),
+                "{format}"
+            );
+            assert_eq!(ref_of(&hub, AGENT_REF), None);
+        }
     }
 
     #[test]
     fn publish_rejects_bad_destinations() {
-        let (_hub_dir, hub, _clone_dir, clone_path) = hub_and_clone();
-        let clone = git2::Repository::open(&clone_path).unwrap();
-        let branch = clone.head().unwrap().shorthand().unwrap().to_string();
-        commit(&clone, "work", "one\n");
+        for format in FORMATS {
+            let (_hub_dir, hub, _clone_dir, clone_path) = hub_and_clone(format);
+            let branch = current_branch(&clone_path);
+            commit(&clone_path, "work", "one\n");
 
-        for dest in ["agents/env/topic", "HEAD", "refs/heads/bad name"] {
-            assert!(
-                hub.publish_from(&clone_path, &branch, dest, PublishMode::FastForward)
-                    .is_err(),
-                "{dest} should be refused"
-            );
+            for dest in ["agents/env/topic", "HEAD", "refs/heads/bad name"] {
+                assert!(
+                    hub.publish_from(&clone_path, &branch, dest, PublishMode::FastForward)
+                        .is_err(),
+                    "{dest} should be refused"
+                );
+            }
+
+            // The hub's own checked-out branch is the one ref publish must
+            // never move: the user's index and worktree describe it.
+            let head = hub.head_ref_name().unwrap();
+            let err = hub
+                .publish_from(&clone_path, &branch, &head, PublishMode::Force)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("checked-out"), "{err}");
         }
-
-        // The hub's own checked-out branch is the one ref publish must never
-        // move: the user's index and worktree describe it.
-        let head = hub.head_ref_name().unwrap();
-        let err = hub
-            .publish_from(&clone_path, &branch, &head, PublishMode::Force)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("checked-out"), "{err}");
     }
 
     /// Plant every hook `git` would run on a fetch between these two repos,
     /// each touching `marker`, plus the `uploadpack.packObjectsHook` config
-    /// escape hatch. libgit2 must run none of them: that is the property the
-    /// whole mediated-publish design rests on.
+    /// escape hatch. None of them may run: that is the property the whole
+    /// mediated-publish design rests on.
     fn plant_hooks(repo_dir: &Path, marker: &Path) {
         let hooks = repo_dir.join(".git/hooks");
         fs::create_dir_all(&hooks).unwrap();
@@ -656,161 +803,165 @@ mod tests {
             "reference-transaction",
             "post-upload-pack",
             "pre-push",
+            "post-checkout",
+            "post-merge",
+            "fsmonitor-watchman",
         ] {
             let path = hooks.join(hook);
             fs::write(&path, &script).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let repo = git2::Repository::open(repo_dir).unwrap();
-        repo.config()
-            .unwrap()
-            .set_str(
-                "uploadpack.packObjectsHook",
-                &format!("touch {}", marker.display()),
-            )
+        let git = git_in(repo_dir);
+        let command = format!("touch {}", marker.display());
+        git.run(&["config", "uploadpack.packObjectsHook", &command])
             .unwrap();
+        git.run(&["config", "core.fsmonitor", &command]).unwrap();
     }
 
     #[test]
     fn publish_runs_no_hooks_and_leaves_no_staging_refs() {
-        let (hub_dir, hub, _clone_dir, clone_path) = hub_and_clone();
-        let marker = hub_dir.path().join("hook-ran");
-        // Both sides: the destination we write, and the untrusted source we
-        // read from.
-        plant_hooks(hub_dir.path(), &marker);
-        plant_hooks(&clone_path, &marker);
+        for format in FORMATS {
+            let (hub_dir, hub, _clone_dir, clone_path) = hub_and_clone(format);
+            let marker = hub_dir.path().join("hook-ran");
+            // Both sides: the destination we write, and the untrusted
+            // source we read from.
+            plant_hooks(hub_dir.path(), &marker);
+            plant_hooks(&clone_path, &marker);
 
-        let clone = git2::Repository::open(&clone_path).unwrap();
-        let branch = clone.head().unwrap().shorthand().unwrap().to_string();
-        commit(&clone, "work", "one\n");
-        let outcome = hub
-            .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
-            .unwrap();
-        assert_eq!(outcome.status, PublishStatus::Created);
+            let branch = current_branch(&clone_path);
+            commit(&clone_path, "work", "one\n");
+            let outcome = hub
+                .publish_from(&clone_path, &branch, AGENT_REF, PublishMode::FastForward)
+                .unwrap();
+            assert_eq!(outcome.status, PublishStatus::Created, "{format}");
 
-        assert!(
-            !marker.exists(),
-            "libgit2 must not execute the destination repository's hooks"
-        );
-        let repo = git2::Repository::open(hub_dir.path()).unwrap();
-        let staging: Vec<String> = repo
-            .references()
-            .unwrap()
-            .flatten()
-            .filter_map(|r| r.name().ok().map(str::to_string))
-            .filter(|n| n.starts_with("refs/taste/staging/"))
-            .collect();
-        assert!(staging.is_empty(), "staging refs left behind: {staging:?}");
-        // No remote config accumulated either: publish uses anonymous remotes.
-        assert_eq!(hub.remotes().unwrap(), Vec::<String>::new());
+            assert!(
+                !marker.exists(),
+                "a hook or a configured command of either repository ran"
+            );
+            let staging = hub
+                .git()
+                .text(&["for-each-ref", "--format=%(refname)", "refs/taste/staging/"])
+                .unwrap();
+            assert!(staging.is_empty(), "staging refs left behind: {staging}");
+            // No remote config accumulated either: publish fetches from a
+            // path, never a named remote.
+            assert_eq!(hub.remotes().unwrap(), Vec::<String>::new());
+        }
     }
 
     #[test]
     fn update_brings_hub_branches_and_agent_refs_without_touching_the_worktree() {
-        let (hub_dir, _hub, _clone_dir, clone_path) = hub_and_clone();
-        let hub_repo = git2::Repository::open(hub_dir.path()).unwrap();
-        let env = GitWorkspace::discover(&clone_path).unwrap();
+        for format in FORMATS {
+            let (hub_dir, hub, _clone_dir, clone_path) = hub_and_clone(format);
+            let env = GitWorkspace::discover(&clone_path).unwrap();
 
-        // The agent has uncommitted work and a checked-out branch.
-        let dirty = clone_path.join("scratch.txt");
-        fs::write(&dirty, "half-finished\n").unwrap();
-        let env_head_before = env.read_ref(&env.head_ref_name().unwrap()).unwrap();
+            // The agent has uncommitted work and a checked-out branch.
+            let dirty = clone_path.join("scratch.txt");
+            fs::write(&dirty, "half-finished\n").unwrap();
+            let env_head_before = ref_of(&env, &env.head_ref_name().unwrap());
 
-        // The hub gains a branch and a published agent branch (from a second
-        // environment, as the orchestrator flow has it).
-        let hub_tip = commit(&hub_repo, "hub-work", "hub\n");
-        let hub_branch = hub_repo.head().unwrap().shorthand().unwrap().to_string();
-        hub_repo
-            .reference(AGENT_REF, hub_tip, false, "test")
-            .unwrap();
+            // The hub gains a branch and a published agent branch (from a
+            // second environment, as the orchestrator flow has it).
+            let hub_tip = commit(hub_dir.path(), "hub-work", "hub\n");
+            let hub_branch = current_branch(hub_dir.path());
+            hub.git()
+                .run(&["update-ref", AGENT_REF, hub_tip.as_str()])
+                .unwrap();
 
-        let updates = env
-            .update_refs_from(hub_dir.path(), HUB_UPDATE_REFSPECS)
-            .unwrap();
-        let names: Vec<&str> = updates.iter().map(|u| u.name.as_str()).collect();
-        assert!(
-            names.contains(&"refs/remotes/origin/agents/env-1/topic"),
-            "agents/* must come along: {names:?}"
-        );
-        assert!(
-            names.contains(&format!("refs/remotes/origin/{hub_branch}").as_str()),
-            "{names:?}"
-        );
-        assert_eq!(
-            env.read_ref("refs/remotes/origin/agents/env-1/topic")
-                .unwrap(),
-            Some(Oid::from_git2(hub_tip))
-        );
-
-        // Untouched: checked-out branch, working tree, index.
-        assert_eq!(
-            env.read_ref(&env.head_ref_name().unwrap()).unwrap(),
-            env_head_before,
-            "the env's own branch must not move"
-        );
-        assert_eq!(fs::read_to_string(&dirty).unwrap(), "half-finished\n");
-        assert_eq!(
-            fs::read_to_string(clone_path.join("base")).unwrap(),
-            "base\n"
-        );
-
-        // Second update with nothing new reports nothing.
-        assert!(env
-            .update_refs_from(hub_dir.path(), HUB_UPDATE_REFSPECS)
-            .unwrap()
-            .is_empty());
-
-        // A branch deleted in the hub is pruned from the tracking refs.
-        hub_repo
-            .find_reference(AGENT_REF)
-            .unwrap()
-            .delete()
-            .unwrap();
-        let pruned = env
-            .update_refs_from(hub_dir.path(), HUB_UPDATE_REFSPECS)
-            .unwrap();
-        assert!(
-            pruned
+            let updates = env
+                .update_refs_from(hub_dir.path(), HUB_UPDATE_REFSPECS)
+                .unwrap();
+            let names: Vec<&str> = updates.iter().map(|u| u.name.as_str()).collect();
+            assert!(
+                names.contains(&"refs/remotes/origin/agents/env-1/topic"),
+                "agents/* must come along: {names:?}"
+            );
+            assert!(
+                names.contains(&format!("refs/remotes/origin/{hub_branch}").as_str()),
+                "{names:?}"
+            );
+            assert!(
+                !names.contains(&"refs/remotes/origin/HEAD"),
+                "a symbolic ref moves with its target and is not reported: {names:?}"
+            );
+            let created = updates
                 .iter()
-                .any(|u| u.pruned() && u.name == "refs/remotes/origin/agents/env-1/topic"),
-            "{pruned:?}"
-        );
-        assert_eq!(
-            env.read_ref("refs/remotes/origin/agents/env-1/topic")
-                .unwrap(),
-            None
-        );
+                .find(|u| u.name == "refs/remotes/origin/agents/env-1/topic")
+                .unwrap();
+            assert!(created.created(), "{created:?}");
+            assert_eq!(created.new, hub_tip);
+            assert_eq!(
+                ref_of(&env, "refs/remotes/origin/agents/env-1/topic"),
+                Some(hub_tip)
+            );
+
+            // Untouched: checked-out branch, working tree, index.
+            assert_eq!(
+                ref_of(&env, &env.head_ref_name().unwrap()),
+                env_head_before,
+                "the env's own branch must not move"
+            );
+            assert_eq!(fs::read_to_string(&dirty).unwrap(), "half-finished\n");
+            assert_eq!(
+                fs::read_to_string(clone_path.join("base")).unwrap(),
+                "base\n"
+            );
+
+            // Second update with nothing new reports nothing.
+            assert!(env
+                .update_refs_from(hub_dir.path(), HUB_UPDATE_REFSPECS)
+                .unwrap()
+                .is_empty());
+
+            // A branch deleted in the hub is pruned from the tracking refs.
+            hub.git().run(&["update-ref", "-d", AGENT_REF]).unwrap();
+            let pruned = env
+                .update_refs_from(hub_dir.path(), HUB_UPDATE_REFSPECS)
+                .unwrap();
+            let gone = pruned
+                .iter()
+                .find(|u| u.name == "refs/remotes/origin/agents/env-1/topic")
+                .unwrap_or_else(|| panic!("{pruned:?}"));
+            assert!(gone.pruned());
+            assert_eq!(gone.old, Some(hub_tip));
+            assert_eq!(gone.new.as_str().len(), hub_tip.as_str().len());
+            assert_eq!(ref_of(&env, "refs/remotes/origin/agents/env-1/topic"), None);
+        }
     }
 
     #[test]
     fn update_refuses_refspecs_that_would_write_local_branches() {
-        let (hub_dir, _hub, _clone_dir, clone_path) = hub_and_clone();
-        let env = GitWorkspace::discover(&clone_path).unwrap();
-        for spec in [
-            "+refs/heads/*:refs/heads/*",
-            "refs/heads/main:HEAD",
-            "refs/heads/main",
-            "+refs/heads/*:origin/*",
-        ] {
-            assert!(
-                env.update_refs_from(hub_dir.path(), &[spec]).is_err(),
-                "{spec} should be refused"
-            );
+        for format in FORMATS {
+            let (hub_dir, _hub, _clone_dir, clone_path) = hub_and_clone(format);
+            let env = GitWorkspace::discover(&clone_path).unwrap();
+            for spec in [
+                "+refs/heads/*:refs/heads/*",
+                "refs/heads/main:HEAD",
+                "refs/heads/main",
+                "+refs/heads/*:origin/*",
+            ] {
+                assert!(
+                    env.update_refs_from(hub_dir.path(), &[spec]).is_err(),
+                    "{spec} should be refused"
+                );
+            }
         }
     }
 
     #[test]
     fn update_runs_no_hooks_in_the_source_repository() {
-        let (hub_dir, _hub, _clone_dir, clone_path) = hub_and_clone();
-        let marker = hub_dir.path().join("hook-ran");
-        plant_hooks(hub_dir.path(), &marker);
-        plant_hooks(&clone_path, &marker);
-        let hub_repo = git2::Repository::open(hub_dir.path()).unwrap();
-        commit(&hub_repo, "hub-work", "hub\n");
+        for format in FORMATS {
+            let (hub_dir, _hub, _clone_dir, clone_path) = hub_and_clone(format);
+            let marker = hub_dir.path().join("hook-ran");
+            plant_hooks(hub_dir.path(), &marker);
+            plant_hooks(&clone_path, &marker);
+            commit(hub_dir.path(), "hub-work", "hub\n");
 
-        let env = GitWorkspace::discover(&clone_path).unwrap();
-        env.update_refs_from(hub_dir.path(), HUB_UPDATE_REFSPECS)
-            .unwrap();
-        assert!(!marker.exists(), "no hook may run on either side");
+            let env = GitWorkspace::discover(&clone_path).unwrap();
+            env.update_refs_from(hub_dir.path(), HUB_UPDATE_REFSPECS)
+                .unwrap();
+            assert!(!marker.exists(), "no hook may run on either side: {format}");
+        }
     }
 }
