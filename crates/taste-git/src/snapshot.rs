@@ -905,38 +905,6 @@ impl GitWorkspace {
         }
 
         let root = self.workdir();
-        let writes: Vec<(&PathBuf, &(String, Oid))> = affected
-            .iter()
-            .filter_map(|path| entries.get(path).map(|entry| (path, entry)))
-            .filter(|(_, (mode, _))| mode != "160000")
-            .collect();
-        let specs: Vec<String> = writes.iter().map(|(_, (_, id))| id.to_string()).collect();
-        let blobs = cat_batch(self.git(), &specs).context("reading the snapshot's files")?;
-        for ((rel, (mode, _)), blob) in writes.into_iter().zip(blobs) {
-            let Some((_, bytes)) = blob else {
-                bail!("the snapshot's {} is not in this repository", rel.display());
-            };
-            // Whatever stands where this goes — a file where a directory is
-            // wanted, a directory where a file is — loses: the working tree
-            // is being made to match the snapshot.
-            let absolute = crate::beneath::checked(root, rel)?;
-            let mut at = root.to_path_buf();
-            for part in rel.parent().into_iter().flat_map(Path::components) {
-                at.push(part);
-                if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_file()) {
-                    std::fs::remove_file(&at)?;
-                }
-            }
-            if std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.is_dir()) {
-                std::fs::remove_dir_all(&absolute)?;
-            }
-            let written = if mode == "120000" {
-                crate::beneath::write_link(root, rel, std::ffi::OsStr::from_bytes(&bytes))
-            } else {
-                crate::beneath::write_file(root, rel, &bytes, mode == "100755")
-            };
-            written.with_context(|| format!("writing {} from {name}", rel.display()))?;
-        }
         // Files the snapshot does not have go, which is how a deletion is
         // restored. Untracked-and-not-ignored is exactly the set a snapshot
         // DOES carry, so anything in that set and absent from the tree was
@@ -963,6 +931,48 @@ impl GitWorkspace {
             }
         }
 
+        let writes: Vec<(&PathBuf, &(String, Oid))> = affected
+            .iter()
+            .filter_map(|path| entries.get(path).map(|entry| (path, entry)))
+            .filter(|(_, (mode, _))| mode != "160000")
+            .collect();
+        let specs: Vec<String> = writes.iter().map(|(_, (_, id))| id.to_string()).collect();
+        let blobs = cat_batch(self.git(), &specs).context("reading the snapshot's files")?;
+        for ((rel, (mode, _)), blob) in writes.into_iter().zip(blobs) {
+            let Some((_, bytes)) = blob else {
+                bail!("the snapshot's {} is not in this repository", rel.display());
+            };
+            // A file where a directory is wanted loses: the working tree is
+            // being made to match the snapshot.
+            let absolute = crate::beneath::checked(root, rel)?;
+            let mut at = root.to_path_buf();
+            for part in rel.parent().into_iter().flat_map(Path::components) {
+                at.push(part);
+                if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_file()) {
+                    std::fs::remove_file(&at)?;
+                }
+            }
+            // A directory where the snapshot has a file has already lost
+            // the tracked files the snapshot dropped, and with them the
+            // folders they left empty (the deletions above). What is still
+            // in it is ignored or untracked, which a restore never deletes,
+            // so the restore stops and says so.
+            if std::fs::symlink_metadata(&absolute).is_ok_and(|m| m.is_dir()) {
+                std::fs::remove_dir(&absolute).with_context(|| {
+                    format!(
+                        "{name} has a file at {}, where the working tree has a folder \
+                         holding files the snapshot does not account for",
+                        rel.display()
+                    )
+                })?;
+            }
+            let written = if mode == "120000" {
+                crate::beneath::write_link(root, rel, std::ffi::OsStr::from_bytes(&bytes))
+            } else {
+                crate::beneath::write_file(root, rel, &bytes, mode == "100755")
+            };
+            written.with_context(|| format!("writing {} from {name}", rel.display()))?;
+        }
         let uncommitted = self
             .snap_status_paths()
             .map(|s| s.len())
@@ -1872,6 +1882,42 @@ mod tests {
             );
             let listed = git(dir.path(), &["ls-tree", "-r", "--name-only", tree.as_str()]);
             assert_eq!(listed.lines().collect::<Vec<_>>(), vec!["README.md", "d"]);
+        }
+    }
+
+    /// A restore whose snapshot has a file where the working tree has a
+    /// folder takes the folder's tracked files away and writes the file;
+    /// a folder that still holds an ignored file is refused instead, and
+    /// the ignored file is where it was, because a restore never deletes
+    /// what a snapshot could not have held.
+    #[test]
+    fn a_folder_gives_way_to_a_restored_file_only_when_nothing_ignored_is_in_it() {
+        for format in FORMATS {
+            let (dir, ws) = temp_repo(format);
+            fs::write(dir.path().join("d"), "a file\n").unwrap();
+            ws.snapshot_worktree(REF).unwrap();
+            fs::remove_file(dir.path().join("d")).unwrap();
+            fs::create_dir(dir.path().join("d")).unwrap();
+            fs::write(dir.path().join("d/x"), "x\n").unwrap();
+            git(dir.path(), &["add", "d"]);
+            git(dir.path(), &["commit", "-qm", "d is a folder"]);
+
+            ws.restore_snapshot(REF, RestoreMode::Overwrite).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.path().join("d")).unwrap(),
+                "a file\n"
+            );
+
+            fs::remove_file(dir.path().join("d")).unwrap();
+            git(dir.path(), &["checkout", "--", "d"]);
+            fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+            fs::write(dir.path().join("d/build.log"), "kept\n").unwrap();
+            let refused = ws.restore_snapshot(REF, RestoreMode::Overwrite);
+            assert!(refused.is_err(), "{format}: a folder with an ignored file");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("d/build.log")).unwrap(),
+                "kept\n"
+            );
         }
     }
 
