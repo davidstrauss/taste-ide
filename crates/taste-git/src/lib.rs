@@ -1152,10 +1152,10 @@ impl GitWorkspace {
     }
 
     /// The command for what reads or writes the working tree's files, with
-    /// no filter driver the repository's config names
-    /// ([`cli::Git::without_filter_drivers`]).
+    /// no filter or merge driver the repository's config names
+    /// ([`cli::Git::without_drivers`]).
     fn worktree_git(&self) -> cli::Git {
-        self.git.clone().without_filter_drivers()
+        self.git.clone().without_drivers()
     }
 
     /// Of the paths `status` calls changed in the working tree alone, the

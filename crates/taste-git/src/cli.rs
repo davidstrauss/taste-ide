@@ -246,46 +246,63 @@ impl Git {
         self.text(&["rev-parse", "--show-object-format"])
     }
 
-    /// This one with every filter driver the repository's config names
-    /// turned off, for a command that reads or writes the working tree —
-    /// `status`, `add`, `checkout`, `commit` — and so would run a driver's
-    /// `clean` or `smudge` on the files it touches.
+    /// This one with every filter and merge driver the repository's config
+    /// names turned off, for a command that reads or writes the working
+    /// tree or merges files — `status`, `add`, `checkout`, `commit`,
+    /// `read-tree -m`, `merge-tree` — and so would run a filter's `clean` or
+    /// `smudge` on the files it touches, or a merge driver on a file both
+    /// sides changed.
     ///
     /// A driver is a command, and the config that names one is the
     /// repository's own, which an `include.path` can point into the working
     /// tree: code the repository names, which nothing here runs
     /// (docs/spikes/git-cli.md → "What stays on this host"). Git has no
-    /// switch for "no drivers" on these commands, so each one the config
-    /// names is given an empty `clean`, `smudge`, and `process` and made
-    /// not `required`, at the command line's scope, which outranks every
-    /// file. What is left is git's own conversion — line endings, `ident`
-    /// — which is what libgit2 applied too, having no drivers of its own.
-    /// A config that cannot be read leaves this as it was: the command that
-    /// follows fails on the same config.
-    pub fn without_filter_drivers(self) -> Self {
+    /// switch for "no drivers" on these commands, so each filter the config
+    /// names is given an empty `clean`, `smudge`, and `process` and made not
+    /// `required`, which git takes as no filter, and each merge driver
+    /// becomes `false`, which git takes as a conflict in that file: nothing
+    /// written, rather than a command run (David, 2026-12-06). The settings
+    /// go in at the command line's scope (`GIT_CONFIG_COUNT`), which
+    /// outranks every file. What is left is git's own conversion — line
+    /// endings, `ident` — which is what libgit2 applied too, having no
+    /// drivers of its own. A config that cannot be read leaves this as it
+    /// was: the command that follows fails on the same config.
+    pub fn without_drivers(self) -> Self {
         let named = self
-            .run(&["config", "--name-only", "--get-regexp", r"^filter\."])
+            .run(&[
+                "config",
+                "--name-only",
+                "--get-regexp",
+                r"^(filter|merge)\..+\.(smudge|clean|process|driver)$",
+            ])
             .unwrap_or_default();
-        let mut drivers: Vec<String> = String::from_utf8_lossy(&named)
-            .lines()
-            .filter_map(|key| key.strip_prefix("filter."))
-            .filter_map(|rest| rest.rsplit_once('.').map(|(name, _)| name.to_string()))
-            .collect();
-        drivers.sort();
-        drivers.dedup();
-        if drivers.is_empty() {
-            return self;
-        }
         let mut settings: Vec<(String, &str)> = Vec::new();
-        for driver in &drivers {
-            for (variable, value) in [
-                ("clean", ""),
-                ("smudge", ""),
-                ("process", ""),
-                ("required", "false"),
-            ] {
-                settings.push((format!("filter.{driver}.{variable}"), value));
+        for key in String::from_utf8_lossy(&named).lines() {
+            let Some((section, rest)) = key.split_once('.') else {
+                continue;
+            };
+            let Some((name, _)) = rest.rsplit_once('.') else {
+                continue;
+            };
+            let off: &[(&str, &str)] = match section {
+                "filter" => &[
+                    ("clean", ""),
+                    ("smudge", ""),
+                    ("process", ""),
+                    ("required", "false"),
+                ],
+                "merge" => &[("driver", "false")],
+                _ => continue,
+            };
+            for (variable, value) in off {
+                let setting = (format!("{section}.{name}.{variable}"), *value);
+                if !settings.contains(&setting) {
+                    settings.push(setting);
+                }
             }
+        }
+        if settings.is_empty() {
+            return self;
         }
         let mut git = self.env("GIT_CONFIG_COUNT", &settings.len().to_string());
         for (n, (key, value)) in settings.iter().enumerate() {
@@ -377,6 +394,39 @@ mod tests {
         let git = Git::at(repo.path()).env("HOME", &home.path().to_string_lossy());
         assert!(git.text(&["config", "user.name"]).is_err());
         assert!(git.run(&["st"]).is_err(), "an alias of the machine's ran");
+    }
+
+    /// Every filter the config names comes back with no command and not
+    /// required, and every merge driver as `false`, a dotted name's
+    /// included, while a repository naming none is left as it was.
+    #[test]
+    fn every_filter_and_merge_driver_is_turned_off() {
+        for format in FORMATS {
+            let repo = repository(format);
+            let git = Git::at(repo.path());
+            assert!(git.clone().without_drivers().env.is_empty(), "{format}");
+            for (key, value) in [
+                ("filter.evil.clean", "touch x"),
+                ("filter.evil.required", "true"),
+                ("filter.lfs.process", "git-lfs filter-process"),
+                ("merge.evil.driver", "touch %A"),
+                ("merge.with.dots.driver", "touch %A"),
+            ] {
+                git.run(&["config", key, value]).unwrap();
+            }
+            let off = git.without_drivers();
+            for (key, value) in [
+                ("filter.evil.clean", ""),
+                ("filter.evil.smudge", ""),
+                ("filter.evil.required", "false"),
+                ("filter.lfs.process", ""),
+                ("filter.lfs.required", "false"),
+                ("merge.evil.driver", "false"),
+                ("merge.with.dots.driver", "false"),
+            ] {
+                assert_eq!(off.text(&["config", key]).unwrap(), value, "{key}");
+            }
+        }
     }
 
     /// A command that wants an editor fails, rather than waiting on one.

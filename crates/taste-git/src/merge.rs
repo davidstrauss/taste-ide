@@ -26,7 +26,7 @@
 //! The host's `git` throughout, as [`crate::cli`] runs it, so no
 //! repository's hooks run — the same reason [`crate::mediate`] gives — and
 //! none of the filter or merge drivers its config names either
-//! ([`without_drivers`]): libgit2, which did this until 2026-12-06, ran
+//! ([`cli::Git::without_drivers`]): libgit2, which did this until 2026-12-06, ran
 //! none of them, and a merge is no occasion to start.
 //!
 //! **What moves the working tree is git's two-way merge, never a forced
@@ -249,7 +249,7 @@ impl GitWorkspace {
                 ..unchanged(MergeStatus::NotFastForward)
             });
         }
-        let git = without_drivers(&self.git)?;
+        let git = self.git.clone().without_drivers();
         if dirty(&git)? {
             bail!(
                 "commit or stash your changes first — merging writes the working tree, \
@@ -576,70 +576,6 @@ fn project_author(git: &cli::Git) -> Result<(String, String)> {
              repository (git config --local)"
         ),
     }
-}
-
-/// `git` with every filter and merge driver its repository's config names
-/// turned off, for the commands that read or write the working tree and
-/// merge files: a filter's commands are emptied, which git takes as no
-/// filter, and a merge driver becomes `false`, which git takes as a
-/// conflict in that file — nothing written, rather than a command run.
-/// What git does itself, `ident` and line endings among it, it still does.
-/// The settings go in as `GIT_CONFIG_COUNT` entries, which outrank every
-/// config file.
-pub(crate) fn without_drivers(git: &cli::Git) -> Result<cli::Git> {
-    let out = git.output(
-        &[
-            "config",
-            "--name-only",
-            "--get-regexp",
-            r"^(filter|merge)\..+\.(smudge|clean|process|driver)$",
-        ],
-        None,
-    )?;
-    // Exit 1: nothing matched.
-    if !out.status.success() && out.status.code() != Some(1) {
-        bail!(
-            "git config: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let mut settings: Vec<(String, &str)> = Vec::new();
-    for key in String::from_utf8_lossy(&out.stdout).lines() {
-        let Some((section, rest)) = key.split_once('.') else {
-            continue;
-        };
-        let Some((name, _)) = rest.rsplit_once('.') else {
-            continue;
-        };
-        let wanted: &[(&str, &str)] = match section {
-            "filter" => &[
-                ("smudge", ""),
-                ("clean", ""),
-                ("process", ""),
-                ("required", "false"),
-            ],
-            "merge" => &[("driver", "false")],
-            _ => continue,
-        };
-        for (variable, value) in wanted {
-            let setting = (format!("{section}.{name}.{variable}"), *value);
-            if !settings.contains(&setting) {
-                settings.push(setting);
-            }
-        }
-    }
-    if settings.is_empty() {
-        return Ok(git.clone());
-    }
-    let mut off = git
-        .clone()
-        .env("GIT_CONFIG_COUNT", &settings.len().to_string());
-    for (i, (key, value)) in settings.iter().enumerate() {
-        off = off
-            .env(&format!("GIT_CONFIG_KEY_{i}"), key)
-            .env(&format!("GIT_CONFIG_VALUE_{i}"), value);
-    }
-    Ok(off)
 }
 
 /// One entry of a tree, as `ls-tree` lists it.
