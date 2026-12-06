@@ -1977,6 +1977,18 @@ impl EnvironmentRegistry {
     pub fn place_primary(&self, vm: &Vm) -> Result<Option<crate::peer::PeerSync>> {
         let primary = self.primary();
         let peer = self.workspace_root.clone();
+        // A repository libgit2 cannot read — a SHA-256 clone — is the
+        // user's history, and the IDE has no way yet to carry it into the
+        // VM; placing a stand-in in its place put a one-commit history of
+        // the IDE's own under the user's work (2026-12-06). So it is not
+        // placed, and the reason is the refusal.
+        if let Some(why) = taste_git::private::unreadable_repository(&peer) {
+            bail!(
+                "{} is a git repository that {why}, which the IDE cannot read yet, so its \
+                 history cannot be carried into the VM",
+                peer.display()
+            );
+        }
         // A folder without git is tracked in a repository of the IDE's own
         // (`taste_git::private`), so it can be placed like any other.
         match taste_git::private::ensure_repository(&peer) {

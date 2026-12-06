@@ -833,8 +833,20 @@ pub struct FileTree {
     /// [`FileTree::apply_git_refused`]; cleared by the next status that
     /// works.
     git_refused_since: RefCell<Option<std::time::Instant>>,
+    /// Personal's checkout is still on this host, so its git waits for the
+    /// VM ([`FileTree::apply_awaiting`]); inside, why the repository cannot
+    /// be read at all, when that is the reason.
+    awaiting: RefCell<Option<Option<String>>>,
     unreachable_retry_armed: Cell<bool>,
 }
+
+/// The branch row's widest name, cut in the middle past it, where a long
+/// branch name's two ends both say something.
+const BRANCH_CHARS: i32 = 22;
+
+/// The same row carrying a sentence instead (`FileTree::apply_blocked`):
+/// the narrowest pane's width, cut at the end.
+const BLOCKED_LINE_CHARS: i32 = 40;
 
 /// How long an unreachable checkout waits between status attempts.
 const UNREACHABLE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1606,7 +1618,7 @@ impl FileTree {
         let branch_child = gtk::Label::builder()
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .width_chars(6)
-            .max_width_chars(22)
+            .max_width_chars(BRANCH_CHARS)
             .xalign(0.0)
             .build()
             .full_text_on_hover();
@@ -2333,6 +2345,7 @@ impl FileTree {
             refresh: RefreshGate::default(),
             unreachable: Cell::new(false),
             git_refused_since: RefCell::new(None),
+            awaiting: RefCell::new(None),
             unreachable_retry_armed: Cell::new(false),
         });
         // The icon set swaps a few icons between the schemes (`file_icons`),
@@ -3694,8 +3707,11 @@ impl FileTree {
     /// is said again, so a start or a move under way never reads as a VM
     /// that stopped answering, nor the reverse.
     pub fn on_environment_state(self: &Rc<Self>) {
-        if self.unreachable.get() {
-            self.apply_unreachable(&self.view_root());
+        let awaiting = self.awaiting.borrow().clone();
+        match awaiting {
+            Some(why) => self.apply_awaiting(&self.view_root(), why),
+            None if self.unreachable.get() => self.apply_unreachable(&self.view_root()),
+            None => {}
         }
     }
 
@@ -6282,6 +6298,20 @@ impl FileTree {
         let worktree = self.worktree();
         let refs_root = self.refs_root();
         let project_root = self.workspace.root().to_path_buf();
+        // Personal's git is the checkout's in the VM, and shown from there
+        // only: before that checkout is placed, the folder on this host is
+        // not what the panes will act on, and libgit2 reading it there is
+        // what told a SHA-256 clone it was no repository and offered to
+        // initialize one (David, 2026-12-06: "I would hold off on showing
+        // git status until it can all run in the VM"). A probe opens a
+        // folder on this host on purpose, and keeps its status.
+        //
+        // `TASTE_PROBE_AWAITING` poses it anyway: `=1` as a start shows it,
+        // `=sha256` as a repository the IDE cannot read does.
+        let posed = std::env::var("TASTE_PROBE_AWAITING").ok();
+        let awaiting = self.watching.borrow().is_none()
+            && worktree.is_local()
+            && (std::env::var_os("TASTE_PROBE_CHECK").is_none() || posed.is_some());
         // The answer belongs to the checkout it was asked about, and an
         // older answer must not be applied to a newer aim.
         let root_for_apply = root.clone();
@@ -6289,6 +6319,13 @@ impl FileTree {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let handle = crate::runtime::runtime().spawn_blocking(move || {
+                if awaiting {
+                    return Err(StatusFail::Awaiting(match posed.as_deref() {
+                        Some("sha256") => Some("uses SHA-256 object IDs".to_string()),
+                        Some(_) => None,
+                        None => taste_git::private::unreadable_repository(&root),
+                    }));
+                }
                 // The working tree answers for itself, wherever it is; the
                 // relation to the upstream is the peer's, on this host,
                 // which holds the remote-tracking refs the user fetched.
@@ -6408,6 +6445,7 @@ impl FileTree {
                     tree.apply_status(&root_for_apply, Some(snapshot))
                 }
                 Ok(Err(StatusFail::NotRepo)) => tree.apply_status(&root_for_apply, None),
+                Ok(Err(StatusFail::Awaiting(why))) => tree.apply_awaiting(&root_for_apply, why),
                 Ok(Err(StatusFail::Unreachable)) => tree.apply_unreachable(&root_for_apply),
                 Ok(Err(StatusFail::Git(said))) => tree.apply_git_refused(&root_for_apply, &said),
                 Err(_) => {}
@@ -6434,7 +6472,60 @@ impl FileTree {
     /// 2026-10-26: "This shouldn't be presented like a malfunction when
     /// the VM/container are getting rebuilt"). Then the line says what is
     /// under way, and that the files come back with it.
+    /// Personal's checkout is not in the VM yet, so there is no git to show:
+    /// the branch, the sync tools, and the git filters give way to a line
+    /// saying what comes first — the environment's own words while it comes
+    /// up — or, for a repository the IDE cannot read, why git stays off.
+    /// Never Initialize Repository: a folder this is said of may be a
+    /// repository already.
+    fn apply_awaiting(self: &Rc<Self>, root: &Path, unreadable: Option<String>) {
+        if self.view_root() != root {
+            return;
+        }
+        // Short enough for the pane's narrowest width, which a sentence of
+        // the reason widened by half (2026-12-06); the whole of it is the
+        // tooltip.
+        let (words, whole) = match &unreadable {
+            Some(why) => (
+                if why.contains("SHA-256") {
+                    "Git is off: a SHA-256 repository".to_string()
+                } else {
+                    "Git is off: this repository will not open".to_string()
+                },
+                Some(format!(
+                    "This repository {why}, which the IDE cannot read yet."
+                )),
+            ),
+            None => {
+                let env = self.aimed_environment();
+                let underway = self.coming_up.borrow().as_ref().and_then(|ask| ask(&env));
+                (
+                    underway.unwrap_or_else(|| "Git comes with the checkout in the VM".into()),
+                    None,
+                )
+            }
+        };
+        *self.awaiting.borrow_mut() = Some(unreadable);
+        self.apply_blocked(root, &words);
+        if let Some(whole) = &whole {
+            self.branch_child.set_tooltip_text(Some(whole));
+        }
+        self.probe_card();
+        // No counts: they are git's, and a 0 beside All read as a folder
+        // with nothing in it.
+        for face in [
+            &self.all_face,
+            &self.stashed_face,
+            &self.dirty_face,
+            &self.staged_face,
+            &self.conflicts_face,
+        ] {
+            face.set_label("");
+        }
+    }
+
     fn apply_unreachable(self: &Rc<Self>, root: &Path) {
+        self.awaiting.borrow_mut().take();
         let env = self.aimed_environment();
         let underway = self.coming_up.borrow().as_ref().and_then(|ask| ask(&env));
         match underway {
@@ -6455,6 +6546,7 @@ impl FileTree {
         if self.view_root() != root {
             return;
         }
+        self.awaiting.borrow_mut().take();
         let since = *self
             .git_refused_since
             .borrow_mut()
@@ -6471,10 +6563,19 @@ impl FileTree {
             return;
         }
         self.unreachable.set(true);
-        self.init_button.set_label(why);
-        self.init_button.set_sensitive(false);
-        self.init_button.set_visible(true);
-        self.branch_label.set_visible(false);
+        // Said in the branch's own row, dimmed and not to be pressed: its
+        // icon and text stand in the header's column with the folder's,
+        // where a line of its own stood sixteen pixels left of it
+        // (TASTE_PROBE_ALIGN, 2026-12-06), and it is the branch that is
+        // missing.
+        self.init_button.set_visible(false);
+        // A sentence, not a branch name: room for one, cut at its end.
+        self.branch_child.set_max_width_chars(BLOCKED_LINE_CHARS);
+        self.branch_child
+            .set_ellipsize(gtk::pango::EllipsizeMode::End);
+        self.set_branch_label(why);
+        self.branch_label.set_sensitive(false);
+        self.branch_label.set_visible(true);
         self.canon_button.set_visible(false);
         self.pull_button.set_visible(false);
         self.push_button.set_visible(false);
@@ -6491,6 +6592,7 @@ impl FileTree {
 
     fn apply_status(self: &Rc<Self>, root: &Path, snapshot: Option<StatusSnapshot>) {
         self.unreachable.set(false);
+        self.awaiting.borrow_mut().take();
         self.git_refused_since.borrow_mut().take();
         let is_repo = snapshot.is_some();
         // A safe ↔ container flip restyles every row (the read-only locks)
@@ -6933,6 +7035,10 @@ impl FileTree {
         // one Initialize button takes their place until init succeeds.
         self.init_button.set_visible(!is_repo);
         self.branch_label.set_visible(is_repo);
+        self.branch_label.set_sensitive(true);
+        self.branch_child.set_max_width_chars(BRANCH_CHARS);
+        self.branch_child
+            .set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         self.pull_button.set_visible(is_repo);
         // Shown by the status that says there is a canonical branch.
         if !is_repo {
@@ -10362,7 +10468,9 @@ impl FileTree {
         }
         // `TASTE_PROBE_ALIGN=1`: where the header rows' icons and text
         // start, once — the folder's, the branch's, and All's, buttons all
-        // three, which stand in one column.
+        // three, which stand in one column; the branch's is also the line
+        // that says why there is no git, when there is none
+        // (`apply_blocked`).
         static ALIGN: std::sync::Once = std::sync::Once::new();
         if std::env::var("TASTE_PROBE_ALIGN").is_ok() && !ALIGN.is_completed() {
             ALIGN.call_once(|| {});
@@ -11898,6 +12006,9 @@ enum StatusFail {
     Unreachable,
     /// git, beside a checkout in a VM, refused; what it said.
     Git(String),
+    /// Personal's checkout is still on this host; why its repository
+    /// cannot be read, when that is so ([`FileTree::apply_awaiting`]).
+    Awaiting(Option<String>),
 }
 
 /// How long git may refuse a VM checkout's status before the header says

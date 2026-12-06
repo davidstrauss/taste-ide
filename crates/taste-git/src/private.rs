@@ -65,18 +65,90 @@ pub fn private_dir(folder: &Path) -> Option<PathBuf> {
 }
 
 /// The private repository that tracks `path` or a folder above it, if one
-/// does.
+/// does — never for a folder inside a repository of its own the IDE cannot
+/// read ([`unreadable_repository`]), whose history is the user's and not a
+/// stand-in's.
 pub fn find_private(path: &Path) -> Option<PathBuf> {
+    if unreadable_repository(path).is_some() {
+        return None;
+    }
     path.ancestors()
         .filter_map(private_dir)
         .find(|dir| dir.join("HEAD").exists())
+}
+
+/// Why `path`'s repository cannot be read by the IDE's git library, when
+/// it is in one that `git` itself reads and libgit2 does not: SHA-256
+/// object IDs, refs kept in reftable, or whatever else libgit2 said. `None`
+/// when there is no `.git` at or above `path`, or libgit2 opens it.
+///
+/// This is what tells such a folder apart from one without git, which is
+/// all libgit2's failure says on its own. A folder without git is given a
+/// private repository ([`ensure_repository`]); this one must never be, or
+/// the IDE works on a one-commit history of its own making beside the
+/// user's real one — which is what a SHA-256 clone got (2026-12-06).
+pub fn unreadable_repository(path: &Path) -> Option<String> {
+    let dot_git = path
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|git| git.exists())?;
+    let refused = match git2::Repository::discover(path) {
+        Ok(_) => return None,
+        Err(e) => e,
+    };
+    let config = repository_config(&dot_git);
+    let setting = |key: &str| {
+        config
+            .as_ref()
+            .and_then(|config| config.get_string(key).ok())
+            .map(|value| value.to_ascii_lowercase())
+    };
+    Some(
+        if setting("extensions.objectformat").as_deref() == Some("sha256") {
+            "uses SHA-256 object IDs".to_string()
+        } else if setting("extensions.refstorage").as_deref() == Some("reftable") {
+            "keeps its refs in reftable".to_string()
+        } else {
+            format!(
+                "will not open in the IDE's git library ({})",
+                refused.message()
+            )
+        },
+    )
+}
+
+/// The config of the repository a `.git` names: its own directory's, or,
+/// for a `.git` file (a linked worktree, a submodule), the directory it
+/// points at and the common directory that one shares.
+fn repository_config(dot_git: &Path) -> Option<git2::Config> {
+    let dir = if dot_git.is_dir() {
+        dot_git.to_path_buf()
+    } else {
+        let text = std::fs::read_to_string(dot_git).ok()?;
+        let named = text
+            .lines()
+            .find_map(|line| line.strip_prefix("gitdir:"))?
+            .trim();
+        let named = Path::new(named);
+        let base = dot_git.parent().unwrap_or(Path::new("."));
+        if named.is_absolute() {
+            named.to_path_buf()
+        } else {
+            base.join(named)
+        }
+    };
+    let common = std::fs::read_to_string(dir.join("commondir"))
+        .ok()
+        .map(|common| dir.join(common.trim()))
+        .unwrap_or(dir);
+    git2::Config::open(&common.join("config")).ok()
 }
 
 /// How a `git` command line names the repository for `folder`: `-C
 /// <folder>` for a folder with its own, `--git-dir <private> --work-tree
 /// <folder>` for one tracked privately.
 pub fn cli_prefix(folder: &Path) -> Vec<String> {
-    let own = git2::Repository::discover(folder).is_ok();
+    let own = git2::Repository::discover(folder).is_ok() || unreadable_repository(folder).is_some();
     match (own, find_private(folder)) {
         (false, Some(dir)) => vec![
             "--git-dir".to_string(),
@@ -93,6 +165,13 @@ pub fn cli_prefix(folder: &Path) -> Vec<String> {
 /// when one was made. Refused for a folder with more than
 /// [`MAX_TRACKED_FILES`] files outside the default excludes.
 pub fn ensure_repository(folder: &Path) -> Result<bool> {
+    if let Some(why) = unreadable_repository(folder) {
+        bail!(
+            "{} is in a git repository that {why}, which the IDE cannot read yet; it is not \
+             given a repository of the IDE's own",
+            folder.display()
+        );
+    }
     if git2::Repository::discover(folder).is_ok() || find_private(folder).is_some() {
         return Ok(false);
     }
@@ -271,6 +350,73 @@ mod tests {
         git2::Repository::init(folder.path()).unwrap();
         assert_eq!(sweep(), vec![dir]);
         assert_eq!(cli_prefix(folder.path())[0], "-C");
+        std::env::remove_var("XDG_STATE_HOME");
+    }
+
+    /// A clone in SHA-256 is the user's repository, not a folder without
+    /// git: it is never given a private one, a stand-in made before is not
+    /// found, and a `git` command line names the folder itself. Made by
+    /// `git` itself, since the format is the point.
+    #[test]
+    fn a_repository_libgit2_cannot_read_is_never_given_a_private_one() {
+        let _turn = STATE.lock().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_STATE_HOME", state.path());
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("README.md"), "zanjero\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(folder.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "--object-format=sha256"]);
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "Initial commit"]);
+
+        let nested = folder.path().join("docs");
+        std::fs::create_dir_all(&nested).unwrap();
+        for path in [folder.path(), nested.as_path()] {
+            assert_eq!(
+                unreadable_repository(path).as_deref(),
+                Some("uses SHA-256 object IDs"),
+                "{}",
+                path.display()
+            );
+        }
+        let refused = ensure_repository(folder.path()).unwrap_err();
+        assert!(format!("{refused:#}").contains("SHA-256"), "{refused:#}");
+        assert!(!private_dir(folder.path()).unwrap().exists());
+        assert!(crate::GitWorkspace::discover(folder.path()).is_none());
+        assert_eq!(cli_prefix(folder.path())[0], "-C");
+
+        // A stand-in left from before this check is not taken for the
+        // folder's repository, and the sweep collects it.
+        let stand_in = private_dir(folder.path()).unwrap();
+        git2::Repository::init_bare(&stand_in).unwrap();
+        {
+            let config = git2::Config::open(&stand_in.join("config")).unwrap();
+            let mut config = config;
+            config
+                .set_str("core.worktree", &folder.path().to_string_lossy())
+                .unwrap();
+        }
+        assert!(find_private(folder.path()).is_none());
+        assert_eq!(sweep(), vec![stand_in]);
+
+        // And the folders this is not about: none at all, and SHA-1.
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(unreadable_repository(plain.path()), None);
+        git2::Repository::init(plain.path()).unwrap();
+        assert_eq!(unreadable_repository(plain.path()), None);
         std::env::remove_var("XDG_STATE_HOME");
     }
 }
