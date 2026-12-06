@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use git2::{Repository, Status, StatusOptions};
 
 pub mod beneath;
+pub mod cli;
 pub mod clone;
 mod converted;
 pub mod ids;

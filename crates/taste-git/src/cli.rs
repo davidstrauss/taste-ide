@@ -1,0 +1,386 @@
+//! The host's `git`, run the one way the IDE runs it.
+//!
+//! Every git command the IDE runs on this host — on the folder you opened,
+//! which is Personal's peer, and on its private repositories — is made
+//! here, so what it may do is decided in one place
+//! (docs/spikes/git-cli.md). The command is the user's own `git`, which
+//! reads every repository their terminal does, SHA-256 included; libgit2
+//! reads SHA-1 only, which is why this exists (2026-12-06).
+//!
+//! **Constrained the same way every time.** Nothing the repository names
+//! runs: no hooks, no fsmonitor, no external diff or textconv, no pager,
+//! no editor, no `ext::` transport, no prompt for a password. Nothing of
+//! the machine's own config is read — `GIT_CONFIG_NOSYSTEM` and an empty
+//! global — so no identity, helper, or alias of the user's reaches a
+//! project (CLAUDE.md → "the git author"); the author a command needs is
+//! passed to it ([`Git::author`]). David, 2026-12-06: "as long as the
+//! operations on the host are pretty constrained (no arbitrary code or
+//! file access the project specifies), it's okay to keep those operations
+//! on the host." The one place the user's config is wanted — fetch and
+//! push with their keys — is the transport's, and is not made here.
+//!
+//! **Reached the way every host program is.** Inside the Flatpak the GNOME
+//! runtime carries no git, so the command goes through
+//! `flatpak-spawn --host`, as podman does (`taste_core::podman::host_argv`);
+//! the environment does not cross that line on its own, so each variable
+//! is passed with `--env`.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use anyhow::{bail, Context, Result};
+
+/// The `-c` settings every command runs under: what turns off code a
+/// repository or its config could otherwise have git run.
+const CONSTRAINTS: &[&str] = &[
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.pager=cat",
+    "core.askPass=",
+    "credential.helper=",
+    "protocol.ext.allow=never",
+    "diff.external=",
+    "advice.detachedHead=false",
+    "init.defaultBranch=main",
+];
+
+/// The environment every command runs with.
+fn constraint_env() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", ""),
+        ("SSH_ASKPASS", ""),
+        // A command that would open an editor fails rather than waits.
+        ("GIT_EDITOR", "false"),
+        ("GIT_SEQUENCE_EDITOR", "false"),
+        ("GIT_PAGER", "cat"),
+        // Only what a local repository needs: a path, never a network or a
+        // command. The transport, which fetches, is not made here.
+        ("GIT_ALLOW_PROTOCOL", "file"),
+        ("LC_ALL", "C"),
+    ]
+}
+
+/// One repository, as the commands on it name it.
+#[derive(Debug, Clone)]
+pub struct Git {
+    /// `-C` this: the working tree, or the repository for a bare one.
+    dir: PathBuf,
+    /// A repository kept apart from its working tree — the IDE's private
+    /// ones (`crate::private`) — named with `--git-dir`.
+    git_dir: Option<PathBuf>,
+    /// Who a commit made here is by: the project's author, or `nobody`.
+    author: Option<(String, String)>,
+    /// Extra environment, such as a temporary index.
+    env: Vec<(String, String)>,
+}
+
+impl Git {
+    /// The repository `dir` is in: its own, or the IDE's private one for
+    /// a folder without git (`crate::private::cli_prefix`).
+    pub fn at(dir: &Path) -> Self {
+        let git_dir = crate::private::find_private(dir).filter(|_| !dir.join(".git").exists());
+        Self {
+            dir: dir.to_path_buf(),
+            git_dir,
+            author: None,
+            env: Vec::new(),
+        }
+    }
+
+    /// Commits made by this one are by `name <email>`, as author and
+    /// committer alike.
+    pub fn author(mut self, name: &str, email: &str) -> Self {
+        self.author = Some((name.to_string(), email.to_string()));
+        self
+    }
+
+    /// One more variable for every command, such as `GIT_INDEX_FILE`.
+    pub fn env(mut self, key: &str, value: &str) -> Self {
+        self.env.push((key.to_string(), value.to_string()));
+        self
+    }
+
+    /// The command for `args`, constrained, wrapped for the sandbox when
+    /// there is one.
+    pub fn command<S: AsRef<str>>(&self, args: &[S]) -> Command {
+        let mut argv: Vec<String> = Vec::new();
+        for setting in CONSTRAINTS {
+            argv.push("-c".into());
+            argv.push((*setting).into());
+        }
+        match &self.git_dir {
+            Some(git_dir) => {
+                argv.push("--git-dir".into());
+                argv.push(git_dir.display().to_string());
+                argv.push("--work-tree".into());
+                argv.push(self.dir.display().to_string());
+            }
+            None => {
+                argv.push("-C".into());
+                argv.push(self.dir.display().to_string());
+            }
+        }
+        argv.extend(args.iter().map(|a| a.as_ref().to_string()));
+
+        let mut env: Vec<(String, String)> = constraint_env()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        if let Some((name, email)) = &self.author {
+            for (key, value) in [
+                ("GIT_AUTHOR_NAME", name),
+                ("GIT_AUTHOR_EMAIL", email),
+                ("GIT_COMMITTER_NAME", name),
+                ("GIT_COMMITTER_EMAIL", email),
+            ] {
+                env.push((key.to_string(), value.clone()));
+            }
+        }
+        env.extend(self.env.iter().cloned());
+
+        if sandboxed() {
+            let mut command = Command::new("flatpak-spawn");
+            command.arg("--host");
+            for (key, value) in &env {
+                command.arg(format!("--env={key}={value}"));
+            }
+            command.arg("git").args(&argv);
+            command
+        } else {
+            let mut command = Command::new("git");
+            command.args(&argv).env_clear();
+            // What finding git and its helpers needs, and nothing else of
+            // the IDE's environment.
+            for key in ["PATH", "HOME", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+            command.envs(env);
+            command
+        }
+    }
+
+    /// Run `args` and return what it printed, or fail with what git said.
+    pub fn run<S: AsRef<str>>(&self, args: &[S]) -> Result<Vec<u8>> {
+        let output = self.output(args, None)?;
+        Self::checked(args, output)
+    }
+
+    /// [`Git::run`], with `input` on its standard input.
+    pub fn run_with_input<S: AsRef<str>>(&self, args: &[S], input: &[u8]) -> Result<Vec<u8>> {
+        let output = self.output(args, Some(input))?;
+        Self::checked(args, output)
+    }
+
+    /// [`Git::run`], its output as text with the trailing newline gone.
+    pub fn text<S: AsRef<str>>(&self, args: &[S]) -> Result<String> {
+        let out = self.run(args)?;
+        let mut text = String::from_utf8(out).context("git printed something that is not UTF-8")?;
+        while text.ends_with('\n') {
+            text.pop();
+        }
+        Ok(text)
+    }
+
+    /// Run `args` and return its exit and output as they came, for the
+    /// commands whose failing is an answer (`rev-parse --verify`).
+    pub fn output<S: AsRef<str>>(&self, args: &[S], input: Option<&[u8]>) -> Result<Output> {
+        let mut command = self.command(args);
+        command
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().context("running git")?;
+        if let Some(input) = input {
+            let mut stdin = child.stdin.take().context("git's standard input")?;
+            stdin.write_all(input).context("writing to git")?;
+        }
+        child.wait_with_output().context("waiting for git")
+    }
+
+    fn checked<S: AsRef<str>>(args: &[S], output: Output) -> Result<Vec<u8>> {
+        if output.status.success() {
+            return Ok(output.stdout);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let said = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("git failed")
+            .trim()
+            .to_string();
+        let verb = args.first().map(|a| a.as_ref()).unwrap_or("git");
+        bail!("git {verb}: {said}")
+    }
+
+    /// The repository's object format: `sha1` or `sha256`.
+    pub fn object_format(&self) -> Result<String> {
+        self.text(&["rev-parse", "--show-object-format"])
+    }
+}
+
+/// An object's name in either format the IDE reads: 40 hex digits for
+/// SHA-1, 64 for SHA-256, kept as the hex `git` prints. Two of different
+/// lengths are never equal, which is right: they are names in different
+/// repositories. What `taste_git::Oid` becomes once nothing of libgit2
+/// is left to hand one out (docs/spikes/git-cli.md → "The type that
+/// changes").
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId(String);
+
+impl ObjectId {
+    /// `text` as a full object name, lowercased; refused unless it is 40
+    /// or 64 hex digits.
+    pub fn parse(text: &str) -> Result<Self> {
+        let text = text.trim();
+        let hex = text.bytes().all(|b| b.is_ascii_hexdigit());
+        if !hex || !matches!(text.len(), 40 | 64) {
+            bail!("{text:?} is not an object name");
+        }
+        Ok(Self(text.to_ascii_lowercase()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The name of no object, as `update-ref` takes it for "must not exist".
+    pub fn is_zero(&self) -> bool {
+        self.0.bytes().all(|b| b == b'0')
+    }
+
+    /// The first `n` digits, as a short name is printed.
+    pub fn short(&self, n: usize) -> &str {
+        &self.0[..n.min(self.0.len())]
+    }
+}
+
+impl std::fmt::Display for ObjectId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::str::FromStr for ObjectId {
+    type Err = anyhow::Error;
+    fn from_str(text: &str) -> Result<Self> {
+        Self::parse(text)
+    }
+}
+
+/// Whether this process is inside the Flatpak's sandbox.
+fn sandboxed() -> bool {
+    Path::new("/.flatpak-info").exists()
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    //! Repositories made by `git` itself, in each object format the IDE
+    //! reads, for the tests that hold an operation to both.
+
+    use super::*;
+
+    /// The formats every migrated operation is tested in.
+    pub const FORMATS: [&str; 2] = ["sha1", "sha256"];
+
+    /// A repository on `main` in `format`, with one commit of `README.md`.
+    pub fn repository(format: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::at(dir.path()).author("t", "t@example.invalid");
+        git.run(&["init", "-q", &format!("--object-format={format}")])
+            .unwrap();
+        std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+        git.run(&["add", "README.md"]).unwrap();
+        git.run(&["commit", "-q", "-m", "Initial commit"]).unwrap();
+        dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+
+    #[test]
+    fn a_repository_in_either_format_answers() {
+        for format in FORMATS {
+            let repo = repository(format);
+            let git = Git::at(repo.path());
+            assert_eq!(git.object_format().unwrap(), format);
+            let head = git.text(&["rev-parse", "HEAD"]).unwrap();
+            assert_eq!(head.len(), if format == "sha1" { 40 } else { 64 });
+            assert_eq!(git.text(&["branch", "--show-current"]).unwrap(), "main");
+        }
+    }
+
+    /// A hook the repository has does not run, and nothing of a global
+    /// config reaches a command: the author is the one passed.
+    #[test]
+    fn a_repositorys_hooks_do_not_run_and_the_author_is_the_one_given() {
+        let repo = repository("sha1");
+        let marker = repo.path().join("hook-ran");
+        let hook = repo.path().join(".git/hooks/pre-commit");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let git = Git::at(repo.path()).author("nobody", "nobody@localhost");
+        std::fs::write(repo.path().join("b"), "b\n").unwrap();
+        git.run(&["add", "b"]).unwrap();
+        git.run(&["commit", "-q", "-m", "b"]).unwrap();
+        assert!(!marker.exists(), "the pre-commit hook ran");
+        assert_eq!(
+            git.text(&["log", "-1", "--format=%an <%ae>"]).unwrap(),
+            "nobody <nobody@localhost>"
+        );
+    }
+
+    #[test]
+    fn an_object_name_is_either_length_and_nothing_else() {
+        for format in FORMATS {
+            let repo = repository(format);
+            let head = Git::at(repo.path()).text(&["rev-parse", "HEAD"]).unwrap();
+            let id = ObjectId::parse(&head.to_ascii_uppercase()).unwrap();
+            assert_eq!(id.as_str(), head);
+            assert_eq!(id.short(7), &head[..7]);
+            assert!(!id.is_zero());
+        }
+        assert!(ObjectId::parse(&"0".repeat(64)).unwrap().is_zero());
+        for bad in ["", "abc", &"g".repeat(40), &"a".repeat(41)] {
+            assert!(ObjectId::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The machine's own config does not reach a command: a home whose
+    /// `.gitconfig` names someone is not who a repository's config says.
+    #[test]
+    fn the_machines_config_is_not_read() {
+        let repo = repository("sha256");
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".gitconfig"),
+            "[user]\n\tname = Leaked\n[alias]\n\tst = status\n",
+        )
+        .unwrap();
+        let git = Git::at(repo.path()).env("HOME", &home.path().to_string_lossy());
+        assert!(git.text(&["config", "user.name"]).is_err());
+        assert!(git.run(&["st"]).is_err(), "an alias of the machine's ran");
+    }
+
+    /// A command that wants an editor fails, rather than waiting on one.
+    #[test]
+    fn a_command_that_wants_an_editor_fails() {
+        let repo = repository("sha1");
+        let git = Git::at(repo.path()).author("t", "t@example.invalid");
+        assert!(git.run(&["commit", "--amend"]).is_err());
+    }
+}
