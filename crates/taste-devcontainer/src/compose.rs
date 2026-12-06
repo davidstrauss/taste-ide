@@ -43,9 +43,9 @@ use serde_json::{json, Map, Value};
 
 /// The pinned Compose: its release, and each architecture's binary's
 /// SHA-256 as the release's `checksums.txt` gives it.
-pub const VERSION: &str = "5.7.1";
-pub const SHA256_X86_64: &str = "af426722a8af5de812fcee30cc1c39f0639f5f723cbadefb25e5d4db054064cf";
-pub const SHA256_AARCH64: &str = "f2f49f903240895fa764c0dca3a14548b754ad9426f6b609ccaf55ec5a3aa2a5";
+pub const VERSION: &str = "5.8.1";
+pub const SHA256_X86_64: &str = "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359";
+pub const SHA256_AARCH64: &str = "e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce";
 
 /// The label that marks a Compose service as one of an environment's,
 /// beside its container: the environment's id. Not `taste.env`, which

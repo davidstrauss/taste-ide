@@ -5102,7 +5102,7 @@ mod tests {
             vcpus: 8,
             memory_mib: 10240,
             vsock_cid: 2_271_560_481,
-            release: "45.20261030.3.1".into(),
+            release: "45.20261118.3.1".into(),
             disk: "/home/dev/.local/share/taste-ide/guests/machines/ws.qcow2".into(),
             credentials_dir: "/home/dev/.local/state/taste-ide/workspaces/ws/guest/ws.credentials"
                 .into(),

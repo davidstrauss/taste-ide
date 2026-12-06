@@ -10,7 +10,7 @@ covers both paths and what each one costs. Nothing here is built yet.
 
 Claude Code's Remote Control (`/remote-control`, `--remote-control`, the
 `remoteControlAtStartup` setting) lets a local session be continued from
-claude.ai/code or the Claude app. The pinned adapter (0.113.0) supports it:
+claude.ai/code or the Claude app. The pinned adapter (0.115.0) supports it:
 `remote-control.js` handles the slash command, and on v2 it connects at
 startup when Claude Code's initialize result says
 `remote_control_auto_enable`. The IDE's auth arrangement rules it out on

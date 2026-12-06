@@ -32,10 +32,10 @@ RUN rm -f /usr/share/dbus-1/services/org.freedesktop.portal.*.service \
 # (`taste_core::tasks::IDE_TASK_VERSION` and its sums, which a test holds
 # this line to): `taste-taskfile`'s reader is checked against it, so the
 # gate needs it here. Fedora's go-task is whatever version Fedora ships.
-ARG TASK_VERSION=3.54.0
+ARG TASK_VERSION=3.55.0
 RUN case "$(uname -m)" in \
-      x86_64) arch=amd64 sum=680859dbb4d881a9c72d4d9a8f510825450849af8567deacd7302c01124416fb ;; \
-      aarch64) arch=arm64 sum=d7189d439d4a6058e39e1b2acd7c8b27acd4856691b408f23b242e4294e1df5b ;; \
+      x86_64) arch=amd64 sum=82ed42072d958476ee5da1619366bcc6bff06cc567eb1403e83be3b03a21dd03 ;; \
+      aarch64) arch=arm64 sum=6dadcfe592c04b1ac4cbb3175cf4388a61e01359ce699164a2ddf441a50d36db ;; \
       *) echo "no Task for $(uname -m)" >&2; exit 1 ;; \
     esac && \
     curl -fsSL -o /tmp/task.tar.gz \

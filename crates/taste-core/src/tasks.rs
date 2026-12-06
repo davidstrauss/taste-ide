@@ -206,13 +206,13 @@ pub enum Listing {
 /// `https://github.com/go-task/task/releases/download/v<version>/task_checksums.txt`,
 /// and `.devcontainer/Containerfile`'s with them, which a test holds equal:
 /// `taste-taskfile`'s reader is checked against that Task.
-pub const IDE_TASK_VERSION: &str = "3.54.0";
+pub const IDE_TASK_VERSION: &str = "3.55.0";
 /// `task_linux_amd64.tar.gz`.
 pub const IDE_TASK_SHA256_AMD64: &str =
-    "680859dbb4d881a9c72d4d9a8f510825450849af8567deacd7302c01124416fb";
+    "82ed42072d958476ee5da1619366bcc6bff06cc567eb1403e83be3b03a21dd03";
 /// `task_linux_arm64.tar.gz`.
 pub const IDE_TASK_SHA256_ARM64: &str =
-    "d7189d439d4a6058e39e1b2acd7c8b27acd4856691b408f23b242e4294e1df5b";
+    "6dadcfe592c04b1ac4cbb3175cf4388a61e01359ce699164a2ddf441a50d36db";
 /// Where the IDE's runtime directory is in a container.
 pub const IDE_TASK_DIR: &str = "/opt/taste-agent";
 

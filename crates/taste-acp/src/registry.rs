@@ -189,7 +189,7 @@ pub fn builtin_agents() -> Vec<AgentSpec> {
     // SDK, which bundles no `claude` command, so `npx -p <adapter> claude`
     // was "claude: command not found" in the Sign In tab (2026-09-16).
     // The Claude Code the adapter carries, so the project has one.
-    const CLAUDE_CODE_CLI: &str = "@anthropic-ai/claude-code@2.1.323";
+    const CLAUDE_CODE_CLI: &str = "@anthropic-ai/claude-code@2.1.333";
     const CLAUDE_CODE_TOKEN: &[&str] = &["-y", CLAUDE_CODE_CLI, "setup-token"];
     const CLAUDE_CODE_TOKEN_STEPS: &str =
         "sign in below, copy the token it prints, paste it into the Token row, and Save";
@@ -238,11 +238,11 @@ pub fn builtin_agents() -> Vec<AgentSpec> {
             "gemini",
             "Gemini CLI",
             "npx",
-            &["-y", "@google/gemini-cli@0.68.0", "--acp"],
+            &["-y", "@google/gemini-cli@0.72.0", "--acp"],
             &[".gemini", ".npm"],
         )
         .with_login(
-            &["-y", "@google/gemini-cli@0.68.0"],
+            &["-y", "@google/gemini-cli@0.72.0"],
             &[("NO_BROWSER", "true")],
             "open the link below, paste the code back, then /quit; the chat reconnects",
         ),
@@ -259,7 +259,7 @@ pub fn builtin_agents() -> Vec<AgentSpec> {
             "npx",
             &[
                 "-y",
-                "@github/copilot@1.0.112",
+                "@github/copilot@1.0.121",
                 "--acp",
                 "--stdio",
                 "--no-auto-update",
@@ -267,7 +267,7 @@ pub fn builtin_agents() -> Vec<AgentSpec> {
             &[".copilot", ".npm"],
         )
         .with_login(
-            &["-y", "@github/copilot@1.0.112", "login", "--device-code"],
+            &["-y", "@github/copilot@1.0.121", "login", "--device-code"],
             &[("COPILOT_AUTO_UPDATE", "false")],
             "open the link below and enter the code it shows; the chat reconnects when it finishes",
         )

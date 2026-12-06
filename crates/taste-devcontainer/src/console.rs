@@ -382,7 +382,7 @@ mod tests {
         for line in [
             "BdsDxe: loading Boot0001 \"UEFI Misc Device\"",
             "      Press enter to boot the selected OS, `e' to edit the commands",
-            "*Fedora CoreOS 45.20261030.3.1 (ostree:0)",
+            "*Fedora CoreOS 45.20261118.3.1 (ostree:0)",
         ] {
             assert!(boot.push(line).is_empty(), "{line}");
         }
