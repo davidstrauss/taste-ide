@@ -9017,31 +9017,10 @@ impl FileTree {
         // The working tree's branch, as the push has it: for a checkout in
         // a VM, not this repository's HEAD, whose upstream is main's.
         let branch = self.status_branch.borrow().clone();
-        // Every remote is fetched, because a fork's workflow has two: the
-        // base it rebases onto and the fork it pushes to. What moves the
-        // branch is the button's: ↓ its own copy on the remote, ⇊ the
-        // canonical branch ([`PullFrom`]).
-        let Some((fetch, move_command, urls, upstream)) = self.git.borrow().as_ref().map(|git| {
-            let target = match (&branch, from) {
-                (Some(branch), PullFrom::Own) => git.own_target_of(branch),
-                (Some(branch), PullFrom::Canonical) => git.canonical_ref_of(branch),
-                (None, _) => git.upstream_ref(),
-            };
-            let onto = target.as_deref().unwrap_or("@{upstream}");
-            (
-                git.fetch_all_command(),
-                match mode {
-                    Pull::Rebase => Some(git.rebase_onto_command(onto)),
-                    Pull::FastForward => Some(git.fast_forward_onto_command(onto)),
-                    Pull::Fetch => None,
-                },
-                // Every URL the fetch reaches, not the upstream's
-                // alone: a branch with none fetched all the same,
-                // through keys nobody had prepared (`ssh_agent`).
-                git.fetch_urls(),
-                target,
-            )
-        }) else {
+        // A handle of its own for the blocking pool, where the commands are
+        // made: making them asks git (the branch, its upstream, the URLs the
+        // user's config rewrites), and the main thread starts no process.
+        let Some(git) = self.git.borrow().clone() else {
             return;
         };
         let root = self.refs_root();
@@ -9061,6 +9040,42 @@ impl FileTree {
         let events = self.workspace.events.clone();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
+            // Every remote is fetched, because a fork's workflow has two:
+            // the base it rebases onto and the fork it pushes to. What
+            // moves the branch is the button's: ↓ its own copy on the
+            // remote, ⇊ the canonical branch ([`PullFrom`]).
+            let gather_branch = branch.clone();
+            let gathered = crate::runtime::runtime()
+                .spawn_blocking(move || {
+                    let target = match (&gather_branch, from) {
+                        (Some(branch), PullFrom::Own) => git.own_target_of(branch),
+                        (Some(branch), PullFrom::Canonical) => git.canonical_ref_of(branch),
+                        (None, _) => git.upstream_ref(),
+                    };
+                    let onto = target.as_deref().unwrap_or("@{upstream}");
+                    (
+                        git.fetch_all_command(),
+                        match mode {
+                            Pull::Rebase => Some(git.rebase_onto_command(onto)),
+                            Pull::FastForward => Some(git.fast_forward_onto_command(onto)),
+                            Pull::Fetch => None,
+                        },
+                        // Every URL the fetch reaches, not the upstream's
+                        // alone: a branch with none fetched all the same,
+                        // through keys nobody had prepared (`ssh_agent`).
+                        git.fetch_urls(),
+                        target,
+                    )
+                })
+                .await;
+            let Ok((fetch, move_command, urls, upstream)) = gathered else {
+                events.publish(Event::Toast("fetch failed: interrupted".into()));
+                if let Some(tree) = weak.upgrade() {
+                    tree.end_sync_op();
+                }
+                events.publish(Event::GitStatusChanged);
+                return;
+            };
             // The user pressed this: a question it runs into — a password,
             // a passphrase, a key to touch — is theirs to answer, on the
             // IDE's strip rather than a terminal nobody is watching, and
@@ -9362,13 +9377,9 @@ impl FileTree {
         {
             return;
         }
-        let Some((program, args, remote)) = self
-            .git
-            .borrow()
-            .as_ref()
-            .map(|g| (g.fetch_all_command(), g.upstream_remote_url()))
-            .map(|((program, args), remote)| (program, args, remote))
-        else {
+        // Its own handle, for the blocking pool: making the fetch's command
+        // asks git, which the main thread does not run.
+        let Some(git) = self.git.borrow().clone() else {
             return;
         };
         let observe_root = self.refs_root();
@@ -9386,14 +9397,18 @@ impl FileTree {
         // have.
         let check_root = self.refs_root();
         let check = crate::runtime::runtime().spawn_blocking(move || {
+            let (program, args) = git.fetch_all_command();
             let urls = taste_git::GitWorkspace::discover(&check_root)
                 .map(|git| git.fetch_urls())
-                .unwrap_or_else(|| remote.into_iter().collect());
-            taste_git::presence::any_needs_presence(urls.iter().map(String::as_str))
+                .unwrap_or_else(|| git.upstream_remote_url().into_iter().collect());
+            let hold = taste_git::presence::any_needs_presence(urls.iter().map(String::as_str));
+            (hold, program, args)
         });
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let hold = check.await.ok().flatten();
+            let Ok((hold, program, args)) = check.await else {
+                return;
+            };
             let Some(tree) = weak.upgrade() else { return };
             let was_held = tree.fetch_hold.borrow().is_some();
             if let Some(reason) = &hold {
@@ -11249,17 +11264,9 @@ impl FileTree {
     /// is its tip (the lease), an ordinary push otherwise.
     fn push_now(self: &Rc<Self>, expected: Option<String>, sync: Option<taste_git::SyncStatus>) {
         let branch = self.status_branch.borrow().clone();
-        let Some((program, args, remote)) = self.git.borrow().as_ref().map(|git| {
-            let (program, args) = match &branch {
-                Some(branch) => git.push_branch_command_leased(branch, expected.as_deref(), &[]),
-                None => git.push_command(),
-            };
-            let remote = match &branch {
-                Some(branch) => git.push_url_of(branch),
-                None => git.upstream_remote_url(),
-            };
-            (program, args, remote)
-        }) else {
+        // Its own handle, for the blocking pool, where the push's command
+        // and the URL it contacts are made: both ask git.
+        let Some(git) = self.git.borrow().clone() else {
             return;
         };
         // What the toast will say: the count and the upstream, read before
@@ -11295,15 +11302,39 @@ impl FileTree {
         });
         let note_agent = self.note_agent.borrow().clone();
         let share_remotes = self.share_remotes.borrow().clone();
-        // Push runs on the host with the user's own credential helpers.
-        let spec = {
-            let exec = taste_core::ExecContext::host();
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            exec.resolve(&program, &arg_refs, false)
-        };
         let root = self.workspace.root().to_path_buf();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
+            let made_branch = branch.clone();
+            let made = crate::runtime::runtime()
+                .spawn_blocking(move || {
+                    let (program, args) = match &made_branch {
+                        Some(branch) => {
+                            git.push_branch_command_leased(branch, expected.as_deref(), &[])
+                        }
+                        None => git.push_command(),
+                    };
+                    let remote = match &made_branch {
+                        Some(branch) => git.push_url_of(branch),
+                        None => git.upstream_remote_url(),
+                    };
+                    (program, args, remote)
+                })
+                .await;
+            let Ok((program, args, remote)) = made else {
+                events.publish(Event::Toast("Push failed: interrupted".into()));
+                if let Some(tree) = weak.upgrade() {
+                    tree.end_sync_op();
+                }
+                events.publish(Event::GitStatusChanged);
+                return;
+            };
+            // Push runs on the host with the user's own credential helpers.
+            let spec = {
+                let exec = taste_core::ExecContext::host();
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                exec.resolve(&program, &arg_refs, false)
+            };
             // The submodule commits the branch records go first, each on
             // its own branch (`GitWorkspace::submodule_pushes`); the
             // branch's push only checks they arrived.

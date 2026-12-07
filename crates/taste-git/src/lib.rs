@@ -818,6 +818,23 @@ pub struct GitWorkspace {
     ignore_check: tracing_mutex::stdsync::Mutex<Option<IgnoreCheck>>,
 }
 
+/// Another handle on the same repository, found already: what a pane that
+/// keeps one on the main thread hands the blocking pool, where its
+/// questions start git, without finding the repository again. The command
+/// and the paths are copied; the `check-ignore` is not, and the copy starts
+/// one of its own if it is asked.
+impl Clone for GitWorkspace {
+    fn clone(&self) -> Self {
+        Self {
+            git: self.git.clone(),
+            workdir: self.workdir.clone(),
+            git_dir: self.git_dir.clone(),
+            private: self.private,
+            ignore_check: tracing_mutex::stdsync::Mutex::new(None),
+        }
+    }
+}
+
 /// A `git check-ignore --stdin` the IDE keeps running and asks one path at
 /// a time ([`GitWorkspace::ignores`]).
 struct IgnoreCheck {
