@@ -12,7 +12,6 @@
 //! is also deleted unmerged.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use tracing_mutex::stdsync::Mutex;
 
@@ -165,32 +164,17 @@ impl GitWorkspace {
     /// Whether merging `tip` into `base` changes nothing: no conflict, and
     /// the merge's result is `base`'s tree. `git merge-tree --write-tree`
     /// does the merge without a working tree or an index, into a scratch
-    /// object directory that sees the repository's own through an
-    /// alternate, so the repository is left with no object it did not
-    /// have. Remembered per pair, since the file tree asks on every status
-    /// refresh and the answer for two commits never changes.
+    /// object directory ([`crate::cli::Git::with_scratch_objects`]), so the
+    /// repository is left with no object it did not have. Remembered per
+    /// pair, since the file tree asks on every status refresh and the
+    /// answer for two commits never changes.
     fn merges_to_nothing(&self, base: Oid, tip: Oid) -> bool {
         static SEEN: OnceLock<Mutex<HashMap<(Oid, Oid), bool>>> = OnceLock::new();
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         let seen = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
         if let Some(known) = seen.lock().unwrap().get(&(base, tip)) {
             return *known;
         }
-        let scratch = self.git_dir().join(format!(
-            "taste-merge.{}.{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let answer = (|| -> Option<bool> {
-            std::fs::create_dir_all(&scratch).ok()?;
-            let git = self
-                .git()
-                .clone()
-                .env("GIT_OBJECT_DIRECTORY", &scratch.to_string_lossy())
-                .env(
-                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                    &self.git_dir().join("objects").to_string_lossy(),
-                );
+        let question = |git: &crate::cli::Git| -> Option<bool> {
             let out = git
                 .output(
                     &[
@@ -218,9 +202,12 @@ impl GitWorkspace {
                 .text(&["rev-parse", &format!("{base}^{{tree}}")])
                 .ok()?;
             Some(merged == ours)
-        })()
-        .unwrap_or(false);
-        let _ = std::fs::remove_dir_all(&scratch);
+        };
+        let answer = self
+            .git()
+            .with_scratch_objects(question)
+            .flatten()
+            .unwrap_or(false);
         seen.lock().unwrap().insert((base, tip), answer);
         answer
     }
@@ -350,6 +337,43 @@ mod tests {
             git(&theirs, &["push", "-q", "origin", "--delete", "open"]);
             git(&mine, &["fetch", "-q", "--prune"]);
             assert_eq!(merged(&mine, "open"), Some(Merged::Gone));
+        }
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use crate::cli::fixtures::{diverged, object_count, FORMATS};
+    use crate::cli::Git;
+    use crate::{GitWorkspace, Oid};
+
+    /// Whether a branch merges to nothing is asked of a merge whose objects
+    /// never reach the repository, whichever the answer: its count is what
+    /// it was, on both formats.
+    #[test]
+    fn asking_whether_a_merge_changes_nothing_writes_no_object() {
+        for format in FORMATS {
+            let (repo, main, other) = diverged(format);
+            let ws = GitWorkspace::discover(repo.path()).unwrap();
+            let oid = |name: &str| Oid::parse(name).unwrap();
+            let before = object_count(repo.path());
+            assert!(!ws.merges_to_nothing(oid(&main), oid(&other)), "{format}");
+            assert_eq!(object_count(repo.path()), before, "{format}");
+
+            // `other`'s change taken into `main` under a commit of its own,
+            // as a squash leaves it: merging `other` then changes nothing.
+            let git = Git::at(repo.path()).author("t", "t@example.invalid");
+            std::fs::write(repo.path().join("theirs.txt"), "theirs\n").unwrap();
+            std::fs::write(repo.path().join("both.txt"), "one\n2\nthree\n").unwrap();
+            git.run(&["add", "theirs.txt", "both.txt"]).unwrap();
+            git.run(&["commit", "-q", "-m", "squashed"]).unwrap();
+            let squashed = git.text(&["rev-parse", "HEAD"]).unwrap();
+            let before = object_count(repo.path());
+            assert!(
+                ws.merges_to_nothing(oid(&squashed), oid(&other)),
+                "{format}"
+            );
+            assert_eq!(object_count(repo.path()), before, "{format}");
         }
     }
 }

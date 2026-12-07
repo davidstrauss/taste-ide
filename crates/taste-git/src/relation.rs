@@ -1326,20 +1326,31 @@ impl GitWorkspace {
     }
 
     /// [`Self::carried`], worked out: `git merge-tree --write-tree` of the
-    /// two, which touches no working tree and no index and writes only
-    /// objects.
+    /// two, which touches no working tree and no index, and whose objects
+    /// go into a scratch directory that is gone once the answer is read
+    /// ([`crate::cli::Git::with_scratch_objects`]): a question about a
+    /// push leaves the repository with no object it did not have.
     fn carried_now(&self, tip: Oid, there: Oid) -> Carried {
-        let git = self.git();
         let unrelated = || Carried {
             differing: self.differing_files(tip, there),
             ..Carried::default()
         };
         if !matches!(
-            merge_base_oid(git, tip.as_str(), there.as_str()),
+            merge_base_oid(self.git(), tip.as_str(), there.as_str()),
             Ok(Some(_))
         ) {
             return unrelated();
         }
+        self.git()
+            .with_scratch_objects(|git| self.carried_merged(git, tip, there))
+            .flatten()
+            .unwrap_or_else(unrelated)
+    }
+
+    /// [`Self::carried_now`] of two related commits, on `git`, whose
+    /// object directory is the scratch one the merge writes into; `None`
+    /// for a merge that could not be made.
+    fn carried_merged(&self, git: &crate::cli::Git, tip: Oid, there: Oid) -> Option<Carried> {
         // Exit 1 is a merge with conflicts, which is the answer; anything
         // else is a merge that could not be made. Conflict markers are in
         // git's own style whatever the repository's config says, and the
@@ -1357,19 +1368,13 @@ impl GitWorkspace {
             ],
             None,
         );
-        let Some(out) = merged
+        let out = merged
             .ok()
-            .filter(|out| matches!(out.status.code(), Some(0 | 1)))
-        else {
-            return unrelated();
-        };
+            .filter(|out| matches!(out.status.code(), Some(0 | 1)))?;
         let mut tokens = out.stdout.split(|b| *b == 0);
-        let Some(tree) = tokens
+        let tree = tokens
             .next()
-            .and_then(|token| Oid::parse(&String::from_utf8_lossy(token)).ok())
-        else {
-            return unrelated();
-        };
+            .and_then(|token| Oid::parse(&String::from_utf8_lossy(token)).ok())?;
         // The conflicted paths and their sides: `<mode> <oid> <stage>\t<path>`
         // until the empty token, stage 1 the ancestor's, 2 ours, 3 theirs.
         let mut conflicts: std::collections::BTreeMap<String, [Option<Oid>; 3]> =
@@ -1421,7 +1426,7 @@ impl GitWorkspace {
         carried.differing = conflicts.keys().cloned().collect();
 
         let missing_shown: Vec<&String> = carried.missing.iter().take(LOSS_DETAILS).collect();
-        let mut details = self.missing_details(tip, tree, &missing_shown);
+        let mut details = self.missing_details(git, tip, tree, &missing_shown);
         for path in &missing_shown {
             carried.details.push(Loss {
                 detail: details.remove(*path).unwrap_or_default(),
@@ -1448,15 +1453,21 @@ impl GitWorkspace {
                 changed_by: Vec::new(),
             });
         }
-        carried
+        Some(carried)
     }
 
     /// The diff merging the remote's change into `tip` would apply to each
-    /// of `paths`, whose merged side is in `merged`'s tree: from each one's
-    /// first hunk, capped. One `git diff-tree -p` for them all, cut at its
-    /// file headers; a path whose header is quoted (it has a character git
-    /// quotes) is asked for alone.
-    fn missing_details(&self, tip: Oid, merged: Oid, paths: &[&String]) -> HashMap<String, String> {
+    /// of `paths`, whose merged side is in `merged`'s tree, which `git`'s
+    /// objects hold: from each one's first hunk, capped. One `git diff-tree
+    /// -p` for them all, cut at its file headers; a path whose header is
+    /// quoted (it has a character git quotes) is asked for alone.
+    fn missing_details(
+        &self,
+        git: &crate::cli::Git,
+        tip: Oid,
+        merged: Oid,
+        paths: &[&String],
+    ) -> HashMap<String, String> {
         let diff = |paths: &[&String]| -> String {
             let mut args = vec![
                 "--literal-pathspecs",
@@ -1474,8 +1485,7 @@ impl GitWorkspace {
                 "--",
             ];
             args.extend(paths.iter().map(|path| path.as_str()));
-            self.git()
-                .run(&args)
+            git.run(&args)
                 .map(|out| String::from_utf8_lossy(&out).to_string())
                 .unwrap_or_default()
         };
@@ -2731,6 +2741,32 @@ mod tests {
             // Again: nothing changes, and a branch Personal lacks is left be.
             assert!(ws.track_personal(folder.path(), main).unwrap());
             assert!(!ws.track_personal(folder.path(), "elsewhere").unwrap());
+        }
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use crate::cli::fixtures::{diverged, object_count, FORMATS};
+    use crate::{GitWorkspace, Oid};
+
+    /// What a push would lose is worked out by a merge whose objects never
+    /// reach the repository: its count is what it was, on both formats.
+    #[test]
+    fn asking_what_a_push_loses_writes_no_object() {
+        for format in FORMATS {
+            let (repo, main, other) = diverged(format);
+            let ws = GitWorkspace::discover(repo.path()).unwrap();
+            let before = object_count(repo.path());
+            let carried = ws.carried_now(Oid::parse(&main).unwrap(), Oid::parse(&other).unwrap());
+            assert_eq!(carried.missing, ["theirs.txt"], "{format}");
+            assert_eq!(carried.differing, ["both.txt"], "{format}");
+            assert!(
+                carried.details.iter().all(|loss| !loss.detail.is_empty()),
+                "{:?}",
+                carried.details
+            );
+            assert_eq!(object_count(repo.path()), before, "{format}");
         }
     }
 }

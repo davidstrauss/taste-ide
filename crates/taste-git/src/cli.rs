@@ -28,6 +28,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 
@@ -312,6 +313,52 @@ impl Git {
         }
         git
     }
+
+    /// `question` asked of this one with what it writes kept out of the
+    /// repository: a merge made only to be looked at — `merge-tree
+    /// --write-tree` for whether a branch is merged, or what a push would
+    /// lose — writes its tree and its merged blobs into a scratch object
+    /// directory that sees the repository's own through an alternate, and
+    /// the directory goes when the question is answered, so the repository
+    /// is left with no object it did not have. Every read of what the merge
+    /// wrote happens inside `question`, on the command it is given, which
+    /// also has every driver off ([`Git::without_drivers`]): a merge runs a
+    /// merge driver the attributes name, and a question is no occasion to.
+    /// Never for a merge whose result is then committed: that one's objects
+    /// are the commit's. `None` when the scratch directory cannot be made.
+    ///
+    /// The directory is beside the object directory, in the repository,
+    /// because the git that writes into it is the host's, which inside the
+    /// Flatpak does not see the sandbox's own temporary directory.
+    pub fn with_scratch_objects<T>(&self, question: impl FnOnce(&Git) -> T) -> Option<T> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let objects = self
+            .text(&[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ])
+            .ok()?;
+        let objects = PathBuf::from(objects);
+        let scratch = objects.parent()?.join(format!(
+            "taste-merge.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&scratch).ok()?;
+        let git = self
+            .clone()
+            .without_drivers()
+            .env("GIT_OBJECT_DIRECTORY", &scratch.to_string_lossy())
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                &objects.to_string_lossy(),
+            );
+        let answer = question(&git);
+        let _ = std::fs::remove_dir_all(&scratch);
+        Some(answer)
+    }
 }
 
 /// Whether this process is inside the Flatpak's sandbox.
@@ -339,6 +386,41 @@ pub(crate) mod fixtures {
         git.run(&["add", "README.md"]).unwrap();
         git.run(&["commit", "-q", "-m", "Initial commit"]).unwrap();
         dir
+    }
+
+    /// [`repository`] with two branches off its first commit, each changing
+    /// a file of its own and `both.txt` unlike the other, so a merge of the
+    /// two writes a tree, a merged blob, and a conflict: `main`'s tip and
+    /// `other`'s, as `(main, other)`.
+    pub fn diverged(format: &str) -> (tempfile::TempDir, String, String) {
+        let dir = repository(format);
+        let git = Git::at(dir.path()).author("t", "t@example.invalid");
+        let commit = |files: &[(&str, &str)]| {
+            for (name, text) in files {
+                std::fs::write(dir.path().join(name), text).unwrap();
+                git.run(&["add", name]).unwrap();
+            }
+            git.run(&["commit", "-q", "-m", files[0].0]).unwrap();
+            git.text(&["rev-parse", "HEAD"]).unwrap()
+        };
+        commit(&[("both.txt", "one\ntwo\nthree\n")]);
+        git.run(&["branch", "other"]).unwrap();
+        let main = commit(&[("mine.txt", "mine\n"), ("both.txt", "one\nTWO\nthree\n")]);
+        git.run(&["checkout", "-q", "other"]).unwrap();
+        let other = commit(&[("theirs.txt", "theirs\n"), ("both.txt", "one\n2\nthree\n")]);
+        git.run(&["checkout", "-q", "main"]).unwrap();
+        (dir, main, other)
+    }
+
+    /// How many objects the repository holds, loose and packed.
+    pub fn object_count(dir: &Path) -> u64 {
+        let counts = Git::at(dir).text(&["count-objects", "-v"]).unwrap();
+        counts
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .filter(|(key, _)| matches!(*key, "count" | "in-pack"))
+            .map(|(_, value)| value.parse::<u64>().unwrap())
+            .sum()
     }
 }
 
@@ -426,6 +508,47 @@ mod tests {
             ] {
                 assert_eq!(off.text(&["config", key]).unwrap(), value, "{key}");
             }
+        }
+    }
+
+    /// A merge asked inside the scratch directory writes its tree where the
+    /// question can read it, and leaves the repository with the objects it
+    /// had, the scratch directory gone with them.
+    #[test]
+    fn a_merge_asked_as_a_question_writes_nothing_into_the_repository() {
+        for format in FORMATS {
+            let (repo, main, other) = diverged(format);
+            let before = object_count(repo.path());
+            let git = Git::at(repo.path());
+            let (tree, kind) = git
+                .with_scratch_objects(|git| {
+                    let out = git
+                        .output(&["merge-tree", "--write-tree", &main, &other], None)
+                        .unwrap();
+                    assert_eq!(out.status.code(), Some(1), "a conflict ({format})");
+                    let tree = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_string();
+                    let kind = git.text(&["cat-file", "-t", &tree]).unwrap();
+                    (tree, kind)
+                })
+                .unwrap();
+            assert_eq!(kind, "tree");
+            assert_eq!(object_count(repo.path()), before, "{format}");
+            assert!(git.text(&["cat-file", "-t", &tree]).is_err());
+            let left: Vec<_> = std::fs::read_dir(repo.path().join(".git"))
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("taste-merge.")
+                })
+                .collect();
+            assert!(left.is_empty(), "the scratch directory was left");
         }
     }
 
