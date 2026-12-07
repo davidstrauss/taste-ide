@@ -1137,6 +1137,12 @@ const attachAgent = (ch, r) => {
     shut(ch.att, ch.id);
     return;
   }
+  if (a.acp && r.if_free) {
+    // Asked only if free (the keeper): the client that has it keeps it.
+    writeLine(ch.att, ch.id, { refused: 'another client has this agent' });
+    shut(ch.att, ch.id);
+    return;
+  }
   if (a.acp) {
     // Taken over: the stream it had is told so, and ends, and the client
     // on it does not attach again.

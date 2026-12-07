@@ -79,6 +79,34 @@ pub struct Target {
     pub auto_approve: bool,
 }
 
+/// Builds an environment's [`Target`] again, its channel opened anew: what
+/// a keeper whose attachment went, with the host unreachable, attaches
+/// with once it can ([`Keep::set_retarget`]).
+pub type Retarget = Arc<
+    dyn Fn(
+            EnvironmentId,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Target, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// How long a keeper goes on trying to attach again to an agent whose host
+/// it lost, from the loss: past it, the agent is left to the next window.
+const AGAIN_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// How one attachment's session ended, as [`Keep::serve`] tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEnd {
+    /// Another client has the agent now.
+    Superseded,
+    /// The host could not be reached again after the attachment went: the
+    /// agent may be running still. `ready` when the session had opened.
+    HostAway { ready: bool },
+    /// The agent ended, or the session did for a reason of its own.
+    Other,
+}
+
 /// How the keeper ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
@@ -172,6 +200,9 @@ pub struct Keep {
     served: Mutex<HashMap<String, u32>>,
     /// The stretch is written once.
     stretch_written: std::sync::atomic::AtomicBool,
+    /// How an environment's target is built again, when the keeper was
+    /// given a way; without one, an attachment lost is not tried again.
+    retarget: Mutex<Option<Retarget>>,
 }
 
 impl Keep {
@@ -202,7 +233,18 @@ impl Keep {
             since: taste_core::state::now_rfc3339(),
             served: Mutex::new(HashMap::new()),
             stretch_written: std::sync::atomic::AtomicBool::new(false),
+            retarget: Mutex::new(None),
         })
+    }
+
+    /// How to build an environment's target again, for an attachment lost
+    /// with its host unreachable (a VM paused and going on, an ssh blip):
+    /// the keeper attaches again once it can, rather than leaving the
+    /// agent working with no client until a window returns — its
+    /// permission requests declined and its questions cancelled by the host
+    /// meanwhile (2026-12-06).
+    pub fn set_retarget(&self, retarget: Retarget) {
+        *self.retarget.lock().unwrap_or_else(|e| e.into_inner()) = Some(retarget);
     }
 
     pub fn sink(&self) -> &Arc<QueueSink> {
@@ -227,8 +269,44 @@ impl Keep {
     }
 
     /// Attach to `target`'s agent, on the current runtime. Starts nothing:
-    /// if no agent runs that conversation, it says so and is done.
+    /// if no agent runs that conversation, it says so and is done. An
+    /// attachment lost with the host unreachable is made again, while the
+    /// keeper is not being taken over ([`Self::attach_again`]).
     pub fn attach(self: &Arc<Self>, target: Target) {
+        let env = target.env.clone();
+        let auto_approve = target.auto_approve;
+        let Some(client) = Self::client_for(target) else {
+            return;
+        };
+        self.live.fetch_add(1, Ordering::SeqCst);
+        let keep = self.clone();
+        tokio::spawn(async move {
+            let mut next = Some((client, auto_approve));
+            let mut lost: Option<Instant> = None;
+            while let Some((client, auto_approve)) = next.take() {
+                match keep.serve(&env, client, auto_approve).await {
+                    SessionEnd::HostAway { ready } => {
+                        // Counted from the first loss since the agent was
+                        // last reached, so a later blip has its own bound.
+                        let since = match lost {
+                            Some(since) if !ready => since,
+                            _ => Instant::now(),
+                        };
+                        lost = Some(since);
+                        next = keep.attach_again(&env, since).await;
+                    }
+                    SessionEnd::Superseded | SessionEnd::Other => {}
+                }
+            }
+            if keep.live.fetch_sub(1, Ordering::SeqCst) == 1 {
+                *keep.alone_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            }
+        });
+    }
+
+    /// The client attached to `target`'s agent, or `None`, said, when it
+    /// could not be made.
+    fn client_for(target: Target) -> Option<AgentClient> {
         let restore = Restore {
             session: target.session.clone(),
             history_here: true,
@@ -236,7 +314,7 @@ impl Keep {
             attach_only: true,
         };
         let bridge = taste_acp::sandbox::mcp_bridge_command(&target.relocation.mcp_socket);
-        let client = AgentClient::spawn(
+        match AgentClient::spawn(
             target.spec,
             target.cwd,
             target.files,
@@ -252,37 +330,80 @@ impl Keep {
             target.safe_mode,
             Some(restore),
             None,
-        );
-        let client = match client {
-            Ok(client) => client,
+        ) {
+            Ok(client) => Some(client),
             Err(e) => {
                 tracing::warn!("keeper: {}: {e}", target.env);
-                return;
+                None
             }
-        };
-        self.live.fetch_add(1, Ordering::SeqCst);
-        let keep = self.clone();
-        let env = target.env;
-        let auto_approve = target.auto_approve;
-        tokio::spawn(async move {
-            keep.serve(&env, client, auto_approve).await;
-            if keep.live.fetch_sub(1, Ordering::SeqCst) == 1 {
-                *keep.alone_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+    }
+
+    /// Wait, then build `env`'s target again and attach, with a growing
+    /// wait between tries, until one does, the keeper is taken over, or
+    /// [`AGAIN_FOR`] has passed since `since`. `None` when it gave up.
+    async fn attach_again(
+        self: &Arc<Self>,
+        env: &EnvironmentId,
+        since: Instant,
+    ) -> Option<(AgentClient, bool)> {
+        let retarget = self
+            .retarget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let mut draining = self.draining.subscribe();
+        let mut wait = Duration::from_secs(5);
+        loop {
+            if *draining.borrow() {
+                return None;
             }
-        });
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                changed = draining.changed() => {
+                    if changed.is_err() || *draining.borrow() {
+                        return None;
+                    }
+                }
+            }
+            match retarget(env.clone()).await {
+                Ok(target) => {
+                    tracing::info!("keeper: {env}: attaching to its agent again");
+                    let auto_approve = target.auto_approve;
+                    return Self::client_for(target).map(|client| (client, auto_approve));
+                }
+                Err(why) if since.elapsed() >= AGAIN_FOR => {
+                    tracing::info!(
+                        "keeper: {env}: gave up attaching to its agent again after {} min ({why})",
+                        AGAIN_FOR.as_secs() / 60
+                    );
+                    return None;
+                }
+                Err(why) => tracing::info!("keeper: {env}: cannot attach again yet ({why})"),
+            }
+            wait = (wait * 2).min(Duration::from_secs(30));
+        }
     }
 
     /// One attachment's life: until its session ends.
-    async fn serve(self: &Arc<Self>, env: &EnvironmentId, client: AgentClient, auto_approve: bool) {
+    async fn serve(
+        self: &Arc<Self>,
+        env: &EnvironmentId,
+        client: AgentClient,
+        auto_approve: bool,
+    ) -> SessionEnd {
         // What ends the requests this session holds: its own end.
         let (over_tx, over) = watch::channel(false);
         let mut mode: Option<String> = None;
+        let mut ready = false;
+        let mut end = SessionEnd::Other;
         while let Ok(event) = client.events.recv().await {
             match event {
                 SessionEvent::Ready {
                     session_id, modes, ..
                 } => {
                     mode = modes.map(|m| m.current_mode_id.to_string());
+                    ready = true;
                     tracing::info!("keeper: attached to {env}'s agent, session {session_id}");
                     self.served
                         .lock()
@@ -355,22 +476,39 @@ impl Keep {
                     });
                 }
                 SessionEvent::Closed(reason) => {
-                    match reason.as_deref() {
+                    end = match reason.as_deref() {
                         Some(taste_acp::SUPERSEDED) => {
-                            tracing::info!("keeper: {env}'s agent was taken over by another client")
+                            tracing::info!(
+                                "keeper: {env}'s agent was taken over by another client"
+                            );
+                            SessionEnd::Superseded
+                        }
+                        // Not an end of the agent: kept as none, since the
+                        // agent may well be working still.
+                        // ...nor is another client holding it as this one
+                        // first attaches: the window it takes over from,
+                        // until that window goes.
+                        Some(why)
+                            if why.starts_with(taste_acp::HOST_AWAY)
+                                || why == taste_core::agent_host::HELD_ELSEWHERE =>
+                        {
+                            tracing::info!("keeper: {env}: {why}");
+                            SessionEnd::HostAway { ready }
                         }
                         why => {
                             let why = why.unwrap_or("it exited").to_string();
                             tracing::info!("keeper: {env}'s session ended: {why}");
                             self.sink.append(env, Event::Stopped { why });
+                            SessionEnd::Other
                         }
-                    }
+                    };
                     break;
                 }
                 _ => {}
             }
         }
         over_tx.send_replace(true);
+        end
     }
 
     /// Hold a request that needs the user for the hold, then answer it

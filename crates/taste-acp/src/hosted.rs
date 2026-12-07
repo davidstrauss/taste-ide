@@ -41,7 +41,7 @@ use futures::SinkExt as _;
 use serde_json::Value;
 use taste_core::agent_host::{
     AttachAnswer, AttachReply, AttachRequest, ControlEvent, ControlRequest, Ended, Envelope,
-    HostService, AWAIT_TURN, EPOCH_META, SEQ_META, TURN_BEGAN_META,
+    HostService, AWAIT_TURN, EPOCH_META, HELD_ELSEWHERE, SEQ_META, TURN_BEGAN_META,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing_mutex::stdsync::Mutex;
@@ -233,7 +233,11 @@ struct Stream {
 impl Stream {
     /// Open an ACP stream on agent `name`, asking for what lies above
     /// `have`, and read the host's answer.
-    async fn attach(host: &HostAgent, have: u64) -> Result<(Self, AttachReply), String> {
+    async fn attach(
+        host: &HostAgent,
+        have: u64,
+        if_free: bool,
+    ) -> Result<(Self, AttachReply), String> {
         let stream = host
             .link
             .open(HostService::Acp)
@@ -243,6 +247,7 @@ impl Stream {
         let mut line = serde_json::to_string(&AttachRequest {
             agent: host.name.clone(),
             have,
+            if_free,
         })
         .map_err(|e| e.to_string())?;
         line.push('\n');
@@ -282,6 +287,7 @@ fn attachable(
         stable,
         token,
         sessions,
+        turn,
         ..
     } = status
     else {
@@ -298,8 +304,12 @@ fn attachable(
             .is_none_or(|token| Some(token) == start.token() || crate::authproxy::honours(token));
     // A client that only keeps what runs — the keeper — attaches to the
     // conversation's agent however it was started: it starts nothing, so
-    // there is no start of its own to compare.
-    if !(same || honoured || restore.attach_only) {
+    // there is no start of its own to compare. Nor is an agent in a turn
+    // started again because this start differs (a node or Task found
+    // elsewhere by this window's probe, an IDE update): starting stops it
+    // first, and the turn with it (2026-12-06). The start in force is
+    // this one's at the agent's next spawn.
+    if !(same || honoured || restore.attach_only || *turn) {
         return None;
     }
     let have = restore
@@ -375,7 +385,10 @@ async fn setup(
     if let Ok(mut slot) = epoch_slot.lock() {
         *slot = Some(epoch.clone());
     }
-    let (stream, reply) = Stream::attach(host, have).await?;
+    // A client that only keeps what runs (the keeper) takes no agent
+    // another client has.
+    let if_free = restore.is_some_and(|r| r.attach_only);
+    let (stream, reply) = Stream::attach(host, have, if_free).await?;
     match reply {
         AttachReply::Attached(answer) if answer.epoch == epoch => {
             if answer.oldest > have + 1 && have > 0 {
@@ -391,6 +404,11 @@ async fn setup(
         AttachReply::Attached(_) => {
             Err("the agent host replaced the agent while it was being reached".into())
         }
+        // Another client has it: said as is, for the keeper to try again
+        // once that client goes — the window it is taking over from, which
+        // goes within seconds — and to stop trying when it is the one
+        // being taken over.
+        AttachReply::Refused(why) if why == HELD_ELSEWHERE => Err(why),
         AttachReply::Refused(why) => {
             // An agent that died at once said why on the control stream.
             let exited = tokio::time::timeout(
@@ -697,6 +715,46 @@ impl State {
 /// that came back, from the keeper that held the agent meanwhile.
 pub const SUPERSEDED: &str = "another client attached to this agent and has it now";
 
+/// How a session's end begins when its attachment went and the host could
+/// not be reached again: the agent may well be running still, so a client
+/// that keeps it (the keeper) attaches again rather than calling it ended.
+pub const HOST_AWAY: &str = "the agent's host went away";
+
+/// The waits before each further attach, once one after a lost attachment
+/// could not reach the host: about fifteen seconds in all.
+const REATTACH_WAITS: [std::time::Duration; 4] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(8),
+];
+
+/// [`Stream::attach`], tried again after each of [`REATTACH_WAITS`] while
+/// the host cannot be reached. An answer — attached, or refused — is final.
+async fn reattach(
+    host: &HostAgent,
+    have: u64,
+    if_free: bool,
+) -> Result<(Stream, AttachReply), String> {
+    let mut last = match Stream::attach(host, have, if_free).await {
+        Ok(attached) => return Ok(attached),
+        Err(why) => why,
+    };
+    for wait in REATTACH_WAITS {
+        tracing::info!(
+            "agent {}: could not attach again ({last}); trying again in {}s",
+            host.name,
+            wait.as_secs()
+        );
+        tokio::time::sleep(wait).await;
+        match Stream::attach(host, have, if_free).await {
+            Ok(attached) => return Ok(attached),
+            Err(why) => last = why,
+        }
+    }
+    Err(last)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn pump(
     host: HostAgent,
@@ -710,6 +768,7 @@ async fn pump(
     exit: Arc<Mutex<Option<String>>>,
 ) {
     use futures::StreamExt as _;
+    let if_free = restore.as_ref().is_some_and(|r| r.attach_only);
     let (mut stream, hosting, have) =
         match setup(&host, &start, restore.as_ref(), &epoch_slot).await {
             Ok(set) => set,
@@ -782,8 +841,13 @@ async fn pump(
                     }
                 }
                 // The attachment went, and the agent did not: attach again
-                // and carry on from the highest number seen.
-                _ => match Stream::attach(&host, state.last).await {
+                // and carry on from the highest number seen — tried
+                // [`REATTACH_WAITS`] more times when the host cannot be
+                // reached, since what took the attachment (an ssh blip, a
+                // VM paused and going on, a bridge restarting) is often
+                // over in seconds, and a session ended here leaves its
+                // agent with no client at all.
+                _ => match reattach(&host, state.last, if_free).await {
                     Ok((again, AttachReply::Attached(answer))) if answer.epoch == state.epoch => {
                         tracing::info!(
                             "agent {}: attached again after its attachment went, from {}",
@@ -797,12 +861,17 @@ async fn pump(
                         end(&state, "the agent host now runs another agent in this one's place".into());
                         return;
                     }
+                    // Another client took it while this one was away.
+                    Ok((_, AttachReply::Refused(why))) if why == HELD_ELSEWHERE => {
+                        end(&state, SUPERSEDED.into());
+                        return;
+                    }
                     Ok((_, AttachReply::Refused(why))) => {
                         end(&state, format!("the agent is gone: {why}"));
                         return;
                     }
                     Err(why) => {
-                        end(&state, format!("the agent's host went away: {why}"));
+                        end(&state, format!("{HOST_AWAY}: {why}"));
                         return;
                     }
                 },
@@ -1066,7 +1135,9 @@ mod tests {
     /// Who is attached to: the agent on the conversation being restored,
     /// started as this start would start it, or with only a placeholder
     /// apart; anything else is started afresh. The number asked from is
-    /// the restore's only when it is this agent process's.
+    /// the restore's only when it is this agent process's. An agent in a
+    /// turn is attached to however it was started, since starting it again
+    /// would stop the turn.
     #[test]
     fn an_agent_is_attached_to_only_when_it_is_this_conversation_s() {
         let start = HostedStart {
@@ -1076,7 +1147,7 @@ mod tests {
         };
         let mut old = start.clone();
         old.env[0].1 = "sk-ant-taste-old".into();
-        let status = |of: &HostedStart, sessions: &[&str]| ControlEvent::Status {
+        let in_turn = |of: &HostedStart, sessions: &[&str], turn: bool| ControlEvent::Status {
             agent: "chat".into(),
             running: true,
             epoch: Some("e1".into()),
@@ -1085,8 +1156,9 @@ mod tests {
             stable: Some(of.stable()),
             token: of.token().map(str::to_string),
             sessions: sessions.iter().map(|s| s.to_string()).collect(),
-            turn: true,
+            turn,
         };
+        let status = |of: &HostedStart, sessions: &[&str]| in_turn(of, sessions, false);
         let restore = |have: Option<(&str, u64)>| Restore {
             session: "s1".into(),
             history_here: true,
@@ -1127,6 +1199,24 @@ mod tests {
         other.argv.push("--flag".into());
         assert_eq!(
             attachable(&status(&other, &["s1"]), &start, Some(&restore(None))),
+            None
+        );
+        // ...unless it is in a turn, which a start would stop: attached to,
+        // its own conversation's only.
+        assert_eq!(
+            attachable(
+                &in_turn(&other, &["s1"], true),
+                &start,
+                Some(&restore(None))
+            ),
+            Some(("e1".into(), 0))
+        );
+        assert_eq!(
+            attachable(
+                &in_turn(&other, &["s2"], true),
+                &start,
+                Some(&restore(None))
+            ),
             None
         );
         // A client that only attaches takes the conversation's agent however

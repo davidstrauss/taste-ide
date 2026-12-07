@@ -313,8 +313,13 @@ pub async fn run(root: PathBuf, timing: Timing) -> Exit {
             .unwrap_or_default()
     };
     workspace.standing.hydrate_from(&state);
-    let core = crate::Core::assemble_headless(root.clone(), workspace.clone(), &runtime);
+    let core = Arc::new(crate::Core::assemble_headless(
+        root.clone(),
+        workspace.clone(),
+        &runtime,
+    ));
     core.serve_channels();
+    let state = Arc::new(state);
     let mut targets = Vec::new();
     for env in core.environments.attach_running().await {
         let Some(entry) = state.chat_for(&env) else {
@@ -325,6 +330,20 @@ pub async fn run(root: PathBuf, timing: Timing) -> Exit {
             Err(why) => tracing::info!("keeper: {env}: {why}"),
         }
     }
+    // An attachment lost with its host unreachable is made again from the
+    // same chat entry, its channel opened anew.
+    let retarget: crate::keep::Retarget = {
+        let core = core.clone();
+        Arc::new(move |env| {
+            let (core, state) = (core.clone(), state.clone());
+            Box::pin(async move {
+                let entry = state
+                    .chat_for(&env)
+                    .ok_or("its chat is no longer in the workspace's state")?;
+                target_for(&core, entry).await
+            })
+        })
+    };
     serve(
         root,
         timing,
@@ -334,6 +353,7 @@ pub async fn run(root: PathBuf, timing: Timing) -> Exit {
         lock,
         (started_ms, term),
         Arc::new(VmMarks(core.environments.clone())),
+        Some(retarget),
     )
     .await
 }
@@ -376,6 +396,7 @@ pub async fn run_marked(
         lock,
         (started_ms, term),
         marks,
+        None,
     )
     .await
 }
@@ -395,6 +416,7 @@ async fn serve(
     lock: taste_core::instance::SupervisionLock,
     stop: (u64, Option<tokio::signal::unix::Signal>),
     marks: Arc<dyn GuestMarks>,
+    retarget: Option<crate::keep::Retarget>,
 ) -> Exit {
     let keep = Keep::new(
         crate::queue::Queue::for_workspace(&root),
@@ -402,6 +424,9 @@ async fn serve(
         &server,
         timing,
     );
+    if let Some(retarget) = retarget {
+        keep.set_retarget(retarget);
+    }
     let envs: Vec<String> = targets.iter().map(|t| t.env.to_string()).collect();
     for target in targets {
         keep.attach(target);

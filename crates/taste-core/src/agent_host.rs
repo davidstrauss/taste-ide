@@ -200,7 +200,17 @@ pub struct AttachRequest {
     /// The highest sequence number of this agent's the IDE has recorded,
     /// 0 for none: everything above it is replayed, nothing at or below.
     pub have: u64,
+    /// Attach only if no other client has the agent, and otherwise be
+    /// refused with [`HELD_ELSEWHERE`] rather than take it: what the
+    /// keeper asks, so it never takes an agent from a window, a returning
+    /// one included. A host from before this field takes it regardless.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_free: bool,
 }
+
+/// The host's refusal of an [`AttachRequest::if_free`] while another
+/// client has the agent.
+pub const HELD_ELSEWHERE: &str = "another client has this agent";
 
 /// The host's first line back: attached, with the agent's state, or why
 /// not.

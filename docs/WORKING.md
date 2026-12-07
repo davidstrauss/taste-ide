@@ -66,6 +66,33 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   others (ACP v2):** a v2 bridge that ends a session on takeover must keep
   this.
 
+- A hand-over between a window and its keeper loses nothing and sends
+  nothing twice:
+  - The keeper attaches only to an agent nobody has. Its attach carries
+    `if_free` (`agent_host::AttachRequest`), and the host refuses with
+    `agent_host::HELD_ELSEWHERE` while another client holds the agent
+    (`attachAgent` in `channel.rs`'s host, the one line this stream put
+    in your file; a host from before the field ignores it and supersedes
+    as it did). A returning window still takes over from the keeper.
+  - The pump reattaches after a dropped attachment, waiting 1, 2, 4, and
+    8 s, and ends with `taste_acp::HOST_AWAY` only once those fail. A
+    refusal at reattach means another client has the agent, and ends the
+    session as `SUPERSEDED`.
+  - The keeper attaches again when its attachment ends with
+    `HOST_AWAY` or `HELD_ELSEWHERE`, for up to ten minutes, backing off
+    from 5 s to 30 s, and gives up once a window drains it
+    (`Keep::set_retarget`, `keep.rs`'s `attach_again`). The refusal is
+    what happens when the closing window is still attached at the
+    hand-over.
+  - An agent mid-turn is attached to even when the start the window
+    would make differs (`hosted::attachable`), rather than stopped and
+    started again under the user's feet, but only for its own session.
+  - A superseded window no longer requeues its in-flight turn or the
+    prompts it handed over: the keeper has them, and the chat marks them
+    sent (`ChatPane`'s `handed_over` and `superseded`).
+  **For the others (ACP v2):** a v2 attach must keep `if_free` and the
+  reattach.
+
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time
 rather than on an event: `an_outdated_host_is_replaced_once_no_turn_runs_under_it`
@@ -211,3 +238,18 @@ mapping for is dropped there. If you add a match on a new v1 update in the
 chat or the keeper, add its v2 form to `acp2.js` and a case to
 `acp2_test.js`. A v2 spawn keeps the `taste_core::oom::protected` wrapper;
 the switch is an environment variable of the exec, inside it.
+
+## Proposed, not approved
+
+Ideas the review of 2026-12-06 raised that David has NOT approved
+("Put 4 as unapproved"). Do not build them; they are here so nobody
+proposes them again as new.
+
+- **Fleet notes in the coordinator's transcript.** One row type there
+  for what the environments need from the user or have to report: a
+  permission prompt or a question an environment's agent is waiting on,
+  a build or a task that failed, and a digest when a turn ends. CLAUDE.md
+  names the gap ("an environment failing to build, or blocking on a
+  permission prompt has no representation in it"), but ARCHITECTURE sends
+  an environment's prompts to its own tab, so answering them from the
+  coordinator is a design change and his to make.

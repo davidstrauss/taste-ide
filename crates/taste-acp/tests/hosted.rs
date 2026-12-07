@@ -603,6 +603,90 @@ async fn a_client_superseded_mid_turn_does_not_stop_the_agent_it_lost() {
     end_host(&env).await;
 }
 
+/// A client that only keeps what runs (the keeper) asks to attach only if
+/// the agent is free, and is refused while another client has it: it never
+/// takes an agent from a window, and the window's turn goes on untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keeper_is_refused_an_agent_another_client_has() {
+    if !node_here() {
+        println!("no node here — skipped");
+        return;
+    }
+    let env = fresh("iffree");
+    let dir = tempfile::tempdir().unwrap();
+    let record = Record {
+        archive: ChatArchive::at(dir.path().join("chats")),
+        env: env.clone(),
+    };
+    let a = EnvChannel::start_here_for_tests(env.clone(), Arc::new(Nothing))
+        .await
+        .unwrap();
+    let window = spawn(&env, dir.path(), a.link(), None);
+    let SessionEvent::Ready { session_id, .. } = next(&window).await else {
+        panic!("ready first");
+    };
+    window.prompt("/slow 8 150").unwrap();
+    let mut said = Vec::new();
+    while said.len() < 2 {
+        if let SessionEvent::Update(update, numbered) = next(&window).await {
+            record.keep(&update, numbered);
+            said.extend(text(&update));
+        }
+    }
+    let b = EnvChannel::start_here_for_tests(env.clone(), Arc::new(Nothing))
+        .await
+        .unwrap();
+    let keeper = spawn(
+        &env,
+        dir.path(),
+        b.link(),
+        Some(Restore {
+            session: session_id.clone(),
+            history_here: true,
+            have: None,
+            attach_only: true,
+        }),
+    );
+    loop {
+        match next(&keeper).await {
+            SessionEvent::Closed(why) => {
+                assert_eq!(
+                    why.as_deref(),
+                    Some(taste_core::agent_host::HELD_ELSEWHERE),
+                    "refused, not attached"
+                );
+                break;
+            }
+            SessionEvent::Ready { .. } => panic!("the keeper attached to an agent a window has"),
+            _ => {}
+        }
+    }
+    drop(keeper);
+    // The window still has it: its turn goes on to its end.
+    loop {
+        match next(&window).await {
+            SessionEvent::Update(update, numbered) => {
+                record.keep(&update, numbered);
+                said.extend(text(&update));
+            }
+            SessionEvent::TurnEnded { .. } => break,
+            SessionEvent::Closed(e) => panic!("the window lost its agent: {e:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(said, parts(8), "the whole turn, under the window");
+    window.stop();
+    loop {
+        if let SessionEvent::Closed(_) = next(&window).await {
+            break;
+        }
+    }
+    drop(window);
+    drop(a);
+    drop(b);
+    end_host(&env).await;
+}
+
 /// Kill the host this machine ran for `env`, and its directory.
 async fn end_host(env: &EnvironmentId) {
     let dir = environment::container_channel_dir(env);

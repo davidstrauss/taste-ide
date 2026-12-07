@@ -1638,6 +1638,15 @@ pub struct ChatPane {
     /// Once per settled state: a channel that opens and is still not
     /// readable must not become a loop of reopens.
     channel_retried: Cell<bool>,
+    /// The messages waiting behind the turn were handed to the agent's host
+    /// (`hand_over_waiting`), which sends them after it: theirs now, and
+    /// never this chat's to send again.
+    handed_over: Cell<bool>,
+    /// Another client took the agent over, and nothing here has asked for
+    /// it back since: no settled state respawns it (`retopologize`), since
+    /// the two would take it from each other in turn. A send or an
+    /// activation does ask (`ensure_client`).
+    superseded: Cell<bool>,
     /// The picker row the proxy added at this agent's spawn — the account's
     /// top tier as it was then read, or none (`taste_acp::authproxy::
     /// top_tier_model_id`). Compared with the listing when the proxy says
@@ -4268,6 +4277,8 @@ impl ChatPane {
             refused_launch: RefCell::new(None),
             refused_error: RefCell::new(String::new()),
             channel_retried: Cell::new(false),
+            handed_over: Cell::new(false),
+            superseded: Cell::new(false),
             spawned_top_tier: RefCell::new(None),
             models_pending: Cell::new(false),
             container_wait: Cell::new(ContainerWait::Idle),
@@ -4886,7 +4897,9 @@ impl ChatPane {
         &self,
     ) -> Option<impl std::future::Future<Output = usize> + Send + 'static> {
         let session = self.session_info.borrow().as_ref()?.1.clone();
-        self.client.borrow().as_ref()?.hand_over_waiting(session)
+        let handing = self.client.borrow().as_ref()?.hand_over_waiting(session)?;
+        self.handed_over.set(true);
+        Some(handing)
     }
 
     /// A line from the IDE in the transcript: what it did to this chat, or
@@ -6928,6 +6941,11 @@ impl ChatPane {
             .as_ref()
             .map(|(_, session)| session.clone());
         if !live {
+            // Another client has the agent: it is asked for back by a send
+            // or an activation, never by a settled state.
+            if self.superseded.get() {
+                return;
+            }
             // The process is gone — it lived in a container that stopped,
             // or it crashed — and the environment has just settled, which
             // is the first moment a respawn can land somewhere real. The
@@ -10190,6 +10208,8 @@ impl ChatPane {
         if self.client.borrow().is_some() {
             return;
         }
+        self.superseded.set(false);
+        self.handed_over.set(false);
         // A launch refused with a conversation to resume keeps it for the
         // next, whoever asks: `activate` has only `pending_restore`, which
         // the refused launch already took, so a send after a refusal
@@ -10944,11 +10964,24 @@ impl ChatPane {
                 // agent had already read came back to it after the next
                 // rebuild as a repeat (David, 2026-10-08). Those queued
                 // behind it never reached the agent and go back as before.
-                if self.closed_by_environment() {
+                // ...and so was the one in flight when another client took
+                // the agent over: it works on under that client.
+                if self.closed_by_environment() || superseded {
                     self.turn_delivered();
                 }
                 let pending: Vec<PendingPrompt> =
                     self.pending_prompts.borrow_mut().drain(..).collect();
+                // Those waiting behind it were handed to the agent's host,
+                // which sends them after the turn: requeued here, they went
+                // to the agent twice once this chat attached again.
+                let pending = if superseded && self.handed_over.get() {
+                    for prompt in pending {
+                        self.deliver(&prompt.prompt, model::Delivery::Sent);
+                    }
+                    Vec::new()
+                } else {
+                    pending
+                };
                 // Every unfinished message stays on its card, waiting again
                 // for the agent, in the order it was written — the user's
                 // own as much as one the IDE sent for an orchestrator: still
@@ -11020,6 +11053,7 @@ impl ChatPane {
                     self.sync_revive_bar();
                 } else if superseded {
                     // Attached again when the chat is next brought up.
+                    self.superseded.set(true);
                     *self.pending_restore.borrow_mut() = resume;
                     self.set_status("");
                 } else {
