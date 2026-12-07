@@ -658,6 +658,10 @@ to.
   if possible before making new commits"). A rebase that would disturb
   someone's uncommitted work in the same tree waits until it is
   committed.
+  **Other agents are working on other machines**, and `docs/WORKING.md` is
+  the only way you see them. Read it after every rebase. Keep your stream's
+  section current in the same commits as the work, especially where your
+  change affects code the other streams are in.
 - **Intended interfaces only.** Agents and tools are used through their
   documented surfaces — public CLI, documented env vars, ACP, MCP — and
   never by reverse-engineering their internals, scraping their private

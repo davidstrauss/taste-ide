@@ -28,6 +28,14 @@
 //!   files service's keeper. [`protected`] is that, as a prefix to their
 //!   argv.
 //!
+//! The floor binds containers too. A score in a container's spec is
+//! written by crun into every process `podman exec` starts, and one below
+//! the floor is refused — the exec fails outright, not left at 1000. So a
+//! container states a score at or above the floor, or none at all, and a
+//! Compose service always states one: `docker compose` sends an unstated
+//! one as 0 (the dev service's score in
+//! `taste_devcontainer::supervisor`, 7d725fc).
+//!
 //! In a container capped at 4 GiB, 1000 against 100 is 3.6 GiB of
 //! difference: the agent is chosen over a piece of the work only if it is
 //! that much bigger than it, which is to say only if the agent is what
