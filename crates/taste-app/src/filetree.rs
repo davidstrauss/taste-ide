@@ -39,6 +39,8 @@ type RunTaskCallback =
 pub struct TaskRow {
     pub info: crate::tasks::TaskInfo,
     pub state: crate::tasks::RunState,
+    /// When its last run started and ended, where the IDE saw it start.
+    pub times: Option<crate::tasks::RunTimes>,
 }
 type OpenPortCallback = Box<dyn Fn(taste_core::environment::EnvironmentId, u16)>;
 
@@ -371,6 +373,18 @@ fn section_row(
     subtitle: &str,
     trailing: Option<&gtk::Widget>,
 ) -> gtk::ListBoxRow {
+    section_row_parts(dot, icon, title, subtitle, trailing).0
+}
+
+/// [`section_row`], and its caption, for a row whose caption changes
+/// while it stands (a running task's time).
+fn section_row_parts(
+    dot: Option<&str>,
+    icon: Option<&str>,
+    title: &str,
+    subtitle: &str,
+    trailing: Option<&gtk::Widget>,
+) -> (gtk::ListBoxRow, gtk::Label) {
     let box_ = gtk::Box::new(gtk::Orientation::Horizontal, ROW_GAP);
     box_.set_margin_top(2);
     box_.set_margin_bottom(2);
@@ -409,24 +423,47 @@ fn section_row(
     // its light centred on the blank line below it. The lines centre as
     // one, so the title alone sits level with the light.
     lines.set_valign(gtk::Align::Center);
-    lines.append(
-        &gtk::Label::builder()
-            .label(subtitle)
-            .css_classes(["caption", "dim-label"])
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .max_width_chars(10)
-            .visible(!subtitle.is_empty())
-            .build()
-            .full_text_on_hover(),
-    );
+    let caption = gtk::Label::builder()
+        .label(subtitle)
+        .css_classes(["caption", "dim-label"])
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .max_width_chars(10)
+        .visible(!subtitle.is_empty())
+        .build()
+        .full_text_on_hover();
+    lines.append(&caption);
     box_.append(&lines);
     if let Some(trailing) = trailing {
         box_.append(trailing);
     }
     // No tooltip: the two lines say what the row is, and what happens on
     // activation is what happens to every row in this pane — it opens.
-    gtk::ListBoxRow::builder().child(&box_).build()
+    (gtk::ListBoxRow::builder().child(&box_).build(), caption)
+}
+
+/// A task row's caption: how its last run stands, with how long it has
+/// gone or took (`taste_core::tasks::run_words`), then what it is.
+fn task_caption(
+    state: crate::tasks::RunState,
+    times: Option<crate::tasks::RunTimes>,
+    rest: &str,
+) -> String {
+    match (
+        crate::tasks::run_words(state, times, std::time::SystemTime::now()),
+        rest,
+    ) {
+        (words, rest) if words.is_empty() => rest.to_string(),
+        (words, "") => words,
+        (words, rest) => format!("{words} · {rest}"),
+    }
+}
+
+/// A running task's caption, kept to its time on the panel's tick.
+struct TaskClock {
+    caption: gtk::Label,
+    times: crate::tasks::RunTimes,
+    rest: String,
 }
 
 #[derive(Clone)]
@@ -779,6 +816,12 @@ pub struct FileTree {
     /// said lately — for the tick to feed; and the last samples, so a row
     /// drawn again starts from them.
     task_sparklines: RefCell<HashMap<String, crate::sparkline::Sparkline>>,
+    /// The running tasks' captions, whose time the tick moves on.
+    task_clocks: RefCell<Vec<TaskClock>>,
+    /// The Tasks header's broom: clears the ad hoc runs that have ended,
+    /// the count of them on it.
+    tasks_broom: gtk::Button,
+    tasks_broom_count: gtk::Label,
     task_activity:
         RefCell<HashMap<String, [taste_core::activity::Count; taste_core::activity::BUCKETS]>>,
     /// The count banners (results.rs, title-only): one at the foot of the
@@ -2062,6 +2105,37 @@ impl FileTree {
         // opens the Taskfile — or offers to create one — as Ports' does
         // the devcontainer.
         let (tasks_section, tasks_list, tasks_body) = section(crate::tasks::TASK_ICON, "Tasks");
+        // The broom at the header's end: the ad hoc runs that have ended
+        // swept off the list at once, and how many it will take on its
+        // face (David, 2026-12-07: "a broom button in tasks that I can use
+        // to clear any completed temporary tasks. It should have the
+        // number it will clear on it"). Hidden while there are none.
+        let tasks_broom_count = gtk::Label::builder()
+            .css_classes(["caption", "numeric"])
+            .build();
+        let tasks_broom = {
+            let face = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            face.append(
+                &gtk::Image::builder()
+                    .icon_name("taste-broom-symbolic")
+                    .pixel_size(16)
+                    .build(),
+            );
+            face.append(&tasks_broom_count);
+            gtk::Button::builder()
+                .child(&face)
+                .css_classes(["flat"])
+                .valign(gtk::Align::Center)
+                .visible(false)
+                .build()
+        };
+        if let Some(header) = tasks_section
+            .first_child()
+            .and_then(|separator| separator.next_sibling())
+            .and_downcast::<gtk::Box>()
+        {
+            header.append(&tasks_broom);
+        }
         tasks_list.set_widget_name("tasks-list");
         // Five rows' worth before it scrolls: the flank is shared, and a
         // project with forty tasks must not push the Logs off it.
@@ -2325,6 +2399,9 @@ impl FileTree {
             port_sparklines: RefCell::new(HashMap::new()),
             port_traffic_seed: RefCell::new(HashMap::new()),
             task_sparklines: RefCell::new(HashMap::new()),
+            task_clocks: RefCell::new(Vec::new()),
+            tasks_broom,
+            tasks_broom_count,
             task_activity: RefCell::new(HashMap::new()),
             files_results,
             ports_results,
@@ -2381,6 +2458,29 @@ impl FileTree {
             unreachable_retry_armed: Cell::new(false),
         });
         tree.discover_git();
+        {
+            // Every ended ad hoc run, through the row's own Remove, so each
+            // goes as a click on its trash would: off the list, its tab
+            // closed, its journal in the container removed.
+            let weak = Rc::downgrade(&tree);
+            tree.tasks_broom.connect_clicked(move |_| {
+                let Some(tree) = weak.upgrade() else { return };
+                let ended: Vec<String> = tree
+                    .adhoc_tasks
+                    .borrow()
+                    .iter()
+                    .filter(|run| run.state != crate::tasks::RunState::Running)
+                    .map(|run| run.name.clone())
+                    .collect();
+                let env = tree.aimed_environment();
+                let hook = tree.on_forget_task.borrow();
+                if let Some(hook) = hook.as_ref() {
+                    for name in ended {
+                        hook(env.clone(), name);
+                    }
+                }
+            });
+        }
         // The icon set swaps a few icons between the schemes (`file_icons`),
         // and a row resolves its icon when it is bound: a flip rebinds.
         {
@@ -3899,6 +3999,7 @@ impl FileTree {
             self.tasks_list.remove(&child);
         }
         self.task_sparklines.borrow_mut().clear();
+        self.task_clocks.borrow_mut().clear();
         let (rows, cannot_run, has_taskfile) = self.tasks.borrow().clone();
         let runnable = cannot_run.is_none();
         // The one query here as in Ports and Logs: a task's hits are the
@@ -3953,8 +4054,25 @@ impl FileTree {
             })
         };
         // The ad hoc runs first, flat: what an agent has busy, above what
-        // the Taskfile offers.
-        let adhoc = self.adhoc_tasks.borrow().clone();
+        // the Taskfile offers — the running ones above the ended, so the
+        // trash cans stand in one run under the pointer and a click after
+        // a click removes the next ended run, never stops a running one
+        // that moved up into its place (David, 2026-12-07: "continually
+        // clicking keeps deleting ones in a row"). Newest first within
+        // each.
+        let mut adhoc = self.adhoc_tasks.borrow().clone();
+        adhoc.sort_by_key(|run| run.state != crate::tasks::RunState::Running);
+        let ended = adhoc
+            .iter()
+            .filter(|run| run.state != crate::tasks::RunState::Running)
+            .count();
+        self.tasks_broom.set_visible(ended > 0);
+        self.tasks_broom_count.set_label(&ended.to_string());
+        self.tasks_broom.set_tooltip_text(Some(&if ended == 1 {
+            "Clear the 1 finished run from the list".to_string()
+        } else {
+            format!("Clear the {ended} finished runs from the list")
+        }));
         let mut total = total;
         for run in &adhoc {
             let summary = run.adhoc.summary();
@@ -4192,11 +4310,7 @@ impl FileTree {
             (None, desc) => desc.to_string(),
         };
         let desc = desc.as_str();
-        let subtitle = match (row.state.words(), desc) {
-            ("", desc) => desc.to_string(),
-            (words, "") => words.to_string(),
-            (words, desc) => format!("{words} · {desc}"),
-        };
+        let subtitle = task_caption(row.state, row.times, desc);
         let trailing = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         trailing.set_valign(gtk::Align::Center);
         if hits > 0 {
@@ -4218,7 +4332,7 @@ impl FileTree {
             .borrow_mut()
             .insert(row.info.name.clone(), sparkline);
         trailing.append(&button);
-        let item = section_row(
+        let (item, caption) = section_row_parts(
             fold.is_none().then(|| crate::tasks::dot(row.state)),
             // A slot for the arrow, filled below with one that folds.
             fold.map(|_| "pan-end-symbolic"),
@@ -4226,6 +4340,13 @@ impl FileTree {
             &subtitle,
             Some(trailing.upcast_ref()),
         );
+        if let (true, Some(times)) = (running, row.times) {
+            self.task_clocks.borrow_mut().push(TaskClock {
+                caption,
+                times,
+                rest: desc.to_string(),
+            });
+        }
         item.set_tooltip_text(Some(&row.info.name));
         // A run under way spins where its light will be: amber is this
         // window's word for a warning, and a task that is running is not
@@ -4313,10 +4434,7 @@ impl FileTree {
                 }
             });
         }
-        let subtitle = match run.state.words() {
-            "" => summary.to_string(),
-            words => format!("{words} · {summary}"),
-        };
+        let subtitle = task_caption(run.state, run.times, summary);
         let trailing = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         trailing.set_valign(gtk::Align::Center);
         if hits > 0 {
@@ -4336,13 +4454,20 @@ impl FileTree {
             .borrow_mut()
             .insert(run.name.clone(), sparkline);
         trailing.append(&button);
-        let item = section_row(
+        let (item, caption) = section_row_parts(
             Some(crate::tasks::dot(run.state)),
             None,
             title,
             &subtitle,
             Some(trailing.upcast_ref()),
         );
+        if let (true, Some(times)) = (running, run.times) {
+            self.task_clocks.borrow_mut().push(TaskClock {
+                caption,
+                times,
+                rest: summary.to_string(),
+            });
+        }
         item.set_tooltip_text(Some(&run.adhoc.header()));
         if running {
             spin_in_lead(&item);
@@ -4402,6 +4527,17 @@ impl FileTree {
         &self,
         samples: HashMap<String, [taste_core::activity::Count; taste_core::activity::BUCKETS]>,
     ) {
+        // The running rows' times, on the same tick.
+        for clock in self.task_clocks.borrow().iter() {
+            let caption = task_caption(
+                crate::tasks::RunState::Running,
+                Some(clock.times),
+                &clock.rest,
+            );
+            if clock.caption.text() != caption {
+                clock.caption.set_label(&caption);
+            }
+        }
         for (name, sparkline) in self.task_sparklines.borrow().iter() {
             if let Some(series) = samples.get(name) {
                 Self::show_task_activity(sparkline, series);
@@ -4427,10 +4563,13 @@ impl FileTree {
 
     /// Each row's light and button again from `state`, without listing
     /// the tasks again: a run started or ended.
-    pub fn update_task_states(self: &Rc<Self>, state: impl Fn(&str) -> crate::tasks::RunState) {
+    pub fn update_task_states(
+        self: &Rc<Self>,
+        state: impl Fn(&str) -> (crate::tasks::RunState, Option<crate::tasks::RunTimes>),
+    ) {
         let (mut rows, cannot_run, has_taskfile) = self.tasks.borrow().clone();
         for row in &mut rows {
-            row.state = state(&row.info.name);
+            (row.state, row.times) = state(&row.info.name);
         }
         self.set_tasks(rows, cannot_run, has_taskfile);
     }
@@ -5116,6 +5255,7 @@ impl FileTree {
         let row = |name: &str, desc: &str, state| TaskRow {
             info: TaskInfo::named(name, desc),
             state,
+            times: None,
         };
         // A task that runs on a file, as its `requires` says
         // (`taste-taskfile`): on a file's menu, and asked about by its play
@@ -5215,6 +5355,7 @@ impl FileTree {
                         ..TaskInfo::named("dev:serve", "Serve the app")
                     },
                     state: RunState::Idle,
+                    times: None,
                 },
                 row("db:migrate:up", "Apply migrations", RunState::Idle),
             ],

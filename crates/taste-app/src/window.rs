@@ -3290,6 +3290,11 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             };
             board.begin_external(&primary, "b3f9a2c1", build.header(), Some(build));
             board.external_lines(&primary, "b3f9a2c1", &["   Compiling taste-core".into()]);
+            // Ages a real afternoon has: the watch took three minutes and
+            // ended a while ago, the build has been at it for twelve.
+            let min = |m: u64| std::time::Duration::from_secs(m * 60);
+            board.backdate_for_probe(&primary, "b7c41e09", min(25), Some(min(22)));
+            board.backdate_for_probe(&primary, "b3f9a2c1", min(12), None);
             // Before the window listens to the bus, so said here.
             filetree.set_adhoc_tasks(board.adhoc_runs(&primary));
         }
@@ -4950,7 +4955,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         );
                         if filetree.aimed_environment() == env {
                             let board = workspace.tasks.clone();
-                            filetree.update_task_states(|task| board.state(&env, task));
+                            filetree.update_task_states(|task| {
+                                (board.state(&env, task), board.times(&env, task))
+                            });
                             // An ad hoc run's row is the board's to say,
                             // come, changed, or removed.
                             let was_adhoc = filetree.has_adhoc_task(&name);
@@ -7214,6 +7221,7 @@ async fn list_tasks_once(
                 .into_iter()
                 .map(|info| crate::filetree::TaskRow {
                     state: task_runs.state(&env, &info.name),
+                    times: task_runs.times(&env, &info.name),
                     info,
                 })
                 .collect();

@@ -400,7 +400,8 @@ one badge — in that state with its popover open;
 `TASTE_PROBE_TASKS=none` leaves the Tasks section empty the same way (it
 otherwise poses more tasks than fit, namespaced ones among them), and
 `=adhoc` puts an agent's ad hoc runs above them on the board itself — a
-command running, its Stop, and a watch that ended, its Remove
+command running twelve minutes, its Stop, and a watch that ended after
+three, its Remove, and the header's broom counting it
 (`taste_core::tasks::Adhoc`),
 and `TASTE_PROBE_VIEW=task` opens a task's output in front, its row lit
 (with `TASTE_PROBE_TASKS=failed`, the failed one's, wearing Prompt Agent);

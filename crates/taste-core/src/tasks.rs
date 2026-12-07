@@ -173,6 +173,51 @@ pub enum RunState {
     Failed,
 }
 
+/// When a run started and, once it has, ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunTimes {
+    pub started: std::time::SystemTime,
+    pub ended: Option<std::time::SystemTime>,
+}
+
+/// A run's state as its row says it, with how long it has gone: "running
+/// 12 min" while it runs, and "failed @ 3 min" once it has ended, the
+/// time it took (David, 2026-12-07: "running [duration]"; "success/failure
+/// @ [duration]"). The state alone where the IDE did not see the run start.
+pub fn run_words(state: RunState, times: Option<RunTimes>, now: std::time::SystemTime) -> String {
+    let took = |from: std::time::SystemTime, to: std::time::SystemTime| {
+        short_duration(to.duration_since(from).unwrap_or_default())
+    };
+    match (state, times) {
+        (RunState::Running, Some(times)) => format!("running {}", took(times.started, now)),
+        (
+            RunState::Succeeded | RunState::Failed,
+            Some(RunTimes {
+                started,
+                ended: Some(ended),
+            }),
+        ) => {
+            format!("{} @ {}", state.words(), took(started, ended))
+        }
+        _ => state.words().to_string(),
+    }
+}
+
+/// `40 s`, `12 min`, `1 hr 5 min`, `3 hr`, `2 d 4 hr`: a span as a row
+/// has room for it, to the unit below the largest.
+pub fn short_duration(span: std::time::Duration) -> String {
+    let secs = span.as_secs();
+    let (days, hours, mins) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
+    match secs {
+        0..=59 => format!("{secs} s"),
+        60..=3599 => format!("{} min", secs / 60),
+        3600..=86_399 if mins == 0 => format!("{} hr", secs / 3600),
+        3600..=86_399 => format!("{} hr {mins} min", secs / 3600),
+        _ if hours == 0 => format!("{days} d"),
+        _ => format!("{days} d {hours} hr"),
+    }
+}
+
 impl RunState {
     pub fn words(self) -> &'static str {
         match self {
@@ -327,6 +372,7 @@ pub struct AdhocRun {
     pub name: String,
     pub adhoc: Adhoc,
     pub state: RunState,
+    pub times: Option<RunTimes>,
 }
 
 /// Whether `name` will do for an ad hoc run: what a task's name is made
@@ -727,6 +773,21 @@ struct Run {
     adhoc: Option<Adhoc>,
     /// When the board first had it, for the order ad hoc rows stand in.
     since: std::time::SystemTime,
+    /// When it started and ended, as far as this IDE saw: `started` is
+    /// `None` for a run it heard of only once it had ended, from the
+    /// wrapper's journal, and `ended` is `None` while it runs. What a
+    /// row's "running 12 min" and "failed @ 3 min" are read from.
+    started: Option<std::time::SystemTime>,
+    ended: Option<std::time::SystemTime>,
+}
+
+impl Run {
+    fn times(&self) -> Option<RunTimes> {
+        Some(RunTimes {
+            started: self.started?,
+            ended: self.ended,
+        })
+    }
 }
 
 /// Every task run in the workspace, by environment and name — the user's
@@ -895,6 +956,8 @@ impl TaskBoard {
                 stopper: None,
                 adhoc: None,
                 since: std::time::SystemTime::now(),
+                started: Some(std::time::SystemTime::now()),
+                ended: None,
             },
         );
         self.publish_lines(&key, vec![first]);
@@ -982,6 +1045,7 @@ impl TaskBoard {
                 run.code = code;
                 run.state = state;
                 run.stop = None;
+                run.ended = Some(std::time::SystemTime::now());
             }
             board.publish_lines(&key, vec![last]);
             board.events.publish(Event::TaskState {
@@ -1039,6 +1103,41 @@ impl TaskBoard {
             .is_some_and(|run| run.adhoc.is_some())
     }
 
+    /// When the last run of `name` started and ended, where the IDE saw
+    /// it start.
+    pub fn times(&self, env: &EnvironmentId, name: &str) -> Option<RunTimes> {
+        self.runs
+            .lock()
+            .unwrap()
+            .get(&(env.clone(), name.to_string()))
+            .and_then(Run::times)
+    }
+
+    /// Moves the run of `name` back in time — started `started` ago, and
+    /// ended `ended` ago if it has — so a probe's shot says how long a run
+    /// took rather than a run begun the moment the shot was set up.
+    #[doc(hidden)]
+    pub fn backdate_for_probe(
+        &self,
+        env: &EnvironmentId,
+        name: &str,
+        started: std::time::Duration,
+        ended: Option<std::time::Duration>,
+    ) {
+        let now = std::time::SystemTime::now();
+        if let Some(run) = self
+            .runs
+            .lock()
+            .unwrap()
+            .get_mut(&(env.clone(), name.to_string()))
+        {
+            run.started = now.checked_sub(started);
+            if run.ended.is_some() {
+                run.ended = ended.and_then(|ago| now.checked_sub(ago));
+            }
+        }
+    }
+
     /// How the agent described the board's ad hoc run of `name`, or `None`
     /// for a task of the Taskfile's.
     pub fn adhoc_description(&self, env: &EnvironmentId, name: &str) -> Option<String> {
@@ -1063,6 +1162,7 @@ impl TaskBoard {
                         name: name.clone(),
                         adhoc: run.adhoc.clone()?,
                         state: run.state,
+                        times: run.times(),
                     },
                 ))
             })
@@ -1136,6 +1236,8 @@ impl TaskBoard {
                 stopper: None,
                 adhoc,
                 since: std::time::SystemTime::now(),
+                started: Some(std::time::SystemTime::now()),
+                ended: None,
             },
         );
         self.publish_lines(&key, vec![header]);
@@ -1169,6 +1271,7 @@ impl TaskBoard {
             run.code = code;
             run.state = state;
             run.stop = None;
+            run.ended = Some(std::time::SystemTime::now());
         }
         self.publish_lines(&key, vec![last]);
         self.events.publish(Event::TaskState {
@@ -1220,6 +1323,8 @@ impl TaskBoard {
                 stopper: spec.stopper.clone(),
                 adhoc: adhoc.clone(),
                 since: std::time::SystemTime::now(),
+                started: Some(std::time::SystemTime::now()),
+                ended: None,
             },
         );
         let header = match &adhoc {
@@ -1275,6 +1380,7 @@ impl TaskBoard {
                 run.stopper = None;
                 run.stop = None;
                 run.state = RunState::Failed;
+                run.ended = Some(std::time::SystemTime::now());
                 true
             }
             _ => false,
@@ -1337,6 +1443,8 @@ impl TaskBoard {
                     stopper: None,
                     adhoc,
                     since: std::time::SystemTime::now(),
+                    started: None,
+                    ended: None,
                 },
             );
         }
@@ -1369,6 +1477,40 @@ impl TaskBoard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row says how long a run has gone, and how long one took.
+    #[test]
+    fn a_runs_words_say_how_long() {
+        use std::time::{Duration, SystemTime};
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let times = |ended: Option<u64>| {
+            Some(RunTimes {
+                started: start,
+                ended: ended.map(|s| start + Duration::from_secs(s)),
+            })
+        };
+        let now = start + Duration::from_secs(12 * 60 + 5);
+        assert_eq!(
+            run_words(RunState::Running, times(None), now),
+            "running 12 min"
+        );
+        assert_eq!(
+            run_words(RunState::Failed, times(Some(3 * 60 + 59)), now),
+            "failed @ 3 min"
+        );
+        assert_eq!(
+            run_words(RunState::Succeeded, times(Some(3900)), now),
+            "succeeded @ 1 hr 5 min"
+        );
+        assert_eq!(run_words(RunState::Succeeded, None, now), "succeeded");
+        assert_eq!(run_words(RunState::Idle, None, now), "");
+        assert_eq!(short_duration(Duration::from_secs(40)), "40 s");
+        assert_eq!(short_duration(Duration::from_secs(7200)), "2 hr");
+        assert_eq!(
+            short_duration(Duration::from_secs(2 * 86_400 + 4 * 3600)),
+            "2 d 4 hr"
+        );
+    }
 
     /// A command of several lines is one line on its row, its blank lines
     /// and indents gone.
@@ -1429,6 +1571,8 @@ mod tests {
                     stopper: None,
                     adhoc: None,
                     since: std::time::SystemTime::now(),
+                    started: Some(std::time::SystemTime::now()),
+                    ended: None,
                 },
             );
         };

@@ -146,6 +146,13 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   floor, an OOM kill), and two lines of headroom, memory free over disk
   free, shown only where they fit whole. Not a parent the VMs nest under
   (David, 2026-12-07). `provision::host_disk` is gone with the old line.
+- The Tasks header has a broom, its count the ad hoc runs that have
+  ended, which clears them on a click; each click removes them at once,
+  so the next lands on what is left (David, 2026-12-07). Ad hoc runs list
+  running first. A row's caption says how long: "running 12 min", ticking
+  with the activity graphs, and "succeeded @ 3 min" — the words kept, the
+  run's length after them (`taste_core::tasks::{RunTimes, run_words}`;
+  the board stamps a run's start and end where the IDE saw them).
 
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time

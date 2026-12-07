@@ -2,7 +2,8 @@
 //! lists, runs, and keeps them): the section's glyph, and a run's light.
 
 pub use taste_core::tasks::{
-    list, outline, Allowed, Listing, OutlineEntry, Required, RunState, TaskInfo,
+    list, outline, run_words, Allowed, Listing, OutlineEntry, Required, RunState, RunTimes,
+    TaskInfo,
 };
 
 /// The Tasks section's glyph and a task tab's.
