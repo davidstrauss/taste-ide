@@ -288,17 +288,29 @@ impl Adhoc {
         }
     }
 
-    /// What it runs, in a few words, for its row's subtitle.
+    /// What it runs, on one line, for its row's subtitle: a command of
+    /// several lines has them joined with ⏎, since a subtitle that drew each
+    /// stood the row six lines tall (David, 2026-12-06: "This is too
+    /// tall"). Its tooltip has it whole ([`Self::header`]).
     pub fn summary(&self) -> String {
         match self {
-            Adhoc::Command { command, .. } => command.clone(),
-            Adhoc::Watch { output, .. } => format!("watching: {output}"),
+            Adhoc::Command { command, .. } => one_line(command),
+            Adhoc::Watch { output, .. } => format!("watching: {}", one_line(output)),
         }
     }
 
     pub fn is_watch(&self) -> bool {
         matches!(self, Adhoc::Watch { .. })
     }
+}
+
+/// `text`'s lines, trimmed and the blank ones dropped, joined with ⏎.
+fn one_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ⏎ ")
 }
 
 /// Whether `description` will do as an ad hoc run's title: present, one
@@ -1357,6 +1369,25 @@ impl TaskBoard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command of several lines is one line on its row, its blank lines
+    /// and indents gone.
+    #[test]
+    fn a_commands_summary_is_one_line() {
+        let run = Adhoc::Command {
+            command: "cd /workspaces/zanjero\n  export A=1\n\necho \"== conformance\"\n".into(),
+            description: "Conformance".into(),
+        };
+        assert_eq!(
+            run.summary(),
+            "cd /workspaces/zanjero ⏎ export A=1 ⏎ echo \"== conformance\""
+        );
+        let one = Adhoc::Command {
+            command: "cargo build".into(),
+            description: "Build".into(),
+        };
+        assert_eq!(one.summary(), "cargo build");
+    }
 
     /// The devcontainer image carries the Task the IDE brings, which is
     /// the one `taste-taskfile`'s reader is checked against: a bump here

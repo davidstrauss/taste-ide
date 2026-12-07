@@ -3279,8 +3279,12 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             board.external_lines(&primary, "b7c41e09", &["deploy: rolled out 3/3".into()]);
             board.end_external(&primary, "b7c41e09", Some(0));
             std::thread::sleep(std::time::Duration::from_millis(2));
+            // Several lines, as an agent writes a command that sets up
+            // before it runs: the row draws them as one.
             let build = Adhoc::Command {
-                command: "cargo build --workspace --release".into(),
+                command: "cd /workspaces/taste-ide\nexport CARGO_BUILD_JOBS=8\n\
+                          cargo build --workspace --release"
+                    .into(),
                 description: "Build the release".into(),
             };
             board.begin_external(&primary, "b3f9a2c1", build.header(), Some(build));
