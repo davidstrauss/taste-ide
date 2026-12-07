@@ -2246,15 +2246,19 @@ impl Console {
         let weak = Rc::downgrade(self);
         let registry = self.environments.clone();
         glib::spawn_future_local(async move {
-            let handle = crate::runtime::runtime()
-                .spawn(async move { registry.workspace_resources().await });
-            let Ok(rows) = handle.await else {
+            let handle = crate::runtime::runtime().spawn(async move {
+                (
+                    registry.workspace_resources().await,
+                    taste_devcontainer::provision::host_disk(),
+                )
+            });
+            let Ok((rows, host)) = handle.await else {
                 return;
             };
             let Some(console) = weak.upgrade() else {
                 return;
             };
-            console.render_resources(&rows);
+            console.render_resources(&rows, host);
         });
     }
 
@@ -2413,7 +2417,18 @@ impl Console {
                 .borrow_mut()
                 .insert("taste-799fd7acd369bf5c-primary-db".into(), db);
         }
-        self.render_resources(&rows);
+        let host = if paused {
+            (
+                "This host's disk: 9.6 GiB free of 476.9 GiB".to_string(),
+                true,
+            )
+        } else {
+            (
+                "This host's disk: 184.2 GiB free of 476.9 GiB".to_string(),
+                false,
+            )
+        };
+        self.render_resources(&rows, Some(host));
         self.host().set_selected_page(&self.resources_page);
     }
 
@@ -2669,7 +2684,11 @@ impl Console {
         }
     }
 
-    fn render_resources(self: &Rc<Self>, resources: &[taste_devcontainer::resources::ResourceRow]) {
+    fn render_resources(
+        self: &Rc<Self>,
+        resources: &[taste_devcontainer::resources::ResourceRow],
+        host: Option<(String, bool)>,
+    ) {
         use taste_devcontainer::resources::Role;
         self.vm_graphs.borrow_mut().clear();
         self.container_graphs.borrow_mut().clear();
@@ -2683,6 +2702,30 @@ impl Console {
         *self.resource_trailing.borrow_mut() = Some(trailing.clone());
         while let Some(child) = self.resources_list.first_child() {
             self.resources_list.remove(&child);
+        }
+        // The host's disk first, which every VM's disk grows into: amber
+        // once it is under the first line the IDE warns at.
+        if let Some((said, low)) = host {
+            let line = gtk::Label::builder()
+                .label(&said)
+                .xalign(0.0)
+                .wrap(true)
+                .css_classes(["caption", if low { "warning" } else { "dim-label" }])
+                .tooltip_text(format!(
+                    "The VMs' disks grow into this as their guests write. Under {} GiB free the \
+                     VMs writing to it are paused until space is freed",
+                    taste_core::environment::MIN_FREE_DISK_BYTES >> 30
+                ))
+                .margin_start(26)
+                .margin_end(8)
+                .margin_top(8)
+                .margin_bottom(8)
+                .build();
+            self.resources_list.append(&line);
+            if let Some(row) = line.parent().and_downcast::<gtk::ListBoxRow>() {
+                row.set_activatable(false);
+                row.set_selectable(false);
+            }
         }
         if resources.is_empty() {
             let empty = gtk::Label::builder()

@@ -1841,7 +1841,11 @@ impl EnvironmentRegistry {
                     if weak.strong_count() == 0 {
                         break;
                     }
-                    session.guard_disk(looks.is_multiple_of(5)).await;
+                    let (_, warning) = session.guard_disk(looks.is_multiple_of(5)).await;
+                    if let (Some(warning), Some(registry)) = (warning, weak.upgrade()) {
+                        taste_core::app_log::push("warn", "substrate", &warning);
+                        registry.events.publish(taste_core::Event::Toast(warning));
+                    }
                     looks = looks.wrapping_add(1);
                 }
             });
@@ -1971,12 +1975,7 @@ impl EnvironmentRegistry {
     /// waiting on that environment says so rather than waiting on a
     /// channel that cannot open while its VM is frozen.
     pub fn paused_vm_of(&self, env: &EnvironmentId) -> Option<String> {
-        let domain = self.get(env)?.checkout().vm()?.to_string();
-        self.paused_vms
-            .lock()
-            .unwrap()
-            .contains(&domain)
-            .then(|| crate::provision::paused_reason(&domain))
+        self.get(env)?.vm_paused()
     }
 
     /// `domain` was paused, or went on. Either way its running
@@ -1996,6 +1995,14 @@ impl EnvironmentRegistry {
                 "going on; its files service and channels are connected again"
             }
         );
+        // Said to each of its environments first, so nothing asks a frozen
+        // VM from here on, and what was refused for it asks again below.
+        let why = paused.then(|| crate::provision::paused_reason(domain));
+        for supervisor in self.list() {
+            if supervisor.checkout().vm() == Some(domain) {
+                supervisor.set_vm_paused(why.clone());
+            }
+        }
         let registry = self.clone();
         let domain = domain.to_string();
         tokio::spawn(async move {

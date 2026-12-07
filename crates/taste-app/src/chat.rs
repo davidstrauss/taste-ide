@@ -1432,6 +1432,10 @@ pub struct ChatPane {
     probe_loading: RefCell<Option<Loading>>,
     /// A reconnect is armed and has not fired: the chat is loading again.
     reconnect_due: Cell<bool>,
+    /// The agent's connection closed while its VM was paused, and this is
+    /// the conversation to bring back when the VM goes on: no try is spent
+    /// on a VM that answers nothing (`schedule_reconnect`).
+    after_pause: RefCell<Option<Option<String>>>,
     /// This settled state's reopen of a channel that was down has failed:
     /// nothing more is coming from that container for a held launch, and
     /// its note says so.
@@ -4239,6 +4243,7 @@ impl ChatPane {
             loading_line_shown: Cell::new(false),
             probe_loading: RefCell::new(None),
             reconnect_due: Cell::new(false),
+            after_pause: RefCell::new(None),
             channel_failed: Cell::new(false),
             session_has_content: Cell::new(false),
             guidance_seen: Cell::new(0),
@@ -6835,6 +6840,16 @@ impl ChatPane {
                     ));
                     self.container_wait.set(ContainerWait::GaveUp);
                     self.activate();
+                }
+            }
+        }
+        // ...and an agent whose connection closed while its VM was paused,
+        // now that it has gone on.
+        if self.environments.paused_vm_of(&self.environment).is_none() {
+            let resume = self.after_pause.borrow_mut().take();
+            if let Some(resume) = resume {
+                if self.client.borrow().is_none() {
+                    self.ensure_client(resume);
                 }
             }
         }
@@ -10209,6 +10224,7 @@ impl ChatPane {
             return;
         }
         self.superseded.set(false);
+        self.after_pause.borrow_mut().take();
         self.handed_over.set(false);
         // A launch refused with a conversation to resume keeps it for the
         // next, whoever asks: `activate` has only `pending_restore`, which
@@ -10945,6 +10961,18 @@ impl ChatPane {
                     // nothing here takes the agent back unasked — the two
                     // would take it from each other in turn.
                     self.note("another client has this agent now");
+                } else if let Some(why) = self.environments.paused_vm_of(&self.environment) {
+                    // Nothing failed that the user must act on, and nothing
+                    // is lost: the agent comes back when its VM goes on.
+                    tracing::info!(
+                        "chat {}: closed while its VM is paused: {}",
+                        self.environment,
+                        error.as_deref().unwrap_or("clean")
+                    );
+                    self.note(&format!(
+                        "the agent's connection closed while its VM is paused ({why}); it comes \
+                         back when the VM goes on"
+                    ));
                 } else if let Some(e) = error {
                     self.notify(crate::notify::Moment::AgentDisconnected {
                         chat: self.notify_chat(),
@@ -11102,6 +11130,11 @@ impl ChatPane {
                 Some(moving) => format!("waiting for its environment, {moving}…"),
                 None => "waiting for its environment…".to_string(),
             });
+            return;
+        }
+        if self.environments.paused_vm_of(&self.environment).is_some() {
+            *self.after_pause.borrow_mut() = Some(resume);
+            self.set_status("waiting for its VM, which is paused…");
             return;
         }
         let attempt = self.reconnect_attempts.get() + 1;

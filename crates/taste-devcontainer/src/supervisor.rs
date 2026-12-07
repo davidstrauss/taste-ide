@@ -673,6 +673,11 @@ pub struct Supervisor {
     /// Hosting probes of this container that got no answer
     /// ([`HOSTING_ASKED_AGAIN`]); reset with the answer.
     hosting_unanswered: AtomicU32,
+    /// Why this environment's VM is paused, while it is (the disk guard,
+    /// `crate::provision::paused_reason`): set by the registry, which
+    /// reads the pause. A frozen VM answers nothing, so what would ask it
+    /// is refused at once with this, rather than left to hang.
+    vm_paused: Mutex<Option<String>>,
     /// The environment's own agent asked for the reload in flight
     /// (`devcontainer_reload`, approved): when it finishes, the outcome is
     /// published as `Event::ReloadReport` for that agent's chat to hand it.
@@ -1164,6 +1169,7 @@ impl Supervisor {
             hosting: Mutex::new(AgentHosting::Unknown),
             probing: AtomicBool::new(false),
             hosting_unanswered: AtomicU32::new(0),
+            vm_paused: Mutex::new(None),
             agent_reload: AtomicBool::new(false),
             fresh_build: AtomicBool::new(false),
             containers: AtomicU64::new(1),
@@ -3339,6 +3345,14 @@ impl Supervisor {
         if self.inside {
             return AgentHosting::Unknown;
         }
+        // Asked again when it goes on: the registry says the state again.
+        if let Some(why) = self.vm_paused() {
+            self.log(format!(
+                "not asking whether an agent can move into this container yet: its VM is \
+                 paused: {why}"
+            ));
+            return AgentHosting::Unknown;
+        }
         let name = self.container_name();
         // As the user the container's commands run as, which is who the
         // answers are about.
@@ -3506,6 +3520,9 @@ impl Supervisor {
         let SupervisorState::Running { .. } = self.state() else {
             bail!("environment {} has no container running", self.env.id);
         };
+        if let Some(why) = self.vm_paused() {
+            bail!("its VM is paused: {why}");
+        }
         self.open_channel().await
     }
 
@@ -3687,6 +3704,17 @@ impl Supervisor {
             }
         });
         AgentHosting::Unknown
+    }
+
+    /// Why this environment's VM is paused, while it is.
+    pub fn vm_paused(&self) -> Option<String> {
+        self.vm_paused.lock().unwrap().clone()
+    }
+
+    /// The registry read this environment's VM paused, for `why`, or going
+    /// on (`None`).
+    pub fn set_vm_paused(&self, why: Option<String>) {
+        *self.vm_paused.lock().unwrap() = why;
     }
 
     fn forget_agent_hosting(&self) {
@@ -8940,6 +8968,26 @@ mod tests {
         sup.set_state(SupervisorState::Running {
             container_id: "deadbeef".into(),
         });
+        let refusal = sup.ensure_channel().await.err().unwrap().to_string();
+        assert!(refusal.contains("has not wired"), "{refusal}");
+    }
+
+    /// A VM the disk guard paused answers nothing: its channel is refused
+    /// at once with the pause's reason, and its container is not asked
+    /// whether it can host an agent until the VM goes on.
+    #[tokio::test]
+    async fn a_paused_vm_is_refused_at_once_with_why() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path());
+        let sup = make(dir.path());
+        sup.set_state(SupervisorState::Running {
+            container_id: "deadbeef".into(),
+        });
+        sup.set_vm_paused(Some("frozen for the disk".into()));
+        let refusal = sup.ensure_channel().await.err().unwrap().to_string();
+        assert_eq!(refusal, "its VM is paused: frozen for the disk");
+        assert_eq!(sup.probe_agent_hosting().await, AgentHosting::Unknown);
+        sup.set_vm_paused(None);
         let refusal = sup.ensure_channel().await.err().unwrap().to_string();
         assert!(refusal.contains("has not wired"), "{refusal}");
     }

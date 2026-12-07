@@ -318,8 +318,120 @@ pub fn host_memory_mib() -> Option<u64> {
     Some(kib / 1024)
 }
 
+/// The free space, in GiB, under which the host's disk is said before the
+/// guard has to act: once at each, as the host goes under it, the last the
+/// line past which the host is short ([`DISK_LOW_GIB`] above the floor).
+/// A toast for each, its time left at what the VMs write now (David's
+/// host filled under a build and its VMs paused with nothing said before,
+/// 2026-12-06).
+pub const DISK_WARN_GIB: [u64; 3] = [50, 30, 16];
+
+/// How far past a tier the host's free space has to come back before it
+/// is said again, so a disk that wavers at a line is not said at every
+/// look.
+pub const DISK_WARN_AGAIN_GIB: u64 = 4;
+
+/// The lowest of [`DISK_WARN_GIB`] that `free` is under.
+pub fn disk_tier(free: u64) -> Option<u64> {
+    DISK_WARN_GIB
+        .iter()
+        .rev()
+        .copied()
+        .find(|tier| free < tier * GIB)
+}
+
+/// The tier to say now, with `told` the last one said, which it updates:
+/// one lower than any said since the host last had room, or none. Back
+/// [`DISK_WARN_AGAIN_GIB`] past the tier told, the host is where it is,
+/// said or not.
+pub fn disk_warning_due(free: u64, told: &mut Option<u64>) -> Option<u64> {
+    if let Some(was) = *told {
+        if free >= (was + DISK_WARN_AGAIN_GIB) * GIB {
+            *told = disk_tier(free);
+        }
+    }
+    let tier = disk_tier(free)?;
+    if told.is_some_and(|was| was <= tier) {
+        return None;
+    }
+    *told = Some(tier);
+    Some(tier)
+}
+
+/// What the host's disk at `free` is said as, with what its VMs are
+/// writing to it now (bytes a second, all of them) when that was read: how
+/// long until the guard pauses them, at that rate.
+pub fn disk_warning(free: u64, writing: Option<u64>) -> String {
+    let floor = taste_core::environment::MIN_FREE_DISK_BYTES;
+    let mut said = format!(
+        "This host's disk has {:.1} GiB free. Its VMs' disks grow into it as they write, and \
+         under {} GiB the VMs writing are paused until space is freed.",
+        free as f64 / GIB as f64,
+        floor / GIB,
+    );
+    if let Some(rate) = writing.filter(|rate| *rate >= WRITER_MIN_BYTES_PER_SEC) {
+        let seconds = free.saturating_sub(floor) / rate;
+        let minutes = seconds.div_ceil(60);
+        let left = match minutes {
+            0 | 1 => "a minute or less".to_string(),
+            2..=90 => format!("about {minutes} minutes"),
+            _ => format!("about {} hours", minutes.div_ceil(60)),
+        };
+        said.push_str(&format!(
+            " At the {} MiB/s they are writing now, that is in {left}.",
+            rate >> 20
+        ));
+    }
+    said
+}
+
 #[cfg(test)]
 mod tests {
+    /// The host's disk is said once at each tier on the way down, not at
+    /// every look, and again only after it has had room.
+    #[test]
+    fn the_hosts_disk_is_said_once_a_tier_on_the_way_down() {
+        use super::{disk_warning_due, GIB};
+        let mut told = None;
+        assert_eq!(disk_warning_due(60 * GIB, &mut told), None);
+        assert_eq!(disk_warning_due(45 * GIB, &mut told), Some(50));
+        assert_eq!(disk_warning_due(44 * GIB, &mut told), None, "said already");
+        assert_eq!(disk_warning_due(29 * GIB, &mut told), Some(30));
+        // Wavering at the line says nothing.
+        assert_eq!(disk_warning_due(31 * GIB, &mut told), None);
+        assert_eq!(disk_warning_due(29 * GIB, &mut told), None);
+        assert_eq!(disk_warning_due(12 * GIB, &mut told), Some(16));
+        // Room again, under 30 still: down past 16 is said again, and 30
+        // is not, the host having been under it all along.
+        assert_eq!(disk_warning_due(25 * GIB, &mut told), None);
+        assert_eq!(disk_warning_due(15 * GIB, &mut told), Some(16));
+        assert_eq!(disk_warning_due(80 * GIB, &mut told), None);
+        assert_eq!(told, None);
+        // Opened on a host already short: said at once.
+        let mut told = None;
+        assert_eq!(disk_warning_due(20 * GIB, &mut told), Some(30));
+    }
+
+    /// The time left is to the floor, at what the VMs write now, and a
+    /// host nothing writes to is said without one.
+    #[test]
+    fn a_disk_warning_says_how_long_at_the_rate_written() {
+        use super::{disk_warning, GIB};
+        let said = disk_warning(30 * GIB, Some(40 << 20));
+        assert!(
+            said.starts_with("This host's disk has 30.0 GiB free."),
+            "{said}"
+        );
+        assert!(
+            said.ends_with("At the 40 MiB/s they are writing now, that is in about 9 minutes."),
+            "{said}"
+        );
+        let still = disk_warning(30 * GIB, Some(1000));
+        assert!(!still.contains("MiB/s"), "{still}");
+        let hours = disk_warning(50 * GIB, Some(2 << 20));
+        assert!(hours.ends_with("that is in about 6 hours."), "{hours}");
+    }
+
     use super::*;
 
     /// The numbers David named, on the host he named them for: 24 CPUs and

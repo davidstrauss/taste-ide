@@ -105,6 +105,22 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   60 s before it latches `AgentHosting::No`
   (`Supervisor::unless_unanswered`).
 
+- A supervisor knows its VM is paused (`Supervisor::vm_paused`, set by
+  the registry's `vm_paused_changed`, which `paused_vm_of` now reads):
+  `ensure_channel` refuses at once with "its VM is paused: …" rather than
+  hanging on a frozen VM, and the hosting probe waits for the VM to go on.
+  A chat whose agent's connection closes during a pause says so in a
+  plain note, spends no reconnect try, and brings the agent back when the
+  VM goes on (`ChatPane`'s `after_pause`).
+
+- The host's disk is said before the guard has to act: a toast (and the
+  app log) as free space goes under 50, 30, and 16 GiB, once at each on
+  the way down, with how long until the VMs writing are paused at what
+  they write now (`sizing::{disk_warning_due, disk_warning}`, returned by
+  `VmSession::guard_disk` with its acts). The Resources view opens with a
+  line for the host's disk, amber under 50 GiB
+  (`provision::host_disk`; `taste_core::environment::disk_room`).
+
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time
 rather than on an event: `an_outdated_host_is_replaced_once_no_turn_runs_under_it`

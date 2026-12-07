@@ -141,10 +141,15 @@ pub const MIN_FREE_DISK_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// is the volume its nearest existing ancestor is on — walking up is how
 /// this question gets answered before there is anything to ask it about.
 pub fn free_bytes(path: &Path) -> Option<u64> {
+    disk_room(path).map(|(free, _)| free)
+}
+
+/// [`free_bytes`], and the size of the volume it is free on.
+pub fn disk_room(path: &Path) -> Option<(u64, u64)> {
     path.ancestors().find_map(available_bytes)
 }
 
-fn available_bytes(path: &Path) -> Option<u64> {
+fn available_bytes(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
 
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -162,7 +167,8 @@ fn available_bytes(path: &Path) -> Option<u64> {
     // `f_frsize` is the size of the blocks the counts are in; `f_bsize` is
     // the preferred IO size and is the wrong multiplier, though the two are
     // equal often enough for that to go unnoticed for years.
-    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+    let block = stat.f_frsize as u64;
+    Some((stat.f_bavail as u64 * block, stat.f_blocks as u64 * block))
 }
 
 /// Which bytes of an environment count against [`MAX_ORCHESTRATED_DISK_BYTES`].

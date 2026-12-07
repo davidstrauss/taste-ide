@@ -3711,15 +3711,23 @@ impl VmSession {
     /// `look_anyway` asks (the slower tick, which thaws a VM an earlier
     /// window froze), since a statfs is all a host with room needs. What
     /// it did, said on each VM's log and in the app log.
-    pub async fn guard_disk(&self, look_anyway: bool) -> Vec<crate::sizing::DiskGuardAct> {
+    ///
+    /// With the acts, what to tell the user about the host's room, when it
+    /// has just gone under one of [`crate::sizing::DISK_WARN_GIB`]: the
+    /// units are read on that look too, for the rate the VMs write at.
+    pub async fn guard_disk(
+        &self,
+        look_anyway: bool,
+    ) -> (Vec<crate::sizing::DiskGuardAct>, Option<String>) {
         use crate::sizing::{DiskGuardAct, GuestWriting};
         let Some(free) = taste_core::environment::free_bytes(&disks_dir()) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let short = free.saturating_sub(taste_core::environment::MIN_FREE_DISK_BYTES)
             < crate::sizing::DISK_LOW_GIB * GIB;
-        if !short && !look_anyway {
-            return Vec::new();
+        let warn = crate::sizing::disk_warning_due(free, &mut DISK_TOLD.lock().unwrap());
+        if !short && !look_anyway && warn.is_none() {
+            return (Vec::new(), None);
         }
         let Ok(text) = self
             .systemctl(&[
@@ -3729,7 +3737,10 @@ impl VmSession {
             ])
             .await
         else {
-            return Vec::new();
+            return (
+                Vec::new(),
+                warn.map(|_| crate::sizing::disk_warning(free, None)),
+            );
         };
         let mut units = parse_unit_writes(&text);
         // What each running VM wrote, counted as the meter counts it: on
@@ -3782,6 +3793,14 @@ impl VmSession {
                 })
                 .collect()
         };
+        let warning = warn.map(|_| {
+            let rates: Vec<u64> = vms
+                .iter()
+                .filter(|vm| !vm.frozen)
+                .filter_map(|vm| vm.bytes_per_sec)
+                .collect();
+            crate::sizing::disk_warning(free, (!rates.is_empty()).then(|| rates.iter().sum()))
+        });
         let acts = crate::sizing::disk_guard(free, &vms);
         let floor = taste_core::environment::MIN_FREE_DISK_BYTES;
         let room = floor + crate::sizing::DISK_LOW_GIB * GIB;
@@ -3829,7 +3848,7 @@ impl VmSession {
                 }
             }
         }
-        acts
+        (acts, warning)
     }
 
     /// Every running guest on this host trimmed now, whichever window's it
@@ -4344,11 +4363,33 @@ const TRIM_TIMEOUT: Duration = Duration::from_secs(120);
 /// one averages a burst away.
 const RATE_FRESH_FOR: Duration = Duration::from_secs(30);
 
+/// The lowest of `sizing::DISK_WARN_GIB` said to the user since the host
+/// last had room (`VmSession::guard_disk`, `sizing::disk_warning_due`).
+static DISK_TOLD: tracing_mutex::stdsync::Mutex<Option<u64>> =
+    tracing_mutex::stdsync::Mutex::new(None);
+
 const GIB: u64 = 1024 * 1024 * 1024;
 
 /// Why `domain` is paused, as its row says it: what the disk guard said
 /// when this process froze it, or what it freezes a VM for, when another
 /// window did.
+/// This host's disk as the Resources view says it, above its VMs: what
+/// is free of how much, and whether that is under the first of
+/// `sizing::DISK_WARN_GIB`, which draws it amber. The VMs' disks grow into
+/// that space as their guests write, which no row of theirs says.
+pub fn host_disk() -> Option<(String, bool)> {
+    let (free, total) = taste_core::environment::disk_room(&disks_dir())?;
+    let low = crate::sizing::disk_tier(free).is_some();
+    Some((
+        format!(
+            "This host's disk: {:.1} GiB free of {:.1} GiB",
+            free as f64 / GIB as f64,
+            total as f64 / GIB as f64
+        ),
+        low,
+    ))
+}
+
 pub fn paused_reason(domain: &str) -> String {
     PAUSED_WHY
         .lock()
