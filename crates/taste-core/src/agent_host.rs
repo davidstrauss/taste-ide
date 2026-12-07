@@ -373,6 +373,14 @@ pub const TERMINAL_CANCEL_META: &str = "tasteTerminalCancel";
 /// "terminalId"}`: the bridge sends it on as v2's `terminal/cancel`.
 pub const TERMINAL_CANCEL: &str = "_taste/terminal_cancel";
 
+/// The `_meta` key, on a subagent's launching tool call, that carries what
+/// ACP v2 alone says of the subagent, which v2 runs as a session of its
+/// own: `{"session", "state" ("running", "idle", …), "stopReason"
+/// ("end_turn", "cancelled", "error"), "error", "model", "report" (what it
+/// handed back), "lastMessage" (its last words, once idle)}`, each field
+/// there only when known. The host's v2 bridge (`acp2.js`) sets it.
+pub const SUBAGENT_META: &str = "tasteSubagent";
+
 #[cfg(test)]
 mod tests {
     use super::*;

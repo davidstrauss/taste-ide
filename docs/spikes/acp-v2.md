@@ -202,13 +202,46 @@ turn's end, but for two things:
   `terminal_output`, so the step fills in while the command runs.
 - **`_meta.claudeCode.toolResponse` is cut to two markers** (`status`,
   `isAsync`; the adapter's `toolResponseMarkers`) for a client that keeps a
-  call's `_meta`, which a v2 client does. The Subagents tab reads a
+  call's `_meta`, which a v2 client does. The Subagents tab read a
   subagent's model, duration, tokens, tool uses, and handback report from
-  the full response (`chat/subagents.rs`), and v2 sends those in
-  `subagent_update` instead. Until the bridge turns `subagent_update` into
-  those fields, the Subagents tab under v2 shows a subagent's launch and
-  state but not its numbers or its report. This is the one gap left before
-  v2 can be on by default.
+  the full response; see "Subagents" below for what v2 gives instead.
+
+**Subagents.** That first comparison had none, and v2 differs most there:
+the adapter runs every subagent as a session of its own, whether or not
+the client declares `capabilities.subagents` (checked both ways, live).
+The parent is told with `subagent_update` (the child's session id, its
+title, its type as `description`, its `state`), the prompt goes as a
+`session_message` from the parent's session to the child's, whose
+`messageId` is the launching call's id, and the launching `Agent` call is
+never shown. The subagent's own calls, terminals, prose, model (a
+`config_option_update`), and state are on its session; its end is a
+`subagent_update` with `state: idle` and a `stopReason` (`end_turn`,
+`cancelled`, `error` with the error's text); a foreground one's answer
+comes as a `session_message` to the parent, `<launch>:reply`, and a
+handback as another. A background one is listed in the parent's
+`state_update` `background` as `{type: "subagent", sessionId}`. Before the
+bridge read any of it, a subagent under v2 was invisible: no launch row,
+and its calls sent under a session the IDE does not know.
+
+The bridge turns it back into v1's one session (`acp2.js`, "subagents"):
+the prompt becomes the launching tool call (`Agent`, titled by its
+description, kind `think`, as v1's), the subagent's calls and terminals go
+to the root session with `parentToolUseId` stamped on every update (v2
+gives it only on the first), its requests are the root session's, a Stop
+of its command goes to its own session, and a background listing
+completes the launch as v1's completes at once. What v2 alone says rides
+on the launch as `_meta.tasteSubagent`
+(`taste_core::agent_host::SUBAGENT_META`): the model, the state and stop
+reason, the error, a handback, and the subagent's last message, which is
+what its launcher was given. `chat/subagents.rs` reads it: a background
+subagent's end, which v1 never said, now is. A replay (`session/resume`
+from the start) sends the same, so a loaded conversation draws its
+subagents and their calls, which v1's replay never did, though not which
+ran in the background. v2 reports no tokens, duration, or tool-use count
+for a subagent in any form (the adapter strips `<usage>` from what it
+shows, and parsing what the model reads is not an interface), so under v2
+the tab has none. Checked live: a foreground and a background subagent,
+and the same conversation loaded by a fresh adapter.
 
 **Stop, for a command in the background.** A v2 `terminal_update` with
 `capabilities.cancel`, which the adapter gives a command while it runs in
@@ -226,13 +259,22 @@ where the command and its output already are, and a row on the Tasks pane
 would show the same command twice.
 
 **What is lost under v2, for now.** Compaction steps lose the tokens freed
-and the trigger, which the adapter sends only to its own clients. `notice`,
-`subagent_update`, and the `background` list are not passed on (the list is
-kept by the bridge; a background command's Stop comes from its terminal's
-own `capabilities.cancel` instead). A turn the agent starts with no prompt
-waiting, which v1 has no word for, is not tracked as a turn. Before the
-switch goes on by default: a turn that runs tools, lived on v2 with a
-credential, and a conversation begun on v1 and resumed on v2.
+and the trigger, which the adapter sends only to its own clients. A
+subagent's tokens, duration, and tool-use count are not sent (above).
+`notice` and the `background` list are not passed on (the list is kept by
+the bridge; a background command's Stop comes from its terminal's own
+`capabilities.cancel` instead, and a background subagent from its entry).
+A subagent's prose is not sent, as v1 never sent it. A turn the agent
+starts with no prompt waiting, which v1 has no word for, is not tracked as
+a turn: a background subagent's end can start one, whose messages reach
+the chat with no turn around them.
+
+Before the switch goes on by default, the plan asked for two checks, and
+both are done: a turn that runs tools, lived on v2 with a credential
+(above), and a conversation begun on v1 and resumed on v2 (2026-12-06: a
+v1 turn that ran a command, then a fresh adapter on v2 behind the bridge
+loading it, the history replayed as v1, and a v2 turn that remembered what
+the command printed).
 
 ## Phases
 

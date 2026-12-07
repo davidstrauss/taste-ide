@@ -794,8 +794,9 @@ impl ChatPane {
             });
             body.append(&plain(why));
         } else if let Some(result) = &agent.result {
-            // A foreground launch's own answer, when no report came apart
-            // from it — which is what the agent was given back.
+            // What the agent was given back, when no report came apart
+            // from it: a foreground launch's answer, or, under ACP v2, any
+            // subagent's last message (`subagents.rs`).
             section("Returned");
             prose(result, "Open what it returned in the editor", "returned");
         } else if agent.state == State::Ended {

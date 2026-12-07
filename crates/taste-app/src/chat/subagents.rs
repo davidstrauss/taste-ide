@@ -47,6 +47,17 @@
 //! duration; and ACP has no way for a client to stop one subagent — Stop
 //! cancels the turn (`session/cancel`), which Claude Code ends its
 //! subagents with.
+//!
+//! **Under ACP v2** (`TASTE_ACP_V2`) Claude Code runs each subagent as a
+//! session of its own, and the agent host's bridge (`acp2.js`) turns that
+//! back into the shape above: the launch a tool call, the subagent's own
+//! calls stamped with it. What v2 alone says rides on the launch as
+//! `_meta.tasteSubagent` ([`taste_core::agent_host::SUBAGENT_META`]): the
+//! model, how the subagent ended — background ones included, which v1
+//! never said —, why it failed, what it handed back, and its last message,
+//! which is what its launcher was given and is kept as what it returned.
+//! v2 reports no tokens, duration, or tool-use count for a subagent, so
+//! under v2 the tab has none.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -430,10 +441,20 @@ impl Subagents {
                 agent.report = Some(report);
             }
         }
+        let facts = seen
+            .meta
+            .and_then(|meta| meta.get(taste_core::agent_host::SUBAGENT_META))
+            .and_then(Value::as_object);
+        let fact = |key: &str| {
+            facts
+                .and_then(|facts| facts.get(key))
+                .and_then(Value::as_str)
+        };
         let stopped = claude
             .and_then(|c| c.get("nonExecutionKind"))
             .and_then(Value::as_str)
-            .is_some_and(|kind| matches!(kind, "interrupted" | "cancelled"));
+            .is_some_and(|kind| matches!(kind, "interrupted" | "cancelled"))
+            || fact("stopReason") == Some("cancelled");
         let words = seen.content.and_then(content_words);
         match seen.status {
             // A background launch completes as it starts: the subagent
@@ -456,6 +477,29 @@ impl Subagents {
                 }
             }
             _ => {}
+        }
+        // What the v2 bridge says, which outranks what a status implies:
+        // a background subagent's end among it.
+        if let Some(model) = fact("model").map(str::trim).filter(|m| !m.is_empty()) {
+            agent.model = Some(model.to_string());
+        }
+        if let Some(report) = text_of(facts.and_then(|facts| facts.get("report"))) {
+            agent.report = Some(report);
+        }
+        if fact("state") == Some("idle") {
+            if let Some(last) = text_of(facts.and_then(|facts| facts.get("lastMessage"))) {
+                agent.result = Some(last);
+            }
+            match fact("stopReason") {
+                Some("cancelled") => agent.state = State::Stopped,
+                Some("error") => {
+                    agent.state = State::Failed;
+                    if let Some(why) = text_of(facts.and_then(|facts| facts.get("error"))) {
+                        agent.why = Some(why);
+                    }
+                }
+                _ => agent.state = State::Finished,
+            }
         }
         self.changed(at);
     }
@@ -721,6 +765,94 @@ mod tests {
         }
         agents.tool(seen("c", None, Some(ToolCallStatus::Completed), None, None));
         assert_eq!(agents.order(), vec![1, 0, 2]);
+    }
+
+    /// Under ACP v2 the bridge's `tasteSubagent` says what v1's
+    /// `toolResponse` did, and how a background one ended, which v1 never
+    /// said: the updates are the bridge's output for a live turn with a
+    /// foreground subagent and a background one.
+    #[test]
+    fn a_subagent_under_v2_is_told_through_its_launch() {
+        let mut agents = Subagents::default();
+        let input = serde_json::json!({
+            "description": "Count files",
+            "subagent_type": "general-purpose",
+            "prompt": "Count them.",
+        });
+        let facts = |facts: Value| {
+            meta(serde_json::json!({
+                "claudeCode": { "toolName": "Agent" },
+                "tasteSubagent": facts,
+            }))
+        };
+        let running = facts(serde_json::json!({
+            "session": "c1", "state": "running", "model": "Haiku 5.5" }));
+        agents.tool(seen(
+            "L1",
+            Some("Agent"),
+            Some(ToolCallStatus::InProgress),
+            Some(&input),
+            Some(&running),
+        ));
+        assert_eq!(agents.list()[0].state, State::Running);
+        assert_eq!(agents.list()[0].model.as_deref(), Some("Haiku 5.5"));
+        let done = facts(serde_json::json!({
+            "session": "c1", "state": "idle", "stopReason": "end_turn",
+            "model": "Haiku 5.5", "lastMessage": "There are 3 files." }));
+        agents.tool(seen(
+            "L1",
+            None,
+            Some(ToolCallStatus::Completed),
+            Some(&input),
+            Some(&done),
+        ));
+        let agent = &agents.list()[0];
+        assert_eq!(agent.state, State::Finished);
+        assert_eq!(agent.result.as_deref(), Some("There are 3 files."));
+        assert_eq!(agent.tokens, None, "v2 reports none");
+
+        // A background one ends when the bridge says so, after its turn.
+        let background = serde_json::json!({
+            "description": "Read notes", "prompt": "Read it.", "run_in_background": true });
+        let started = facts(serde_json::json!({ "session": "c2", "state": "running" }));
+        agents.tool(seen(
+            "L2",
+            Some("Agent"),
+            Some(ToolCallStatus::Completed),
+            Some(&background),
+            Some(&started),
+        ));
+        assert_eq!(agents.list()[1].state, State::Running);
+        agents.settle();
+        assert_eq!(agents.list()[1].state, State::Ended);
+        let failed = facts(serde_json::json!({
+            "session": "c2", "state": "idle", "stopReason": "error", "error": "it broke",
+            "report": "Partial findings." }));
+        agents.tool(seen("L2", None, None, None, Some(&failed)));
+        let agent = &agents.list()[1];
+        assert_eq!(agent.state, State::Failed);
+        assert_eq!(agent.why.as_deref(), Some("it broke"));
+        assert_eq!(agent.report.as_deref(), Some("Partial findings."));
+
+        // A foreground one stopped is stopped, not failed.
+        let slow = serde_json::json!({ "description": "Slow", "prompt": "Wait." });
+        agents.tool(seen(
+            "L3",
+            Some("Agent"),
+            Some(ToolCallStatus::InProgress),
+            Some(&slow),
+            None,
+        ));
+        let cancelled = facts(serde_json::json!({
+            "session": "c3", "state": "idle", "stopReason": "cancelled" }));
+        agents.tool(seen(
+            "L3",
+            None,
+            Some(ToolCallStatus::Failed),
+            None,
+            Some(&cancelled),
+        ));
+        assert_eq!(agents.list()[2].state, State::Stopped);
     }
 
     #[test]

@@ -183,7 +183,83 @@ assert.deepStrictEqual(u, [{ sessionUpdate: 'plan', entries: [{ content: 'a', pr
 assert.deepStrictEqual(updates(up(upd('s1', { sessionUpdate: 'plan_removed', planId: 'todo' }))), [{ sessionUpdate: 'plan', entries: [] }]);
 // What v1 has no word for is not sent.
 assert.deepStrictEqual(up(upd('s1', { sessionUpdate: 'notice', text: 'x' })), []);
-assert.deepStrictEqual(up(upd('s1', { sessionUpdate: 'subagent_update', sessionId: 'c' })), []);
+
+// A subagent, a session of its own on v2, as v1's one session has it: its
+// prompt the launching call, its own calls under it, and what only v2 says
+// on the launch as tasteSubagent. The shapes are the pinned adapter's own,
+// as a live turn with a foreground and a background subagent sent them.
+assert.deepStrictEqual(up(upd('s1', { sessionUpdate: 'subagent_update', sessionId: 'c1', title: 'Count files',
+  description: 'general-purpose', capabilities: { cancel: {} }, state: { state: 'running', background: [] } })), []);
+assert.deepStrictEqual(up(upd('c1', { sessionUpdate: 'state_update', state: 'running', background: [] })), []);
+const prompt = (session, to, id, text) => upd(session, { sessionUpdate: 'session_message', messageId: id,
+  senderSessionId: 's1', recipientSessionId: to, content: [{ type: 'text', text }] });
+u = updates(up(prompt('s1', 'c1', 'L1', 'Count them.')));
+assert.deepStrictEqual(u, [{ sessionUpdate: 'tool_call', toolCallId: 'L1', title: 'Count files', kind: 'think',
+  status: 'in_progress', rawInput: { description: 'Count files', subagent_type: 'general-purpose', prompt: 'Count them.' },
+  content: [], _meta: { claudeCode: { toolName: 'Agent' }, tasteSubagent: { session: 'c1', state: 'running' } } }]);
+// The subagent's own view of its prompt is not the client's.
+assert.deepStrictEqual(up(prompt('c1', 'c1', 'L1', 'Count them.')), []);
+u = updates(up(upd('c1', { sessionUpdate: 'config_option_update', configOptions: [{ configId: 'model', name: 'Model',
+  category: 'model', type: 'select', currentValue: 'haiku', options: [{ value: 'haiku', name: 'Haiku 5.5' }] }] })));
+assert.strictEqual(u[0].toolCallId, 'L1');
+assert.strictEqual(u[0]._meta.tasteSubagent.model, 'Haiku 5.5');
+// Its calls are the root session's, stamped with the launch, on every
+// update, though v2 names the parent only on the first.
+list = up(upd('c1', { sessionUpdate: 'tool_call_update', toolCallId: 'T1', name: 'Bash', status: 'pending',
+  title: 'ls', kind: 'execute', rawInput: { command: 'ls' }, _meta: { claudeCode: { parentToolUseId: 'L1' } } }));
+assert.strictEqual(only(list).params.sessionId, 's1');
+assert.strictEqual(list[0].params.update._meta.claudeCode.parentToolUseId, 'L1');
+list = up(upd('c1', { sessionUpdate: 'tool_call_update', toolCallId: 'T1', status: 'completed',
+  _meta: { claudeCode: { toolName: 'Bash' } } }));
+assert.strictEqual(only(list).params.sessionId, 's1');
+assert.strictEqual(list[0].params.update._meta.claudeCode.parentToolUseId, 'L1');
+// Its prose is not v1's, but its last message is kept for its end.
+assert.deepStrictEqual(up(upd('c1', { sessionUpdate: 'agent_message_chunk', messageId: 'w1',
+  content: { type: 'text', text: 'There are 3' } })), []);
+up(upd('c1', { sessionUpdate: 'agent_message_chunk', messageId: 'w1', content: { type: 'text', text: ' files.' } }));
+u = updates(up(upd('s1', { sessionUpdate: 'subagent_update', sessionId: 'c1',
+  state: { state: 'idle', stopReason: 'end_turn', background: [] } })));
+assert.strictEqual(u[0].status, 'completed');
+assert.deepStrictEqual(u[0]._meta.tasteSubagent, { session: 'c1', state: 'idle', stopReason: 'end_turn',
+  model: 'Haiku 5.5', lastMessage: 'There are 3 files.' });
+u = updates(up(upd('s1', { sessionUpdate: 'session_message', messageId: 'L1:reply', senderSessionId: 'c1',
+  recipientSessionId: 's1', content: [{ type: 'text', text: 'There are 3 files.' }] })));
+assert.deepStrictEqual(u[0].content, [{ type: 'content', content: { type: 'text', text: 'There are 3 files.' } }]);
+
+// A background one: its launch done once the parent lists it, its end
+// said all the same, and a command of its stopped in its own session.
+up(upd('s1', { sessionUpdate: 'subagent_update', sessionId: 'c2', title: 'Read notes', description: 'general-purpose',
+  state: { state: 'running', background: [] } }));
+up(prompt('s1', 'c2', 'L2', 'Read it.'));
+u = updates(up(upd('s1', { sessionUpdate: 'state_update', state: 'running', background: [{ type: 'subagent', sessionId: 'c2' }] })));
+assert.strictEqual(u[0].toolCallId, 'L2');
+assert.strictEqual(u[0].status, 'completed');
+assert.strictEqual(u[0].rawInput.run_in_background, true);
+up(upd('c2', { sessionUpdate: 'terminal_update', terminalId: 'T2', command: 'sleep 9' }));
+assert.deepStrictEqual(only(down({ jsonrpc: '2.0', id: 40, method: '_taste/terminal_cancel',
+  params: { sessionId: 's1', terminalId: 'T2' } })).params, { sessionId: 'c2', terminalId: 'T2' });
+// A permission it asks for is asked in the root session.
+m = only(up({ jsonrpc: '2.0', id: 41, method: 'session/request_permission', params: { sessionId: 'c2',
+  subject: { type: 'tool_call', toolCall: { toolCallId: 'T2', title: 'sleep 9' } }, options: [] } }));
+assert.strictEqual(m.params.sessionId, 's1');
+u = updates(up(upd('s1', { sessionUpdate: 'subagent_update', sessionId: 'c2',
+  state: { state: 'idle', stopReason: 'error', error: { code: -32603, message: 'it broke' }, background: [] } })));
+assert.strictEqual(u[0].status, 'completed');
+assert.strictEqual(u[0]._meta.tasteSubagent.stopReason, 'error');
+assert.strictEqual(u[0]._meta.tasteSubagent.error, 'it broke');
+// A report handed back, and a later message to it, as v1's SendMessage.
+u = updates(up(upd('s1', { sessionUpdate: 'session_message', messageId: 'H1', senderSessionId: 'c2',
+  recipientSessionId: 's1', content: [{ type: 'text', text: 'Partial findings.' }] })));
+assert.strictEqual(u[0]._meta.tasteSubagent.report, 'Partial findings.');
+u = updates(up(prompt('s1', 'c2', 'M1', 'Try again.')));
+assert.strictEqual(u[0].toolCallId, 'M1');
+assert.strictEqual(u[0]._meta.claudeCode.toolName, 'SendMessage');
+// A foreground one stopped ends as a failed launch, said as stopped.
+up(upd('s1', { sessionUpdate: 'subagent_update', sessionId: 'c3', title: 'Slow', state: { state: 'running' } }));
+up(prompt('s1', 'c3', 'L3', 'Wait.'));
+u = updates(up(upd('s1', { sessionUpdate: 'subagent_update', sessionId: 'c3', state: { state: 'idle', stopReason: 'cancelled' } })));
+assert.strictEqual(u[0].status, 'failed');
+assert.strictEqual(u[0]._meta.tasteSubagent.stopReason, 'cancelled');
 
 // An agent that answers initialize in v1 is passed through from then on.
 const v1 = acp2.make();

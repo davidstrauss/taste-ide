@@ -3775,6 +3775,55 @@ mod tests {
             "the command reaches the agent absolute: {named:?}"
         );
 
+        // A subagent, a session of its own on v2, is the root session's
+        // in v1: its launch a tool call, its own call under it, its prose
+        // not sent, and its turn not taken for the conversation's.
+        acp.send(prompt(30, &session, "/subagent")).await;
+        let (said, end) = acp.until(|l| l["msg"]["id"] == 30).await;
+        assert_eq!(end["msg"]["result"]["stopReason"], "end_turn", "{end}");
+        let updates: Vec<&serde_json::Value> = said
+            .iter()
+            .filter(|l| l["msg"]["method"] == "session/update")
+            .map(|l| &l["msg"]["params"])
+            .collect();
+        assert!(
+            updates.iter().all(|p| p["sessionId"] == session.as_str()),
+            "{said:?}"
+        );
+        let calls: Vec<(&str, &str)> = updates
+            .iter()
+            .filter(|p| p["update"]["sessionUpdate"] == "tool_call")
+            .map(|p| {
+                let u = &p["update"];
+                (
+                    u["toolCallId"].as_str().unwrap_or(""),
+                    u["_meta"]["claudeCode"]["parentToolUseId"]
+                        .as_str()
+                        .unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [("launch-1", ""), ("kid-call", "launch-1")],
+            "{said:?}"
+        );
+        let last = updates
+            .iter()
+            .rev()
+            .find(|p| p["update"]["toolCallId"] == "launch-1")
+            .unwrap();
+        assert_eq!(last["update"]["status"], "completed", "{last}");
+        assert_eq!(
+            last["update"]["_meta"][taste_core::agent_host::SUBAGENT_META]["lastMessage"],
+            "Three.",
+            "{last}"
+        );
+        assert!(
+            !said.iter().filter_map(text_of).any(|t| t == "Three."),
+            "the subagent's prose is not the conversation's: {said:?}"
+        );
+
         // A turn the attachment leaves, and the one that comes back.
         acp.send(prompt(4, &session, "/slow 8 150")).await;
         let mut have = 0;
@@ -3795,6 +3844,11 @@ mod tests {
         let attached = &answer["attached"];
         assert_eq!(attached["initialize"]["protocolVersion"], 1, "{answer}");
         assert_eq!(attached["sessions"][0]["session"], session.as_str());
+        assert_eq!(
+            attached["sessions"].as_array().map(Vec::len),
+            Some(1),
+            "a subagent's session is not one of the conversation's: {answer}"
+        );
         assert_eq!(attached["turn"]["session"], session.as_str(), "{answer}");
         let (rest, end) = acp.until(|l| l.get("ended").is_some()).await;
         assert_eq!(end["ended"]["result"]["stopReason"], "end_turn", "{end}");

@@ -122,8 +122,8 @@ in `crates/taste-acp/src/relocate.rs`, `AgentOwnedTerminals` in
 late), the chat step's Stop in `crates/taste-app/src/chat/{rows,model}.rs`,
 `ide_exec`, `ide_exec_output`, `task_output`, and `wait` in
 `crates/taste-mcp/src/server.rs` with `readfilter.rs`, the board's exit
-code in `crates/taste-core/src/tasks.rs`, and next `chat/subagents.rs` for
-`subagent_update`.
+code in `crates/taste-core/src/tasks.rs`, and the Subagents tab's model in
+`crates/taste-app/src/chat/subagents.rs` (`tasteSubagent`).
 
 **Landed:**
 - A refused agent launch keeps the conversation's resume id for the next
@@ -160,8 +160,21 @@ code in `crates/taste-core/src/tasks.rs`, and next `chat/subagents.rs` for
   supervisor's config-port test picks its port below the kernel's
   ephemeral range, where a parallel test's port 0 once took it.
 
-**In flight:** `subagent_update` into the fields the Subagents tab reads,
-the one gap before v2 can be on by default.
+- Subagents under v2, which were invisible there: the adapter runs each as
+  a session of its own, with no launch call. The bridge turns that back
+  into v1's one session (the prompt the launch, the subagent's calls under
+  it) and puts what v2 alone says on the launch as `tasteSubagent`
+  (`taste_core::agent_host::SUBAGENT_META`): the model, how it ended
+  (background ones too, which v1 never said), the error, a handback, and
+  its last message. v2 sends no tokens, duration, or tool-use count for a
+  subagent. Checked live, and through a load by a fresh adapter.
+
+- A conversation begun on v1 comes back on v2, checked live: the last
+  check the plan asked for before v2 goes on by default.
+
+**In flight:** nothing. Whether `TASTE_ACP_V2` goes on by default is
+David's call; what v2 still loses is in docs/spikes/acp-v2.md, "What is
+lost under v2, for now".
 
 **For the others:** what the IDE reads from an agent is still v1, and stays
 so: under v2 the host's bridge makes it. A v2 message the bridge has no

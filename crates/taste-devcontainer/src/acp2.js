@@ -137,6 +137,10 @@ const acp2 = (() => {
       modes: new Map(),
       plans: new Map(),
       background: new Map(),
+      // Subagents, each a session of its own on v2, by that session's id.
+      kids: new Map(),
+      // A subagent's terminal, by its id: the session to stop it in.
+      kidTerms: new Map(),
     };
     const call = (session, id) => st.calls.get(session + ' ' + id);
     // A terminal: its tool call once one names it, the output already
@@ -197,7 +201,9 @@ const acp2 = (() => {
             configId: option ? option.configId : 'mode', type: 'id', value: p.modeId });
         }
         case '_taste/terminal_cancel':
-          return as('terminal/cancel', { sessionId: p.sessionId, terminalId: p.terminalId });
+          // A subagent's command is stopped in the subagent's session.
+          return as('terminal/cancel', { sessionId: st.kidTerms.get(p.terminalId) || p.sessionId,
+            terminalId: p.terminalId });
         case 'session/set_config_option':
           return as('session/set_config_option', { ...p,
             type: p.type || (typeof p.value === 'boolean' ? 'boolean' : 'id') });
@@ -422,9 +428,167 @@ const acp2 = (() => {
         : { sessionUpdate: 'tool_call_update', toolCallId: u.compactionId, status, ...content,
           _meta: { claudeCode: { toolName: 'compact' } } })];
     };
+    // --- subagents ---------------------------------------------------------
+    // v2 runs each subagent as a session of its own, announced on its
+    // parent's with `subagent_update`, its prompt a `session_message`, its
+    // own work on its session, and its launching call never shown. v1 has
+    // one session: the launch is a tool call (`Agent`, titled by its
+    // description, kind `think`, its input the description, type, and
+    // prompt), and the subagent's own calls are the conversation's, each
+    // stamped with the launch's id as `parentToolUseId`. So the prompt
+    // becomes the launch, the subagent's calls and terminals move to the
+    // root session under its launch, and what v2 alone says of it — its
+    // model, its state and how it ended, what it reported, and its last
+    // message — rides on the launch as `tasteSubagent`
+    // (`taste_core::agent_host::SUBAGENT_META`). Its prose and its own
+    // state are not sent, as v1 sent neither.
+    const MAX_KIDS = 1024;
+    const kidMeta = (kid) => ({
+      claudeCode: { toolName: 'Agent', ...(kid.above ? { parentToolUseId: kid.above } : {}) },
+      tasteSubagent: {
+        session: kid.session,
+        state: kid.state,
+        ...(kid.stopReason ? { stopReason: kid.stopReason } : {}),
+        ...(kid.error ? { error: kid.error } : {}),
+        ...(kid.model ? { model: kid.model } : {}),
+        ...(kid.report ? { report: kid.report } : {}),
+        ...(kid.state === 'idle' && kid.said && kid.said.text.trim() ? { lastMessage: kid.said.text.trim() } : {}),
+      },
+    });
+    const kidInput = (kid) => ({ description: kid.title, ...(kid.role ? { subagent_type: kid.role } : {}),
+      prompt: kid.prompt, ...(kid.background ? { run_in_background: true } : {}) });
+    // A background launch is done once it starts, as v1's is; a foreground
+    // one ends with its subagent's work.
+    const kidStatus = (kid) => {
+      if (kid.background) return 'completed';
+      if (kid.state !== 'idle') return 'in_progress';
+      return kid.stopReason === 'error' || kid.stopReason === 'cancelled' ? 'failed' : 'completed';
+    };
+    const kidContent = (kid) => {
+      const words = kid.reply || (kidStatus(kid) === 'failed' && kid.error) || null;
+      return words ? [{ type: 'content', content: { type: 'text', text: words } }] : null;
+    };
+    const launch = (kid, first) => {
+      const meta = kidMeta(kid);
+      const content = kidContent(kid);
+      const c = st.calls.get(kid.root + ' ' + kid.launch) || { meta: {}, name: 'Agent', title: '', content: [] };
+      c.meta = meta;
+      c.title = kid.title || 'Agent';
+      if (content) c.content = content;
+      st.calls.set(kid.root + ' ' + kid.launch, c);
+      return [note(kid.root, first
+        ? { sessionUpdate: 'tool_call', toolCallId: kid.launch, title: c.title, kind: 'think', status: kidStatus(kid),
+          rawInput: kidInput(kid), content: c.content, _meta: meta }
+        : { sessionUpdate: 'tool_call_update', toolCallId: kid.launch, title: c.title, status: kidStatus(kid),
+          rawInput: kidInput(kid), ...(content ? { content } : {}), _meta: meta })];
+    };
+    const relaunch = (kid) => (kid.launch ? launch(kid, false) : []);
+    const subagent = (session, u) => {
+      if (typeof u.sessionId !== 'string') return [];
+      let kid = st.kids.get(u.sessionId);
+      if (!kid) {
+        const parent = st.kids.get(session);
+        kid = { session: u.sessionId, root: parent ? parent.root : session, parent: session,
+          above: parent ? parent.launch : null, launch: null, title: '', role: '', prompt: '',
+          background: false, state: 'running', stopReason: null, error: null, model: null,
+          report: null, reply: null, said: null };
+        st.kids.set(u.sessionId, kid);
+        if (st.kids.size > MAX_KIDS) st.kids.delete(st.kids.keys().next().value);
+      }
+      if (typeof u.title === 'string') kid.title = u.title;
+      if (typeof u.description === 'string') kid.role = u.description;
+      if (obj(u.state)) {
+        kid.state = u.state.state;
+        kid.stopReason = u.state.stopReason || null;
+        if (obj(u.state.error) && u.state.error.message) kid.error = u.state.error.message;
+        else if (kid.state === 'running') kid.error = null;
+      }
+      return relaunch(kid);
+    };
+    // A message between sessions, read on the side that is not the
+    // subagent's: a prompt from its launcher, or a reply or report to it.
+    const message = (session, u) => {
+      const to = st.kids.get(u.recipientSessionId);
+      const from = st.kids.get(u.senderSessionId);
+      const said = words(u.content);
+      if (to && session === u.senderSessionId) {
+        if (!to.launch) {
+          to.launch = u.messageId;
+          to.prompt = said;
+          return launch(to, true);
+        }
+        // A later message to a subagent already running, as v1 drew
+        // SendMessage: a call of its sender's.
+        const sender = st.kids.get(session);
+        const meta = { claudeCode: { toolName: 'SendMessage', ...(sender && sender.launch ? { parentToolUseId: sender.launch } : {}) } };
+        return [note(to.root, { sessionUpdate: 'tool_call', toolCallId: u.messageId, title: 'Message to ' + (to.title || 'subagent'),
+          kind: 'other', status: 'completed', rawInput: { to: to.title, message: said },
+          content: [{ type: 'content', content: { type: 'text', text: said } }], _meta: meta })];
+      }
+      if (from && session === u.recipientSessionId) {
+        if (from.launch && u.messageId === from.launch + ':reply') from.reply = said;
+        else from.report = said;
+        return relaunch(from);
+      }
+      return [];
+    };
+    // What a subagent's own session says: its calls and terminals, moved to
+    // the root session under its launch; its model; its last message.
+    const fromKid = (kid, u) => {
+      const kind = u.sessionUpdate;
+      switch (kind) {
+        case 'tool_call_update':
+        case 'tool_call_content_chunk':
+        case 'terminal_update':
+        case 'terminal_output_chunk': {
+          if (kind === 'terminal_update' || kind === 'terminal_output_chunk') {
+            st.kidTerms.set(u.terminalId, kid.session);
+            if (st.kidTerms.size > 4096) st.kidTerms.delete(st.kidTerms.keys().next().value);
+          }
+          const out = update(kid.root, u);
+          if (!kid.launch) return out;
+          // v2's `_meta` names only what changed, so a later update's
+          // `claudeCode` can lack the parent the first one gave.
+          for (const n of out) {
+            const x = n.params && n.params.update;
+            if (!x || !obj(x._meta)) continue;
+            const claude = obj(x._meta.claudeCode) ? x._meta.claudeCode : {};
+            if (claude.parentToolUseId) continue;
+            x._meta = { ...x._meta, claudeCode: { ...claude, parentToolUseId: kid.launch } };
+          }
+          return out;
+        }
+        case 'config_option_update': {
+          const model = (u.configOptions || []).find((o) => obj(o) && o.category === 'model');
+          const type = (u.configOptions || []).find((o) => obj(o) && o.configId === 'agent');
+          let changed = false;
+          if (model && model.currentValue != null) {
+            const entry = (model.options || []).find((o) => obj(o) && o.value === model.currentValue);
+            const name = (entry && entry.name) || String(model.currentValue);
+            if (name !== kid.model) { kid.model = name; changed = true; }
+          }
+          if (type && type.currentValue != null && !kid.role) { kid.role = String(type.currentValue); changed = true; }
+          return changed ? relaunch(kid) : [];
+        }
+        case 'agent_message':
+        case 'agent_message_chunk': {
+          if (!kid.said || kid.said.id !== u.messageId) kid.said = { id: u.messageId, text: '' };
+          const items = Array.isArray(u.content) ? u.content : [u.content];
+          kid.said.text += words(items);
+          return [];
+        }
+        default:
+          return [];
+      }
+    };
+
     const update = (session, u) => {
       if (!obj(u)) return [];
       const kind = u.sessionUpdate;
+      if (kind === 'subagent_update') return subagent(session, u);
+      if (kind === 'session_message') return message(session, u);
+      const kid = st.kids.get(session);
+      if (kid) return fromKid(kid, u);
       if (SAME.has(kind)) return [note(session, u)];
       switch (kind) {
         case 'user_message': {
@@ -486,9 +650,20 @@ const acp2 = (() => {
         }
         case 'compaction_update':
           return compaction(session, u);
-        case 'state_update':
-          if (own(u, 'background') && u.background !== null) st.background.set(session, u.background || []);
-          return u.state === 'idle' ? idle(session, u) : [];
+        case 'state_update': {
+          const out = [];
+          if (own(u, 'background') && u.background !== null) {
+            st.background.set(session, u.background || []);
+            // A subagent in the background list was launched to run there.
+            for (const item of u.background || []) {
+              const kid = obj(item) && item.type === 'subagent' && st.kids.get(item.sessionId);
+              if (!kid || kid.background) continue;
+              kid.background = true;
+              out.push(...relaunch(kid));
+            }
+          }
+          return u.state === 'idle' ? out.concat(idle(session, u)) : out;
+        }
         default:
           return [];
       }
@@ -515,6 +690,11 @@ const acp2 = (() => {
     const up = (m) => {
       if (!st.on || !obj(m)) return [m];
       if (m.method === undefined) return m.id !== undefined ? response(m) : [m];
+      // A subagent's request (a permission, a question) is its root
+      // session's, the only one the client knows.
+      if (m.method !== 'session/update' && obj(m.params) && st.kids.has(m.params.sessionId)) {
+        m = { ...m, params: { ...m.params, sessionId: st.kids.get(m.params.sessionId).root } };
+      }
       if (m.method === 'session/update') {
         const p = m.params || {};
         return update(p.sessionId, p.update);

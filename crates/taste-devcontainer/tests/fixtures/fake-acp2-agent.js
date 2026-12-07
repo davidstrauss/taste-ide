@@ -8,6 +8,9 @@
 // Prompts it understands (anything else is echoed back as one message):
 //   /slow N MS   N chunks, MS apart ("part 0 ", "part 1 ", …)
 //   /servers     a message naming each stdio MCP server's command
+//   /subagent    a subagent, as v2 runs one: a session of its own,
+//                announced, prompted, one tool call and a message on its
+//                session, then idle and its reply
 // A `session/prompt` is said back as a `user_message`, then answered at once
 // with a message id; the turn ends with `state_update` `idle`, as v2 has it.
 const readline = require('readline');
@@ -34,6 +37,23 @@ const turn = async (sid, text) => {
       update(sid, { sessionUpdate: 'agent_message_chunk', messageId: id, content: { type: 'text', text: 'part ' + i + ' ' } });
       await sleep(Number(slow[2]));
     }
+  } else if (text === '/subagent') {
+    const kid = 'kid-' + (++messages);
+    update(sid, { sessionUpdate: 'subagent_update', sessionId: kid, title: 'Count files',
+      description: 'general-purpose', capabilities: { cancel: {} }, state: { state: 'running', background: [] } });
+    const message = { sessionUpdate: 'session_message', messageId: 'launch-1', senderSessionId: sid,
+      recipientSessionId: kid, content: [{ type: 'text', text: 'Count them.' }] };
+    update(sid, message);
+    update(kid, message);
+    update(kid, { sessionUpdate: 'state_update', state: 'running', background: [] });
+    update(kid, { sessionUpdate: 'tool_call_update', toolCallId: 'kid-call', name: 'Bash', title: 'ls',
+      kind: 'execute', status: 'pending', rawInput: { command: 'ls' }, _meta: { claudeCode: { parentToolUseId: 'launch-1' } } });
+    update(kid, { sessionUpdate: 'tool_call_update', toolCallId: 'kid-call', status: 'completed' });
+    update(kid, { sessionUpdate: 'agent_message_chunk', messageId: 'kid-said', content: { type: 'text', text: 'Three.' } });
+    update(sid, { sessionUpdate: 'subagent_update', sessionId: kid, state: { state: 'idle', stopReason: 'end_turn', background: [] } });
+    update(kid, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn', background: [] });
+    update(sid, { sessionUpdate: 'session_message', messageId: 'launch-1:reply', senderSessionId: kid,
+      recipientSessionId: sid, content: [{ type: 'text', text: 'Three.' }] });
   } else if (text === '/servers') {
     say(sid, (servers.get(sid) || []).map((s) => s.type + ' ' + s.command).join(', '));
   } else {
