@@ -3914,15 +3914,24 @@ mod tests {
             println!("no node here — skipped");
             return;
         }
+        // A hold long enough that an attachment made right after a drop is
+        // within it however loaded the machine; one that runs out is
+        // waited for by its mark in the journal, not by a time.
+        fn held(env: &EnvironmentId, node: &str) -> Vec<String> {
+            let mut argv = host_argv(env, node, Duration::from_millis(3000), HOST_PROTOCOL);
+            argv.push(format!("busy:{}", test_busy(env).display()));
+            argv
+        }
         let env = fresh("kept");
-        let attach = || {
-            EnvChannel::start_via(
-                env.clone(),
-                &Launch::Here,
-                "node",
-                quick_host,
-                Echo::new("K"),
-            )
+        let attach =
+            || EnvChannel::start_via(env.clone(), &Launch::Here, "node", held, Echo::new("K"));
+        let journal = environment::container_channel_dir(&env).join("agents/chat.journal");
+        let kept_marks = || {
+            std::fs::read_to_string(&journal)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains(r#""kind":"kept""#))
+                .count()
         };
         let a = attach().await.unwrap();
         let pid = a.host_pid();
@@ -3945,9 +3954,17 @@ mod tests {
                 .until(|l| l["msg"]["method"].is_string() && l["msg"]["id"].is_number())
                 .await;
             have = asked["seq"].as_u64().unwrap();
+            let before = kept_marks();
             drop(acp);
             drop(channel);
-            tokio::time::sleep(Duration::from_millis(1400)).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while kept_marks() == before {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the host never answered {ask} itself"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             channel = attach().await.unwrap();
             let (talk, _) = attach_agent(&channel, "chat", have).await;
             acp = talk;
@@ -3971,7 +3988,6 @@ mod tests {
             .await;
         drop(acp);
         drop(channel);
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let channel = attach().await.unwrap();
         let (mut acp, _) = attach_agent(&channel, "chat", asked["seq"].as_u64().unwrap()).await;
         let (_, again) = acp.until(|l| l["again"] == true).await;

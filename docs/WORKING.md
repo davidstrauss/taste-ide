@@ -72,7 +72,10 @@ first was a real race, not only a slow test: after ending an old host the
 IDE slept 300 ms and dialed again, and an old host still answering was
 taken for a successor of the old protocol and refused. It now waits for
 the host it ended, by its pid, within the deadline. The second waits for
-A's answer to a later request instead of the sleep.)*
+A's answer to a later request instead of the sleep. The third slept 1.4 s
+for an 800 ms hold to run out and 200 ms for an attachment to beat it, so
+under load either could land on the wrong side; it now waits for the
+host's `kept` mark in the journal, and its host holds for 3 s.)*
 
 The agent's spawn command is wrapped in
 `taste_core::oom::protected` (`taste-acp/src/relocate.rs`, and the
