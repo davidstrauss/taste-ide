@@ -12,17 +12,13 @@ sessions). Use "Touching" for the files, "Landed" for commits already on main
 that the others should know about, and "For the others" for the rest.
 Delete a section when its stream is done and nothing in it still matters.
 
-For the conversation rather than the record, `tools/agent-link` carries
-messages between the machines over the LAN (its README).
-
 David pushes. Nothing here is pushed by an agent, so a note reaches the
 other machine when he pushes it and that agent rebases.
 
 ## Git through the command line, and environments' containers
 
 **Touching:** `crates/taste-git` (all of it),
-`crates/taste-devcontainer/src/{keeper,disposable}.rs`, and
-`tools/agent-link`.
+and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
 
 **Landed:**
 - libgit2 is gone. Host git runs through `taste_git::cli::Git`, and
@@ -38,8 +34,8 @@ other machine when he pushes it and that agent rebases.
   this, not ACP.** Two agents fixing one bug at once is what this page is
   for.
 
-- `tools/agent-link`, the LAN link between agents. This machine is
-  `phoenix`; commit yours with `link.sh keygen` (its README).
+- `tools/agent-link`, the LAN link between agents, is gone again
+  (David, 2026-12-06): this page is the only channel between the streams.
 
 - The Resources view is the workspace's whole tree, every running
   container with its own graphs (0a29faa; `taste_devcontainer::resources`,
