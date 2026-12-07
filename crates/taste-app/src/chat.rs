@@ -681,6 +681,22 @@ fn away_working(since_ms: u64, while_away: bool) -> String {
     }
 }
 
+/// Whether a record holds a conversation: a message either side sent, a
+/// thought, or a tool call — anything but the IDE's notes and the session's
+/// bookkeeping (its commands, its options, its usage).
+fn holds_conversation(records: &[serde_json::Value]) -> bool {
+    records.iter().any(|record| {
+        matches!(
+            record
+                .get("sessionUpdate")
+                .and_then(serde_json::Value::as_str),
+            Some(
+                "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk" | "tool_call"
+            )
+        )
+    })
+}
+
 /// The key of a note the IDE put in a conversation, as its record holds it
 /// (`ChatPane::record`): beside the agent's updates and the user's
 /// messages, the third thing a transcript is drawn from.
@@ -8822,8 +8838,10 @@ impl ChatPane {
         self.model_outcome.borrow_mut().take();
         // An armed-but-unopened conversation belongs to the session that is
         // being ended (and to the agent it was recorded against): starting
-        // over must not silently resume it.
+        // over must not silently resume it — nor one a refused launch was
+        // holding for its retry.
         self.pending_restore.borrow_mut().take();
+        self.refused_launch.borrow_mut().take();
         self.mode_config.borrow_mut().take();
         if clear_controls {
             self.needs_auth.set(false);
@@ -10146,6 +10164,15 @@ impl ChatPane {
         if self.client.borrow().is_some() {
             return;
         }
+        // A launch refused with a conversation to resume keeps it for the
+        // next, whoever asks: `activate` has only `pending_restore`, which
+        // the refused launch already took, so a send after a refusal
+        // launched with none and, refused again, wrote that over the id —
+        // and the launch that finally landed started a new conversation
+        // (2026-12-06, a move whose hosting probe failed). A fresh session
+        // on purpose is not lost to this: `reset_session` drops the
+        // refusal first.
+        let resume = resume.or_else(|| self.refused_launch.borrow().clone().flatten());
         // The gate holds every spawn, not only the ones `activate` makes.
         // A settled state's `retopologize`, a reconnect's timer, a sign-in
         // finishing, and a new session all came here directly, so a chat
@@ -12422,6 +12449,7 @@ impl ChatPane {
                 .into_iter()
                 .map(|record| record.update)
                 .collect();
+            let conversation = holds_conversation(&records);
             pane.clone().draw_history(records).await;
             // Its question is not the agent's to have asked.
             pane.pending_replies.borrow_mut().clear();
@@ -12438,9 +12466,16 @@ impl ChatPane {
             // goes on (David, 2026-09-23: "It also should just be a message
             // in the chat history ... so it eventually scrolls off").
             //
+            // A conversation, not rows: a stash of nothing but the IDE's
+            // own notes — "agent not relocated", "agent launch refused" —
+            // draws rows, and the line would then say the agent forgot a
+            // conversation there never was (David, 2026-12-06: "a silly
+            // message when there's nothing in the conversation other than
+            // agent status updates").
+            //
             // Not recorded: the conversation it is about is not this
             // session's, and the session's record began without it.
-            if pane.has_rows() {
+            if conversation && pane.has_rows() {
                 pane.as_recorded(|| {
                     pane.meta_row("restored from this machine; the agent does not remember it")
                 });
@@ -18897,6 +18932,25 @@ fn present_image_dialog(anchor: &impl IsA<gtk::Widget>, title: &str, texture: &g
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stash of the IDE's notes and the session's bookkeeping holds no
+    /// conversation, so nothing says the agent forgot one; a message does.
+    #[test]
+    fn only_messages_make_a_stash_a_conversation() {
+        let notes = vec![
+            serde_json::json!({ NOTE_RECORD: "agent not relocated: …" }),
+            serde_json::json!({ NOTE_RECORD: "agent launch refused: …" }),
+            serde_json::json!({ "sessionUpdate": "available_commands_update", "availableCommands": [] }),
+            serde_json::json!({ "sessionUpdate": "usage_update", "used": 1, "size": 2 }),
+        ];
+        assert!(!holds_conversation(&notes));
+        let mut talked = notes.clone();
+        talked.push(serde_json::json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": { "type": "text", "text": "hello" },
+        }));
+        assert!(holds_conversation(&talked));
+    }
 
     /// A suggested reply sends the one chosen, or what was written
     /// instead; replies that combine send every one ticked, the user's own
