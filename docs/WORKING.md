@@ -41,7 +41,18 @@ other machine when he pushes it and that agent rebases.
 - `tools/agent-link`, the LAN link between agents. This machine is
   `phoenix`; commit yours with `link.sh keygen` (its README).
 
-**For the others (ACP v2):** the agent's spawn command is wrapped in
+- The Resources view is the workspace's whole tree, every running
+  container with its own graphs (0a29faa; `taste_devcontainer::resources`,
+  and `EnvironmentRegistry::{workspace_resources, container_usage}`).
+
+**For the others (ACP v2):** two `channel.rs` tests fail under a full
+`cargo test --workspace` and pass alone every time, so they wait on time
+rather than on an event: `an_outdated_host_is_replaced_once_no_turn_runs_under_it`
+and `a_client_takes_over_and_gets_what_the_one_before_handed_on` (its
+150 ms sleep before the second client). Yours to fix, since you are in
+that file; this stream has left it alone.
+
+The agent's spawn command is wrapped in
 `taste_core::oom::protected` (`taste-acp/src/relocate.rs`, and the
 channel's and the keeper's in `taste-devcontainer`). A v2 spawn has to keep
 that wrapper. Without it the agent runs at the workload's score of 1000 and
