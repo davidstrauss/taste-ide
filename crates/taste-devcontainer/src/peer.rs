@@ -1402,6 +1402,19 @@ fn sync_primary_peer_pass(
                     ));
                 }
             }
+            // Ahead, with the folder where the mirror last left it: the
+            // checkout moved its branch BACK — an agent's `git reset` —
+            // and what the folder holds past it is the checkout's own,
+            // which it dropped. The mirror below follows, as it follows a
+            // rewrite (the arm after the next). Sent back as the folder's
+            // own, the commits undid the reset, or, refused by the
+            // checkout, held the mirror off, and the folder kept them for
+            // the next push (2026-12-06: a reset that took a document out
+            // of an unpushed commit, and the folder still had it).
+            (ahead, 0)
+                if ahead > 0
+                    && checkout_branch.as_deref() == Some(branch)
+                    && (git.unmoved_since_mirror(branch)? || git.moved_only_by_ide(&local)?) => {}
             (ahead, 0) if ahead > 0 => {
                 commits_unsettled = true;
                 say(&format!(
@@ -4368,6 +4381,87 @@ mod tests {
             mine,
             "the user's commit stays"
         );
+    }
+
+    /// A branch moved back in Personal — an agent's `git reset` — follows
+    /// into the folder when the folder's copy is the one the IDE last put
+    /// there, rather than going back to Personal as the folder's own
+    /// commits; one the user has committed to since still goes. The reset
+    /// that found this kept the dropped commit's file in the checkout,
+    /// untracked and excluded there, which is the case posed.
+    #[test]
+    fn a_branch_reset_in_personal_follows_where_the_folder_holds_nothing_of_its_own() {
+        let pair = Pair::new("reset");
+        pair.git(
+            "checkout",
+            &["config", "receive.denyCurrentBranch", "updateInstead"],
+        );
+        let ssh = pair.dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let keys = Keys::at(pair.dir.join("keys")).with_ssh_for_tests(&ssh);
+        let vm = Vm {
+            domain: "test".into(),
+            ssh: crate::provision::SshAddr::Loopback(22),
+            workspace_root: pair.dir.join("folder"),
+            state: crate::provision::VmState::Running,
+            cloud: None,
+        };
+        let files = Files::Local;
+        let folder = pair.dir.join("folder");
+        let checkout = pair.dir.join("checkout");
+        let sync = || {
+            snapshot_in_checkout(&files, &checkout).unwrap();
+            sync_primary_peer_with(
+                &folder,
+                &vm,
+                &keys,
+                &files,
+                &checkout,
+                None,
+                &|_, _, _| {},
+                &|_| {},
+            )
+            .unwrap()
+        };
+        sync();
+        let kept = pair.git("checkout", &["rev-parse", "main"]);
+        // The agent commits a document, and the folder is given it.
+        pair.write("checkout", "feedback.md", "for the other team\n");
+        pair.git("checkout", &["add", "-A"]);
+        pair.commit("checkout", "add the feedback");
+        sync();
+        let dropped = pair.git("checkout", &["rev-parse", "main"]);
+        assert_eq!(pair.git("folder", &["rev-parse", "main"]), dropped);
+        // Then takes the commit back out, keeping the file, ignored there.
+        pair.git("checkout", &["reset", "-q", &kept]);
+        let exclude = checkout.join(".git/info/exclude");
+        let mut rules = std::fs::read_to_string(&exclude).unwrap_or_default();
+        rules.push_str("feedback.md\n");
+        std::fs::write(&exclude, rules).unwrap();
+        let pass = sync();
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "main"]),
+            kept,
+            "the reset stands in Personal: {pass:?}"
+        );
+        assert_eq!(
+            pair.git("folder", &["rev-parse", "main"]),
+            kept,
+            "the folder follows it, so a push does not send the dropped commit: {pass:?}"
+        );
+        // A commit the user makes in the folder still goes to Personal.
+        pair.write("folder", "mine.txt", "mine\n");
+        pair.git("folder", &["add", "mine.txt"]);
+        pair.commit("folder", "my own");
+        let mine = pair.git("folder", &["rev-parse", "main"]);
+        sync();
+        assert_eq!(pair.git("checkout", &["rev-parse", "main"]), mine);
     }
 
     /// A folder detached at a commit — `git checkout <commit-ish>` — puts

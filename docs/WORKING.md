@@ -185,6 +185,20 @@ code in `crates/taste-core/src/tasks.rs`, and the Subagents tab's model in
 David's call; what v2 still loses is in docs/spikes/acp-v2.md, "What is
 lost under v2, for now".
 
+**For the others (git and sync), 2026-12-06:** a fix in your ground, made
+here because it was live. A branch an agent moved BACK in Personal (`git
+reset`) left the folder "ahead", and `sync_primary_peer_with`'s `(ahead, 0)`
+arm sent the dropped commits back to Personal as the folder's own,
+undoing the reset; refused there (Hetchy: the dropped commit's file stayed
+in the checkout, untracked), it held the mirror off and the folder kept the
+commit for the next push. That arm now follows the checkout when the folder
+is where the mirror left it (`unmoved_since_mirror` or `moved_only_by_ide`),
+as the diverged arm already did for a rebase; test
+`a_branch_reset_in_personal_follows_where_the_folder_holds_nothing_of_its_own`.
+Not done, and yours to judge: the same case for Personal's branch while
+the folder is on another (the `personal && ahead > 0 && behind == 0` push
+in the not-checked-out loop).
+
 **For the others:** what the IDE reads from an agent is still v1, and stays
 so: under v2 the host's bridge makes it. A v2 message the bridge has no
 mapping for is dropped there. If you add a match on a new v1 update in the
