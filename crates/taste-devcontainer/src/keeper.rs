@@ -101,6 +101,10 @@ const GIT_SAFE={GIT_ATTR_SOURCE:'4b825dc642cb6eb9a060e54bf8d69288fbee4904',GIT_C
 // defines made harmless: GIT_ATTR_SOURCE reaches only .gitattributes, and
 // .git/info/attributes, where `nbstripout --install` writes, still names
 // them, so the empty tree alone left that snapshot failing (2026-10-11).
+// The empty tree is named in the repository's own object format: a SHA-256
+// one refuses the SHA-1 name as `bad --attr-source`, which failed every
+// snapshot of a SHA-256 checkout and with it the folder's sync (2026-12-06).
+const EMPTY_TREE_SHA256='6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321';
 function gitSafe(cwd){
   const env=Object.assign({},GIT_SAFE);let n=Number(GIT_SAFE.GIT_CONFIG_COUNT);
   const set=(k,v)=>{env['GIT_CONFIG_KEY_'+n]=k;env['GIT_CONFIG_VALUE_'+n]=v;n++};
@@ -117,6 +121,7 @@ function gitSafe(cwd){
       const seen=new Set();
       for(const file of configs){
         let text;try{text=fs.readFileSync(file,'utf8')}catch{continue}
+        if(/^\s*objectformat\s*=\s*sha256\s*$/im.test(text))env.GIT_ATTR_SOURCE=EMPTY_TREE_SHA256;
         const re=/^\s*\[\s*(filter|diff)\s*(?:"((?:[^"\\\n]|\\.)*)"|\.([^\]\s]+))\s*\]/gim;let m;
         while((m=re.exec(text))){
           const kind=m[1].toLowerCase(),name=m[2]!==undefined?m[2].replace(/\\(.)/g,'$1'):m[3].toLowerCase(),key=kind+'.'+name;
@@ -1399,6 +1404,50 @@ mod tests {
             added.stdout_utf8().contains(&blob("{\"cells\": [1]}\n")),
             "the file's own bytes: {}",
             added.stdout_utf8()
+        );
+        let status = run("git status --porcelain");
+        assert!(status.success(), "{}", status.stderr_utf8());
+    }
+
+    /// A SHA-256 checkout snapshots through the keeper: the attribute
+    /// source its git is given is the empty tree in that repository's own
+    /// format, where the SHA-1 name had every snapshot refused as `bad
+    /// --attr-source`, and the folder's sync with it (2026-12-06).
+    #[test]
+    fn a_sha256_checkout_snapshots_through_the_keeper() {
+        if !node_present() {
+            eprintln!("SKIP: no node on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(["init", "-q", "--object-format=sha256"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::write(root.join(".gitattributes"), "* text=auto\n").unwrap();
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        let keeper = Keeper::local_node_for_tests().unwrap();
+        let run = |script: &str| {
+            keeper
+                .exec(root, &["sh".into(), "-c".into(), script.into()])
+                .unwrap()
+        };
+        let tree = run(
+            "GIT_INDEX_FILE=.git/scratch git add -A && GIT_INDEX_FILE=.git/scratch git write-tree",
+        );
+        assert!(tree.success(), "{}", tree.stderr_utf8());
+        assert_eq!(
+            tree.stdout_utf8().trim().len(),
+            64,
+            "{}",
+            tree.stdout_utf8()
         );
         let status = run("git status --porcelain");
         assert!(status.success(), "{}", status.stderr_utf8());

@@ -301,7 +301,6 @@ fn report_script(workspace_dir: &Path, stop_containers: bool) -> String {
     format!(
         r#"set -u
 {stop}cd '{dir}' 2>/dev/null || {{ echo NONE; echo END; exit 0; }}
-export GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
 export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false
 export GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null
 # Each filter driver a checkout defines, made a passthrough for its git.
@@ -312,6 +311,11 @@ passthrough() {{
 }}
 report() {{
   echo "CHECKOUT $2"
+  # The empty tree in the checkout's own object format, asked with no
+  # attribute source in force: a SHA-256 checkout refuses the SHA-1 name.
+  GIT_ATTR_SOURCE=$(env -u GIT_ATTR_SOURCE git -C "$1" hash-object -t tree --stdin </dev/null) \
+    || GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+  export GIT_ATTR_SOURCE
   if h=$(git -C "$1" rev-parse -q --verify HEAD); then echo "OBJ $h"; fi
   git -C "$1" for-each-ref --format='OBJ %(objectname)' || echo "FAIL $2: its refs could not be listed"
   idx=$(mktemp) || {{ echo "FAIL $2: no temporary index"; return; }}
@@ -1319,6 +1323,40 @@ mod tests {
             .unwrap()
             .stdout;
         assert_eq!(bytes, b"To: a\r\n\r\nbody\r\n");
+    }
+
+    /// The look reads a SHA-256 checkout: its attribute source is the empty
+    /// tree in the checkout's own format, which its git asks for, where the
+    /// SHA-1 name failed the look outright (2026-12-06).
+    #[test]
+    fn the_look_reads_a_sha256_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("primary");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let out = std::process::Command::new("git")
+            .current_dir(&checkout)
+            .args(["init", "-q", "--object-format=sha256"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::write(checkout.join(".gitattributes"), "* text=auto\n").unwrap();
+        std::fs::write(checkout.join("a.txt"), "a\n").unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(report_script(dir.path(), false))
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(!report.contains("FAIL"), "{report}");
+        let tree = report
+            .lines()
+            .find_map(|l| l.strip_prefix("TREE "))
+            .expect("a tree");
+        assert_eq!(tree.len(), 64, "{report}");
     }
 
     #[test]

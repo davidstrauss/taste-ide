@@ -197,7 +197,11 @@ pub fn set_identity_in_file(path: &Path, identity: &GitIdentity) -> Result<()> {
 /// 2026-10-24, of `sb` re-cloned that morning). Never the host's identity:
 /// a folder and a record that both name nobody give `None`.
 pub fn project_identity(root: &Path, record: &Path) -> Option<GitIdentity> {
-    let _writing = IDENTITY_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    // The reads go unlocked, and only a write takes [`IDENTITY_WRITES`]: the
+    // file tree runs this at every status refresh, several a second while an
+    // environment comes up, and when the lock was held across its reads —
+    // three git processes since 2026-12-06 — the banner's save queued behind
+    // them and a click seemed to do nothing until they eased off.
     let record_file = record.display().to_string();
     let record_scope = ["--file", record_file.as_str()];
     let remembered = || -> Option<GitIdentity> {
@@ -209,6 +213,7 @@ pub fn project_identity(root: &Path, record: &Path) -> Option<GitIdentity> {
     let folder = GitWorkspace::open_at(root);
     if let Some(identity) = folder.as_ref().and_then(GitWorkspace::own_identity) {
         if remembered().as_ref() != Some(&identity) {
+            let _writing = IDENTITY_WRITES.lock().unwrap_or_else(|e| e.into_inner());
             let kept = record
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
@@ -221,6 +226,7 @@ pub fn project_identity(root: &Path, record: &Path) -> Option<GitIdentity> {
         return Some(identity);
     }
     let identity = remembered()?;
+    let _writing = IDENTITY_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let restored = folder
         .with_context(|| format!("{} is not a git working tree", root.display()))
         .and_then(|folder| write_identity(&folder.git, &["--local"], &identity));

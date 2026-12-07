@@ -2338,6 +2338,7 @@ mod tests {
             eprintln!("SKIP: no git");
             return;
         }
+        // The SHA-1 repository this test makes names its empty tree so.
         const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

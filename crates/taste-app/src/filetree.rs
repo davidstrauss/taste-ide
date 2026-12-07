@@ -2546,6 +2546,11 @@ impl FileTree {
                         weak.upgrade()
                             .is_some_and(|tree| tree.author_bar.offered().is_some()),
                     );
+                    match &result {
+                        Ok(Ok(())) => tracing::info!("the project's author set from the banner"),
+                        Ok(Err(e)) => tracing::warn!("the project's author was not set: {e:#}"),
+                        Err(e) => tracing::warn!("the project's author was not set: {e}"),
+                    }
                     match result {
                         Ok(Ok(())) => {
                             if let Some(tree) = weak.upgrade() {
