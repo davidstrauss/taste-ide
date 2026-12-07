@@ -24,6 +24,9 @@ const acp2 = (() => {
   const own = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
   const obj = (o) => o !== null && typeof o === 'object' && !Array.isArray(o);
   const idOf = (id) => typeof id + ':' + String(id);
+  // A message's words, which is how its echo is known (`user_message`).
+  const words = (content) => (Array.isArray(content) ? content : [])
+    .filter((c) => obj(c) && c.type === 'text').map((c) => c.text).join('');
   const note = (sessionId, update) => ({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } });
   // The adapter turned each lone \n into \r\n for a terminal; v1 text is
   // what the command printed.
@@ -184,7 +187,7 @@ const acp2 = (() => {
           return as('session/resume', { ...p, mcpServers: v2Servers(p.mcpServers) });
         case 'session/prompt': {
           const queue = st.prompts.get(p.sessionId) || [];
-          queue.push({ id: m.id, ended: false, answered: false });
+          queue.push({ id: m.id, ended: false, answered: false, said: words(p.prompt), echoed: false });
           st.prompts.set(p.sessionId, queue);
           return as('session/prompt', { ...p, idempotencyKey: key() });
         }
@@ -414,7 +417,15 @@ const acp2 = (() => {
       const kind = u.sessionUpdate;
       if (SAME.has(kind)) return [note(session, u)];
       switch (kind) {
-        case 'user_message':
+        case 'user_message': {
+          // v2 says a prompt back as the turn takes it; v1 does not, and the
+          // host has the prompt already, so the echo would draw it twice.
+          // What a load replays has no prompt waiting, and goes through.
+          const said = words(u.content);
+          const p = (st.prompts.get(session) || []).find((x) => !x.echoed && !x.ended && x.said === said);
+          if (p) { p.echoed = true; return []; }
+        }
+        // falls through
         case 'agent_message':
         case 'agent_thought':
           return (u.content || []).map((content) => note(session, { sessionUpdate: kind + '_chunk',

@@ -8,8 +8,8 @@
 // Prompts it understands (anything else is echoed back as one message):
 //   /slow N MS   N chunks, MS apart ("part 0 ", "part 1 ", …)
 //   /servers     a message naming each stdio MCP server's command
-// A `session/prompt` is answered at once with a message id; the turn ends
-// with `state_update` `idle`, as v2 has it.
+// A `session/prompt` is said back as a `user_message`, then answered at once
+// with a message id; the turn ends with `state_update` `idle`, as v2 has it.
 const readline = require('readline');
 let sessions = 0, messages = 0, cancelled = false;
 const servers = new Map(); // session id -> its mcpServers
@@ -72,7 +72,10 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
       out({ id: m.id, result: { configOptions: options(p.sessionId) } });
       return;
     case 'session/prompt': {
-      out({ id: m.id, result: { messageId: 'u' + (++messages) } });
+      // Said back before the answer, as the adapter does.
+      const mid = 'u' + (++messages);
+      update(p.sessionId, { sessionUpdate: 'user_message', messageId: mid, content: p.prompt || [] });
+      out({ id: m.id, result: { messageId: mid } });
       const text = ((p.prompt || [])[0] || {}).text || '';
       turn(p.sessionId, text);
       return;

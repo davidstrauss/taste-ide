@@ -64,6 +64,8 @@ assert.strictEqual(m.params.type, 'boolean');
 // A turn: the answer comes at once and is kept; the idle is the v1 answer.
 m = only(down({ jsonrpc: '2.0', id: 6, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'hi' }] } }));
 assert.strictEqual(m.params.idempotencyKey, 'k1');
+// The prompt said back, as the turn takes it, is the host's already.
+assert.deepStrictEqual(up(upd('s1', { sessionUpdate: 'user_message', messageId: 'u1', content: [{ type: 'text', text: 'hi' }] })), []);
 assert.deepStrictEqual(up({ jsonrpc: '2.0', id: 6, result: { messageId: 'u1' } }), []);
 assert.deepStrictEqual(up(upd('s1', { sessionUpdate: 'state_update', state: 'running', background: [] })), []);
 assert.deepStrictEqual(updates(up(upd('s1', { sessionUpdate: 'agent_message_chunk', messageId: 'a1', content: { type: 'text', text: 'yo' } }))),

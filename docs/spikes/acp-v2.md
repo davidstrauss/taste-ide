@@ -167,13 +167,35 @@ writer of what they read.
   agent: initialize, a session with an MCP server, a turn, a detach and
   reattach mid-turn, a mode, and a load that replays.
 
+**Checked against the pinned adapter (0.115.0), 2026-12-06,** with no
+credential, so up to a turn's start: the adapter run on v1, and on v2
+behind the bridge, the same requests sent to each, and what came back
+compared. `initialize`, `session/new`, `session/set_mode`,
+`session/set_config_option`, `session/resume`, `session/load`, and a prompt
+the adapter refuses ("Authentication required", the same JSON-RPC error on
+both) come out the same, but for three differences, each deliberate:
+
+- v2 says each prompt back as a `user_message` as its turn takes it, and v1
+  does not. The bridge drops the echo of a prompt still waiting on its
+  turn, since the host has the prompt already; what a load replays goes
+  through.
+- Fast mode and Ultracode are booleans on v2 and off/on selects on v1. They
+  pass as booleans, which the IDE draws as switches.
+- `initialize` advertises only what the bridge translates: load, resume,
+  and the prompt and MCP capabilities. The session methods v1 also lists
+  (close, list, fork, delete, title) and prompt queueing are left out. The
+  IDE uses none of them.
+
+A turn that runs tools has not been lived on v2 against the adapter, since
+that needs a model behind it.
+
 **What is lost under v2, for now.** Compaction steps lose the tokens freed
 and the trigger, which the adapter sends only to its own clients. `notice`,
 `subagent_update`, and the `background` list are not passed on (the list is
 kept by the bridge for phase 3). A turn the agent starts with no prompt
 waiting, which v1 has no word for, is not tracked as a turn. Before the
-switch goes on by default: a live check against the pinned adapter, with a
-conversation begun on v1 and resumed on v2.
+switch goes on by default: a turn that runs tools, lived on v2 with a
+credential, and a conversation begun on v1 and resumed on v2.
 
 ## Phases
 
