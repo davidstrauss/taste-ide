@@ -496,6 +496,25 @@ fn podman_side(code: Option<i32>, stderr: &str) -> bool {
         || stderr.contains("read unixpacket")
 }
 
+/// What a failed `podman exec` said was wrong: the OCI runtime's line when
+/// there is one, since podman's own last line after a refused exec is the
+/// attach that the refusal cut ("read unixpacket … connection reset by
+/// peer"), which names no cause; otherwise its last line.
+fn podman_cause(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines
+        .iter()
+        .find(|l| l.contains("OCI ") || l.contains("crun:") || l.contains("runc:"))
+        .or(lines.last())
+        .copied()
+        .unwrap_or("no output")
+        .to_string()
+}
+
 /// Whether this environment's container can host the chat's agent process
 /// itself, rather than merely running the commands it brokers.
 ///
@@ -4438,13 +4457,7 @@ impl Supervisor {
                 return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
             }
             let err = String::from_utf8_lossy(&output.stderr).to_string();
-            let last = err
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("no output")
-                .to_string();
+            let last = podman_cause(&err);
             if !podman_side(output.status.code(), &err) {
                 self.log(format!("$ podman {}", args.join(" ")));
                 for line in err.lines().filter(|l| !l.trim().is_empty()) {
@@ -5578,7 +5591,21 @@ impl Supervisor {
                     cpus: grant.cpu_ceiling(),
                     cpu_shares: if primary { 1024 } else { 256 },
                     memory_reservation_mib: primary.then_some(grant.memory_mib),
-                    oom_score_adj: (!primary).then_some(500),
+                    // Stated for the primary too, at the score its
+                    // processes would inherit anyway: Compose sends every
+                    // service a score, 0 when the file names none, and
+                    // crun writes the container's score into each exec —
+                    // which, under the VM's floor of 100
+                    // (`taste_core::oom`), the kernel refuses, so no
+                    // `podman exec` into a Compose primary ran at all
+                    // (hetchy, 2026-12-06: "crun: write to
+                    // `/proc/self/oom_score_adj`: Permission denied"). A
+                    // `podman run` primary states none and inherits.
+                    oom_score_adj: Some(if primary {
+                        taste_core::oom::WORKLOAD_SCORE
+                    } else {
+                        500
+                    }),
                     override_command: config.override_command == Some(true),
                     volume_name: &volume_name,
                     path_check: &path_check,
@@ -7338,6 +7365,14 @@ mod tests {
         for answer in [1, 126, 127, 139] {
             assert!(!podman_side(Some(answer), "node: not found"), "{answer}");
         }
+        // The runtime's refusal is the cause, not the attach it cut.
+        let refused = format!(
+            "Error: crun: write to `/proc/self/oom_score_adj`: Permission denied: OCI \
+             permission denied\n{reset}\n"
+        );
+        assert!(podman_cause(&refused).starts_with("Error: crun: write to"));
+        assert_eq!(podman_cause(&format!("{reset}\n")), reset);
+        assert_eq!(podman_cause(""), "no output");
     }
 
     /// A slow pass's log line names each phase once, with how long it
