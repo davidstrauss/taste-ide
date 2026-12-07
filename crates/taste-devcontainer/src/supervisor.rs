@@ -3515,6 +3515,7 @@ impl Supervisor {
                 return Ok(channel.clone());
             }
         }
+        self.learn_agent_node().await;
         let node = self.node_program();
         let channel = EnvChannel::start(
             self.env.id.clone(),
@@ -3527,6 +3528,39 @@ impl Supervisor {
         .await?;
         *slot = Some(channel.clone());
         Ok(channel)
+    }
+
+    /// Where the IDE's node is in this container, asked of the container
+    /// when no hosting probe has answered: the keeper attaches to what runs
+    /// and probes nothing, so it started the bridge with the image's `node`
+    /// — none in an image of a project that is not node's — and served no
+    /// agent at all through an IDE's restart, whose model requests were
+    /// held and then cut (2026-12-06, "API Error: Connection dropped
+    /// (ECONNRESET)"). Once a probe has answered, what it found stands,
+    /// the image's own node included.
+    async fn learn_agent_node(&self) {
+        if self.inside
+            || self.agent_hosting() != AgentHosting::Unknown
+            || self.agent_node_bin().is_some()
+        {
+            return;
+        }
+        let mut args: Vec<String> = vec!["exec".into()];
+        if let Some(user) = self.container_user() {
+            args.extend(["--user".into(), user]);
+        }
+        args.extend([
+            self.container_name(),
+            "sh".into(),
+            "-c".into(),
+            crate::agentnode::PROBE.into(),
+        ]);
+        if let Ok(bin) = self.run_probe(args).await {
+            let bin = bin.trim();
+            if !bin.is_empty() {
+                *self.agent_node.lock().unwrap() = Some(bin.to_string());
+            }
+        }
     }
 
     /// The `node` the IDE's own programs in this container run on: the

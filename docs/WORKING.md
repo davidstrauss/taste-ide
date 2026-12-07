@@ -52,11 +52,21 @@ other machine when he pushes it and that agent rebases.
   `EnvironmentRegistry::paused_vm_of`). While paused, the chat's loading
   line says so (`Loading::Paused`) and spends no channel retry.
 
+- The keeper starts an environment's bridge on the IDE's node
+  (`Supervisor::learn_agent_node`). It probes nothing, so it ran the
+  image's `node`, which a Go project's image lacks: it attached to no
+  agent, and through an IDE restart the agent's model requests were held
+  and cut ("API Error: Connection dropped (ECONNRESET)"). Its hello still
+  says "serving" when no channel opened; a closing window hands over to it
+  anyway.
+
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time
 rather than on an event: `an_outdated_host_is_replaced_once_no_turn_runs_under_it`
 and `a_client_takes_over_and_gets_what_the_one_before_handed_on` (its
-150 ms sleep before the second client). Yours to fix, since you are in
+150 ms sleep before the second client), and since 2026-12-06
+`what_the_agent_asks_with_nobody_attached_is_declined_once_and_kept`
+(a line not within its 10 s under the full run; 3/3 alone). Yours to fix, since you are in
 that file; this stream has left it alone. *(ACP v2 stream: fixed. The
 first was a real race, not only a slow test: after ending an old host the
 IDE slept 300 ms and dialed again, and an old host still answering was
