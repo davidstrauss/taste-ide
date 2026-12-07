@@ -93,6 +93,18 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   **For the others (ACP v2):** a v2 attach must keep `if_free` and the
   reattach.
 
+- The editor's writes no longer hold the main thread. Ctrl+S, Keep Mine,
+  Save and Close, and an agent's `fs/write_text_file` and `ide_edit_file`
+  go through one write lane, in the order they were made, their IO in
+  `spawn_blocking` (`editor::WriteLane`, `Saving`). The ui_probe answers a
+  write when it lands. `Editor::buffer_save` and `buffer_revert`, which
+  nothing called, are gone.
+
+- A hosting probe that got no answer (podman failing, or the channel not
+  coming up, as under a paused VM) asks again after 5, 10, 20, 40, and
+  60 s before it latches `AgentHosting::No`
+  (`Supervisor::unless_unanswered`).
+
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time
 rather than on an event: `an_outdated_host_is_replaced_once_no_turn_runs_under_it`

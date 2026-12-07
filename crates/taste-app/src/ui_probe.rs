@@ -39,7 +39,10 @@ pub type BufferLookup = std::rc::Rc<dyn Fn(&std::path::Path) -> Option<String>>;
 /// The editor's write path (the ACP fs/write_text_file path). Applies the
 /// text and saves, through the user's own buffer when they have one open:
 /// as sent when the flag says literal, else as the user's editor saves.
-pub type BufferWriter = std::rc::Rc<dyn Fn(&std::path::Path, &str, bool) -> Result<(), String>>;
+/// The change is applied when called and the answer comes when the write
+/// lands, in the order the calls were made (`editor::WriteLane`).
+pub type BufferWriter =
+    std::rc::Rc<dyn Fn(&std::path::Path, &str, bool) -> crate::editor::Saving<()>>;
 
 /// The editor's exact-replacement path (`ide_edit_file`): `old` for `new`,
 /// every occurrence when the first flag says so, through the user's own
@@ -51,7 +54,7 @@ pub type BufferEditor = std::rc::Rc<
         &str,
         bool,
         bool,
-    ) -> Result<taste_core::agentedit::Replaced, String>,
+    ) -> crate::editor::Saving<taste_core::agentedit::Replaced>,
 >;
 
 /// The port page check (`ide_port_check`): an environment, a port, and a
@@ -106,27 +109,44 @@ pub fn attach(
                 });
                 continue;
             }
+            // A write is applied and queued here, in the order the
+            // requests came, and answered when it lands, off this loop.
+            if let UiRequest::BufferWrite {
+                path,
+                content,
+                literal,
+            } = &request
+            {
+                let written = buffer_write(path, content, *literal);
+                glib::spawn_future_local(async move {
+                    let _ = reply.send(UiReply::BufferWrite(written.await)).await;
+                });
+                continue;
+            }
+            if let UiRequest::BufferEdit {
+                path,
+                old,
+                new,
+                all,
+                literal,
+            } = &request
+            {
+                let edited = buffer_edit(path, old, new, *all, *literal);
+                glib::spawn_future_local(async move {
+                    let _ = reply.send(UiReply::BufferEdit(edited.await)).await;
+                });
+                continue;
+            }
             let response = match &request {
                 UiRequest::Screenshot { target } => screenshot(&registry, target),
                 UiRequest::Geometry { target } => geometry(&registry, target),
                 UiRequest::BufferText { path } => Ok(UiReply::BufferText(buffer_text(path))),
-                UiRequest::BufferWrite {
-                    path,
-                    content,
-                    literal,
-                } => Ok(UiReply::BufferWrite(buffer_write(path, content, *literal))),
-                UiRequest::BufferEdit {
-                    path,
-                    old,
-                    new,
-                    all,
-                    literal,
-                } => Ok(UiReply::BufferEdit(buffer_edit(
-                    path, old, new, *all, *literal,
-                ))),
                 // Taken by the branch above, which answers off this loop.
                 UiRequest::Confirm { .. } => unreachable!("confirmations are spawned"),
                 UiRequest::PortCheck { .. } => unreachable!("page checks are spawned"),
+                UiRequest::BufferWrite { .. } | UiRequest::BufferEdit { .. } => {
+                    unreachable!("writes are spawned")
+                }
             };
             let _ = reply.send(response.unwrap_or_else(UiReply::Error)).await;
         }

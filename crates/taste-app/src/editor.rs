@@ -105,6 +105,17 @@ struct EditorPage {
     /// change: the page reloaded its own older text, and the next save
     /// wrote that over the file (`Editor::on_file_changed`).
     saves: Cell<u64>,
+    /// Saves of this page written but not yet answered: a write runs off
+    /// the main thread ([`Editor::persist_page_as`]), and until it answers
+    /// [`Self::saved_hash`] is the hash of the save before it, so a read of
+    /// the disk then would take the page's own write for somebody else's.
+    saving: Cell<u32>,
+    /// A read of the disk came back while a save was out, and was put off
+    /// until the save answers ([`Editor::on_file_changed`]).
+    recheck: Cell<bool>,
+    /// Changes to the buffer, counted: a save marks the buffer clean only
+    /// if nothing was typed into it while the save was out.
+    edits: Cell<u64>,
     /// A warning icon (conflict, failed save) occupies the tab's indicator
     /// slot, which the git dirty-dot also uses; this flag keeps the two
     /// from clobbering each other.
@@ -634,6 +645,58 @@ struct HeadlessBuffer {
     format: FileFormat,
 }
 
+/// A write of the editor's, answered when it has landed or failed.
+pub type Saving<T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>>>>;
+
+type LaneJob = Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>;
+
+/// The editor's writes of files, one at a time, in the order they were
+/// asked for. Each does its IO off the main thread — a file in a VM is a
+/// round trip over ssh, and the window once waited on every save and every
+/// agent edit — and that alone would let two writes of one file land in
+/// either order, or an agent's edit read the file between another's load
+/// and write. A job is queued when it is asked for, synchronously, so the
+/// order is the order of the calls.
+struct WriteLane(async_channel::Sender<LaneJob>);
+
+impl WriteLane {
+    fn new() -> Self {
+        let (jobs, queue) = async_channel::unbounded::<LaneJob>();
+        glib::spawn_future_local(async move {
+            while let Ok(job) = queue.recv().await {
+                job().await;
+            }
+        });
+        Self(jobs)
+    }
+
+    /// Queue `job`, run when every write asked for before it has answered.
+    fn run<T: 'static>(
+        &self,
+        job: impl FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>>>>
+            + 'static,
+    ) -> Saving<T> {
+        let (done, answer) = async_channel::bounded(1);
+        let queued = self
+            .0
+            .try_send(Box::new(move || {
+                Box::pin(async move {
+                    let _ = done.send(job().await).await;
+                })
+            }))
+            .is_ok();
+        Box::pin(async move {
+            if !queued {
+                return Err("the editor has closed".to_string());
+            }
+            answer
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("the write did not run".to_string()))
+        })
+    }
+}
+
 impl EditorPage {
     fn file_format(&self) -> FileFormat {
         FileFormat {
@@ -797,6 +860,8 @@ pub struct Editor {
     /// over): the chunks of the file on screen join its listing under
     /// "By meaning".
     meaning_hits: RefCell<Vec<crate::search::MeaningHit>>,
+    /// Every write of a file the editor makes, in the order asked for.
+    lane: WriteLane,
     pub back_button: gtk::Button,
     pub forward_button: gtk::Button,
 }
@@ -902,6 +967,7 @@ impl Editor {
             )])),
             bar_stack: bar_stack.clone(),
             workspace,
+            lane: WriteLane::new(),
             results: results.clone(),
             tabs: RefCell::new(tabs.clone()),
             views: RefCell::new(HashMap::from([(
@@ -1270,25 +1336,34 @@ impl Editor {
                     "save" => {
                         // Close ONLY if the save succeeded: a refused or
                         // failed save closing the tab would be data loss.
-                        let saved = match editor.page_by_tab(&page) {
-                            Some((path, entry)) => editor.save_page(&path, &entry).is_ok(),
-                            None => true,
-                        };
-                        if saved {
-                            if let Some((path, _)) = editor.page_by_tab(&page) {
-                                editor.pages.borrow_mut().remove(&path);
+                        // The tab stays, its close pending, until the
+                        // write answers.
+                        let saving = editor
+                            .page_by_tab(&page)
+                            .map(|(path, entry)| editor.save_page(&path, &entry));
+                        let tabs = tabs.clone();
+                        let page = page.clone();
+                        glib::spawn_future_local(async move {
+                            let saved = match saving {
+                                Some(saving) => saving.await.is_ok(),
+                                None => true,
+                            };
+                            if saved {
+                                if let Some((path, _)) = editor.page_by_tab(&page) {
+                                    editor.pages.borrow_mut().remove(&path);
+                                }
+                                tabs.close_page_finish(&page, true);
+                                editor.publish_state();
+                            } else {
+                                tabs.close_page_finish(&page, false);
+                                let error = adw::AlertDialog::new(
+                                    Some("Could not save"),
+                                    Some(&page.tooltip().unwrap_or_default()),
+                                );
+                                error.add_responses(&[("close", "Close")]);
+                                error.present(Some(&editor.widget));
                             }
-                            tabs.close_page_finish(&page, true);
-                            editor.publish_state();
-                        } else {
-                            tabs.close_page_finish(&page, false);
-                            let error = adw::AlertDialog::new(
-                                Some("Could not save"),
-                                Some(&page.tooltip().unwrap_or_default()),
-                            );
-                            error.add_responses(&[("close", "Close")]);
-                            error.present(Some(&editor.widget));
-                        }
+                        });
                     }
                     "discard" => {
                         if let Some((path, _)) = editor.page_by_tab(&page) {
@@ -4366,7 +4441,7 @@ impl Editor {
                 let Some(editor) = weak.upgrade() else { return };
                 let page = editor.pages.borrow().get(&path).cloned();
                 if let Some(page) = page {
-                    let _ = editor.save_page(&path, &page);
+                    glib::spawn_future_local(editor.save_page(&path, &page));
                 }
             });
         }
@@ -4466,6 +4541,9 @@ impl Editor {
             conflict_bar,
             saved_hash: Cell::new(None),
             saves: Cell::new(0),
+            saving: Cell::new(0),
+            recheck: Cell::new(false),
+            edits: Cell::new(0),
             warned: Cell::new(false),
             scroller: scroller.clone(),
             foreign_env: owner.as_ref().map(|(env, _, _)| env.clone()),
@@ -4524,6 +4602,15 @@ impl Editor {
                     }
                 });
                 workspace.ide.set_selection(selection);
+            });
+        }
+
+        {
+            let weak_page = Rc::downgrade(&page);
+            buffer.connect_changed(move |_| {
+                if let Some(page) = weak_page.upgrade() {
+                    page.edits.set(page.edits.get() + 1);
+                }
             });
         }
 
@@ -5090,12 +5177,7 @@ impl Editor {
     /// behind it, and the conflict bar asked the user to choose.
     /// `literal`: saved as sent ([`FileFormat::literal`]) rather than as
     /// the user's own save of it would be, `.editorconfig` applied.
-    pub fn buffer_write(
-        self: &Rc<Self>,
-        path: &Path,
-        text: &str,
-        literal: bool,
-    ) -> Result<(), String> {
+    pub fn buffer_write(self: &Rc<Self>, path: &Path, text: &str, literal: bool) -> Saving<()> {
         if let Some(page) = self.pages.borrow().get(path).cloned() {
             let (start, end) = page.buffer.bounds();
             let current = page.buffer.text(&start, &end, true).to_string();
@@ -5107,8 +5189,9 @@ impl Editor {
             // environment before this request was made.
             return self.persist_page_as(path, &page, agent_format(&page.file_format(), literal));
         }
-        self.write_headless(path, literal, |buffer| {
-            buffer.text = text.to_string();
+        let text = text.to_string();
+        self.write_headless(path, literal, move |buffer| {
+            buffer.text = text;
             Ok(())
         })
     }
@@ -5125,65 +5208,38 @@ impl Editor {
         new: &str,
         all: bool,
         literal: bool,
-    ) -> Result<taste_core::agentedit::Replaced, String> {
+    ) -> Saving<taste_core::agentedit::Replaced> {
         if let Some(page) = self.pages.borrow().get(path).cloned() {
             let (start, end) = page.buffer.bounds();
             let current = page.buffer.text(&start, &end, true).to_string();
-            let done = taste_core::agentedit::replace(&current, old, new, all)?;
+            let done = match taste_core::agentedit::replace(&current, old, new, all) {
+                Ok(done) => done,
+                Err(e) => return Box::pin(std::future::ready(Err(e))),
+            };
             apply_minimal(&page.buffer, &current, &done.text);
-            self.persist_page_as(path, &page, agent_format(&page.file_format(), literal))?;
-            return Ok(done);
+            let saved =
+                self.persist_page_as(path, &page, agent_format(&page.file_format(), literal));
+            return Box::pin(async move { saved.await.map(|()| done) });
         }
-        let mut outcome = None;
-        self.write_headless(path, literal, |buffer| {
-            let done = taste_core::agentedit::replace(&buffer.text, old, new, all)?;
+        let (old, new) = (old.to_string(), new.to_string());
+        self.write_headless(path, literal, move |buffer| {
+            let done = taste_core::agentedit::replace(&buffer.text, &old, &new, all)?;
             buffer.text = done.text.clone();
-            outcome = Some(done);
-            Ok(())
-        })?;
-        outcome.ok_or_else(|| "the edit did not run".to_string())
+            Ok(done)
+        })
     }
 
-    /// Persist what is in the buffer now without changing it — the "save
-    /// their unsaved work" half of settling an open file.
-    pub fn buffer_save(self: &Rc<Self>, path: &Path) -> Result<(), String> {
-        if let Some(page) = self.pages.borrow().get(path).cloned() {
-            return self.save_page(path, &page);
-        }
-        // Nothing unopened is ever unsaved.
-        Ok(())
-    }
-
-    /// Drop unsaved edits and take what is on disk — the "stash it" half.
-    pub fn buffer_revert(self: &Rc<Self>, path: &Path) -> Result<(), String> {
-        let files = files_among(path, &self.access());
-        let (disk, format) = textfile::load_via(&files, path).map_err(|e| e.to_string())?;
-        if let Some(page) = self.pages.borrow().get(path).cloned() {
-            page.buffer.set_text(&disk);
-            page.buffer.set_modified(false);
-            page.set_file_format(&format);
-            page.saved_hash
-                .set(Some(content_hash(&textfile::render(&disk, &format))));
-            return Ok(());
-        }
-        Ok(())
-    }
-
-    /// Load `path` from the disk, apply `edit`, and write it out. No GTK on
-    /// this path at all.
-    fn write_headless(
-        &self,
+    /// Load `path` from the disk, apply `edit`, and write it out, in the
+    /// write lane and off the main thread: the load, the edit, and the
+    /// write are one step there, so no other write of the editor's lands
+    /// between them. No GTK on this path at all.
+    fn write_headless<T: Send + 'static>(
+        self: &Rc<Self>,
         path: &Path,
         literal: bool,
-        edit: impl FnOnce(&mut HeadlessBuffer) -> Result<(), String>,
-    ) -> Result<(), String> {
+        edit: impl FnOnce(&mut HeadlessBuffer) -> Result<T, String> + Send + 'static,
+    ) -> Saving<T> {
         let files = files_among(path, &self.access());
-        // Loaded even though the caller usually replaces the text:
-        // detection plus .editorconfig is what lets the write preserve line
-        // endings, BOM, and whitespace policy.
-        let (text, format) = textfile::load_via(&files, path).map_err(|e| e.to_string())?;
-        let mut buffer = HeadlessBuffer { text, format };
-        edit(&mut buffer)?;
         // Same rule as an open page: the file's own checkout bounds the
         // write. An agent in `calm-1` writing a file it has not asked the
         // user to open still writes inside `calm-1`.
@@ -5194,13 +5250,33 @@ impl Editor {
                 !self.workspace.exec.is_container(),
             ),
         };
-        let format = agent_format(&buffer.format, literal);
-        textfile::save_via(&files, &root, safe_mode, path, &buffer.text, &format)?;
-        // Own changes are announced, not just watched for.
-        self.workspace
-            .events
-            .publish(taste_core::Event::GitStatusChanged);
-        Ok(())
+        let path = path.to_path_buf();
+        let events = self.workspace.events.clone();
+        self.lane.run(move || {
+            Box::pin(async move {
+                let written = crate::runtime::runtime()
+                    .spawn_blocking(move || {
+                        // Loaded even though the caller usually replaces the
+                        // text: detection plus .editorconfig is what lets the
+                        // write preserve line endings, BOM, and whitespace
+                        // policy.
+                        let (text, format) =
+                            textfile::load_via(&files, &path).map_err(|e| e.to_string())?;
+                        let mut buffer = HeadlessBuffer { text, format };
+                        let outcome = edit(&mut buffer)?;
+                        let format = agent_format(&buffer.format, literal);
+                        textfile::save_via(&files, &root, safe_mode, &path, &buffer.text, &format)?;
+                        Ok(outcome)
+                    })
+                    .await
+                    .map_err(|e| format!("the write did not finish: {e}"))?;
+                if written.is_ok() {
+                    // Own changes are announced, not just watched for.
+                    events.publish(taste_core::Event::GitStatusChanged);
+                }
+                written
+            })
+        })
     }
 }
 
@@ -5340,6 +5416,13 @@ impl Editor {
             // reported as made, found three of them gone the next day
             // (David, 2026-11-11: "What kind of lost edits? I haven't made
             // any changes").
+            // A save still out may have written what this read: until it
+            // answers, the page cannot tell its own bytes from anyone
+            // else's. It looks again then (`Editor::persist_page_as`).
+            if page.saving.get() > 0 {
+                page.recheck.set(true);
+                return;
+            }
             if page.saves.get() != saves {
                 editor.on_file_changed(&path);
                 return;
@@ -5453,7 +5536,7 @@ impl Editor {
     /// any reason to not let humans leverage the other envs more
     /// directly"). An agent working there meanwhile meets the edit as it
     /// meets any other change to its files.
-    fn save_page(&self, path: &Path, page: &EditorPage) -> Result<(), String> {
+    fn save_page(self: &Rc<Self>, path: &Path, page: &Rc<EditorPage>) -> Saving<()> {
         // A review tab is a pair of blobs, not a file. There is nowhere for
         // a save to go, and the key it is filed under is not a path.
         if let Some(source) = &page.review {
@@ -5463,7 +5546,7 @@ impl Editor {
                 source.comparison()
             );
             self.flag_save_failure(page, &message);
-            return Err(message);
+            return Box::pin(std::future::ready(Err(message)));
         }
         self.persist_page(path, page)
     }
@@ -5478,33 +5561,73 @@ impl Editor {
     /// watching must not be refused for being outside the user's
     /// workspace. The write policy still applies — it is simply the
     /// policy of the environment that owns the file.
-    fn persist_page(&self, path: &Path, page: &EditorPage) -> Result<(), String> {
+    fn persist_page(self: &Rc<Self>, path: &Path, page: &Rc<EditorPage>) -> Saving<()> {
         self.persist_page_as(path, page, page.file_format())
     }
 
     /// [`Self::persist_page`] in `format`: an agent's literal write is the
     /// one save of an open page that is not in the page's own.
+    ///
+    /// The text is taken now, and written in the editor's write lane off
+    /// the main thread, where a file in a VM is a round trip over ssh: the
+    /// window does not wait on it, and saves answer in the order they were
+    /// made. The page is told when the write answers.
     fn persist_page_as(
+        self: &Rc<Self>,
+        path: &Path,
+        page: &Rc<EditorPage>,
+        format: FileFormat,
+    ) -> Saving<()> {
+        let (start, end) = page.buffer.bounds();
+        let text = page.buffer.text(&start, &end, true).to_string();
+        let edits = page.edits.get();
+        let files = page.files.clone();
+        let root = page.origin_root.clone();
+        let safe_mode = self.safe_mode_of(page);
+        page.saving.set(page.saving.get() + 1);
+        let weak = Rc::downgrade(self);
+        let page = page.clone();
+        let path = path.to_path_buf();
+        self.lane.run(move || {
+            Box::pin(async move {
+                let target = path.clone();
+                // Rendering the bytes, and refusing what the write policy
+                // refuses, is the same code the agent's write path uses —
+                // one implementation so the two can never drift.
+                let written = crate::runtime::runtime()
+                    .spawn_blocking(move || {
+                        textfile::save_via(&files, &root, safe_mode, &target, &text, &format)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("the save did not finish: {e}")));
+                page.saving.set(page.saving.get() - 1);
+                let Some(editor) = weak.upgrade() else {
+                    return written.map(|_| ());
+                };
+                let answered = editor.saved(&path, &page, written, edits);
+                if page.saving.get() == 0 && page.recheck.replace(false) {
+                    editor.on_file_changed(&path);
+                }
+                answered
+            })
+        })
+    }
+
+    /// What a save of `page` that answered `written` leaves on it. The
+    /// buffer is clean only if `edits` is still its count of changes:
+    /// typing while the write was out is unsaved.
+    fn saved(
         &self,
         path: &Path,
         page: &EditorPage,
-        format: FileFormat,
+        written: Result<u64, String>,
+        edits: u64,
     ) -> Result<(), String> {
-        let (start, end) = page.buffer.bounds();
-        let text = page.buffer.text(&start, &end, true).to_string();
-        // Rendering the bytes, and refusing what the write policy refuses,
-        // is the same code the agent's write path uses — one implementation
-        // so the two can never drift.
-        match textfile::save_via(
-            &page.files,
-            &page.origin_root,
-            self.safe_mode_of(page),
-            path,
-            &text,
-            &format,
-        ) {
+        match written {
             Ok(hash) => {
-                page.buffer.set_modified(false);
+                if page.edits.get() == edits {
+                    page.buffer.set_modified(false);
+                }
                 page.saved_hash.set(Some(hash));
                 page.saves.set(page.saves.get() + 1);
                 // Saving resolves a disk conflict in your favor.
@@ -5984,7 +6107,7 @@ impl Editor {
             };
             if key == gtk::gdk::Key::s && modifier.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
                 // Failure feedback lands on the tab (⚠ + tooltip).
-                let _ = editor.save_page(&path, &page);
+                glib::spawn_future_local(editor.save_page(&path, &page));
                 return glib::Propagation::Stop;
             }
             if page.suggestion.borrow().is_some() {
@@ -6648,7 +6771,10 @@ mod tests {
             std::fs::write(&notes, "one\n").unwrap();
             crate::languages::register();
             let editor = super::Editor::new(taste_core::Workspace::open(dir.clone()));
-            editor.buffer_write(&notes, "two\n", true).unwrap();
+            let context = gtk::glib::MainContext::default();
+            context
+                .block_on(editor.buffer_write(&notes, "two\n", true))
+                .unwrap();
             assert_eq!(std::fs::read_to_string(&notes).unwrap(), "two\n");
             // The renumbering script, in the agent's shell.
             std::fs::write(&notes, "three\n").unwrap();
@@ -6657,10 +6783,58 @@ mod tests {
                 None,
                 "an unopened file is read from the disk"
             );
-            editor
-                .buffer_edit(&notes, "three", "four", false, true)
+            context
+                .block_on(editor.buffer_edit(&notes, "three", "four", false, true))
                 .unwrap();
             assert_eq!(std::fs::read_to_string(&notes).unwrap(), "four\n");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// A save of an open file writes off the main thread and answers
+    /// later: what was typed while it was out is still unsaved after it,
+    /// and writes queued together land in the order they were made.
+    #[test]
+    fn a_save_leaves_what_was_typed_meanwhile_unsaved_and_writes_land_in_order() {
+        crate::gtk_test::on_gtk_thread("save lane: no display — skipped", || {
+            use gtk::prelude::*;
+            let dir = std::env::temp_dir().join(format!("taste-lane-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let notes = dir.join(".devcontainer/notes.txt");
+            std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+            std::fs::write(&notes, "one\n").unwrap();
+            crate::languages::register();
+            let editor = super::Editor::new(taste_core::Workspace::open(dir.clone()));
+            let context = gtk::glib::MainContext::default();
+            editor.open_at(&notes, None);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !editor.pages.borrow().contains_key(&notes)
+                && std::time::Instant::now() < deadline
+            {
+                context.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let page = editor.pages.borrow().get(&notes).cloned().expect("opened");
+            page.buffer.set_text("two\n");
+            let saving = editor.save_page(&notes, &page);
+            // Typed before the write answers.
+            page.buffer.insert(&mut page.buffer.end_iter(), "three\n");
+            context.block_on(saving).unwrap();
+            assert_eq!(std::fs::read_to_string(&notes).unwrap(), "two\n");
+            assert!(
+                page.buffer.is_modified(),
+                "what was typed meanwhile is unsaved"
+            );
+            context.block_on(editor.save_page(&notes, &page)).unwrap();
+            assert_eq!(std::fs::read_to_string(&notes).unwrap(), "two\nthree\n");
+            assert!(!page.buffer.is_modified());
+            // Two writes asked for together: the second is what stays.
+            let first = editor.buffer_write(&notes, "four\n", true);
+            let second = editor.buffer_write(&notes, "five\n", true);
+            context.block_on(second).unwrap();
+            context.block_on(first).unwrap();
+            assert_eq!(std::fs::read_to_string(&notes).unwrap(), "five\n");
+            assert!(!page.buffer.is_modified());
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

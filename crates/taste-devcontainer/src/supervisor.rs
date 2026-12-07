@@ -22,7 +22,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tracing_mutex::stdsync::Mutex;
 
@@ -473,6 +473,20 @@ impl EnvironmentIdentity {
 /// questions before taking podman's failure as final (`run_probe`).
 const PROBE_TRIES: u32 = 4;
 
+/// How long the hosting probe waits before asking again when it could not
+/// get an answer — podman failing to run its questions, or the channel not
+/// coming up — rather than a no from the container: a VM the disk guard
+/// paused, or one still coming back, answers nothing for a while. A probe
+/// that got no answer once these are spent says no, as one that got a no
+/// does (`Supervisor::probe_container`).
+const HOSTING_ASKED_AGAIN: [std::time::Duration; 5] = [
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(10),
+    std::time::Duration::from_secs(20),
+    std::time::Duration::from_secs(40),
+    std::time::Duration::from_secs(60),
+];
+
 /// Podman failing to run a command at all, as opposed to the command
 /// running and failing: what the hosting probe asks again about.
 #[derive(Debug)]
@@ -656,6 +670,9 @@ pub struct Supervisor {
     /// unknown — get one probe between them, and the one in flight
     /// republishes `Running` for both.
     probing: AtomicBool,
+    /// Hosting probes of this container that got no answer
+    /// ([`HOSTING_ASKED_AGAIN`]); reset with the answer.
+    hosting_unanswered: AtomicU32,
     /// The environment's own agent asked for the reload in flight
     /// (`devcontainer_reload`, approved): when it finishes, the outcome is
     /// published as `Event::ReloadReport` for that agent's chat to hand it.
@@ -1146,6 +1163,7 @@ impl Supervisor {
             authority: Mutex::new(ConfigAuthority::Project),
             hosting: Mutex::new(AgentHosting::Unknown),
             probing: AtomicBool::new(false),
+            hosting_unanswered: AtomicU32::new(0),
             agent_reload: AtomicBool::new(false),
             fresh_build: AtomicBool::new(false),
             containers: AtomicU64::new(1),
@@ -3383,8 +3401,11 @@ impl Supervisor {
         if let Some((uid, gid)) = owner {
             self.settle_ownership(&name, uid, gid).await;
         }
+        // Set where the probe got no answer, rather than a no.
+        let mut unanswered = false;
         let hosting =
             if ours.is_none() && self.run_probe(sh("command -v node".into())).await.is_err() {
+                unanswered = podman_failed.is_some();
                 AgentHosting::No {
                     reason: match (podman_failed, ours_said) {
                         (Some(said), _) => format!(
@@ -3403,20 +3424,30 @@ impl Supervisor {
                 }
             } else {
                 match self.run_probe(sh(writable)).await {
-                    Err(e) => AgentHosting::No {
-                        reason: format!("{name} cannot write the agent home at {home} ({e})"),
-                    },
+                    Err(e) => {
+                        unanswered = e.downcast_ref::<PodmanFault>().is_some();
+                        AgentHosting::No {
+                            reason: format!("{name} cannot write the agent home at {home} ({e})"),
+                        }
+                    }
+                    // The channel not coming up, or its answer not coming
+                    // back, is as likely the VM as the container: no
+                    // answer, until the tries are spent.
                     Ok(_) => match self.probe_channel(&name).await {
                         Ok(()) => AgentHosting::Yes,
-                        Err(e) => AgentHosting::No {
-                            reason: format!(
-                                "{name} cannot reach the IDE through its environment \
-                             channel ({e})"
-                            ),
-                        },
+                        Err(e) => {
+                            unanswered = true;
+                            AgentHosting::No {
+                                reason: format!(
+                                    "{name} cannot reach the IDE through its environment \
+                                 channel ({e})"
+                                ),
+                            }
+                        }
                     },
                 }
             };
+        let hosting = self.unless_unanswered(hosting, unanswered);
         // The reason is the fact alone; its consequence is said here and
         // by each chat in its own terms (where its agent goes instead).
         if let AgentHosting::No { reason } = &hosting {
@@ -3623,7 +3654,43 @@ impl Supervisor {
         self.run_captured(args).await.map(|_| ())
     }
 
+    /// [`Self::probe_container`]'s answer once a probe that got none is
+    /// accounted for: `Unknown`, and asked again in a while, until
+    /// [`HOSTING_ASKED_AGAIN`] is spent; the no it would have been after.
+    /// A no latched for a probe that got no answer is a container that
+    /// never hosts its agent until it is restarted, and a VM paused for
+    /// its host's disk made one of every probe that ran while it was.
+    fn unless_unanswered(&self, hosting: AgentHosting, unanswered: bool) -> AgentHosting {
+        let AgentHosting::No { reason } = &hosting else {
+            self.hosting_unanswered.store(0, Ordering::SeqCst);
+            return hosting;
+        };
+        if !unanswered {
+            return hosting;
+        }
+        let tries = self.hosting_unanswered.fetch_add(1, Ordering::SeqCst) as usize;
+        let Some(wait) = HOSTING_ASKED_AGAIN.get(tries).copied() else {
+            return hosting;
+        };
+        self.log(format!(
+            "could not ask whether an agent can move into this container ({reason}); \
+             asking again in {}s",
+            wait.as_secs()
+        ));
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if let Some(me) = me.upgrade() {
+                if me.agent_hosting() == AgentHosting::Unknown {
+                    me.probe_agent_hosting().await;
+                }
+            }
+        });
+        AgentHosting::Unknown
+    }
+
     fn forget_agent_hosting(&self) {
+        self.hosting_unanswered.store(0, Ordering::SeqCst);
         *self.hosting.lock().unwrap() = AgentHosting::Unknown;
         *self.agent_node.lock().unwrap() = None;
         // The agent host lives in the container; a container that is gone
@@ -8922,6 +8989,36 @@ mod tests {
             AgentHosting::Unknown,
             "a container that is gone hosts nothing, and cannot be assumed to again"
         );
+    }
+
+    /// A probe that got no answer — podman failing, the channel not
+    /// coming up, as under a paused VM — is asked again rather than
+    /// latched as a no, until the tries are spent; a no the container gave
+    /// is a no at once, and an answer starts the count again.
+    #[tokio::test]
+    async fn a_probe_that_got_no_answer_is_asked_again_before_it_says_no() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path());
+        let sup = make(dir.path());
+        let no = || AgentHosting::No {
+            reason: "the channel did not come up".into(),
+        };
+        assert_eq!(sup.unless_unanswered(no(), false), no(), "a real no");
+        for _ in HOSTING_ASKED_AGAIN {
+            assert_eq!(sup.unless_unanswered(no(), true), AgentHosting::Unknown);
+        }
+        assert_eq!(sup.unless_unanswered(no(), true), no(), "the tries spent");
+        assert_eq!(
+            sup.unless_unanswered(AgentHosting::Yes, false),
+            AgentHosting::Yes
+        );
+        assert_eq!(
+            sup.unless_unanswered(no(), true),
+            AgentHosting::Unknown,
+            "an answer starts the count again"
+        );
+        sup.forget_agent_hosting();
+        assert_eq!(sup.hosting_unanswered.load(Ordering::SeqCst), 0);
     }
 
     /// Nothing to exec into: the probe answers `Unknown` rather than
