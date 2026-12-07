@@ -198,6 +198,12 @@ as the diverged arm already did for a rebase; test
 Not done, and yours to judge: the same case for Personal's branch while
 the folder is on another (the `personal && ahead > 0 && behind == 0` push
 in the not-checked-out loop).
+The same night, Hetchy's restarts found a second: `adopt_running_container`
+took `workspaceFolder` raw, so a Compose config's
+`/workspaces/${localWorkspaceFolderBasename}` was every exec's working
+directory after an IDE restart, exit 127; it now goes through
+`expand_workspace_vars`, as a start does. `ide_mounts` still reads it raw,
+and is hashed, so changing it would make every such container stale.
 
 **For the others:** what the IDE reads from an agent is still v1, and stays
 so: under v2 the host's bridge makes it. A v2 message the bridge has no

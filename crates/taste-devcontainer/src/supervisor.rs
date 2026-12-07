@@ -4124,7 +4124,12 @@ impl Supervisor {
             ConfigAuthority::Project => None,
         };
         let own = own.as_ref().unwrap_or(&resolved.config);
-        let workdir = own.workspace_folder().to_string();
+        // With the spec's variables said, as the start that made it said
+        // them: adopted raw, a Compose config's
+        // `/workspaces/${localWorkspaceFolderBasename}` was every exec's
+        // working directory after an IDE restart, and each died before it
+        // ran, exit 127 (Hetchy, 2026-12-06).
+        let workdir = self.expand_workspace_vars(own.workspace_folder());
         let user = own.effective_user().map(str::to_string);
         self.exec
             .set_container_as(name.clone(), workdir, authority, user.clone());
@@ -7638,6 +7643,30 @@ mod tests {
             !taken.contains(&third[0].1) && third[0].1 != port,
             "{third:?}"
         );
+    }
+
+    /// A workspace folder's variables are said as the spec has them: the
+    /// opened folder's name, and this environment's checkout. Both a start
+    /// and an adoption read the container's working directory through it.
+    #[test]
+    fn a_workspace_folders_variables_are_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = make(dir.path());
+        let name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            sup.expand_workspace_vars("/workspaces/${localWorkspaceFolderBasename}"),
+            format!("/workspaces/{name}")
+        );
+        assert_eq!(
+            sup.expand_workspace_vars("${localWorkspaceFolder}/sub"),
+            format!("{}/sub", sup.checkout().path().display())
+        );
+        assert_eq!(sup.expand_workspace_vars("/workspace"), "/workspace");
     }
 
     #[test]
