@@ -2260,6 +2260,9 @@ impl EnvChannel {
         let mut deadline = tokio::time::Instant::now() + READY_TIMEOUT;
         let mut started = false;
         let mut replaced = false;
+        // The host this IDE retired or ended, by its pid: found again, it
+        // is still on its way out, not a successor of the old protocol.
+        let mut retired: Option<u32> = None;
         let mut waiting: Option<tokio::time::Instant> = None;
         loop {
             match Attachment::dial(&env, launch, node).await? {
@@ -2285,11 +2288,20 @@ impl EnvChannel {
                                 .stdin(Stdio::null())
                                 .output()
                                 .await;
-                            tokio::time::sleep(Duration::from_millis(300)).await;
                         }
                         replaced = true;
+                        retired = Some(pid);
                         started = false;
                         deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+                    }
+                    // The host it ended, still answering on a loaded machine:
+                    // looked for again until it has gone, or the deadline.
+                    Meeting::Replace if retired == Some(found.hello.pid) => {
+                        drop(found);
+                        if tokio::time::Instant::now() >= deadline {
+                            bail!("the agent host it replaced has not gone");
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                     Meeting::Replace => bail!(
                         "the agent host was replaced and its successor still speaks protocol {}",
@@ -4007,7 +4019,13 @@ mod tests {
         say(&mut agent, request(1, "initialize")).await;
         assert_eq!(heard(&mut agent).await.unwrap()["result"]["by"], "A");
         say(&mut agent, request(2, "reroute")).await;
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // A answers in order on one stream, so its answer to a later request
+        // reaches the host after its hand-back: once that is heard, the host
+        // holds the request handed on, and B may come.
+        say(&mut agent, request(3, "ping")).await;
+        let pinged = heard(&mut agent).await.unwrap();
+        assert_eq!(pinged["id"], 3, "{pinged}");
+        assert_eq!(pinged["result"]["by"], "A");
 
         let b = start(Echo::new("B")).await.unwrap();
         assert_eq!(b.host_pid(), pid);
@@ -4120,11 +4138,18 @@ mod tests {
                 .await
                 .unwrap();
             assert!(started.success());
+            // Up once it answers on its attach socket and has bound the MCP
+            // one, which it binds after: the "kept by a connection" case
+            // connects there. A file, not a connection, so looking does not
+            // keep the host.
             let attach = environment::container_attach_socket(&env);
-            for _ in 0..100 {
-                if tokio::net::UnixStream::connect(&attach).await.is_ok() {
-                    break;
-                }
+            let mcp = environment::container_mcp_socket(&env);
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !(mcp.exists() && tokio::net::UnixStream::connect(&attach).await.is_ok()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the old host never bound its sockets"
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };

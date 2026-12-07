@@ -57,7 +57,12 @@ other machine when he pushes it and that agent rebases.
 rather than on an event: `an_outdated_host_is_replaced_once_no_turn_runs_under_it`
 and `a_client_takes_over_and_gets_what_the_one_before_handed_on` (its
 150 ms sleep before the second client). Yours to fix, since you are in
-that file; this stream has left it alone.
+that file; this stream has left it alone. *(ACP v2 stream: fixed. The
+first was a real race, not only a slow test: after ending an old host the
+IDE slept 300 ms and dialed again, and an old host still answering was
+taken for a successor of the old protocol and refused. It now waits for
+the host it ended, by its pid, within the deadline. The second waits for
+A's answer to a later request instead of the sleep.)*
 
 The agent's spawn command is wrapped in
 `taste_core::oom::protected` (`taste-acp/src/relocate.rs`, and the
@@ -122,6 +127,13 @@ and next `chat/subagents.rs` for `subagent_update`.
   background output streams. A command the agent runs in the background
   wears Stop on its chat step under v2 (`tasteTerminalCancel`,
   `_taste/terminal_cancel`), in place of phase 3's Tasks rows.
+
+- An IDE replacing an agent host of an older protocol waits for the host
+  it ended to go, rather than 300 ms, so a loaded machine no longer
+  refuses the channel ("its successor still speaks protocol N"). Two
+  `channel.rs` tests and `transfers::a_burst_is_published_at_the_pace_not_per_file`
+  wait on events, or are bounded by the time they took, instead of a
+  fixed time.
 
 **In flight:** `subagent_update` into the fields the Subagents tab reads,
 the one gap before v2 can be on by default.

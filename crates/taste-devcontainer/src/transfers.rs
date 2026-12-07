@@ -264,7 +264,12 @@ impl Transfers {
                 std::thread::spawn(move || {
                     std::thread::sleep(wait);
                     let mut inner = this.inner.lock().unwrap();
-                    this.send(&mut inner);
+                    // Only if still owed: a change that came once the pace
+                    // was out, while this waited for the lock, sent the set
+                    // itself, and a second send would be one more per pace.
+                    if inner.owed {
+                        this.send(&mut inner);
+                    }
                 });
             }
             return;
@@ -344,15 +349,19 @@ mod tests {
     }
 
     /// A burst of changes is a handful of sets, not one per file, and the
-    /// last of them has every file in it.
+    /// last of them has every file in it. A handful is counted by the pace:
+    /// one set for each pace the burst itself lasted, and two more, since a
+    /// loaded machine stretches the burst and the pace still holds.
     #[test]
     fn a_burst_is_published_at_the_pace_not_per_file() {
         let events = EventBus::new();
         let rx = events.subscribe();
         let transfers = Transfers::new(events);
+        let began = std::time::Instant::now();
         for n in 0..10_000 {
             transfers.changed(&PathBuf::from(format!("vendor/{n}.php")), false);
         }
+        let paces = (began.elapsed().as_millis() / PACE.as_millis()) as usize;
         std::thread::sleep(PACE * 2);
         let sets: Vec<usize> = std::iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|event| match event {
@@ -360,7 +369,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(sets.len() <= 3, "{} sets for one burst", sets.len());
+        assert!(
+            sets.len() <= paces + 3,
+            "{} sets for one burst of {paces} paces",
+            sets.len()
+        );
         assert_eq!(sets.last(), Some(&10_000));
     }
 
