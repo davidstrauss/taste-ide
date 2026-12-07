@@ -359,8 +359,11 @@ impl Keep {
                         Some(taste_acp::SUPERSEDED) => {
                             tracing::info!("keeper: {env}'s agent was taken over by another client")
                         }
-                        Some(why) => tracing::info!("keeper: {env}'s session ended: {why}"),
-                        None => tracing::info!("keeper: {env}'s session ended"),
+                        why => {
+                            let why = why.unwrap_or("it exited").to_string();
+                            tracing::info!("keeper: {env}'s session ended: {why}");
+                            self.sink.append(env, Event::Stopped { why });
+                        }
                     }
                     break;
                 }

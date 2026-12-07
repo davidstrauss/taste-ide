@@ -60,6 +60,16 @@ other machine when he pushes it and that agent rebases.
   says "serving" when no channel opened; a closing window hands over to it
   anyway.
 
+- A client superseded by another lets go of the agent's epoch
+  (`taste_acp::hosted`'s pump), so its stop no longer reaches the agent:
+  a window displaced by its keeper ended its session as a close does, and
+  its stop killed the agent mid-turn under the keeper
+  (`a_client_superseded_mid_turn_does_not_stop_the_agent_it_lost`). An
+  agent that ends under the keeper is kept for the returning window as
+  `queue::Event::Stopped`, which the chat draws as a line. **For the
+  others (ACP v2):** a v2 bridge that ends a session on takeover must keep
+  this.
+
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time
 rather than on an event: `an_outdated_host_is_replaced_once_no_turn_runs_under_it`

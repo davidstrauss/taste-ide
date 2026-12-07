@@ -5021,6 +5021,11 @@ impl ChatPane {
                     "{} — {tool}: {name}, while no IDE was attached",
                     model::local_time(&entry.at, false)
                 )),
+                Event::Stopped { why } => self.meta_row(&format!(
+                    "{} — the agent stopped while no IDE was attached, so a turn it was \
+                     running did not finish ({why}); the conversation goes on from its record",
+                    model::local_time(&entry.at, false)
+                )),
             }
         }
         if let Some(written) = self.kept_written.borrow().clone() {

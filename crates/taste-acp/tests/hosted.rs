@@ -507,6 +507,102 @@ async fn a_turn_that_ended_is_not_followed_by_the_next_attachment() {
     end_host(&env).await;
 }
 
+/// A second client takes the agent over mid-turn while the first is still
+/// attached, as the keeper does from a closing window: the first is told it
+/// was superseded and ends its session the way any close does, stop
+/// included, and the agent goes on under the second. The first's stop once
+/// named the agent's epoch, which a takeover does not change, and killed it
+/// under the keeper that had just taken it (2026-12-06).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_superseded_mid_turn_does_not_stop_the_agent_it_lost() {
+    if !node_here() {
+        println!("no node here — skipped");
+        return;
+    }
+    let env = fresh("superseded");
+    let dir = tempfile::tempdir().unwrap();
+    let record = Record {
+        archive: ChatArchive::at(dir.path().join("chats")),
+        env: env.clone(),
+    };
+    let a = EnvChannel::start_here_for_tests(env.clone(), Arc::new(Nothing))
+        .await
+        .unwrap();
+    let first = spawn(&env, dir.path(), a.link(), None);
+    let SessionEvent::Ready { session_id, .. } = next(&first).await else {
+        panic!("ready first");
+    };
+    first.prompt("/slow 12 150").unwrap();
+    let mut said = Vec::new();
+    while said.len() < 2 {
+        if let SessionEvent::Update(update, numbered) = next(&first).await {
+            record.keep(&update, numbered);
+            said.extend(text(&update));
+        }
+    }
+    let have = record
+        .archive
+        .recorded_seq(&env)
+        .expect("a number recorded");
+    // The second attaches while the first is still attached.
+    let b = EnvChannel::start_here_for_tests(env.clone(), Arc::new(Nothing))
+        .await
+        .unwrap();
+    let second = spawn(
+        &env,
+        dir.path(),
+        b.link(),
+        Some(Restore {
+            session: session_id.clone(),
+            history_here: true,
+            have: Some(have),
+            attach_only: false,
+        }),
+    );
+    let SessionEvent::Reattaching { .. } = next(&second).await else {
+        panic!("reattaching first");
+    };
+    // The first hears it lost the agent, and ends as a close ends it.
+    loop {
+        match next(&first).await {
+            SessionEvent::Closed(why) => {
+                assert_eq!(why.as_deref(), Some(taste_acp::SUPERSEDED));
+                break;
+            }
+            SessionEvent::Update(update, numbered) => {
+                record.keep(&update, numbered);
+                said.extend(text(&update));
+            }
+            _ => {}
+        }
+    }
+    first.stop();
+    drop(first);
+    // The turn goes on to its end under the second.
+    loop {
+        match next(&second).await {
+            SessionEvent::Update(update, numbered) => {
+                record.keep(&update, numbered);
+                said.extend(text(&update));
+            }
+            SessionEvent::TurnEnded { .. } => break,
+            SessionEvent::Closed(e) => panic!("the agent ended under the second: {e:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(said, parts(12), "the whole turn, across the takeover");
+    second.stop();
+    loop {
+        if let SessionEvent::Closed(_) = next(&second).await {
+            break;
+        }
+    }
+    drop(second);
+    drop(a);
+    drop(b);
+    end_host(&env).await;
+}
+
 /// Kill the host this machine ran for `env`, and its directory.
 async fn end_host(env: &EnvironmentId) {
     let dir = environment::container_channel_dir(env);

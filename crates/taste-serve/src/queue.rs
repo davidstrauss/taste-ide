@@ -62,6 +62,11 @@ pub enum Event {
     Wrote { path: String },
     /// The project's memory changed (`memory_save`, `memory_delete`).
     Memory { tool: String, name: String },
+    /// The agent's process ended under the keeper — not taken over by
+    /// another client — and `why`, as its session said. A turn it was
+    /// running did not finish, and the returning window says so rather
+    /// than leaving the stretch's "1 turn ran" to read as one that did.
+    Stopped { why: String },
 }
 
 /// What kind of request was kept.
@@ -118,6 +123,9 @@ impl Queued {
             ),
             Event::Wrote { path } => format!("wrote {path}"),
             Event::Memory { tool, name } => format!("{tool}: {name}"),
+            Event::Stopped { why } => {
+                format!("the agent stopped while no IDE was attached: {why}")
+            }
         };
         format!("{when}{what}")
     }

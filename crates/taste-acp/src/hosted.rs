@@ -753,6 +753,15 @@ async fn pump(
                             return;
                         }
                         Heard::Superseded => {
+                            // The agent is the other client's now, under the
+                            // same epoch, so this session's stop must not
+                            // reach it: a window displaced by its keeper
+                            // ended its session, as a close does, and its
+                            // stop killed the agent mid-turn under the
+                            // keeper that had just taken it (2026-12-06).
+                            if let Ok(mut slot) = epoch_slot.lock() {
+                                *slot = None;
+                            }
                             end(&state, SUPERSEDED.into());
                             return;
                         }
