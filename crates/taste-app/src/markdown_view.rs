@@ -449,8 +449,9 @@ fn layout(text: &str, images: Option<&DocumentBase>) -> Vec<Item> {
                                 flush(&mut markup, &mut spans, &mut heading, quote_depth);
                                 items.borrow_mut().push(Item::Picture { path, alt });
                             }
-                            _ if source.starts_with("http://")
-                                || source.starts_with("https://") =>
+                            _ if (source.starts_with("http://")
+                                || source.starts_with("https://"))
+                                && !in_link =>
                             {
                                 // A link the reader opens on purpose, never
                                 // a fetch the document makes for them.
@@ -507,6 +508,16 @@ fn layout(text: &str, images: Option<&DocumentBase>) -> Vec<Item> {
                     .and_then(|r| r.last_mut())
                 {
                     cell.push_str(&cell_code(&code));
+                    continue;
+                }
+                // Inside a link, the link's: code is how an agent writes a
+                // path it links to (`[`src/a.rs`](src/a.rs)`), and a copy
+                // link of its own inside that one was a second `<a>` in the
+                // first, which a label cannot nest. It lost the first's end,
+                // and the rest of the answer was drawn as one link, every
+                // paragraph of it underlined (2026-12-06).
+                if in_link {
+                    markup.push_str(&format!("<tt>{}</tt>", glib::markup_escape_text(&code)));
                     continue;
                 }
                 // A URL written as code is the URL: a link to it, which a
@@ -1441,6 +1452,39 @@ mod tests {
     /// Code spans link to their own text, so the label's "Copy Link
     /// Address" copies the code — it copied `copy:0` — and a URL written as
     /// code links to the URL itself.
+    /// Code in a link is the link's text, never a link of its own: a
+    /// label cannot nest them, and one inside another drew the rest of the
+    /// answer as one long link.
+    #[test]
+    fn code_in_a_link_is_not_a_second_link() {
+        let items = layout(
+            "Removed [`scripts/deploy-gcp`](scripts/deploy-gcp) and \
+             [![shot](https://example.org/a.png)](https://example.org) today.\n\nNext.",
+            None,
+        );
+        let Some(Item::Run { markup, spans, .. }) = items.first() else {
+            panic!("a run: {items:?}");
+        };
+        assert_eq!(markup.matches("<a ").count(), 2, "{markup}");
+        assert_eq!(markup.matches("</a>").count(), 2, "{markup}");
+        assert!(
+            markup.contains("<a href=\"scripts/deploy-gcp\"><tt>scripts/deploy-gcp</tt></a> and"),
+            "{markup}"
+        );
+        assert!(spans.is_empty(), "{spans:?}");
+        // Every link closed before the next opens.
+        let mut open = 0;
+        for piece in markup.split('<').skip(1) {
+            if piece.starts_with("a ") {
+                open += 1;
+                assert_eq!(open, 1, "a link inside a link: {markup}");
+            } else if piece.starts_with("/a>") {
+                open -= 1;
+            }
+        }
+        assert_eq!(open, 0, "{markup}");
+    }
+
     #[test]
     fn a_code_span_links_to_what_it_says() {
         let items = layout("see `https://example.org/a?b=1` then `cargo test`", None);
