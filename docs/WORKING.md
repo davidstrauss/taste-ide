@@ -120,6 +120,13 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   `VmSession::guard_disk` with its acts). The Resources view opens with a
   line for the host's disk, amber under 50 GiB
   (`provision::host_disk`; `taste_core::environment::disk_room`).
+- A window rebuilt under (its binary replaced while it ran) hands its
+  agents to a keeper started from the program now at its path:
+  `keeper::start_unit` gave systemd-run `current_exe()`'s
+  `… (deleted)`, which it refused, so the agents' API calls met an auth
+  proxy that was gone (ECONNRESET) until a window came back
+  (2026-12-07). `taste_core::program::own_program` is that resolution,
+  shared with the new-window path that had it since 2026-10-20.
 
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time

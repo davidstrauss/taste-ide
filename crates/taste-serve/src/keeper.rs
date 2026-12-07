@@ -631,7 +631,7 @@ pub fn start_unit(root: &Path) -> Result<String, String> {
             command.args(["flatpak", "run", "--command=taste-keep", &app]);
         }
         _ => {
-            let exe = std::env::current_exe().map_err(|e| format!("this binary: {e}"))?;
+            let exe = taste_core::program::own_program().map_err(|e| e.to_string())?;
             command.arg(exe).arg("--keep");
         }
     }

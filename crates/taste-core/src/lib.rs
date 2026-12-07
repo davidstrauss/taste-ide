@@ -38,6 +38,7 @@ pub mod podman;
 pub mod policy;
 pub mod power;
 pub mod presenting;
+pub mod program;
 pub mod queued;
 pub mod quota;
 pub mod search;
