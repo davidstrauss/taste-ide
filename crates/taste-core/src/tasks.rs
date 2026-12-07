@@ -193,40 +193,77 @@ impl RunState {
 /// wrapper in the container as a task does (`taste_devcontainer::channel`'s
 /// reporter, `--taste-run` and `--taste-watch`), so it is journaled there,
 /// keeps the VM up while it runs, and outlives the IDE as a task's run does.
+///
+/// Its shape is Claude Code's, so an agent of any kind meets the interface
+/// Claude Code's models already know rather than one of the IDE's own
+/// (David, 2026-12-06: "We don't need to invent our own"): a generated task
+/// id names it, its description titles its row, and it is read and stopped
+/// by that id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Adhoc {
-    /// A shell command line, run as the run (`task_run_command`).
-    Command { command: String },
-    /// Work already running elsewhere, watched (`task_watch`): `output`
-    /// prints its log on stdout, which is the run's output, and `wait`
-    /// exits when the work ends, its exit status the run's. A stop ends
-    /// the watching, never the work, since nothing here knows how.
-    Watch { output: String, wait: String },
+    /// A shell command line run in the background, as Claude Code's Bash
+    /// `run_in_background` runs one (`ide_exec`'s `run_in_background`).
+    Command {
+        command: String,
+        description: String,
+    },
+    /// Work already running elsewhere, watched as Claude Code's Monitor
+    /// watches (`task_monitor`): `output`'s stdout and stderr are the run's
+    /// output and its exit ends the watch; with `wait`, `wait` exiting ends
+    /// it instead, its exit status the run's, and `output` is ended. A stop
+    /// ends the watching, never the work, since nothing here knows how.
+    Watch {
+        output: String,
+        wait: Option<String>,
+        description: String,
+    },
 }
 
 impl Adhoc {
     /// The wrapper's arguments for a run of this named `name`.
     pub fn wrapper_args(&self, name: &str) -> Vec<String> {
         match self {
-            Adhoc::Command { command } => {
-                vec!["--taste-run".into(), name.into(), command.clone()]
-            }
-            Adhoc::Watch { output, wait } => vec![
-                "--taste-watch".into(),
+            Adhoc::Command {
+                command,
+                description,
+            } => vec![
+                "--taste-run".into(),
                 name.into(),
-                output.clone(),
-                wait.clone(),
+                description.clone(),
+                command.clone(),
             ],
+            Adhoc::Watch {
+                output,
+                wait,
+                description,
+            } => {
+                let mut args = vec![
+                    "--taste-watch".into(),
+                    name.into(),
+                    description.clone(),
+                    output.clone(),
+                ];
+                args.extend(wait.clone());
+                args
+            }
         }
     }
 
-    /// As the wrapper's report carries it: `{"command": …}` or
-    /// `{"output": …, "wait": …}`.
+    /// As the wrapper's report carries it: `{"command", "description"}` or
+    /// `{"output", "wait"?, "description"}`.
     pub fn from_report(value: &serde_json::Value) -> Option<Self> {
         let text = |key: &str| value[key].as_str().map(str::to_string);
+        let description = text("description").unwrap_or_default();
         match (text("command"), text("output"), text("wait")) {
-            (Some(command), None, None) => Some(Adhoc::Command { command }),
-            (None, Some(output), Some(wait)) => Some(Adhoc::Watch { output, wait }),
+            (Some(command), None, None) => Some(Adhoc::Command {
+                command,
+                description,
+            }),
+            (None, Some(output), wait) => Some(Adhoc::Watch {
+                output,
+                wait,
+                description,
+            }),
             _ => None,
         }
     }
@@ -234,17 +271,27 @@ impl Adhoc {
     /// Its output's first line, as a task's is `$ task NAME`.
     pub fn header(&self) -> String {
         match self {
-            Adhoc::Command { command } => format!("$ {command}"),
-            Adhoc::Watch { output, wait } => {
-                format!("$ {output} — watched until `{wait}` exits")
-            }
+            Adhoc::Command { command, .. } => format!("$ {command}"),
+            Adhoc::Watch {
+                output,
+                wait: Some(wait),
+                ..
+            } => format!("$ {output} — watched until `{wait}` exits"),
+            Adhoc::Watch { output, .. } => format!("$ {output} — watched until it exits"),
         }
     }
 
-    /// What it is, in a few words, for its row and for `task_list`.
+    /// What it is, as the agent described it — the row's title.
+    pub fn description(&self) -> &str {
+        match self {
+            Adhoc::Command { description, .. } | Adhoc::Watch { description, .. } => description,
+        }
+    }
+
+    /// What it runs, in a few words, for its row's subtitle.
     pub fn summary(&self) -> String {
         match self {
-            Adhoc::Command { command } => command.clone(),
+            Adhoc::Command { command, .. } => command.clone(),
             Adhoc::Watch { output, .. } => format!("watching: {output}"),
         }
     }
@@ -252,6 +299,14 @@ impl Adhoc {
     pub fn is_watch(&self) -> bool {
         matches!(self, Adhoc::Watch { .. })
     }
+}
+
+/// Whether `description` will do as an ad hoc run's title: present, one
+/// line, and short enough for a row.
+pub fn adhoc_description_ok(description: &str) -> bool {
+    !description.trim().is_empty()
+        && description.chars().count() <= 120
+        && !description.chars().any(char::is_control)
 }
 
 /// An ad hoc run as the board has it, for the Tasks section's top rows.
@@ -923,8 +978,14 @@ impl TaskBoard {
     ) -> Result<(), String> {
         if !adhoc_name_ok(name) {
             return Err(format!(
-                "`{name}` is not a name for it: up to 64 letters, digits, `.`, `_`, and `-`"
+                "`{name}` is not a task id: up to 64 letters, digits, `.`, `_`, and `-`"
             ));
+        }
+        if !adhoc_description_ok(adhoc.description()) {
+            return Err(
+                "its description must be one line of up to 120 characters, saying what it does"
+                    .to_string(),
+            );
         }
         if !exec.has_exec_target() {
             return Err("no container is running to run it in".to_string());
@@ -947,6 +1008,17 @@ impl TaskBoard {
             .unwrap()
             .get(&(env.clone(), name.to_string()))
             .is_some_and(|run| run.adhoc.is_some())
+    }
+
+    /// How the agent described the board's ad hoc run of `name`, or `None`
+    /// for a task of the Taskfile's.
+    pub fn adhoc_description(&self, env: &EnvironmentId, name: &str) -> Option<String> {
+        self.runs
+            .lock()
+            .unwrap()
+            .get(&(env.clone(), name.to_string()))
+            .and_then(|run| run.adhoc.as_ref())
+            .map(|adhoc| adhoc.description().to_string())
     }
 
     /// `env`'s ad hoc runs, the newest first.
@@ -1569,10 +1641,12 @@ mod tests {
         let env = EnvironmentId::primary();
         let build = Adhoc::Command {
             command: "cargo build".into(),
+            description: "Build the workspace".into(),
         };
         let deploy = Adhoc::Watch {
             output: "tail -f deploy.log".into(),
-            wait: "tail --pid=7 -f /dev/null".into(),
+            wait: Some("tail --pid=7 -f /dev/null".into()),
+            description: "Watch the deploy".into(),
         };
         board.begin_external(&env, "build", build.header(), Some(build.clone()));
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1611,24 +1685,45 @@ mod tests {
     fn an_adhoc_run_reads_back_from_its_report() {
         let command = Adhoc::Command {
             command: "make -j8".into(),
+            description: "Build".into(),
         };
         let watch = Adhoc::Watch {
             output: "journalctl -fu x".into(),
-            wait: "sleep 1".into(),
+            wait: Some("sleep 1".into()),
+            description: "Watch x".into(),
+        };
+        let follow = Adhoc::Watch {
+            output: "tail -f --pid=9 x.log".into(),
+            wait: None,
+            description: "Follow x".into(),
         };
         assert_eq!(
-            Adhoc::from_report(&serde_json::json!({ "command": "make -j8" })),
+            Adhoc::from_report(
+                &serde_json::json!({ "command": "make -j8", "description": "Build" })
+            ),
             Some(command.clone())
         );
         assert_eq!(
-            Adhoc::from_report(
-                &serde_json::json!({ "output": "journalctl -fu x", "wait": "sleep 1" })
-            ),
+            Adhoc::from_report(&serde_json::json!({
+                "output": "journalctl -fu x", "wait": "sleep 1", "description": "Watch x"
+            })),
             Some(watch.clone())
         );
+        assert_eq!(
+            Adhoc::from_report(&serde_json::json!({
+                "output": "tail -f --pid=9 x.log", "description": "Follow x"
+            })),
+            Some(follow.clone())
+        );
         assert_eq!(Adhoc::from_report(&serde_json::Value::Null), None);
-        assert_eq!(command.wrapper_args("b")[..2], ["--taste-run", "b"]);
-        assert_eq!(watch.wrapper_args("w").len(), 4);
+        assert_eq!(
+            command.wrapper_args("b")[..3],
+            ["--taste-run", "b", "Build"]
+        );
+        assert_eq!(watch.wrapper_args("w").len(), 5);
+        assert_eq!(follow.wrapper_args("w").len(), 4);
+        assert!(adhoc_description_ok("Run the test suite"));
+        assert!(!adhoc_description_ok("  ") && !adhoc_description_ok("two\nlines"));
         for good in ["build", "e2e-tests", "v1.2_rc"] {
             assert!(adhoc_name_ok(good), "{good}");
         }

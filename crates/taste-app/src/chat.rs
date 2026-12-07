@@ -17430,10 +17430,16 @@ fn tool_headline(title: &str, input: Option<&serde_json::Value>) -> Option<Strin
         }
         "task_list" => "List the project's tasks".into(),
         "task_run" => about("Run task", "Run a task", "name"),
-        "task_run_command" => about("Run", "Run a command as a task", "name"),
-        "task_watch" => about("Watch", "Watch running work as a task", "name"),
-        "task_output" => about("Read the output of task", "Read a task's output", "name"),
-        "task_stop" => about("Stop task", "Stop a task", "name"),
+        "task_monitor" => about("Watch", "Watch running work as a task", "description"),
+        // A task by its name, or a background run by its id.
+        "task_output" => match text("name") {
+            Some(_) => about("Read the output of task", "Read a task's output", "name"),
+            None => about("Read the output of", "Read a task's output", "task_id"),
+        },
+        "task_stop" => match text("name") {
+            Some(_) => about("Stop task", "Stop a task", "name"),
+            None => about("Stop", "Stop a task", "task_id"),
+        },
         "flatpak_status" => "Read the Flatpak build's state".into(),
         "flatpak_logs" => "Read the Flatpak build's log".into(),
         "environment_destroy" => about(

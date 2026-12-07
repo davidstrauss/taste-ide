@@ -2864,10 +2864,13 @@ impl Editor {
 
     /// Open (or focus) a task's output as a tab, seeded with what its run
     /// has said so far.
+    /// `label`, when given, is what the tab says in place of `task NAME`:
+    /// an agent's ad hoc run, whose name is an id, as it described it.
     pub fn open_task(
         self: &Rc<Self>,
         env: &taste_core::environment::EnvironmentId,
         name: &str,
+        label: Option<&str>,
         seed: Vec<String>,
     ) {
         let key = task_key(env, name);
@@ -2875,10 +2878,11 @@ impl Editor {
             self.tabs().set_selected_page(&existing.tab);
             return;
         }
+        let shown = label.map_or_else(|| format!("task {name}"), str::to_string);
         let what = if env.is_primary() {
-            format!("task {name}")
+            shown
         } else {
-            format!("task {name} · {env}")
+            format!("{shown} · {env}")
         };
         let page = crate::logview::LogPage::titled(&what, crate::tasks::TASK_ICON, &seed);
         // A failed run's next step, where its output is being read (David,

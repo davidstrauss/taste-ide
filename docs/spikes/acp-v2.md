@@ -127,7 +127,13 @@ does.
    else turn on `unstable_protocol_v2` in 3.6). Claude Code is spawned with
    `CLAUDE_AGENT_ACP_PROTOCOL=v2`, and `initialize` asks for v2. Any other
    agent, or a `LowerVersion` or `-32022` answer, gets v1 on a new
-   connection. The translation from the section above lives here. The stdio
+   connection. The translation from the section above lives here. The
+   spawn keeps the `taste_core::oom::protected` wrapper
+   (`taste-acp/src/relocate.rs`, and the channel's and the keeper's in
+   `taste-devcontainer`). Without it the agent runs at the workload's score
+   of 1000 and is the first process the out-of-memory killer takes, so
+   `CLAUDE_AGENT_ACP_PROTOCOL` goes inside the wrapped argv or in the exec's
+   environment, never in front of the wrapper. The stdio
    MCP server the IDE hands the agent gets an absolute `command`, which v2
    requires. Steering (`_session/steering`) is v1-only, and the IDE does not
    use it: it queues and nudges by cancelling.

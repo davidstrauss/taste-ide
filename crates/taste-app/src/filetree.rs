@@ -4277,15 +4277,17 @@ impl FileTree {
         hits: usize,
     ) -> gtk::ListBoxRow {
         let running = run.state == crate::tasks::RunState::Running;
+        // Titled as the agent described it; the id is the agent's handle.
+        let title = run.adhoc.description();
         let (icon, tooltip) = match (running, run.adhoc.is_watch()) {
-            (true, false) => ("media-playback-stop-symbolic", format!("Stop {}", run.name)),
+            (true, false) => ("media-playback-stop-symbolic", format!("Stop “{title}”")),
             (true, true) => (
                 "media-playback-stop-symbolic",
-                format!("Stop watching {} (the work itself goes on)", run.name),
+                format!("Stop watching “{title}” (the work itself goes on)"),
             ),
             (false, _) => (
                 "user-trash-symbolic",
-                format!("Remove {} from the list", run.name),
+                format!("Remove “{title}” from the list"),
             ),
         };
         let button = gtk::Button::builder()
@@ -4337,7 +4339,7 @@ impl FileTree {
         let item = section_row(
             Some(crate::tasks::dot(run.state)),
             None,
-            &run.name,
+            title,
             &subtitle,
             Some(trailing.upcast_ref()),
         );

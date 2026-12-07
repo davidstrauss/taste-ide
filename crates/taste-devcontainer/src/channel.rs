@@ -1543,19 +1543,25 @@ if (args[0] === '--taste-forget') {
   }
   return;
 }
-// `--taste-run NAME COMMAND` and `--taste-watch NAME OUTPUT WAIT`: a run
-// that is no task of the Taskfile's, put on the user's Tasks list by an
-// agent (`taste_core::tasks::Adhoc`). The first runs COMMAND in sh as the
-// run. The second watches work already going: OUTPUT's stdout and stderr
-// are the run's output, and WAIT exiting is the run's end, with its exit
-// status — OUTPUT is ended a second after, since a log's `tail -f` never
-// ends on its own. Both are journaled, reported, kept awake, and stopped
-// as a task's run is; a watch's stop ends the watching, not the work.
+// `--taste-run ID DESCRIPTION COMMAND` and `--taste-watch ID DESCRIPTION
+// OUTPUT [WAIT]`: a run that is no task of the Taskfile's, put on the user's
+// Tasks list by an agent (`taste_core::tasks::Adhoc`), shaped as Claude
+// Code's background commands and Monitor are. The first runs COMMAND in sh
+// as the run. The second watches work already going: OUTPUT's stdout and
+// stderr are the run's output, and its exit ends the run — or, given WAIT,
+// WAIT exiting does, with its exit status, and OUTPUT is ended a second
+// after, since a log's `tail -f` never ends on its own. Both are journaled,
+// reported, kept awake, and stopped as a task's run is; a watch's stop
+// ends the watching, not the work.
 let adhoc = null;
-if (args[0] === '--taste-run' && args.length === 3) adhoc = { command: args[2] };
-else if (args[0] === '--taste-watch' && args.length === 4) adhoc = { output: args[2], wait: args[3] };
-else if (args[0] === '--taste-run' || args[0] === '--taste-watch') {
-  process.stderr.write('task: ' + args[0] + ' takes a name and ' + (args[0] === '--taste-run' ? 'a command' : 'two commands') + '\n');
+if (args[0] === '--taste-run' && args.length === 4) {
+  adhoc = { command: args[3], description: args[2] };
+} else if (args[0] === '--taste-watch' && (args.length === 4 || args.length === 5)) {
+  adhoc = { output: args[3], description: args[2] };
+  if (args.length === 5) adhoc.wait = args[4];
+} else if (args[0] === '--taste-run' || args[0] === '--taste-watch') {
+  process.stderr.write('task: ' + args[0] + ' takes an id, a description, and ' +
+    (args[0] === '--taste-run' ? 'a command' : 'one or two commands') + '\n');
   process.exit(2);
 }
 const own = path.resolve(path.dirname(sock), 'bin');
@@ -1663,7 +1669,7 @@ const busy = () => {
       fs.chmodSync(BUSY, 0o1777);
     }
     const until = Math.floor(require('os').uptime()) + @BUSYTTL@;
-    const what = adhoc ? (adhoc.wait ? 'watching ' : 'running ') : 'task ';
+    const what = adhoc ? (adhoc.output ? 'watching ' : 'running ') : 'task ';
     fs.writeFileSync(busyFile, until + ' ' + what + name + ' (' + origin + ')\n');
   } catch (e) {}
 };
@@ -1711,10 +1717,12 @@ const input = adhoc ? 'ignore' : 'inherit';
 let feed = null;
 if (adhoc && adhoc.command) {
   child = spawn('sh', ['-c', adhoc.command], { stdio: [input, 'pipe', 'pipe'], env });
-} else if (adhoc) {
+} else if (adhoc && adhoc.wait) {
   feed = spawn('sh', ['-c', adhoc.output], { stdio: ['ignore', 'pipe', 'pipe'], env, detached: true });
   feed.on('error', () => {});
   child = spawn('sh', ['-c', adhoc.wait], { stdio: ['ignore', 'pipe', 'pipe'], env });
+} else if (adhoc) {
+  child = spawn('sh', ['-c', adhoc.output], { stdio: ['ignore', 'pipe', 'pipe'], env });
 } else {
   child = spawn(real, args, { stdio: [input, 'pipe', 'pipe'], env });
 }
@@ -2769,13 +2777,14 @@ mod tests {
                 .collect()
         };
 
-        let mut run = wrapper(&["--taste-run", "build", "echo built; exit 3"])
+        let mut run = wrapper(&["--taste-run", "b1", "Build it", "echo built; exit 3"])
             .spawn()
             .unwrap();
         let all = events(&mut accept());
         assert_eq!(all[0]["ev"], "start");
-        assert_eq!(all[0]["name"], "build");
+        assert_eq!(all[0]["name"], "b1");
         assert_eq!(all[0]["adhoc"]["command"], "echo built; exit 3");
+        assert_eq!(all[0]["adhoc"]["description"], "Build it");
         assert!(said(&all).contains("built"), "{all:?}");
         assert_eq!(all.last().unwrap()["code"], 3);
         assert_eq!(run.wait().unwrap().code(), Some(3));
@@ -2783,9 +2792,15 @@ mod tests {
         // The watch: a log followed for good, and the work's end a second on.
         let started = std::time::Instant::now();
         let follow = format!("tail -n +1 -f {}", log.display());
-        let mut watch = wrapper(&["--taste-watch", "deploy", &follow, "sleep 1; exit 0"])
-            .spawn()
-            .unwrap();
+        let mut watch = wrapper(&[
+            "--taste-watch",
+            "w1",
+            "Watch it",
+            &follow,
+            "sleep 1; exit 0",
+        ])
+        .spawn()
+        .unwrap();
         let all = events(&mut accept());
         assert_eq!(all[0]["adhoc"]["output"], follow.as_str());
         assert_eq!(all[0]["adhoc"]["wait"], "sleep 1; exit 0");
@@ -2804,28 +2819,38 @@ mod tests {
             assert!(tails.stdout.is_empty(), "its tail -f was left running");
         }
 
+        // Monitor's shape: one command, whose exit ends the watch.
+        let mut follow_only = wrapper(&["--taste-watch", "m1", "Follow it", "echo seen; exit 4"])
+            .spawn()
+            .unwrap();
+        let all = events(&mut accept());
+        assert!(all[0]["adhoc"]["wait"].is_null(), "{all:?}");
+        assert!(said(&all).contains("seen"), "{all:?}");
+        assert_eq!(all.last().unwrap()["code"], 4);
+        assert_eq!(follow_only.wait().unwrap().code(), Some(4));
+
         // A task's run beside them, ended, for --taste-forget to leave.
         let task = journal.join("999999-2");
         std::fs::create_dir_all(&task).unwrap();
         std::fs::write(
             task.join("meta.json"),
-            r#"{"name":"build","args":["build"],"origin":"terminal","started":1}"#,
+            r#"{"name":"b1","args":["b1"],"origin":"terminal","started":1}"#,
         )
         .unwrap();
         std::fs::write(task.join("exit"), r#"{"code":0}"#).unwrap();
         let mut announce = wrapper(&["--taste-announce"]).spawn().unwrap();
         let mut told = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut conn = accept();
             let mut line = String::new();
             conn.read_line(&mut line).unwrap();
             told.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
         }
         assert!(announce.wait().unwrap().success());
-        // One per name: the newer build (the ad hoc one) and the watch.
-        let deploy = told.iter().find(|t| t["name"] == "deploy").unwrap();
+        // One per name: the newer b1 (the ad hoc one) and the watch.
+        let deploy = told.iter().find(|t| t["name"] == "w1").unwrap();
         assert_eq!(deploy["adhoc"]["wait"], "sleep 1; exit 0", "{told:?}");
-        let build = told.iter().find(|t| t["name"] == "build").unwrap();
+        let build = told.iter().find(|t| t["name"] == "b1").unwrap();
         assert_eq!(build["adhoc"]["command"], "echo built; exit 3", "{told:?}");
 
         let journaled = |name: &str, adhoc: bool| {
@@ -2837,14 +2862,14 @@ mod tests {
                 .filter(|m| m["name"] == name && m["adhoc"].is_object() == adhoc)
                 .count()
         };
-        assert_eq!(journaled("build", true), 1);
-        assert!(wrapper(&["--taste-forget", "build"])
+        assert_eq!(journaled("b1", true), 1);
+        assert!(wrapper(&["--taste-forget", "b1"])
             .status()
             .unwrap()
             .success());
-        assert_eq!(journaled("build", true), 0, "the ad hoc run's journal went");
-        assert_eq!(journaled("build", false), 1, "the task's run stayed");
-        assert_eq!(journaled("deploy", true), 1);
+        assert_eq!(journaled("b1", true), 0, "the ad hoc run's journal went");
+        assert_eq!(journaled("b1", false), 1, "the task's run stayed");
+        assert_eq!(journaled("w1", true), 1);
     }
 
     /// Whether node is where the tests run; the host's tests are skipped

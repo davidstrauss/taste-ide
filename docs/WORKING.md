@@ -48,3 +48,29 @@ that wrapper. Without it the agent runs at the workload's score of 1000 and
 is the first process the out-of-memory killer takes. Setting
 `CLAUDE_AGENT_ACP_PROTOCOL` belongs inside the wrapped argv or in the
 exec's environment, never in front of the wrapper.
+
+## Agents' background work, and ACP v2
+
+**Touching:** `crates/taste-mcp/src/{server,protocol}.rs` (`ide_exec`,
+the `task_*` tools, the guidance), `crates/taste-core/src/tasks.rs`
+(`Adhoc`), the task reporter's JS in `crates/taste-devcontainer/src/channel.rs`,
+the Tasks rows in `crates/taste-app/src/{filetree,window,editor}.rs`, the
+chat's launch and restore in `crates/taste-app/src/chat.rs`, and next
+`crates/taste-acp` (session, terminal) for ACP v2.
+
+**Landed:**
+- A refused agent launch keeps the conversation's resume id for the next
+  launch (3ec39bd). Before, a send after a refusal launched with none and,
+  refused again, wrote that over the id.
+- docs/spikes/acp-v2.md, the plan for ACP v2 (ea523a1).
+
+**In flight:** agents ask for background work the way Claude Code does.
+`ide_exec` takes `run_in_background` and a `description`, and answers at
+once with a `task_id`. `task_monitor` adopts work already running.
+`task_output`, `task_stop`, and `wait` take the `task_id`. These replace
+`task_run_command` and `task_watch`. The row on the Tasks list is titled
+with the description. `GUIDANCE_REVISION` goes to 33.
+
+**For the others:** ACP v2 is the next stream here, `taste-acp` first and
+then the agent host's turn tracking in `channel.rs`. A v2 spawn keeps the
+`taste_core::oom::protected` wrapper (noted in the spike).

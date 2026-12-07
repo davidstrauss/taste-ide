@@ -441,7 +441,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             {
                 return;
             }
-            editor.open_task(&env, &name, task_runs.lines(&env, &name));
+            let label = task_runs.adhoc_description(&env, &name);
+            editor.open_task(&env, &name, label.as_deref(), task_runs.lines(&env, &name));
             editor.set_task_failed(
                 &env,
                 &name,
@@ -467,7 +468,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             // Its output in front; the lines and the row's light come back
             // on the bus (`Event::TaskOutput`, `Event::TaskState`), the
             // same way an agent's run of it does.
-            editor.open_task(&env, &name, Vec::new());
+            editor.open_task(&env, &name, None, Vec::new());
             let _in = runtime().enter();
             // Through the environment's `task` wrapper while its channel is
             // up, so the run outlives this window (`TaskBoard::start`).
@@ -3270,21 +3271,19 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             let board = &workspace.tasks;
             let deploy = Adhoc::Watch {
                 output: "tail -n +1 -f /var/log/deploy.log".into(),
-                wait: "tail --pid=4120 -f /dev/null".into(),
+                wait: Some("tail --pid=4120 -f /dev/null".into()),
+                description: "Watch the staging deploy".into(),
             };
-            board.begin_external(&primary, "deploy", deploy.header(), Some(deploy));
-            board.external_lines(&primary, "deploy", &["deploy: rolled out 3/3".into()]);
-            board.end_external(&primary, "deploy", Some(0));
+            board.begin_external(&primary, "b7c41e09", deploy.header(), Some(deploy));
+            board.external_lines(&primary, "b7c41e09", &["deploy: rolled out 3/3".into()]);
+            board.end_external(&primary, "b7c41e09", Some(0));
             std::thread::sleep(std::time::Duration::from_millis(2));
             let build = Adhoc::Command {
                 command: "cargo build --workspace --release".into(),
+                description: "Build the release".into(),
             };
-            board.begin_external(&primary, "release-build", build.header(), Some(build));
-            board.external_lines(
-                &primary,
-                "release-build",
-                &["   Compiling taste-core".into()],
-            );
+            board.begin_external(&primary, "b3f9a2c1", build.header(), Some(build));
+            board.external_lines(&primary, "b3f9a2c1", &["   Compiling taste-core".into()]);
             // Before the window listens to the bus, so said here.
             filetree.set_adhoc_tasks(board.adhoc_runs(&primary));
         }
@@ -3302,6 +3301,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                     editor.open_task(
                         &primary,
                         "dev:init",
+                        None,
                         [
                             "$ task dev:init",
                             "\u{1b}[32mtask: [dev:init] go run ./cmd/seed --db $DATABASE_URL\u{1b}[0m",
@@ -3320,6 +3320,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 editor.open_task(
                     &primary,
                     "build",
+                    None,
                     // As a run in a terminal prints them: Task's own line
                     // and cargo's in their colours (`resolve_in_terminal`).
                     [

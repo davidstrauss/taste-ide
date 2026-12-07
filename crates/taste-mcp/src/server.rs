@@ -469,7 +469,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 32;
+pub const GUIDANCE_REVISION: u32 = 33;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -602,15 +602,16 @@ fn compose_guidance(env: &EnvironmentId, memory: Option<&str>) -> String {
              any case: FILE_RS on `.rs`, FILE_TAR_GZ on `.tar.gz`.\n\n\
              LONG-RUNNING WORK. Run anything that takes more than a few seconds — a build, a \
              test suite, a server, a migration, a download — where the user sees it: with \
-             task_run when the Taskfile has a task for it, else with task_run_command, which \
-             puts the command on the user's Tasks list under a name you give it, with its \
-             output, and writes nothing to the Taskfile. Do not run such work through \
-             ide_exec or your own shell: the user cannot see what is busy there. When the \
-             user asks about work already running that is on no list (a process started \
-             earlier, a job, a deploy), call task_watch to put it on their list before you \
-             answer: `output_command` prints its log (`tail -n +1 -f build.log`), \
-             `wait_command` exits when it ends (`tail --pid=PID -f /dev/null`). Then answer \
-             from task_output, and let wait tell you when it ends.\n\n\
+             task_run when the Taskfile has a task for it, else with ide_exec and \
+             `run_in_background: true`, with a `description` of a few words. Either puts it \
+             on the user's Tasks list with its output and returns at once; a background \
+             command answers with a `task_id`. Do not run such work in the foreground or in \
+             your own shell: the user cannot see what is busy there. When the user asks \
+             about work already running that is on no list (a process started earlier, a \
+             job, a deploy), call task_monitor to put it on their list before you answer: \
+             `command` prints its log (`tail -n +1 -f build.log`), `wait_command` exits \
+             when it ends (`tail --pid=PID -f /dev/null`). Then answer from task_output, and \
+             let wait tell you when it ends.\n\n\
              WAITING. To wait for something, call wait, never sleep: name the tasks \
              (`tasks`) or ide_exec handles (`commands`) to wait for, and `seconds` as the \
              longest to wait. It returns as soon as one of them finishes, when the time is \
@@ -1724,87 +1725,56 @@ impl McpServer {
         taste_core::nudge::WOKEN
     }
 
-    /// `task_run_command` and `task_watch`: an ad hoc run on the user's
-    /// Tasks list (`taste_core::tasks::Adhoc`). A run of a command waits
-    /// as `task_run` does, and is stopped if the call ends before it
-    /// answers; a watch answers after its first seconds, so a wrong output
-    /// command shows in the answer, and runs on as the agent's.
-    async fn task_adhoc(&self, env: &EnvironmentId, tool: &str, args: &Value) -> Result<Value> {
-        use taste_core::tasks::{Adhoc, RunState};
-        let text = |key: &str| {
-            args[key]
-                .as_str()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
-                .with_context(|| format!("{tool} needs `{key}`"))
-        };
-        let name = text("name")?;
-        let watch = tool == "task_watch";
-        let adhoc = if watch {
-            Adhoc::Watch {
-                output: text("output_command")?,
-                wait: text("wait_command")?,
-            }
-        } else {
-            Adhoc::Command {
-                command: text("command")?,
-            }
-        };
+    /// A background command (`ide_exec`'s `run_in_background`) or a
+    /// watch (`task_monitor`): an ad hoc run on the user's Tasks list
+    /// (`taste_core::tasks::Adhoc`), under a fresh task id, as Claude Code's
+    /// background commands are. Answers after `wait` seconds at most, or as
+    /// soon as it ends, with its first output, so a command that fails at
+    /// once says so in the answer; it runs on as the agent's either way.
+    async fn start_background(
+        &self,
+        env: &EnvironmentId,
+        adhoc: taste_core::tasks::Adhoc,
+        wait: u64,
+    ) -> Result<Value> {
+        use taste_core::tasks::RunState;
         let supervisor = self.supervisor(env)?;
         let Some(paths) = supervisor.channel_paths() else {
             anyhow::bail!(
-                "{name} was not started: this environment's channel to the IDE is not up, so \
-                 nothing could show it on the Tasks list. Call environment to see where it stands."
+                "not started: this environment's channel to the IDE is not up, so nothing \
+                 could show it on the Tasks list. Call environment to see where it stands."
             );
         };
-        // A name the Taskfile has is that task's row; the two would be one.
-        let exec = supervisor.exec().clone();
-        let files = supervisor.files();
-        let root = supervisor.checkout().path().to_path_buf();
-        let listing =
-            tokio::task::spawn_blocking(move || taste_core::tasks::list(&exec, &files, &root))
-                .await?;
-        if let taste_core::tasks::Listing::Tasks { tasks, .. } = &listing {
-            if tasks.iter().any(|task| task.name == name) {
-                anyhow::bail!(
-                    "{name} is a task in the Taskfile: run it with task_run, or give this \
-                     another name"
-                );
-            }
-        }
+        let mut bytes = [0u8; 4];
+        getrandom::fill(&mut bytes).context("no randomness for a task id")?;
+        let id: String = std::iter::once("b".to_string())
+            .chain(bytes.iter().map(|b| format!("{b:02x}")))
+            .collect();
         let board = &self.workspace.tasks;
-        if board.state(env, &name) != RunState::Idle && !board.is_adhoc(env, &name) {
-            anyhow::bail!("{name} is a task's name here; give this another name");
-        }
         board
             .start_adhoc(
                 env,
-                &name,
-                adhoc,
+                &id,
+                adhoc.clone(),
                 supervisor.exec(),
                 &paths.task_wrapper.join("task"),
             )
-            .map_err(|why| anyhow::anyhow!("{name} was not started: {why}"))?;
-        let (wait, mut owned) = if watch {
-            (3, StopTaskOnDrop(None))
-        } else {
-            (
-                tasks::wait_secs(args["wait_seconds"].as_u64(), 60, WAIT_MAX_SECS),
-                StopTaskOnDrop(Some((board.clone(), env.clone(), name.clone()))),
-            )
-        };
+            .map_err(|why| anyhow::anyhow!("not started: {why}"))?;
         let woke = self
             .wait_for(env, std::time::Duration::from_secs(wait), || {
-                board.state(env, &name) != RunState::Running
+                board.state(env, &id) != RunState::Running
             })
             .await;
-        owned.0 = None;
-        let mut report = task_report(board, env, &name, 100);
-        if watch && board.state(env, &name) == RunState::Running {
+        let mut report = task_report(board, env, &id, 100);
+        report["task_id"] = json!(id);
+        report["description"] = json!(adhoc.description());
+        if let Some(task) = report.as_object_mut() {
+            task.remove("task");
+        }
+        if board.state(env, &id) == RunState::Running {
             report["next"] = json!(format!(
-                "on the user's Tasks list until wait_command exits: wait with tasks \
-                 [\"{name}\"] returns then; task_output reads its output"
+                "on the user's Tasks list: wait with tasks [\"{id}\"] returns when it ends; \
+                 task_output with task_id reads it; task_stop with task_id stops it"
             ));
         }
         if woke == Woke::Message {
@@ -2182,7 +2152,10 @@ impl McpServer {
                 "ide_exec",
                 "Run a command in this environment's container. Returns the output if it \
                  finishes within `timeout_seconds`, otherwise a `handle` for \
-                 ide_exec_output. Use it to build, test, and run git; read files with \
+                 ide_exec_output. With `run_in_background`, it returns a `task_id` at once \
+                 and the command runs on the user's Tasks list under `description`, with \
+                 its output: use it for builds, test suites, servers, and anything else \
+                 that takes long. Use it to build, test, and run git; read files with \
                  your file tools, not with cat or grep here.",
                 json!({
                     "type": "object",
@@ -2193,7 +2166,9 @@ impl McpServer {
                             "items": { "type": "string" },
                             "description": "optional: when given, command is one program and these are its exact arguments, with no shell"
                         },
-                        "timeout_seconds": { "type": "integer", "description": "how long to wait before handing back a handle (default 60, max 120)" }
+                        "timeout_seconds": { "type": "integer", "description": "how long to wait before handing back a handle (default 60, max 120)" },
+                        "run_in_background": { "type": "boolean", "description": "run it on the user's Tasks list and return a task_id at once; task_output reads it, task_stop stops it, and wait with tasks [task_id] returns when it ends" },
+                        "description": { "type": "string", "description": "with run_in_background: what it does, in a few words, as the user's Tasks list shows it (e.g. Build the workspace)" }
                     },
                     "required": ["command"]
                 }),
@@ -2549,43 +2524,25 @@ impl McpServer {
                 "required": ["name"]
             }),
         ));
-        // Runs that are no task of the Taskfile's, on the user's Tasks list
-        // all the same (`taste_core::tasks::Adhoc`), so what is busy is
-        // seen there whoever started it.
+        // Work already running, put on the user's Tasks list to watch, in
+        // the shape of Claude Code's Monitor (`taste_core::tasks::Adhoc`).
         tools.push(tool(
-            "task_run_command",
-            "Run a long command (a build, a test suite, a server) as a task of its own, \
-             without writing it to the Taskfile: it goes at the top of the user's Tasks \
-             list under `name`, with its output, and runs on when the IDE closes. Waits \
-             up to `wait_seconds` (default 60, at most 120) and returns the state and \
-             the output's last lines. Then: task_output, task_stop, and wait with \
-             tasks [name], as for any task.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "a short name for the list: letters, digits, `.`, `_`, `-` (e.g. build, e2e)" },
-                    "command": { "type": "string", "description": "a shell command line, run by sh in the checkout" },
-                    "wait_seconds": { "type": "integer", "description": "how long to wait for it to finish (0 returns at once)" }
-                },
-                "required": ["name", "command"]
-            }),
-        ));
-        tools.push(tool(
-            "task_watch",
+            "task_monitor",
             "Put work that is already running, and on no list, on the user's Tasks list \
-             to watch: a process started earlier, a job, a deploy. `output_command` \
-             prints its log on stdout, and may follow it (`tail -n +1 -f build.log`); \
-             `wait_command` exits when the work ends (`tail --pid=1234 -f /dev/null`), \
-             and its exit status is the row's. Returns the first seconds of output. \
-             task_stop ends the watching, not the work.",
+             to watch: a process started earlier, a job, a deploy. `command`'s output \
+             is the row's output and its exit ends the watch (`tail -n +1 -f build.log \
+             --pid=1234`). With `wait_command`, that exiting ends it instead, its exit \
+             status the row's (`while kill -0 1234; do sleep 2; done`). Returns a \
+             task_id and the first seconds of output. task_stop ends the watching, \
+             not the work.",
             json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "a short name for the list: letters, digits, `.`, `_`, `-`" },
-                    "output_command": { "type": "string", "description": "a shell command line that prints the work's output" },
-                    "wait_command": { "type": "string", "description": "a shell command line that exits when the work ends" }
+                    "description": { "type": "string", "description": "what is being watched, in a few words, as the user's Tasks list shows it" },
+                    "command": { "type": "string", "description": "a shell command line that prints the work's output, and may follow it" },
+                    "wait_command": { "type": "string", "description": "optional: a shell command line that exits when the work ends" }
                 },
-                "required": ["name", "output_command", "wait_command"]
+                "required": ["description", "command"]
             }),
         ));
         tools.push(tool(
@@ -2640,24 +2597,26 @@ impl McpServer {
         ));
         tools.push(tool(
             "task_output",
-            "A task's last run in this environment: its state and the last `lines` of its \
-             output (default 100, at most 1000).",
+            "A task's last run in this environment, or a background command's: its state \
+             and the last `lines` of its output (default 100, at most 1000).",
             json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "the task" },
+                    "name": { "type": "string", "description": "the task, as task_list names it" },
+                    "task_id": { "type": "string", "description": "or the task_id ide_exec or task_monitor returned" },
                     "lines": { "type": "integer", "description": "how many of the last lines" }
-                },
-                "required": ["name"]
+                }
             }),
         ));
         tools.push(tool(
             "task_stop",
-            "Stop a task running in this environment.",
+            "Stop a task running in this environment, or a background command.",
             json!({
                 "type": "object",
-                "properties": { "name": { "type": "string", "description": "the task" } },
-                "required": ["name"]
+                "properties": {
+                    "name": { "type": "string", "description": "the task, as task_list names it" },
+                    "task_id": { "type": "string", "description": "or the task_id ide_exec or task_monitor returned" }
+                }
             }),
         ));
         // ...and orchestration: the reads on every socket, the writes on
@@ -3321,6 +3280,17 @@ impl McpServer {
                         .collect::<Vec<_>>()
                         .join(" ")
                 };
+                // The same, as one line for `sh`: a background run's
+                // command, which its row shows as the agent wrote it.
+                let background_line = if shell_line {
+                    line.clone()
+                } else {
+                    std::iter::once(command.to_string())
+                        .chain(argv.iter().cloned())
+                        .map(|word| sh_quote(&word))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
                 let supervisor = self.supervisor(env)?;
                 let (command, argv) = if shell_line {
                     // The IDE's Task last on the line's PATH, as on the
@@ -3397,6 +3367,26 @@ impl McpServer {
                          would also be gone when the container is made again.",
                         uid = supervisor.exec_uid().unwrap_or_default()
                     );
+                }
+                // In the background: an ad hoc run on the user's Tasks list
+                // under a fresh task id, as Claude Code's own
+                // `run_in_background` is, answered at once. The reporter
+                // runs its line in `sh`, with the container's own PATH.
+                if args["run_in_background"].as_bool() == Some(true) {
+                    let description = args["description"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .context(
+                            "ide_exec with run_in_background needs a `description`: what it \
+                             does in a few words, as the user's Tasks list shows it (e.g. \
+                             \"Build the workspace\")",
+                        )?;
+                    let adhoc = taste_core::tasks::Adhoc::Command {
+                        command: background_line,
+                        description: description.to_string(),
+                    };
+                    return self.start_background(env, adhoc, 3).await;
                 }
                 let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
                 // This environment's ExecContext: the container the command
@@ -4198,7 +4188,8 @@ impl McpServer {
                     .iter()
                     .map(|run| {
                         json!({
-                            "name": run.name,
+                            "task_id": run.name,
+                            "description": run.adhoc.description(),
                             "runs": run.adhoc.summary(),
                             "state": task_state_word(run.state),
                         })
@@ -4225,7 +4216,7 @@ impl McpServer {
                     }
                 };
                 if !adhoc.is_empty() {
-                    listed["commands"] = json!(adhoc);
+                    listed["background"] = json!(adhoc);
                 }
                 Ok(listed)
             }
@@ -4278,18 +4269,34 @@ impl McpServer {
                     "why": "This connection does not come through an environment's container, so there is no VM here to keep running.",
                 }))
             }
-            "task_run_command" | "task_watch" => self.task_adhoc(env, name, &args).await,
+            "task_monitor" => {
+                let text = |key: &str| {
+                    args[key]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                };
+                let adhoc = taste_core::tasks::Adhoc::Watch {
+                    output: text("command").context("task_monitor needs `command`")?,
+                    wait: text("wait_command"),
+                    description: text("description").context("task_monitor needs `description`")?,
+                };
+                self.start_background(env, adhoc, 3).await
+            }
             "task_output" => {
-                let name = args["name"]
+                let name = args["task_id"]
                     .as_str()
-                    .context("task_output needs `name`: the task")?;
+                    .or(args["name"].as_str())
+                    .context("task_output needs `name` (a task) or `task_id`")?;
                 let lines = lines_arg(&args).clamp(1, 1000);
                 Ok(task_report(&self.workspace.tasks, env, name, lines))
             }
             "task_stop" => {
-                let name = args["name"]
+                let name = args["task_id"]
                     .as_str()
-                    .context("task_stop needs `name`: the task")?;
+                    .or(args["name"].as_str())
+                    .context("task_stop needs `name` (a task) or `task_id`")?;
                 self.workspace.tasks.stop(env, name);
                 Ok(json!({ "state": "stopping", "next": "task_output says when it has stopped" }))
             }
@@ -6429,6 +6436,19 @@ async fn read_pdf(files: &taste_core::files::Files, path: &Path, args: &Value) -
     Ok(json!({ "content": content }))
 }
 
+/// `word` as one word to `sh`: bare when it is only safe characters,
+/// otherwise single-quoted, each `'` closed, escaped, and reopened.
+fn sh_quote(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-=:,+@%".contains(c))
+    {
+        return word.to_string();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -6482,12 +6502,24 @@ mod tests {
         assert_eq!(withheld["content"][1]["text"], "the window, 1440x900");
     }
 
+    /// A word goes to `sh` as itself: bare when it is safe, quoted when
+    /// it is not, a quote inside closed and reopened around it.
+    #[test]
+    fn a_word_reaches_sh_as_itself() {
+        assert_eq!(sh_quote("cargo"), "cargo");
+        assert_eq!(sh_quote("--jobs=8"), "--jobs=8");
+        assert_eq!(sh_quote(""), "''");
+        assert_eq!(sh_quote("a b"), "'a b'");
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        assert_eq!(sh_quote("$HOME"), "'$HOME'");
+    }
+
     #[test]
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "1ad3c065c4a9f41fd074dc7babed3a9bab6991b924e9e6307e7fc56593a8bbcd";
-        const AT_REVISION: u32 = 32;
+            "1cd6a843e33a06102c982e5f8f45913819cae606278664d37828e1f3dadea3ac";
+        const AT_REVISION: u32 = 33;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"
