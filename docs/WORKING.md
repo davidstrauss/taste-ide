@@ -60,6 +60,31 @@ is the first process the out-of-memory killer takes. Setting
 `CLAUDE_AGENT_ACP_PROTOCOL` belongs inside the wrapped argv or in the
 exec's environment, never in front of the wrapper.
 
+**For the others (ACP v2), from David, 2026-12-06: an agent's filter is
+its own view, not the user's.** Agents pipe a background command through
+the lines they want to read, so the Tasks tab shows what is left
+(`cargo build --workspace --all-targets 2>&1 | grep -E "^(error|warning)"
+-A12 | head -80; echo BUILD-DONE` came out as `BUILD-DONE`), and David does
+not want to see the agent's relevance filter. The same pipe also hides
+failure: the run's exit code is `echo`'s, so a broken build reads as done.
+The tool's own schema invites it (`command`'s example in `ide_exec` is
+`cargo test --workspace | tail -20`). He asked for this to be part of the
+v2 work, since `ide_exec`, `task_output`, and `wait` are yours:
+- The command runs whole and the Tasks tab shows all of it. What the agent
+  READS is narrowed by typed fields the IDE applies in Rust: `match` (a
+  regex), `context` (lines around each match), and `head` and `tail` (line
+  caps), on `ide_exec` in the foreground, on `ide_exec_output`, and on
+  `task_output`. On the read rather than at launch, so the same build can
+  be read again with another pattern.
+- Every answer carries the command's real exit code beside the filtered
+  lines.
+- The schema's example loses its pipe, and `taste_mcp::guidance` says it
+  in a line: pass the command whole; narrow what you read with `match`
+  and `tail`. That raises `GUIDANCE_REVISION`.
+- Not yet: refusing a background command whose last stage is a pipe to
+  `grep`, `head`, or `tail`, the refusal giving the corrected call. Held
+  until the fields and the guidance show whether agents still pipe.
+
 ## Agents' background work, and ACP v2
 
 **Touching:** the agent host's JS in `crates/taste-devcontainer/src/channel.rs`
