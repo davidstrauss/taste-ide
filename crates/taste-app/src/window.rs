@@ -2294,6 +2294,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             let ticks = Rc::new(std::cell::Cell::new(0u32));
             filetree.set_on_panel_tick(move || {
                 console.refresh_fleet();
+                console.set_host_usage(&environments.host_usage());
                 console.set_vm_usage(&environments.vm_usage());
                 console.set_container_usage(&environments.container_usage());
                 console.age_resources();

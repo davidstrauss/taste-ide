@@ -4393,23 +4393,6 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// Why `domain` is paused, as its row says it: what the disk guard said
 /// when this process froze it, or what it freezes a VM for, when another
 /// window did.
-/// This host's disk as the Resources view says it, above its VMs: what
-/// is free of how much, and whether that is under the first of
-/// `sizing::DISK_WARN_GIB`, which draws it amber. The VMs' disks grow into
-/// that space as their guests write, which no row of theirs says.
-pub fn host_disk() -> Option<(String, bool)> {
-    let (free, total) = taste_core::environment::disk_room(&disks_dir())?;
-    let low = crate::sizing::disk_tier(free).is_some();
-    Some((
-        format!(
-            "This host's disk: {:.1} GiB free of {:.1} GiB",
-            free as f64 / GIB as f64,
-            total as f64 / GIB as f64
-        ),
-        low,
-    ))
-}
-
 pub fn paused_reason(domain: &str) -> String {
     PAUSED_WHY
         .lock()

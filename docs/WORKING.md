@@ -138,6 +138,14 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   (`provision::GUEST_PODMAN_KEYRING`, a `containers.conf.d` drop-in, in a
   new VM's files and an old one's tuning, podman's service restarted with
   the OOM drop-in's), so the quota is out of the picture whatever leaks.
+- The Resources view's first row is this host (`taste_devcontainer::host`,
+  metered on the VMs' clock; `console.rs`'s `HostGraphs`): CPU, memory,
+  and disk as shares on a fixed 0–100% scale, network on its own peak,
+  each graph amber when its resource is congested (the kernel's PSI, or
+  free space under a warning line) and red on a failure (the disk guard's
+  floor, an OOM kill), and two lines of headroom, memory free over disk
+  free, shown only where they fit whole. Not a parent the VMs nest under
+  (David, 2026-12-07). `provision::host_disk` is gone with the old line.
 
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time

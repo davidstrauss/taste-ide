@@ -25,7 +25,7 @@
 //! runs only when [`Sparkline::set_samples`] is handed something different
 //! from what it is already showing.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -75,11 +75,17 @@ pub struct Sparkline {
     /// What is currently on screen. Compared against on every update so a
     /// 1 Hz tick over an idle fleet queues no draws at all.
     samples: Rc<RefCell<[Count; BUCKETS]>>,
+    /// A fixed top of the scale, for a series that is a share of a whole:
+    /// a host's memory at 80% draws four-fifths full rather than as tall
+    /// as the box, so the room above the line is the room left. `None`
+    /// scales to the series' own peak, as activity does.
+    ceiling: Rc<Cell<Option<Count>>>,
 }
 
 impl Sparkline {
     pub fn new() -> Self {
         let samples = Rc::new(RefCell::new([0; BUCKETS]));
+        let ceiling = Rc::new(Cell::new(None));
         let widget = gtk::DrawingArea::builder()
             .content_width(WIDTH)
             .content_height(HEIGHT)
@@ -87,10 +93,30 @@ impl Sparkline {
             .can_target(false)
             .build();
         let for_draw = samples.clone();
+        let ceiling_for_draw = ceiling.clone();
         widget.set_draw_func(move |area, cr, width, height| {
-            draw(area, cr, width, height, &for_draw.borrow());
+            draw(
+                area,
+                cr,
+                width,
+                height,
+                &for_draw.borrow(),
+                ceiling_for_draw.get(),
+            );
         });
-        Self { widget, samples }
+        Self {
+            widget,
+            samples,
+            ceiling,
+        }
+    }
+
+    /// Draw against a fixed top of the scale, as the `ceiling` field says.
+    pub fn set_ceiling(&self, ceiling: Count) {
+        if self.ceiling.get() != Some(ceiling) {
+            self.ceiling.set(Some(ceiling));
+            self.widget.queue_draw();
+        }
     }
 
     /// Show `next`, if it is not already what is shown.
@@ -188,6 +214,7 @@ fn draw(
     width: i32,
     height: i32,
     samples: &[Count; BUCKETS],
+    ceiling: Option<Count>,
 ) {
     if width <= 1 || height <= 2 {
         return;
@@ -226,7 +253,7 @@ fn draw(
     // shaping never raises a peak, so both agree on a busy series — and
     // taking it from the raw ones keeps the floor ([`activity::MIN_SCALE`])
     // meaning what it has always meant.
-    let scale = f64::from(activity::scale(samples));
+    let scale = f64::from(ceiling.unwrap_or_else(|| activity::scale(samples)).max(1));
     let shape = shaped(samples);
     // Inside the frame, on half-pixel coordinates: a 1px stroke centred
     // on an integer coordinate straddles two rows of pixels and renders

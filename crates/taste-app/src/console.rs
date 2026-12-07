@@ -388,6 +388,207 @@ impl VmGraphs {
     }
 }
 
+/// The Resources view's first row: this host, its CPU, memory, and disk
+/// as shares of the whole on a fixed 0–100% scale, so the room above each
+/// line is the headroom, and its network on its own peak; each graph
+/// amber when its resource is congested and red when something has failed
+/// for want of it, the row's words saying the headroom or, when there is
+/// strain, what it is (`taste_devcontainer::host`). A row of its own above
+/// the VMs rather than a parent they nest under (David, 2026-12-07: "don't
+/// nest anything under the host ... it's just not a productive use of the
+/// space").
+struct HostGraphs {
+    row: gtk::Box,
+    words: gtk::Box,
+    /// The headroom, two lines: memory free over disk free.
+    memory_free: gtk::Label,
+    disk_free: gtk::Label,
+    cpu: (gtk::Box, gtk::Image, crate::sparkline::Sparkline),
+    memory: (gtk::Box, gtk::Image, crate::sparkline::Sparkline),
+    disk: (gtk::Box, gtk::Image, crate::sparkline::Sparkline),
+    network: (gtk::Box, gtk::Image, crate::sparkline::Sparkline),
+}
+
+impl HostGraphs {
+    /// The row's words and graphs, appended to `row`.
+    fn build(row: &gtk::Box) -> Self {
+        // Two short lines rather than one long one, which the graphs and
+        // the VM buttons' column left room for only the start of ("22.9
+        // GiB me…"); each in its own resource's colour.
+        let words = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        words.set_hexpand(true);
+        words.set_valign(gtk::Align::Center);
+        let line = || {
+            let label = gtk::Label::builder()
+                .css_classes(["dim-label", "caption"])
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .xalign(1.0)
+                .build();
+            words.append(&label);
+            label
+        };
+        let memory_free = line();
+        let disk_free = line();
+        // Ellipsized only so that they ask the pane for no width of their
+        // own: where they do not fit whole they are not shown at all
+        // ([`Self::fit_words`]), since two "…" say nothing and the graphs'
+        // tooltips say the same numbers.
+        row.append(&words);
+        let graphs = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        graphs.set_valign(gtk::Align::Center);
+        // The VM rows' glyphs and sizes, so the host's four stand as
+        // theirs do (`VmGraphs::build`).
+        let make = |what: &str, icon: &str, ceiling: Option<u16>| {
+            let pair = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            pair.set_valign(gtk::Align::Center);
+            let glyph = gtk::Image::builder()
+                .icon_name(icon)
+                .pixel_size(12)
+                .css_classes(["dim-label"])
+                .valign(gtk::Align::Center)
+                .build();
+            pair.append(&glyph);
+            let sparkline = crate::sparkline::Sparkline::new();
+            if let Some(ceiling) = ceiling {
+                sparkline.set_ceiling(ceiling);
+            }
+            pair.set_tooltip_text(Some(what));
+            pair.append(&sparkline.widget);
+            graphs.append(&pair);
+            (pair, glyph, sparkline)
+        };
+        let cpu = make("CPU", "taste-cpu-symbolic", Some(100));
+        let memory = make("Memory", "taste-memory-symbolic", Some(100));
+        let disk = make("Disk", "drive-harddisk-symbolic", Some(100));
+        let network = make("Network", "network-wired-symbolic", None);
+        row.append(&graphs);
+        Self {
+            row: row.clone(),
+            words,
+            memory_free,
+            disk_free,
+            cpu,
+            memory,
+            disk,
+            network,
+        }
+    }
+
+    fn set(&self, usage: &taste_devcontainer::host::HostUsage) {
+        use taste_devcontainer::host::Strain;
+        // Amber for congestion, red for a failure, the glyph with its
+        // graph; the theme's own colours, which the sparkline draws in
+        // because it draws in its widget's.
+        let paint = |widget: &gtk::Widget, strain: &Strain, quiet: &str| {
+            for class in ["warning", "error", quiet] {
+                if !class.is_empty() {
+                    widget.remove_css_class(class);
+                }
+            }
+            match strain {
+                Strain::Clear if !quiet.is_empty() => widget.add_css_class(quiet),
+                Strain::Clear => {}
+                Strain::Congested(_) => widget.add_css_class("warning"),
+                Strain::Failed(_) => widget.add_css_class("error"),
+            }
+        };
+        let graph = |pair: &(gtk::Box, gtk::Image, crate::sparkline::Sparkline),
+                     samples: &[u16; taste_core::activity::BUCKETS],
+                     strain: &Strain,
+                     words: String| {
+            pair.2.set_samples(samples);
+            paint(pair.1.upcast_ref(), strain, "dim-label");
+            paint(pair.2.widget.upcast_ref(), strain, "");
+            pair.0.set_tooltip_text(Some(&words));
+        };
+        graph(
+            &self.cpu,
+            &usage.cpu,
+            &usage.cpu_strain(),
+            usage.cpu_words(),
+        );
+        graph(
+            &self.memory,
+            &usage.memory,
+            &usage.memory_strain(),
+            usage.memory_words(),
+        );
+        graph(
+            &self.disk,
+            &usage.disk,
+            &usage.disk_strain(),
+            usage.disk_words(),
+        );
+        graph(
+            &self.network,
+            &usage.network,
+            &Strain::Clear,
+            usage.network_words(),
+        );
+        let Some((memory, disk)) = usage.headroom() else {
+            self.memory_free.set_label("Reading…");
+            return;
+        };
+        for (label, words, strain, tip) in [
+            (
+                &self.memory_free,
+                memory,
+                usage.memory_strain(),
+                usage.memory_words(),
+            ),
+            (
+                &self.disk_free,
+                disk,
+                usage.disk_strain(),
+                usage.disk_words(),
+            ),
+        ] {
+            if label.text() != words {
+                label.set_label(&words);
+            }
+            label.set_tooltip_text(Some(&tip));
+            paint(label.upcast_ref(), &strain, "dim-label");
+        }
+        self.fit_words();
+    }
+
+    /// The words shown only where the row has room for them whole: the
+    /// row's width less what everything else on it asks, against the
+    /// longer line's own width. The box they are in keeps expanding
+    /// either way, so the graphs stay over the VMs'. On the tick, so a
+    /// resize settles within a second.
+    fn fit_words(&self) {
+        let width = self.row.width();
+        if width == 0 {
+            return;
+        }
+        let mut used = 0;
+        let mut gaps = 0;
+        let mut child = self.row.first_child();
+        while let Some(widget) = child {
+            if widget != *self.words.upcast_ref::<gtk::Widget>() && widget.is_visible() {
+                used += widget.measure(gtk::Orientation::Horizontal, -1).1;
+                gaps += 1;
+            }
+            child = widget.next_sibling();
+        }
+        used += self.row.spacing() * gaps;
+        let need = [&self.memory_free, &self.disk_free]
+            .iter()
+            .map(|label| {
+                label
+                    .create_pango_layout(Some(&label.text()))
+                    .pixel_size()
+                    .0
+            })
+            .max()
+            .unwrap_or(0);
+        let fits = width - used >= need;
+        self.memory_free.set_visible(fits);
+        self.disk_free.set_visible(fits);
+    }
+}
+
 /// One drawn Resources row, for folding.
 struct ResourceWidget {
     key: String,
@@ -492,6 +693,12 @@ pub struct Console {
     /// The last readings per VM, so a list redrawn between ticks shows
     /// them at once rather than blank until the next.
     vm_usage_seed: RefCell<HashMap<String, taste_devcontainer::VmUsage>>,
+    /// The host's row, and its last reading, kept as the VMs' are; and
+    /// whether a probe posed that reading, which the live meter then
+    /// leaves alone.
+    host_graphs: RefCell<Option<HostGraphs>>,
+    host_usage_seed: RefCell<Option<taste_devcontainer::host::HostUsage>>,
+    host_posed: Cell<bool>,
     /// The same, per container.
     container_usage_seed: RefCell<HashMap<String, taste_devcontainer::VmUsage>>,
     /// What the user opened or folded in the Resources tree, by row key,
@@ -693,6 +900,9 @@ impl Console {
             aging: RefCell::new(Vec::new()),
             held_buttons: RefCell::new(Vec::new()),
             vm_usage_seed: RefCell::new(HashMap::new()),
+            host_graphs: RefCell::new(None),
+            host_usage_seed: RefCell::new(None),
+            host_posed: Cell::new(false),
             container_usage_seed: RefCell::new(HashMap::new()),
             resource_open: RefCell::new(HashMap::new()),
             resource_widgets: RefCell::new(Vec::new()),
@@ -2246,19 +2456,15 @@ impl Console {
         let weak = Rc::downgrade(self);
         let registry = self.environments.clone();
         glib::spawn_future_local(async move {
-            let handle = crate::runtime::runtime().spawn(async move {
-                (
-                    registry.workspace_resources().await,
-                    taste_devcontainer::provision::host_disk(),
-                )
-            });
-            let Ok((rows, host)) = handle.await else {
+            let handle = crate::runtime::runtime()
+                .spawn(async move { registry.workspace_resources().await });
+            let Ok(rows) = handle.await else {
                 return;
             };
             let Some(console) = weak.upgrade() else {
                 return;
             };
-            console.render_resources(&rows, host);
+            console.render_resources(&rows);
         });
     }
 
@@ -2417,18 +2623,63 @@ impl Console {
                 .borrow_mut()
                 .insert("taste-799fd7acd369bf5c-primary-db".into(), db);
         }
-        let host = if paused {
-            (
-                "This host's disk: 9.6 GiB free of 476.9 GiB".to_string(),
-                true,
-            )
-        } else {
-            (
-                "This host's disk: 184.2 GiB free of 476.9 GiB".to_string(),
-                false,
-            )
-        };
-        self.render_resources(&rows, Some(host));
+        // The host, posed: the build's CPU, memory a little over half in
+        // use, and the disk with room — or, paused, under the floor, which
+        // is the guard's failure; `TASTE_PROBE_HOST=congested` has work
+        // waiting on CPUs and memory, which is amber.
+        {
+            use taste_core::activity::BUCKETS;
+            use taste_devcontainer::host::{HostNow, HostUsage, Pressure};
+            const GIB: u64 = 1 << 30;
+            let congested = std::env::var("TASTE_PROBE_HOST").is_ok_and(|v| v == "congested");
+            let mut host = HostUsage {
+                cpus: 24,
+                room: Some(taste_devcontainer::pool::MemoryRoom {
+                    committed_mib: 21_322,
+                    host_mib: 63_960,
+                    vm_mib: 10_661,
+                }),
+                ..HostUsage::default()
+            };
+            for index in 0..BUCKETS {
+                let building = (30..=52).contains(&index);
+                let disk_free = if paused {
+                    (12 * GIB).saturating_sub(index as u64 * GIB / 24)
+                } else {
+                    184 * GIB + (60 - index as u64) * GIB / 10
+                };
+                host.push(
+                    HostNow {
+                        cpu_busy_pct: if building {
+                            55 + ((index * 13) % 40) as u16
+                        } else {
+                            6
+                        },
+                        memory_total_mib: 63_960,
+                        memory_available_mib: if congested {
+                            4_900
+                        } else {
+                            27_000 - (index as u64 * 60)
+                        },
+                        swap_total_mib: 8_192,
+                        swap_used_mib: if congested { 5_300 } else { 410 },
+                        disk_free,
+                        disk_total: if paused { 476 * GIB } else { 930 * GIB },
+                        disk_io_kib_s: if building { 41_000 } else { 120 },
+                        network_kib_s: if index % 9 == 0 { 900 } else { 30 },
+                        pressure: Pressure {
+                            cpu_some: if congested && building { 71.0 } else { 3.0 },
+                            memory_some: if congested { 18.0 } else { 0.0 },
+                            ..Pressure::default()
+                        },
+                    },
+                    0,
+                );
+            }
+            *self.host_usage_seed.borrow_mut() = Some(host);
+            self.host_posed.set(true);
+        }
+        self.render_resources(&rows);
         self.host().set_selected_page(&self.resources_page);
     }
 
@@ -2522,6 +2773,22 @@ impl Console {
                 row.set(usage);
             }
             seed.insert(domain.clone(), usage.clone());
+        }
+    }
+
+    /// The tick's: the host's last five minutes, onto its row.
+    pub fn set_host_usage(&self, usage: &taste_devcontainer::host::HostUsage) {
+        let posed = self.host_posed.get();
+        if let Some(graphs) = self.host_graphs.borrow().as_ref() {
+            if !posed {
+                graphs.set(usage);
+            }
+            // Whatever the reading, since the room the words have is the
+            // row's width, which a resize changes and a reading does not.
+            graphs.fit_words();
+        }
+        if !posed {
+            *self.host_usage_seed.borrow_mut() = Some(usage.clone());
         }
     }
 
@@ -2684,11 +2951,7 @@ impl Console {
         }
     }
 
-    fn render_resources(
-        self: &Rc<Self>,
-        resources: &[taste_devcontainer::resources::ResourceRow],
-        host: Option<(String, bool)>,
-    ) {
+    fn render_resources(self: &Rc<Self>, resources: &[taste_devcontainer::resources::ResourceRow]) {
         use taste_devcontainer::resources::Role;
         self.vm_graphs.borrow_mut().clear();
         self.container_graphs.borrow_mut().clear();
@@ -2703,30 +2966,10 @@ impl Console {
         while let Some(child) = self.resources_list.first_child() {
             self.resources_list.remove(&child);
         }
-        // The host's disk first, which every VM's disk grows into: amber
-        // once it is under the first line the IDE warns at.
-        if let Some((said, low)) = host {
-            let line = gtk::Label::builder()
-                .label(&said)
-                .xalign(0.0)
-                .wrap(true)
-                .css_classes(["caption", if low { "warning" } else { "dim-label" }])
-                .tooltip_text(format!(
-                    "The VMs' disks grow into this as their guests write. Under {} GiB free the \
-                     VMs writing to it are paused until space is freed",
-                    taste_core::environment::MIN_FREE_DISK_BYTES >> 30
-                ))
-                .margin_start(26)
-                .margin_end(8)
-                .margin_top(8)
-                .margin_bottom(8)
-                .build();
-            self.resources_list.append(&line);
-            if let Some(row) = line.parent().and_downcast::<gtk::ListBoxRow>() {
-                row.set_activatable(false);
-                row.set_selectable(false);
-            }
-        }
+        // The VM rows' transport buttons, in one width, which the host's
+        // row keeps empty at its end so its graphs stand over theirs.
+        let vm_controls = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        self.append_host_row(&vm_controls);
         if resources.is_empty() {
             let empty = gtk::Label::builder()
                 .label("Nothing yet — start an environment to bring up its VM and containers.")
@@ -2930,7 +3173,10 @@ impl Console {
                 }
             }
             if resource.kind == ResourceKind::Substrate {
-                self.append_vm_controls(&row, resource);
+                let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                self.append_vm_controls(&controls, resource);
+                row.append(&controls);
+                vm_controls.add_widget(&controls);
             }
             // Volumes are caches with their own removal, held to confirm
             // like every destructive button here and on the backlog — the
@@ -2962,6 +3208,47 @@ impl Console {
             });
         }
         self.apply_resource_folds();
+    }
+
+    /// The host's row, first in the list ([`HostGraphs`]): the shape of a
+    /// VM's, its graphs in the same column, with its words where a
+    /// container's status is.
+    fn append_host_row(self: &Rc<Self>, vm_controls: &gtk::SizeGroup) {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.set_height_request(34);
+        row.set_margin_top(2);
+        row.set_margin_bottom(2);
+        row.set_margin_start(4);
+        row.set_margin_end(8);
+        // The disclosure's room, so its glyph stands over the VMs'.
+        let room = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        room.set_width_request(16);
+        row.append(&room);
+        let glyph = gtk::Image::from_icon_name("computer-symbolic");
+        glyph.set_tooltip_text(Some(
+            "This host — the computer the IDE runs on, which every VM's memory, CPUs, and disk \
+             come out of",
+        ));
+        row.append(&glyph);
+        // Whole, since it is short and says which row this is; the words
+        // after it give way instead, whole on hover.
+        let name = gtk::Label::builder().label("This host").xalign(0.0).build();
+        name.set_tooltip_text(Some(glib::host_name().as_str()));
+        row.append(&name);
+        let graphs = HostGraphs::build(&row);
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row.append(&spacer);
+        vm_controls.add_widget(&spacer);
+        match self.host_usage_seed.borrow().as_ref() {
+            Some(usage) => graphs.set(usage),
+            None => graphs.memory_free.set_label("Reading…"),
+        }
+        *self.host_graphs.borrow_mut() = Some(graphs);
+        self.resources_list.append(&row);
+        if let Some(row) = row.parent().and_downcast::<gtk::ListBoxRow>() {
+            row.set_activatable(false);
+            row.set_selectable(false);
+        }
     }
 
     /// A VM row's own lifecycle, in the backlog rows' scheme: start or stop

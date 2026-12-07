@@ -501,6 +501,9 @@ pub struct EnvironmentRegistry {
     /// Per VM, what its counters have said every five seconds
     /// (`start_vm_meter`), as the Resources view's sparklines read it.
     vm_meters: Mutex<BTreeMap<String, VmMeter>>,
+    /// This host's own, on the same clock (`crate::host`), as the
+    /// Resources view's first row reads it.
+    host_meter: Mutex<crate::host::HostMeter>,
     /// The VMs the meter last read frozen — the disk guard's pause, this
     /// window's or another's, since one host has one guard — so a pause
     /// and the going on after it are each acted on once
@@ -662,6 +665,7 @@ impl EnvironmentRegistry {
             reconciling: tokio::sync::Mutex::new(()),
             restored: AtomicBool::new(false),
             vm_meters: Mutex::new(BTreeMap::new()),
+            host_meter: Mutex::new(crate::host::HostMeter::default()),
             paused_vms: Mutex::new(std::collections::BTreeSet::new()),
             container_meters: Mutex::new(BTreeMap::new()),
             vm_meter_started: AtomicBool::new(false),
@@ -1883,11 +1887,32 @@ impl EnvironmentRegistry {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let session = crate::provision::VmSession::new();
+            let mut ticks = 0u32;
             loop {
                 tokio::time::sleep(taste_core::activity::BUCKET).await;
                 let Some(registry) = weak.upgrade() else {
                     break;
                 };
+                // The host first, whatever VMs there are: its counters,
+                // off the reactor, and every sixth tick what its VMs
+                // commit of its memory, which asks systemd.
+                let host = tokio::task::spawn_blocking(|| {
+                    crate::host::read(&crate::provision::disks_dir())
+                })
+                .await;
+                if let Ok(stats) = host {
+                    registry
+                        .host_meter
+                        .lock()
+                        .unwrap()
+                        .take(std::time::Instant::now(), stats);
+                }
+                if ticks.is_multiple_of(6) {
+                    if let Ok(room) = registry.pool().memory_room().await {
+                        registry.host_meter.lock().unwrap().usage.room = Some(room);
+                    }
+                }
+                ticks = ticks.wrapping_add(1);
                 for domain in registry.vm_domains() {
                     let Some(substrate) = registry.substrate_of_vm(&domain) else {
                         continue;
@@ -2127,6 +2152,11 @@ impl EnvironmentRegistry {
             .iter()
             .map(|(name, meter)| (name.clone(), meter.usage.clone()))
             .collect()
+    }
+
+    /// This host's last five minutes.
+    pub fn host_usage(&self) -> crate::host::HostUsage {
+        self.host_meter.lock().unwrap().usage.clone()
     }
 
     /// Every metered VM's last five minutes, by domain.

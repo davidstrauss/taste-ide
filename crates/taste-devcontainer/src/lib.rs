@@ -23,6 +23,7 @@ pub mod disposable;
 pub mod golden;
 pub mod guest;
 pub mod hash;
+pub mod host;
 pub mod image;
 pub mod keeper;
 pub mod keys;
