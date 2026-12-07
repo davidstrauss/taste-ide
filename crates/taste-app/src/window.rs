@@ -2295,6 +2295,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             filetree.set_on_panel_tick(move || {
                 console.refresh_fleet();
                 console.set_vm_usage(&environments.vm_usage());
+                console.set_container_usage(&environments.container_usage());
                 console.age_resources();
                 schedule();
                 // The IDE's own log, to its tab if one is open: the ring

@@ -1434,6 +1434,11 @@ impl Supervisor {
         }
     }
 
+    /// The grant its running container was started with, when one is.
+    pub fn applied_grant(&self) -> Option<crate::config::Grant> {
+        *self.applied_grant.lock().unwrap()
+    }
+
     /// What placing this environment costs a VM: its project config's
     /// grant when it has one, the baseline's otherwise. Read off the
     /// config where it is (the mirror, for a checkout in a VM).

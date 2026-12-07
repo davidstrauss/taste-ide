@@ -356,6 +356,87 @@ struct VmMeter {
     usage: VmUsage,
 }
 
+/// One container's meter, on its VM's clock: the last cumulative
+/// counters, for the differences, and the series so far
+/// ([`EnvironmentRegistry::container_usage`]).
+struct ContainerMeter {
+    domain: String,
+    last: Option<(std::time::Instant, ContainerCounters)>,
+    usage: VmUsage,
+}
+
+/// What `podman stats` says of one container, cumulative since it
+/// started: CPU time, resident memory, and bytes through every interface
+/// of its network namespace, both ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContainerCounters {
+    cpu_ns: u64,
+    memory: u64,
+    network: u64,
+}
+
+/// The `--format` that has `podman stats` print each container's raw
+/// numbers, a JSON object a line: its default JSON is rounded words
+/// ("44.56MB / 10.75GB").
+const CONTAINER_STATS_FORMAT: &str = "{{json .ContainerStats}}";
+
+/// Each container `podman stats` printed, by name, with its counters. A
+/// line that does not parse is left out rather than failing the rest.
+fn parse_container_stats(stdout: &str) -> Vec<(String, ContainerCounters)> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+            let name = v.get("Name")?.as_str()?.to_string();
+            let network = v
+                .get("Network")
+                .and_then(serde_json::Value::as_object)
+                .map(|interfaces| {
+                    interfaces
+                        .values()
+                        .map(|i| {
+                            let bytes = |key: &str| i.get(key).and_then(serde_json::Value::as_u64);
+                            bytes("RxBytes")
+                                .unwrap_or(0)
+                                .saturating_add(bytes("TxBytes").unwrap_or(0))
+                        })
+                        .fold(0u64, u64::saturating_add)
+                })
+                .unwrap_or(0);
+            Some((
+                name,
+                ContainerCounters {
+                    cpu_ns: v.get("CPUNano")?.as_u64()?,
+                    memory: v
+                        .get("MemUsage")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    network,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// One reading of a container against the last: CPU in hundredths of one
+/// CPU (250 is two and a half), resident MiB, and network KiB/s. Disk is
+/// none: the guest delegates its user cgroups no `io` controller, so
+/// podman counts no container's block I/O.
+fn container_rates(
+    before: &ContainerCounters,
+    now: &ContainerCounters,
+    seconds: f64,
+) -> (u16, u32, u32) {
+    let seconds = seconds.max(0.001);
+    let cpu = (now.cpu_ns.saturating_sub(before.cpu_ns) as f64 / 1e9 / seconds * 100.0)
+        .round()
+        .clamp(0.0, f64::from(u16::MAX)) as u16;
+    let memory = u32::try_from(now.memory / (1024 * 1024)).unwrap_or(u32::MAX);
+    let network =
+        (now.network.saturating_sub(before.network) as f64 / 1024.0 / seconds).round() as u32;
+    (cpu, memory, network)
+}
+
 /// The action a stray VM's notice carries, before its domain: the
 /// window's Remove… asks the user (`Stray::question`), then
 /// [`EnvironmentRegistry::remove_stray_vm`].
@@ -420,6 +501,10 @@ pub struct EnvironmentRegistry {
     /// Per VM, what its counters have said every five seconds
     /// (`start_vm_meter`), as the Resources view's sparklines read it.
     vm_meters: Mutex<BTreeMap<String, VmMeter>>,
+    /// The running containers' meters, by container name, read on the VM
+    /// meter's clock (David, 2026-12-06: "sparklines per container, not
+    /// just per VM").
+    container_meters: Mutex<BTreeMap<String, ContainerMeter>>,
     vm_meter_started: AtomicBool,
     /// The registry itself, weakly: what a supervisor's waker reaches back
     /// through (`Supervisor::set_waker`).
@@ -572,6 +657,7 @@ impl EnvironmentRegistry {
             reconciling: tokio::sync::Mutex::new(()),
             restored: AtomicBool::new(false),
             vm_meters: Mutex::new(BTreeMap::new()),
+            container_meters: Mutex::new(BTreeMap::new()),
             vm_meter_started: AtomicBool::new(false),
             me: std::sync::OnceLock::new(),
             cloud_idle: Mutex::new(BTreeMap::new()),
@@ -1382,6 +1468,91 @@ impl EnvironmentRegistry {
         }
     }
 
+    /// The workspace's resources as one tree (`crate::resources`): each VM
+    /// of the pool, and under each one that runs, every container of the
+    /// workspace's in it with its image and volumes, and what none uses.
+    /// Three podman calls per running VM, against its own substrate.
+    pub async fn workspace_resources(&self) -> Vec<crate::resources::ResourceRow> {
+        use crate::resources::{self, ResourceRow, Role, VmListing};
+        let workspace = environment::workspace_key(&self.workspace_root);
+        let envs: Vec<String> = self.ids().iter().map(ToString::to_string).collect();
+        let grants: BTreeMap<String, String> = self
+            .list()
+            .iter()
+            .filter_map(|s| {
+                s.applied_grant()
+                    .map(|grant| (s.id().to_string(), format!("{} granted", grant.describe())))
+            })
+            .collect();
+        let mut rows = Vec::new();
+        for vm in self.pool_resources().await {
+            let domain = vm.name.clone();
+            let up = !["stopped", "shut off", "paused"]
+                .iter()
+                .any(|state| vm.status.starts_with(state));
+            rows.push(ResourceRow {
+                info: vm,
+                role: Role::Vm,
+                depth: 0,
+                key: format!("vm:{domain}"),
+                parent: None,
+                env: None,
+                vm: Some(domain.clone()),
+            });
+            let Some(substrate) = self.substrate_of_vm(&domain).filter(|_| up) else {
+                continue;
+            };
+            let ids = podman_out(
+                &substrate,
+                &[
+                    "ps",
+                    "-aq",
+                    "--filter",
+                    &format!("label={}={workspace}", environment::LABEL_WORKSPACE),
+                ],
+            )
+            .await
+            .unwrap_or_default();
+            let ids: Vec<&str> = ids.split_whitespace().collect();
+            let containers = if ids.is_empty() {
+                Vec::new()
+            } else {
+                let mut args = vec!["inspect", "--format", resources::INSPECT_FORMAT];
+                args.extend(ids.iter().copied());
+                resources::parse_inspect(&podman_out(&substrate, &args).await.unwrap_or_default())
+            };
+            let images = resources::parse_images(
+                &podman_out(
+                    &substrate,
+                    &["images", "--format", resources::IMAGES_FORMAT],
+                )
+                .await
+                .unwrap_or_default(),
+            );
+            let volumes: Vec<String> =
+                podman_out(&substrate, &["volume", "ls", "--format", "{{.Name}}"])
+                    .await
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            rows.extend(resources::vm_tree(
+                &VmListing {
+                    domain: &domain,
+                    containers: &containers,
+                    images: &images,
+                    volumes: &volumes,
+                },
+                &workspace,
+                &envs,
+                &grants,
+            ));
+        }
+        rows
+    }
+
     /// Every VM of the pool as a Resources row, whether or not the ladder
     /// has resolved onto it. The row exists from the moment the VM
     /// does, so a VM that is still booting is on the list while the banner
@@ -1761,6 +1932,9 @@ impl EnvironmentRegistry {
                     if stats.frozen {
                         continue;
                     }
+                    // Its containers', the same way: one `podman stats`
+                    // through the forwarded socket for all of them.
+                    registry.meter_containers(&domain, &substrate, now).await;
                     let keys = crate::keys::Keys::for_workspace(&registry.workspace_root);
                     let vm_for_ports = vm.clone();
                     let counters = tokio::task::spawn_blocking(move || {
@@ -1826,6 +2000,55 @@ impl EnvironmentRegistry {
             .iter()
             .filter(|((owner, _), _)| *owner == key)
             .map(|((_, port), traffic)| (*port, traffic.clone()))
+            .collect()
+    }
+
+    /// One reading of every container running in `domain`, onto its
+    /// meter; a container no longer listed has its meter dropped. A
+    /// `podman stats` that fails or hangs reads nothing this time, and the
+    /// next starts the differences again rather than spanning the gap.
+    async fn meter_containers(&self, domain: &str, substrate: &Substrate, now: std::time::Instant) {
+        let stdout = podman_out(
+            substrate,
+            &["stats", "--no-stream", "--format", CONTAINER_STATS_FORMAT],
+        )
+        .await;
+        let mut meters = self.container_meters.lock().unwrap();
+        let Some(stdout) = stdout else {
+            for meter in meters.values_mut().filter(|m| m.domain == domain) {
+                meter.last = None;
+            }
+            return;
+        };
+        let read = parse_container_stats(&stdout);
+        meters.retain(|name, meter| meter.domain != domain || read.iter().any(|(n, _)| n == name));
+        for (name, counters) in read {
+            let meter = meters.entry(name).or_insert_with(|| ContainerMeter {
+                domain: domain.to_string(),
+                last: None,
+                usage: VmUsage::default(),
+            });
+            if let Some((then, before)) = meter.last {
+                // A counter that went backwards is a container started
+                // again under the same name: this reading is its baseline.
+                if counters.cpu_ns >= before.cpu_ns {
+                    let seconds = now.duration_since(then).as_secs_f64();
+                    let (cpu, memory, network) = container_rates(&before, &counters, seconds);
+                    meter.usage.push(cpu, memory, 0, network);
+                }
+            }
+            meter.last = Some((now, counters));
+        }
+    }
+
+    /// Every metered container's last five minutes, by name: CPU in
+    /// hundredths of one CPU, and no disk ([`container_rates`]).
+    pub fn container_usage(&self) -> Vec<(String, VmUsage)> {
+        self.container_meters
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, meter)| (name.clone(), meter.usage.clone()))
             .collect()
     }
 
@@ -6714,6 +6937,20 @@ fn meter_rates(
     )
 }
 
+/// What one podman command against `substrate` printed, or nothing when
+/// it failed or took longer than four seconds.
+async fn podman_out(substrate: &Substrate, args: &[&str]) -> Option<String> {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut command = substrate.command(&args);
+    command.kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(4), command.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        _ => None,
+    }
+}
+
 fn push_vm_log(
     logs: &Mutex<BTreeMap<String, VecDeque<String>>>,
     events: &EventBus,
@@ -7005,6 +7242,59 @@ mod tests {
         assert_eq!(meter_rates(&now, &later, 1.0), (0, 2, Some(2048)));
         // Counters that went backwards — a guest's own numbers — are none.
         assert_eq!(meter_rates(&later, &now, 1.0).1, 0);
+    }
+
+    /// `podman stats` read as podman 6.2 prints it under
+    /// `CONTAINER_STATS_FORMAT`: every interface's bytes, both ways, and a
+    /// line that is not a container's left out.
+    #[test]
+    fn a_containers_counters_are_read_from_podman_stats() {
+        let stdout = concat!(
+            r#"{"AvgCPU":0.07,"ContainerID":"fafc14adf6a2","Name":"taste-w-primary-s3","CPU":0.07,"CPUNano":1489895000,"CPUSystemNano":606730000,"SystemNano":1796608790633741759,"MemUsage":28848128,"MemLimit":4294967296,"MemPerc":0.67,"Network":{"eth0":{"RxBytes":14987,"RxDropped":0,"RxErrors":0,"RxPackets":92,"TxBytes":4614,"TxDropped":0,"TxErrors":0,"TxPackets":40},"eth1":{"RxBytes":1,"TxBytes":2}},"BlockInput":0,"BlockOutput":0,"PIDs":23,"UpTime":1489895000,"Duration":1489895000}"#,
+            "\n",
+            "Error: something else\n",
+            r#"{"Name":"taste-w-primary","CPUNano":5,"MemUsage":1048576}"#,
+            "\n",
+        );
+        assert_eq!(
+            parse_container_stats(stdout),
+            vec![
+                (
+                    "taste-w-primary-s3".to_string(),
+                    ContainerCounters {
+                        cpu_ns: 1_489_895_000,
+                        memory: 28_848_128,
+                        network: 14_987 + 4_614 + 3,
+                    }
+                ),
+                (
+                    "taste-w-primary".to_string(),
+                    ContainerCounters {
+                        cpu_ns: 5,
+                        memory: 1_048_576,
+                        network: 0,
+                    }
+                ),
+            ]
+        );
+    }
+
+    /// A container's CPU is in hundredths of one CPU, so a build on three
+    /// of them reads 300 whatever the VM's size.
+    #[test]
+    fn a_containers_cpu_is_counted_in_cpus() {
+        let before = ContainerCounters {
+            cpu_ns: 1_000_000_000,
+            memory: 0,
+            network: 1024,
+        };
+        let now = ContainerCounters {
+            cpu_ns: 16_000_000_000,
+            memory: 512 * 1024 * 1024,
+            network: 1024 + 50 * 1024,
+        };
+        // Fifteen CPU-seconds in five: three CPUs.
+        assert_eq!(container_rates(&before, &now, 5.0), (300, 512, 10));
     }
 
     /// A fresh id is `e-` and a slug, drawn again past every one already

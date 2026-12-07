@@ -404,9 +404,14 @@ command running, its Stop, and a watch that ended, its Remove
 and `TASTE_PROBE_VIEW=task` opens a task's output in front, its row lit
 (with `TASTE_PROBE_TASKS=failed`, the failed one's, wearing Prompt Agent);
 `TASTE_PROBE_RESOURCES=vm` (with `TASTE_PROBE_VIEW=consolidated-console`)
-poses the console's Resources list as a workspace on a VM has it — the VM
-at the root, the container under it, its image and volumes under that —
-which a shot otherwise never has, since a probe provisions nothing — and
+poses the console's Resources tree as a workspace on a VM has it — the VM
+at the root; Personal's container under it with its image, its volumes,
+and a Compose service; a stopped environment's and the files service's,
+folded; a volume left behind and the images nothing runs, under a row of
+their own; a second VM,
+stopped; every running container with its graphs — built by the real
+`taste_devcontainer::resources::vm_tree` from fixture podman output, which
+a shot otherwise never has, since a probe provisions nothing — and
 `TASTE_PROBE_VM=paused` with it poses that VM as the disk guard leaves one
 it froze (`VmSession::guard_disk`): the amber pause on its glyph's screen,
 the guard's reason as the row's tooltip, and its graphs gone flat since,

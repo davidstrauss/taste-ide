@@ -277,21 +277,39 @@ pub type OpenInterventionHook = Box<dyn Fn(&str) -> gtk::Box>;
 /// What the Resources tab is for, before podman has said how big it is.
 const RESOURCES_TOOLTIP: &str = "This environment's containers, volumes, and images";
 
-/// A VM row's four sparklines and their readings. Each graph and its
-/// glyph share one box, and the reading is that box's tooltip, so the
-/// glyph says what the graph says (David, 2026-09-21: "The icons next to
-/// the sparklines for VM resources should have the same tooltips as the
-/// graphs").
+/// A VM row's four sparklines and their readings, or a running
+/// container's three. Each graph and its glyph share one box, and the
+/// reading is that box's tooltip, so the glyph says what the graph says
+/// (David, 2026-09-21: "The icons next to the sparklines for VM resources
+/// should have the same tooltips as the graphs").
+///
+/// A container's differ in two ways (David, 2026-12-06: "sparklines per
+/// container, not just per VM"). Its CPU is counted in CPUs, as `top`
+/// counts a process, since a share of a VM it may be granted a fraction of
+/// says nothing about whether it is at its own limit. It has no disk
+/// graph: the guest delegates no `io` controller to its user cgroups, so
+/// podman counts no container's block I/O, and a graph that is always
+/// flat would say the container writes nothing
+/// (`EnvironmentRegistry::container_usage`).
 struct VmGraphs {
     widget: gtk::Box,
+    container: bool,
     cpu: (gtk::Box, crate::sparkline::Sparkline),
     memory: (gtk::Box, crate::sparkline::Sparkline),
-    disk: (gtk::Box, crate::sparkline::Sparkline),
+    disk: Option<(gtk::Box, crate::sparkline::Sparkline)>,
     network: (gtk::Box, crate::sparkline::Sparkline),
 }
 
 impl VmGraphs {
     fn new() -> Self {
+        Self::build(false)
+    }
+
+    fn for_container() -> Self {
+        Self::build(true)
+    }
+
+    fn build(container: bool) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         widget.set_valign(gtk::Align::Center);
         // Each graph behind a glyph saying which resource it is (David,
@@ -316,41 +334,84 @@ impl VmGraphs {
             widget.append(&pair);
             (pair, sparkline)
         };
+        let cpu = make("CPU", "taste-cpu-symbolic");
+        let memory = make("Memory", "taste-memory-symbolic");
+        let disk = (!container).then(|| make("Disk", "drive-harddisk-symbolic"));
+        let network = make("Network", "network-wired-symbolic");
         Self {
-            cpu: make("CPU", "taste-cpu-symbolic"),
-            memory: make("Memory", "taste-memory-symbolic"),
-            disk: make("Disk", "drive-harddisk-symbolic"),
-            network: make("Network", "network-wired-symbolic"),
             widget,
+            container,
+            cpu,
+            memory,
+            disk,
+            network,
         }
     }
 
     fn set(&self, usage: &taste_devcontainer::VmUsage) {
         self.cpu.1.set_samples(&usage.cpu);
         self.memory.1.set_samples(&usage.memory);
-        self.disk.1.set_samples(&usage.disk);
+        if let Some(disk) = &self.disk {
+            disk.1.set_samples(&usage.disk);
+        }
         self.network.1.set_samples(&usage.network);
         let peak = |series: &[u16]| series.iter().copied().max().unwrap_or(0);
+        let cpu = |reading: u16| {
+            if self.container {
+                cpus(reading)
+            } else {
+                format!("{reading}%")
+            }
+        };
         self.cpu.0.set_tooltip_text(Some(&format!(
-            "CPU — {}% now, {}% at the peak of the last five minutes",
-            usage.cpu_now,
-            peak(&usage.cpu)
+            "CPU — {} now, {} at the peak of the last five minutes",
+            cpu(usage.cpu_now),
+            cpu(peak(&usage.cpu))
         )));
         self.memory.0.set_tooltip_text(Some(&format!(
-            "Memory — {:.1} GiB resident now, {:.1} GiB at the peak of the last five minutes",
-            f64::from(usage.memory_now_mib) / 1024.0,
-            f64::from(peak(&usage.memory)) / 1024.0
+            "Memory — {} resident now, {} at the peak of the last five minutes",
+            mib(usage.memory_now_mib),
+            mib(u32::from(peak(&usage.memory)))
         )));
-        self.disk.0.set_tooltip_text(Some(&format!(
-            "Disk — {} now, {} at the peak of the last five minutes",
-            rate(usage.disk_now_kib_s),
-            rate(u32::from(peak(&usage.disk)))
-        )));
+        if let Some(disk) = &self.disk {
+            disk.0.set_tooltip_text(Some(&format!(
+                "Disk — {} now, {} at the peak of the last five minutes",
+                rate(usage.disk_now_kib_s),
+                rate(u32::from(peak(&usage.disk)))
+            )));
+        }
         self.network.0.set_tooltip_text(Some(&format!(
             "Network — {} now, {} at the peak of the last five minutes",
             rate(usage.network_now_kib_s),
             rate(u32::from(peak(&usage.network)))
         )));
+    }
+}
+
+/// One drawn Resources row, for folding.
+struct ResourceWidget {
+    key: String,
+    parent: Option<String>,
+    starts_open: bool,
+    widget: gtk::Widget,
+}
+
+/// `0.4 CPUs`, `1.0 CPU`, `3.2 CPUs`, from hundredths of one.
+fn cpus(hundredths: u16) -> String {
+    let n = f64::from(hundredths) / 100.0;
+    if hundredths == 100 {
+        "1.0 CPU".to_string()
+    } else {
+        format!("{n:.1} CPUs")
+    }
+}
+
+/// `310 MiB`, `1.4 GiB`.
+fn mib(mib: u32) -> String {
+    if mib >= 1024 {
+        format!("{:.1} GiB", f64::from(mib) / 1024.0)
+    } else {
+        format!("{mib} MiB")
     }
 }
 
@@ -413,6 +474,9 @@ pub struct Console {
     /// feed without redrawing the list (David, 2026-09-21: "The VM section
     /// should have graphs for resource usage").
     vm_graphs: RefCell<HashMap<String, VmGraphs>>,
+    /// The running containers' rows' graphs, by container name, fed on
+    /// the same tick.
+    container_graphs: RefCell<HashMap<String, VmGraphs>>,
     /// The running containers' status labels, with what each says: their
     /// uptime is worked out again on the tick (`age_resources`), since the
     /// list is listed again only when something about the environments
@@ -428,6 +492,15 @@ pub struct Console {
     /// The last readings per VM, so a list redrawn between ticks shows
     /// them at once rather than blank until the next.
     vm_usage_seed: RefCell<HashMap<String, taste_devcontainer::VmUsage>>,
+    /// The same, per container.
+    container_usage_seed: RefCell<HashMap<String, taste_devcontainer::VmUsage>>,
+    /// What the user opened or folded in the Resources tree, by row key,
+    /// kept across listings (`resource_starts_open` otherwise).
+    resource_open: RefCell<HashMap<String, bool>>,
+    /// The Resources rows as drawn, for a fold to show and hide under.
+    resource_widgets: RefCell<Vec<ResourceWidget>>,
+    /// The rows' trailing slot's size group, kept as long as the rows.
+    resource_trailing: RefCell<Option<gtk::SizeGroup>>,
     /// The tab bar this pane owns, so the New Terminal button can be put
     /// back on it when the window grows out of the consolidated rung.
     tab_bar: adw::TabBar,
@@ -616,9 +689,14 @@ impl Console {
             waiting_shells: Cell::new(0),
             dead_shells: RefCell::new(Vec::new()),
             vm_graphs: RefCell::new(HashMap::new()),
+            container_graphs: RefCell::new(HashMap::new()),
             aging: RefCell::new(Vec::new()),
             held_buttons: RefCell::new(Vec::new()),
             vm_usage_seed: RefCell::new(HashMap::new()),
+            container_usage_seed: RefCell::new(HashMap::new()),
+            resource_open: RefCell::new(HashMap::new()),
+            resource_widgets: RefCell::new(Vec::new()),
+            resource_trailing: RefCell::new(None),
             tab_bar: tab_bar.clone(),
             new_tab_button: new_tab_button.clone(),
             rows: RefCell::new(Vec::new()),
@@ -2141,10 +2219,6 @@ impl Console {
 
     // --- the selected environment's machine room -------------------------
 
-    fn selected_supervisor(&self) -> Option<Arc<Supervisor>> {
-        self.environments.get(&self.selected.borrow())
-    }
-
     /// The lifecycle stream as a roster row: an environment building itself
     /// is something it is running, and the roster is where the fleet says
     /// what is running. Read-only and unkillable by construction — there is
@@ -2165,54 +2239,31 @@ impl Console {
         sink
     }
 
-    /// Re-query podman for the selected environment's resources.
+    /// Re-query podman for the workspace's resources: every VM of the
+    /// pool, and everything of the workspace's in each one that runs
+    /// (`EnvironmentRegistry::workspace_resources`).
     pub fn refresh_resources(self: &Rc<Self>) {
-        let Some(supervisor) = self.selected_supervisor() else {
-            return;
-        };
         let weak = Rc::downgrade(self);
         let registry = self.environments.clone();
         glib::spawn_future_local(async move {
-            let handle = crate::runtime::runtime().spawn(async move {
-                let own = supervisor.list_resources().await;
-                let pool = registry.pool_resources().await;
-                (own, pool)
-            });
-            let Ok((mut resources, pool)) = handle.await else {
+            let handle = crate::runtime::runtime()
+                .spawn(async move { registry.workspace_resources().await });
+            let Ok(rows) = handle.await else {
                 return;
             };
-            // The pool's VMs the environment's own listing did not name:
-            // the ones it is not on, and every one of them while the
-            // ladder is still resolving — which is when the user most
-            // wants to see the VM that the banner says is coming up.
-            for vm in pool {
-                let named = resources
-                    .iter()
-                    .any(|r| r.kind == ResourceKind::Substrate && r.name == vm.name);
-                if !named {
-                    resources.push(vm);
-                }
-            }
             let Some(console) = weak.upgrade() else {
                 return;
             };
-            console.render_resources(&resources);
+            console.render_resources(&rows);
         });
     }
 
-    /// TASTE_PROBE_CHECK only: the Resources list as a workspace on a VM
-    /// has it — the VM, the primary's container under it, its image and
-    /// volumes under that — and the Resources tab in front. A shot cannot
+    /// TASTE_PROBE_CHECK only: the Resources tree as a workspace on a VM
+    /// has it — the VM, its environments' containers and the files
+    /// service under it, each one's image and volumes under that, and
+    /// what nothing uses — and the Resources tab in front. A shot cannot
     /// have a VM; this is the shape the list draws when it has one.
     pub fn seed_resources_for_probe(self: &Rc<Self>) {
-        use taste_devcontainer::supervisor::ResourceKind as K;
-        let row = |kind: K, name: &str, status: &str| ResourceInfo {
-            kind,
-            name: name.into(),
-            id: name.into(),
-            status: status.into(),
-            up_since: None,
-        };
         let paused = std::env::var("TASTE_PROBE_VM").is_ok_and(|v| v == "paused");
         // What the VM has been doing, posed: a build's CPU and disk in the
         // last two minutes, memory climbing to a plateau, a little network
@@ -2249,6 +2300,26 @@ impl Console {
             self.vm_usage_seed
                 .borrow_mut()
                 .insert("taste-799fd7acd369bf5c-pdd5hl".into(), usage);
+            // The container the build ran in, on its own graphs: the
+            // build's CPU in CPUs, its memory under the VM's, and its
+            // network.
+            let mut container = taste_devcontainer::VmUsage::default();
+            for index in 0..BUCKETS {
+                let building = !paused && (30..=52).contains(&index);
+                container.push(
+                    if building {
+                        180 + ((index * 37) % 140) as u16
+                    } else {
+                        2
+                    },
+                    900 + (index as u32 * 30).min(2400),
+                    0,
+                    if index % 9 == 0 { 700 } else { 12 },
+                );
+            }
+            self.container_usage_seed
+                .borrow_mut()
+                .insert("taste-799fd7acd369bf5c-primary".into(), container);
         }
         // `TASTE_PROBE_VM=paused` poses the VM as the disk guard leaves
         // one it froze: its row's words as the registry makes them
@@ -2262,25 +2333,87 @@ impl Console {
         } else {
             "running, 12 vCPU, 10.4 GiB committed, 14.5 GiB on disk of 64 GiB".to_string()
         };
-        self.render_resources(&[
-            row(K::Substrate, "taste-799fd7acd369bf5c-pdd5hl", &vm_status),
-            row(
-                K::Container,
-                "taste-799fd7acd369bf5c-primary",
-                "Up 4 seconds · 2 CPU, 4.0 GiB granted",
-            ),
-            row(K::Image, "localhost/taste-img-467e4f7486ed", "3.42 GB"),
-            row(
-                K::Volume,
-                "taste-env-799fd7acd369bf5c-primary-home",
-                "present",
-            ),
-            row(
-                K::Volume,
-                "taste-env-799fd7acd369bf5c-primary-cfg-taste-ide-cargo",
-                "present",
-            ),
-        ]);
+        // The tree as the registry makes it, from what podman would have
+        // printed: the primary's container with its Compose services, a
+        // stopped environment's, the files service, a volume left behind,
+        // and an image nothing runs — then a second VM, stopped.
+        use taste_devcontainer::resources::{self, ResourceRow, Role, VmListing};
+        let vm = "taste-799fd7acd369bf5c-pdd5hl";
+        let started = unix_now() - 4;
+        let inspect = format!(
+            "a1\ttaste-799fd7acd369bf5c-primary\trunning\t{started}\tlocalhost/taste-img-467e4f7486ed:latest\t467e4f7486edff\ttaste-env-799fd7acd369bf5c-primary-home,taste-env-799fd7acd369bf5c-primary-cfg-taste-ide-cargo,\t{{\"taste.env\":\"primary\",\"taste.workspace\":\"799fd7acd369bf5c\",\"com.docker.compose.service\":\"dev\"}}\n\
+             a2\ttaste-799fd7acd369bf5c-primary-db\trunning\t{started}\tdocker.io/library/postgres:17\t5c0a1b2c3d4eff\ttaste-env-799fd7acd369bf5c-primary-cfg-pgdata,\t{{\"taste.env-service\":\"primary\",\"taste.workspace\":\"799fd7acd369bf5c\",\"com.docker.compose.service\":\"db\"}}\n\
+             a3\ttaste-799fd7acd369bf5c-i-0002\texited\t0\tlocalhost/taste-img-467e4f7486ed:latest\t467e4f7486edff\ttaste-env-799fd7acd369bf5c-i-0002-home,\t{{\"taste.env\":\"i-0002\",\"taste.workspace\":\"799fd7acd369bf5c\"}}\n\
+             a4\ttaste-keeper-799fd7acd369bf5c\trunning\t{}\tlocalhost/taste-img-0bc5f4d71ba9:latest\t0bc5f4d71ba9ff\t\t{{\"taste.keeper\":\"5\",\"taste.workspace\":\"799fd7acd369bf5c\"}}\n",
+            started - 3000
+        );
+        let images = "467e4f7486ed\tlocalhost/taste-img-467e4f7486ed:latest\t3.42 GB\t2\n\
+                      5c0a1b2c3d4e\tdocker.io/library/postgres:17\t431 MB\t1\n\
+                      0bc5f4d71ba9\tlocalhost/taste-img-0bc5f4d71ba9:latest\t395 MB\t1\n\
+                      7bbeef4f5aa5\tregistry.fedoraproject.org/fedora:45\t913 MB\t0\n";
+        let volumes = [
+            "taste-env-799fd7acd369bf5c-primary-home",
+            "taste-env-799fd7acd369bf5c-primary-cfg-taste-ide-cargo",
+            "taste-env-799fd7acd369bf5c-primary-cfg-pgdata",
+            "taste-env-799fd7acd369bf5c-i-0002-home",
+            "taste-env-799fd7acd369bf5c-i-0004-cfg-taste-ide-cargo",
+        ]
+        .map(String::from);
+        let containers = resources::parse_inspect(&inspect);
+        let images = resources::parse_images(images);
+        let envs = ["primary", "i-0002", "i-0004"].map(String::from);
+        let grants = std::collections::BTreeMap::from([(
+            "primary".to_string(),
+            "2 CPU, 4.0 GiB granted".to_string(),
+        )]);
+        let vm_row = |domain: &str, status: &str| ResourceRow {
+            info: ResourceInfo {
+                kind: ResourceKind::Substrate,
+                name: domain.into(),
+                id: domain.into(),
+                status: status.into(),
+                up_since: None,
+            },
+            role: Role::Vm,
+            depth: 0,
+            key: format!("vm:{domain}"),
+            parent: None,
+            env: None,
+            vm: Some(domain.into()),
+        };
+        let mut rows = vec![vm_row(vm, &vm_status)];
+        rows.extend(resources::vm_tree(
+            &VmListing {
+                domain: vm,
+                containers: &containers,
+                images: &images,
+                volumes: &volumes,
+            },
+            "799fd7acd369bf5c",
+            &envs,
+            &grants,
+        ));
+        rows.push(vm_row(
+            "taste-799fd7acd369bf5c-x41k2m",
+            "stopped — its environments come back when it starts",
+        ));
+        // The database beside the build, on graphs of its own.
+        {
+            use taste_core::activity::BUCKETS;
+            let mut db = taste_devcontainer::VmUsage::default();
+            for index in 0..BUCKETS {
+                db.push(
+                    if (34..=50).contains(&index) { 40 } else { 1 },
+                    180,
+                    0,
+                    if (34..=50).contains(&index) { 300 } else { 2 },
+                );
+            }
+            self.container_usage_seed
+                .borrow_mut()
+                .insert("taste-799fd7acd369bf5c-primary-db".into(), db);
+        }
+        self.render_resources(&rows);
         self.host().set_selected_page(&self.resources_page);
     }
 
@@ -2377,6 +2510,20 @@ impl Console {
         }
     }
 
+    /// The tick's: every metered container's last five minutes, onto its
+    /// row's graphs, kept as `set_vm_usage` keeps the VMs'.
+    pub fn set_container_usage(&self, usage: &[(String, taste_devcontainer::VmUsage)]) {
+        let graphs = self.container_graphs.borrow();
+        let mut seed = self.container_usage_seed.borrow_mut();
+        seed.retain(|name, _| usage.iter().any(|(n, _)| n == name));
+        for (name, usage) in usage {
+            if let Some(row) = graphs.get(name) {
+                row.set(usage);
+            }
+            seed.insert(name.clone(), usage.clone());
+        }
+    }
+
     /// The tick's: each running container's uptime, as of now.
     pub fn age_resources(&self) {
         let now = unix_now();
@@ -2388,16 +2535,158 @@ impl Console {
         }
     }
 
-    fn render_resources(self: &Rc<Self>, resources: &[ResourceInfo]) {
+    /// What a row is called: the environment it is, by the name the user
+    /// gave it, rather than the container's; a Compose service by its
+    /// service; an image without its registry's boilerplate; a volume by
+    /// what follows its environment in its name. The whole name is on
+    /// hover.
+    fn resource_title(&self, row: &taste_devcontainer::resources::ResourceRow) -> String {
+        use taste_devcontainer::resources::Role;
+        let env_title = |env: &str| {
+            self.rows
+                .borrow()
+                .iter()
+                .find(|r| r.env.as_str() == env)
+                .map(crate::backlog::title_of)
+                .unwrap_or_else(|| {
+                    if env == "primary" {
+                        crate::backlog::PRIMARY_TITLE.to_string()
+                    } else {
+                        env.to_string()
+                    }
+                })
+        };
+        match &row.role {
+            Role::Dev => row
+                .env
+                .as_deref()
+                .map_or_else(|| row.info.name.clone(), env_title),
+            Role::Service(service) => service.clone(),
+            Role::Keeper => "Files service".to_string(),
+            Role::Image => {
+                let name = row.info.name.as_str();
+                let name = ["docker.io/library/", "docker.io/", "localhost/"]
+                    .iter()
+                    .find_map(|prefix| name.strip_prefix(prefix))
+                    .unwrap_or(name);
+                name.strip_suffix(":latest").unwrap_or(name).to_string()
+            }
+            Role::Volume => {
+                let name = row.info.name.as_str();
+                let own = row.env.as_deref().and_then(|env| {
+                    name.strip_prefix("taste-env-")
+                        .and_then(|rest| rest.split_once('-'))
+                        .and_then(|(_, rest)| rest.strip_prefix(env))
+                        .and_then(|rest| rest.strip_prefix('-'))
+                });
+                match own {
+                    Some(own) => {
+                        let own = own.strip_prefix("cfg-").unwrap_or(own);
+                        // One left behind stands under the VM, away from
+                        // its environment, so it says whose it was.
+                        if row.depth <= 1 {
+                            format!("{} · {own}", env_title(row.env.as_deref().unwrap_or("")))
+                        } else {
+                            own.to_string()
+                        }
+                    }
+                    None => name.to_string(),
+                }
+            }
+            Role::Vm | Role::Container | Role::Unused => row.info.name.clone(),
+        }
+    }
+
+    /// What a row's glyph says on hover: its kind, and what it is to the
+    /// workspace.
+    fn resource_kind_tip(&self, row: &taste_devcontainer::resources::ResourceRow) -> String {
+        use taste_devcontainer::resources::Role;
+        match &row.role {
+            Role::Vm => "Virtual machine".to_string(),
+            Role::Dev => "Container — the environment's own, where its agent and shells run".into(),
+            Role::Service(service) => format!("Container — the Compose service {service}"),
+            Role::Keeper => {
+                "Container — the files service, which reads and watches every checkout in this VM"
+                    .into()
+            }
+            Role::Container => "Container".into(),
+            Role::Image => "Image".into(),
+            Role::Volume => "Volume".into(),
+            Role::Unused => {
+                "Images no container runs — a build's base, or one a rebuild replaced".into()
+            }
+        }
+    }
+
+    /// Whether a row with rows under it starts open: a VM, and the
+    /// environment the panes are aimed at. Whatever the user opened or
+    /// folded since stays so (`resource_open`).
+    fn resource_starts_open(&self, row: &taste_devcontainer::resources::ResourceRow) -> bool {
+        use taste_devcontainer::resources::Role;
+        if let Some(open) = self.resource_open.borrow().get(&row.key) {
+            return *open;
+        }
+        match row.role {
+            Role::Vm => true,
+            Role::Dev => row.env.as_deref() == Some(self.selected.borrow().as_str()),
+            _ => false,
+        }
+    }
+
+    /// Shows each row whose every ancestor is open.
+    fn apply_resource_folds(&self) {
+        let open = self.resource_open.borrow();
+        let rows = self.resource_widgets.borrow();
+        let parents: HashMap<&str, Option<&str>> = rows
+            .iter()
+            .map(|r| (r.key.as_str(), r.parent.as_deref()))
+            .collect();
+        let starts: HashMap<&str, bool> = rows
+            .iter()
+            .map(|r| (r.key.as_str(), r.starts_open))
+            .collect();
+        for row in rows.iter() {
+            let mut shown = true;
+            let mut at = row.parent.as_deref();
+            while let Some(key) = at {
+                if !open
+                    .get(key)
+                    .copied()
+                    .unwrap_or(starts.get(key).copied().unwrap_or(true))
+                {
+                    shown = false;
+                    break;
+                }
+                at = parents.get(key).copied().flatten();
+            }
+            // The list's own row, not the box in it: a hidden box leaves
+            // its row at no height, still drawing its separator, and two
+            // lines meet under every folded row.
+            row.widget
+                .parent()
+                .unwrap_or_else(|| row.widget.clone())
+                .set_visible(shown);
+        }
+    }
+
+    fn render_resources(self: &Rc<Self>, resources: &[taste_devcontainer::resources::ResourceRow]) {
+        use taste_devcontainer::resources::Role;
         self.vm_graphs.borrow_mut().clear();
+        self.container_graphs.borrow_mut().clear();
         self.aging.borrow_mut().clear();
         self.held_buttons.borrow_mut().clear();
+        self.resource_widgets.borrow_mut().clear();
+        // Every row but a VM's ends in one slot the width of a trash can,
+        // empty where there is none, so the graphs before it stand in one
+        // column whatever the status beside them says.
+        let trailing = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        *self.resource_trailing.borrow_mut() = Some(trailing.clone());
         while let Some(child) = self.resources_list.first_child() {
             self.resources_list.remove(&child);
         }
         if resources.is_empty() {
             let empty = gtk::Label::builder()
-                .label("No containers or images yet — start this environment to create them.")
+                .label("Nothing yet — start an environment to bring up its VM and containers.")
                 .css_classes(["dim-label"])
                 .margin_top(8)
                 .margin_bottom(8)
@@ -2405,64 +2694,75 @@ impl Console {
             self.resources_list.append(&empty);
             return;
         }
-        // These resources ARE a hierarchy, and the list draws it as one:
-        // the VM everything sits on at the root, the container under it,
-        // the image it runs from and the volumes mounted into it under the
-        // container (David, 2026-09-21: "Show this resource listing as a
-        // hierarchy with the VM as parent"). Without a container the image
-        // and the volumes stand directly under the VM; without a VM the
-        // container is the root, as it was on the host.
-        let has_vm = resources.iter().any(|r| r.kind == ResourceKind::Substrate);
-        let has_container = resources.iter().any(|r| r.kind == ResourceKind::Container);
-        let depth_of = |resource: &ResourceInfo| -> i32 {
-            match resource.kind {
-                ResourceKind::Substrate => 0,
-                ResourceKind::Container => i32::from(has_vm),
-                ResourceKind::Image | ResourceKind::Volume => {
-                    i32::from(has_vm) + i32::from(has_container)
-                }
-            }
-        };
-        // The first VM is this environment's — its own listing names it
-        // first — and what it runs stands under it; the pool's other VMs
-        // are roots of their own, after.
-        let mut substrates = resources
+        // These resources ARE a hierarchy, and the list draws it as one
+        // (David, 2026-09-21: "Show this resource listing as a hierarchy
+        // with the VM as parent"), for the whole workspace (2026-12-06:
+        // "a rich view of the hierarchy"): each VM, every container in it
+        // under it, and each container's image and volumes under that. The
+        // registry orders it (`taste_devcontainer::resources`); a row with
+        // rows under it folds them, and the VMs and the environment the
+        // panes are aimed at start open.
+        let parents: std::collections::HashSet<&str> = resources
             .iter()
-            .filter(|r| r.kind == ResourceKind::Substrate);
-        let mut ordered: Vec<&ResourceInfo> = substrates.next().into_iter().collect();
-        for container in resources
-            .iter()
-            .filter(|r| r.kind == ResourceKind::Container)
-        {
-            ordered.push(container);
-            // The environment lists one image — the one its config runs
-            // from — so it is the container's whichever name it carries.
-            ordered.extend(resources.iter().filter(|r| r.kind == ResourceKind::Image));
-            ordered.extend(resources.iter().filter(|r| r.kind == ResourceKind::Volume));
-        }
-        ordered.extend(substrates);
-        // Anything not claimed above (base images; everything, when no
-        // container runs).
-        let claimed: Vec<(ResourceKind, String)> =
-            ordered.iter().map(|o| (o.kind, o.name.clone())).collect();
-        ordered.extend(
-            resources
-                .iter()
-                .filter(|r| !claimed.contains(&(r.kind, r.name.clone()))),
-        );
-        for resource in ordered {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            .filter_map(|r| r.parent.as_deref())
+            .collect();
+        for item in resources {
+            let resource = &item.info;
+            // Six between items, not eight: a VM's row is a disclosure,
+            // its glyph, its name, four graphs, and four buttons, and at the
+            // strip's narrowest rung eight put its last button past the
+            // pane's edge.
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             // Uniform row height: the tallest row (the one carrying a
             // button) sets the standard for all of them.
             row.set_height_request(34);
             row.set_margin_top(2);
             row.set_margin_bottom(2);
-            // One level of depth is one icon and one gap (16 + 8): a
-            // nested row's icon sits exactly under its parent's name, so
-            // the tree's insets match instead of missing by two (David,
-            // 2026-09-21: "Make these inner margins match").
-            row.set_margin_start(8 + depth_of(resource) * 24);
+            // One level of depth is the disclosure and one gap (16 + 6):
+            // a nested row's disclosure sits exactly under its parent's
+            // glyph, so the tree's insets match instead of missing by two
+            // (David, 2026-09-21: "Make these inner margins match").
+            row.set_margin_start(4 + i32::from(item.depth) * 22);
             row.set_margin_end(8);
+            // The disclosure, on a row with rows under it; a leaf keeps
+            // its room, so every glyph of a depth stands in one column.
+            let has_children = parents.contains(item.key.as_str());
+            let starts_open = has_children && self.resource_starts_open(item);
+            if has_children {
+                let disclosure = gtk::Button::builder()
+                    .icon_name(if starts_open {
+                        "pan-down-symbolic"
+                    } else {
+                        "pan-end-symbolic"
+                    })
+                    .css_classes(["flat", "circular", "resource-disclosure"])
+                    .valign(gtk::Align::Center)
+                    .width_request(16)
+                    .height_request(16)
+                    .tooltip_text(if starts_open { "Fold" } else { "Unfold" })
+                    .build();
+                let weak = Rc::downgrade(self);
+                let key = item.key.clone();
+                disclosure.connect_clicked(move |button| {
+                    let Some(console) = weak.upgrade() else {
+                        return;
+                    };
+                    let open = button.icon_name().as_deref() != Some("pan-down-symbolic");
+                    button.set_icon_name(if open {
+                        "pan-down-symbolic"
+                    } else {
+                        "pan-end-symbolic"
+                    });
+                    button.set_tooltip_text(Some(if open { "Fold" } else { "Unfold" }));
+                    console.resource_open.borrow_mut().insert(key.clone(), open);
+                    console.apply_resource_folds();
+                });
+                row.append(&disclosure);
+            } else {
+                let room = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                room.set_width_request(16);
+                row.append(&room);
+            }
             let icon = gtk::Image::from_icon_name(match resource.kind {
                 ResourceKind::Container => "utilities-terminal-symbolic",
                 ResourceKind::Image => "drive-harddisk-symbolic",
@@ -2472,13 +2772,9 @@ impl Console {
             // The glyph names its kind on hover: four glyphs in a tree are
             // a legend nobody was given (David, 2026-09-21: "every type in
             // resources should have the icon provide a tooltip with the
-            // actual resource type name").
-            icon.set_tooltip_text(Some(match resource.kind {
-                ResourceKind::Container => "Container",
-                ResourceKind::Image => "Image",
-                ResourceKind::Volume => "Volume",
-                ResourceKind::Substrate => "Virtual machine",
-            }));
+            // actual resource type name"), and, for a container, what it
+            // is to the workspace.
+            icon.set_tooltip_text(Some(&self.resource_kind_tip(item)));
             // A VM the disk guard froze keeps its kind's glyph and shows a
             // pause mark on its screen, amber — it is waiting on room, not
             // broken — and says why on hover, the row's own sentence
@@ -2515,39 +2811,29 @@ impl Console {
                 icon.clone().upcast()
             };
             // The name takes what is left, and asks for little: a VM's
-            // row carries four graphs and three buttons, and at the
+            // row carries four graphs and four buttons, and at the
             // strip's narrowest rung a fourteen-character floor pushed the
             // list past the pane and clipped the buttons off its edge. The
             // whole name is on hover.
+            let title = self.resource_title(item);
             let name = gtk::Label::builder()
-                .label(&resource.name)
+                .label(&title)
                 .xalign(0.0)
                 .hexpand(true)
-                .width_chars(if resource.kind == ResourceKind::Substrate {
-                    6
-                } else {
-                    14
-                })
+                .width_chars(6)
                 .ellipsize(gtk::pango::EllipsizeMode::Middle)
-                .build()
-                .full_text_on_hover();
-            // Its first letter raised and nothing lowered: podman's own
-            // words come sentence-cased already (`list_resources`), and
-            // lowering the whole line made "4.0 GiB granted" read "4.0 gib"
-            // and an image's "3.42 GB" "3.42 gb".
+                .build();
+            name.set_tooltip_text(Some(&resource.name));
+            // Its first letter raised and nothing lowered: "4.0 GiB
+            // granted" is not "4.0 gib", nor an image's "3.42 GB" "3.42 gb".
             let status_text = sentence_case(&resource.status_at(unix_now()));
-            // Ellipsized, with the whole on hover: a VM's status is a long
-            // sentence, and with four sparklines beside it the name was
-            // squeezed to a dot and the sentence cut at the pane's edge.
+            // Ellipsized, with the whole on hover: with graphs beside it
+            // the sentence would otherwise push the row past the pane.
             let status = gtk::Label::builder()
                 .label(&status_text)
                 .css_classes(["dim-label", "caption"])
                 .ellipsize(gtk::pango::EllipsizeMode::End)
-                .max_width_chars(if resource.kind == ResourceKind::Substrate {
-                    28
-                } else {
-                    48
-                })
+                .max_width_chars(28)
                 .build()
                 .full_text_on_hover();
             if resource.up_since.is_some() {
@@ -2558,13 +2844,16 @@ impl Console {
             row.append(&glyph);
             row.append(&name);
             // A VM's row has no room for its sentence beside four graphs
-            // and two buttons — it read "Runni…" — and the graphs and the
+            // and four buttons — it read "Runni…" — and the graphs and the
             // stop button say what it said; the sentence is the row's
             // tooltip instead.
             if resource.kind == ResourceKind::Substrate {
                 row.set_tooltip_text(Some(&status_text));
                 status.set_visible(false);
             }
+            // A row's status before its graphs, so the graphs end where the
+            // trailing slot begins on every row and stand in one column.
+            row.append(&status);
             // A VM's row carries what it has been doing: four sparklines
             // — CPU, memory, disk, network — fed by the registry's meter on
             // the tick, with the reading in each one's tooltip.
@@ -2578,150 +2867,197 @@ impl Console {
                     .borrow_mut()
                     .insert(resource.name.clone(), graphs);
             }
-            row.append(&status);
-            // The VM's own lifecycle, in the backlog rows' scheme: start
-            // or stop by state, and a rebuild behind a confirmation
-            // (David, 2026-09-21: "start/stop/rebuild buttons on the VM
-            // resource, too").
-            if resource.kind == ResourceKind::Substrate {
-                // From the row's own words, not from the VM's unit: this is the
-                // main thread, and the words are ours
-                // (`VmFacts::summary`, `EnvironmentRegistry::pool_resources`).
-                let running = !(resource.status.starts_with("stopped")
-                    || resource.status.starts_with("shut off"));
-                // The backlog's transport controls, to the glyph and the
-                // size: play, stop, and record for rebuild, each a
-                // fourteen-pixel dimmed glyph in a flat button of the
-                // toolbar's normal size — the intervention bar's, not the
-                // header's 20px tuck — so it stands level with the held
-                // buttons beside it (David, 2026-09-21: "the same
-                // play/stop/'record' scheme as the backlog"; "I'd like
-                // this to line up"). Not `view-refresh-symbolic` for the
-                // rebuild — backlog.rs says why: it is Refresh's glyph,
-                // and one glyph for "re-read" and "rebuild" is worse than
-                // none.
-                // The glyph at the held buttons' size and colour — sixteen
-                // pixels, the theme's foreground — so the row's four read
-                // as one set (David, 2026-09-21: "the buttons are not the
-                // same color or scale yet").
-                let action_button = |icon: &str, tip: &str, action: &'static str| {
-                    let button = gtk::Button::builder()
-                        .child(&gtk::Image::builder().icon_name(icon).pixel_size(16).build())
-                        .css_classes(["flat"])
-                        .tooltip_text(tip)
-                        .valign(gtk::Align::Center)
-                        .build();
-                    let weak = Rc::downgrade(self);
-                    let domain = resource.name.clone();
-                    button.connect_clicked(move |_| {
-                        if let Some(console) = weak.upgrade() {
-                            console.run_vm_action(action, &domain);
-                        }
-                    });
-                    button
-                };
-                // Play and Stop are both always on the row, and the state
-                // says which one can be pressed (David, 2026-09-21:
-                // "Always show play and always show stop each row. Just
-                // disable them as appropriate"): a control that swaps its
-                // glyph moves the target under the pointer, and a greyed
-                // one says what the row is doing. Stop, Rebuild, and
-                // Delete are all held to confirm — the ring fills, an
-                // early release explains itself in a toast — exactly as
-                // the backlog's destructive buttons are; the tooltips say
-                // what the button does and not how to press it (David:
-                // "The toast on insufficient holding + the pie are
-                // enough").
-                let start = action_button(
-                    "media-playback-start-symbolic",
-                    "Start the VM and bring its environments back",
-                    "start",
-                );
-                start.set_sensitive(!running);
-                row.append(&start);
-                let stop = self.vm_hold_button(
-                    "media-playback-stop-symbolic",
-                    "Shut the VM down — its containers stop, and come back when it starts",
-                    "stop",
-                    &resource.name,
-                );
-                stop.widget.set_sensitive(running);
-                row.append(&stop.widget);
-                // Rebuild and Delete both discard the VM and its disk, so
-                // both are held to confirm, the way the backlog's destroy
-                // and delete are. They differ in what comes after: a
-                // rebuild makes a fresh VM before placing anything, a
-                // delete places what lived here across the pool's other
-                // VMs and makes one only when nothing else has room.
-                let rebuild = self.vm_hold_button(
-                    "media-record-symbolic",
-                    "Rebuild the VM from the pinned image — its environments are placed \
-                     anew in the fresh one from this machine's copies and their last \
-                     snapshots",
-                    "rebuild",
-                    &resource.name,
-                );
-                row.append(&rebuild.widget);
-                let delete = self.vm_hold_button(
-                    "user-trash-symbolic",
-                    "Delete the VM and its disk — its environments move to the pool's \
-                     other VMs from this machine's copies and their last snapshots, or \
-                     to a new one when nothing else has room",
-                    "delete",
-                    &resource.name,
-                );
-                row.append(&delete.widget);
+            // A running container's row carries its own three, from the
+            // same meter's clock (`VmGraphs::for_container`).
+            if resource.kind == ResourceKind::Container {
+                let seeded = self
+                    .container_usage_seed
+                    .borrow()
+                    .get(&resource.name)
+                    .cloned();
+                if resource.up_since.is_some() || seeded.is_some() {
+                    let graphs = VmGraphs::for_container();
+                    row.append(&graphs.widget);
+                    if let Some(usage) = &seeded {
+                        graphs.set(usage);
+                    }
+                    self.container_graphs
+                        .borrow_mut()
+                        .insert(resource.name.clone(), graphs);
+                }
             }
-
+            if resource.kind == ResourceKind::Substrate {
+                self.append_vm_controls(&row, resource);
+            }
             // Volumes are caches with their own removal, held to confirm
             // like every destructive button here and on the backlog — the
             // ring fills, an early release explains itself in a toast, and
             // no dialog (David, 2026-09-21: "all the deletion buttons under
-            // resources use the 'hold to confirm' model").
-            if resource.kind == ResourceKind::Volume && resource.status == "present" {
-                let delete = crate::holdbutton::HoldButton::new(
-                    "user-trash-symbolic",
-                    "Remove this volume — its cached contents are lost",
-                );
-                delete.widget.add_css_class("flat");
-                delete.widget.set_valign(gtk::Align::Center);
-                self.held_buttons.borrow_mut().push(delete.clone());
-                {
-                    let events = self.workspace.events.clone();
-                    delete.set_on_early_release(move |note| {
-                        events.publish(taste_core::Event::Toast(note));
-                    });
-                }
-                let weak = Rc::downgrade(self);
-                let volume = resource.name.clone();
-                delete.set_on_confirm(move || {
-                    let Some(console) = weak.upgrade() else {
-                        return;
-                    };
-                    let Some(supervisor) = console.selected_supervisor() else {
-                        return;
-                    };
-                    let volume = volume.clone();
-                    let weak_refresh = Rc::downgrade(&console);
-                    let events = console.workspace.events.clone();
-                    let handle = crate::runtime::runtime().spawn(async move {
-                        if let Err(e) = supervisor.remove_volume(&volume).await {
-                            events.publish(taste_core::Event::Toast(format!(
-                                "Volume removal failed: {e}"
-                            )));
-                        }
-                    });
-                    glib::spawn_future_local(async move {
-                        let _ = handle.await;
-                        if let Some(console) = weak_refresh.upgrade() {
-                            console.refresh_resources();
-                        }
-                    });
-                });
-                row.append(&delete.widget);
+            // resources use the 'hold to confirm' model"). Through the
+            // environment that owns it, which refuses one it does not.
+            if resource.kind != ResourceKind::Substrate {
+                let slot: gtk::Widget = match item.env.clone() {
+                    Some(env)
+                        if item.role == Role::Volume && resource.status.starts_with("present") =>
+                    {
+                        self.append_volume_delete(&row, &resource.name, env)
+                    }
+                    _ => {
+                        let empty = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                        row.append(&empty);
+                        empty.upcast()
+                    }
+                };
+                trailing.add_widget(&slot);
             }
             self.resources_list.append(&row);
+            self.resource_widgets.borrow_mut().push(ResourceWidget {
+                key: item.key.clone(),
+                parent: item.parent.clone(),
+                starts_open,
+                widget: row.upcast(),
+            });
         }
+        self.apply_resource_folds();
+    }
+
+    /// A VM row's own lifecycle, in the backlog rows' scheme: start or stop
+    /// by state, and a rebuild and a delete behind a hold (David,
+    /// 2026-09-21: "start/stop/rebuild buttons on the VM resource, too").
+    fn append_vm_controls(self: &Rc<Self>, row: &gtk::Box, resource: &ResourceInfo) {
+        // From the row's own words, not from the VM's unit: this is the
+        // main thread, and the words are ours (`VmFacts::summary`,
+        // `EnvironmentRegistry::pool_resources`).
+        let running =
+            !(resource.status.starts_with("stopped") || resource.status.starts_with("shut off"));
+        // The backlog's transport controls, to the glyph and the size:
+        // play, stop, and record for rebuild, each a sixteen-pixel glyph in
+        // the theme's foreground in a flat button of the toolbar's normal
+        // size, so it stands level with the held buttons beside it (David,
+        // 2026-09-21: "the same play/stop/'record' scheme as the backlog";
+        // "I'd like this to line up"; "the buttons are not the same color
+        // or scale yet"). Not `view-refresh-symbolic` for the rebuild —
+        // backlog.rs says why: it is Refresh's glyph, and one glyph for
+        // "re-read" and "rebuild" is worse than none.
+        let action_button = |icon: &str, tip: &str, action: &'static str| {
+            let button = gtk::Button::builder()
+                .child(&gtk::Image::builder().icon_name(icon).pixel_size(16).build())
+                .css_classes(["flat"])
+                .tooltip_text(tip)
+                .valign(gtk::Align::Center)
+                .build();
+            let weak = Rc::downgrade(self);
+            let domain = resource.name.clone();
+            button.connect_clicked(move |_| {
+                if let Some(console) = weak.upgrade() {
+                    console.run_vm_action(action, &domain);
+                }
+            });
+            button
+        };
+        // Play and Stop are both always on the row, and the state says
+        // which one can be pressed (David, 2026-09-21: "Always show play
+        // and always show stop each row. Just disable them as
+        // appropriate"): a control that swaps its glyph moves the target
+        // under the pointer, and a greyed one says what the row is doing.
+        // Stop, Rebuild, and Delete are all held to confirm — the ring
+        // fills, an early release explains itself in a toast — exactly as
+        // the backlog's destructive buttons are; the tooltips say what the
+        // button does and not how to press it (David: "The toast on
+        // insufficient holding + the pie are enough").
+        let start = action_button(
+            "media-playback-start-symbolic",
+            "Start the VM and bring its environments back",
+            "start",
+        );
+        start.set_sensitive(!running);
+        row.append(&start);
+        let stop = self.vm_hold_button(
+            "media-playback-stop-symbolic",
+            "Shut the VM down — its containers stop, and come back when it starts",
+            "stop",
+            &resource.name,
+        );
+        stop.widget.set_sensitive(running);
+        row.append(&stop.widget);
+        // Rebuild and Delete both discard the VM and its disk, so both are
+        // held to confirm, the way the backlog's destroy and delete are.
+        // They differ in what comes after: a rebuild makes a fresh VM
+        // before placing anything, a delete places what lived here across
+        // the pool's other VMs and makes one only when nothing else has
+        // room.
+        let rebuild = self.vm_hold_button(
+            "media-record-symbolic",
+            "Rebuild the VM from the pinned image — its environments are placed \
+             anew in the fresh one from this machine's copies and their last \
+             snapshots",
+            "rebuild",
+            &resource.name,
+        );
+        row.append(&rebuild.widget);
+        let delete = self.vm_hold_button(
+            "user-trash-symbolic",
+            "Delete the VM and its disk — its environments move to the pool's \
+             other VMs from this machine's copies and their last snapshots, or \
+             to a new one when nothing else has room",
+            "delete",
+            &resource.name,
+        );
+        row.append(&delete.widget);
+    }
+
+    /// A volume row's held trash can, removing it through `env`'s own
+    /// supervisor.
+    fn append_volume_delete(
+        self: &Rc<Self>,
+        row: &gtk::Box,
+        volume: &str,
+        env: String,
+    ) -> gtk::Widget {
+        let delete = crate::holdbutton::HoldButton::new(
+            "user-trash-symbolic",
+            "Remove this volume — its cached contents are lost",
+        );
+        delete.widget.add_css_class("flat");
+        delete.widget.set_valign(gtk::Align::Center);
+        self.held_buttons.borrow_mut().push(delete.clone());
+        {
+            let events = self.workspace.events.clone();
+            delete.set_on_early_release(move |note| {
+                events.publish(taste_core::Event::Toast(note));
+            });
+        }
+        let weak = Rc::downgrade(self);
+        let volume = volume.to_string();
+        delete.set_on_confirm(move || {
+            let Some(console) = weak.upgrade() else {
+                return;
+            };
+            let Some(supervisor) = EnvironmentId::parse(&env)
+                .ok()
+                .and_then(|id| console.environments.get(&id))
+            else {
+                return;
+            };
+            let volume = volume.clone();
+            let weak_refresh = Rc::downgrade(&console);
+            let events = console.workspace.events.clone();
+            let handle = crate::runtime::runtime().spawn(async move {
+                if let Err(e) = supervisor.remove_volume(&volume).await {
+                    events.publish(taste_core::Event::Toast(format!(
+                        "Volume removal failed: {e}"
+                    )));
+                }
+            });
+            glib::spawn_future_local(async move {
+                let _ = handle.await;
+                if let Some(console) = weak_refresh.upgrade() {
+                    console.refresh_resources();
+                }
+            });
+        });
+        row.append(&delete.widget);
+        delete.widget.clone().upcast()
     }
 
     // --- environment lifecycle -------------------------------------------

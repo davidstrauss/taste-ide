@@ -1087,6 +1087,16 @@ fn main() -> glib::ExitCode {
 .vm-paused-badge {
     margin-top: 3px;
 }
+/* The Resources tree's disclosure (console.rs): the glyph's own sixteen
+   pixels, so one level of depth is a disclosure and a gap (24) and a
+   child's disclosure stands under its parent's glyph. A button's padding
+   made it 33, and the VM row's last button went past the pane's edge at
+   the narrow rung. */
+button.resource-disclosure {
+    min-width: 16px;
+    min-height: 16px;
+    padding: 0;
+}
 .sync-badge { min-width: 6px; min-height: 6px; \
                    border-radius: 999px; \
                    box-shadow: 0 0 0 1.5px var(--headerbar-bg-color); }\n\
