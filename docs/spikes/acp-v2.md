@@ -1,0 +1,176 @@
+# Spike: ACP v2
+
+David, 2026-12-06, after weighing how agents get background work onto the
+Tasks pane: "Let's pick up ACPv2." This note says what v2 is as of today,
+what it buys the IDE, what in the IDE speaks v1 and so has to change, and
+the order to build it in. Nothing here is built yet.
+
+## Where v2 stands
+
+- **The adapter calls it Preview.** The pinned Claude Code adapter
+  (`@agentclientprotocol/claude-agent-acp` 0.115.0) speaks both, chosen by
+  `CLAUDE_AGENT_ACP_PROTOCOL=v1|v2|auto`; its README marks v2 as Preview,
+  not frozen.
+- **The Rust schema calls it an unstable draft.** It is behind the
+  `unstable_protocol_v2` feature, which exists in the crate the IDE pins
+  (`agent-client-protocol` 3.6, schema 1.13) and is not turned on. Newer
+  crates go up to `agent-client-protocol` 5.6.1 and schema 1.22.0. With the
+  feature on, `ProtocolVersion::LATEST` goes away, `Client.v2()` gives a
+  `V2ConnectionTo`, and `send_initialize` answers
+  `InitializeOutcome::{Initialized, LowerVersion}`.
+- **One connection speaks one version.** Falling back from v2 to v1 means
+  closing the connection and opening a v1 client. The process can stay.
+- **No other agent the IDE ships is known to speak it.** Gemini
+  (`@google/gemini-cli` 0.72.0) and Copilot (`@github/copilot` 1.0.121)
+  show no sign of v2. The IDE speaks both versions for as long as that
+  holds, and v1 is not legacy.
+
+Because the draft can still change, the adapter and the crate are pinned
+together and moved together. A v2 message the crate does not parse is
+logged and dropped, never fatal.
+
+## What v2 buys the IDE
+
+**Background work the agent started, listed by the agent.** A
+`state_update` carries `background`, a list of
+`{type: terminal | tool_call | subagent}` that replaces the one before it.
+Each item says whether it can be cancelled (`capabilities.cancel`), and
+`tool_call/cancel` and `terminal/cancel` cancel it. `session/cancel` ends
+the turn and leaves background work running. This is what Claude Code's
+`run_in_background` Bash and its Monitor already are. Under v1 the IDE
+sees none of it, and its own `ide_exec` `run_in_background` and
+`task_monitor` exist to put such work on the Tasks pane by another road.
+
+**Output from background terminals.** `terminal_update` (an output
+snapshot, base64, with the exit status) and `terminal_output_chunk`
+replace the v1 terminal `_meta` (`terminal_output`) the IDE reads today.
+The adapter's `BackgroundOutputTail` reads a background command's output
+file every 500 ms and sends it this way. Under v1 nothing about a
+background command's output is sent at all.
+
+**A turn's end as state, not as a reply.** `session/prompt` answers at
+once with a `messageId` and takes an `idempotencyKey`. The turn ends when a
+`state_update` says `state: "idle"` with its `stopReason`. Other states
+are `running`, `requires_action`, and `unknown`. A send that is retried
+after a reconnect carries the same key, so it cannot become two turns.
+
+**Resume that replays, then says where it is.** `session/resume` with
+`replayFrom: {type: "start"}` sends the history, then `replay_complete`,
+then a `state_update` snapshot (background list included), then its reply.
+v2 has no `session/load`.
+
+**Smaller things.** `tool_call_update` is an upsert, and there is no
+separate `tool_call`. Modes are config options (`config_option_update`).
+Permission requests name a `subject` instead of embedding a tool call.
+Subagents get `subagent_update`. Compaction gets `compaction_update` and
+`compaction_summary_chunk`. `notice`, `session_info_update`, and
+`usage_update` are their own variants. `session/close`, `session/list`,
+and `session/delete` are methods.
+
+**What v2 does not have.** `fs/*` and client-side `terminal/create` are
+not in v2's method list. The IDE's buffer-aware reads (`fs/read_text_file`)
+and IDE-applied writes are v1 methods today. Under v2 they would have to
+reach the agent another way, most likely as MCP tools the IDE already
+serves. That is a design question for phase 4, not an obstacle to phase 1.
+
+## What in the IDE speaks v1
+
+Every one of these has to understand v2, or be given v1 by a translation in
+front of it:
+
+- **`taste-acp`:** `session.rs` (the imports, `initialize`, the client
+  capabilities, load and resume, the `CreateTerminalRequest` handler) and
+  `terminal.rs`, the whole file.
+- **The agent host in the container** (`channel.rs`, the JS). It replays
+  the client's `initialize`, keeps each session's modes and config, and
+  tracks a turn by its `session/prompt` and that request's reply. Under v2
+  the reply comes at once, so the host's idea of a running turn has to come
+  from `state_update`.
+- **`hosted.rs`,** the IDE's side of the host's journal. It waits on
+  `session/prompt` for a turn's end and makes `user_message_chunk`s for the
+  prompts it replays.
+- **The keeper** (`taste-serve`'s `keep.rs` and `permission.rs`). It uses
+  the v1 schema types for permission requests.
+- **The chat:** `chat/model.rs` (the `SessionUpdate` matches and the
+  terminal `_meta`), `chat.rs` (three groups of matches), and
+  `chat/agents_tab.rs`.
+- **The record format.** A chat's record stores v1 `SessionUpdate` JSON
+  (`chatarchive.rs`), and replay draws from it. Records already written
+  stay v1 and must still draw.
+- **`tests/fake_agent.py`,** which speaks v1.
+
+## The approach: translate at the boundary first
+
+Two ways to take v2 in:
+
+1. **Teach every consumer both versions.** The chat model, the record, the
+   host, and the keeper each match v1 and v2. That is two matches per
+   place, which drift apart.
+2. **Translate v2 to v1 in `taste-acp`, plus events for what v1 has no
+   word for.** Messages, thoughts, tool calls (an upsert becomes a
+   `tool_call` the first time and a `tool_call_update` after), plans, and
+   usage become the v1 updates the chat already draws and the record
+   already stores. What v1 cannot say (the background list, the turn's
+   state, terminal output, subagents, notices) becomes the IDE's own
+   events, recorded under their own keys the way `tasteNote` is.
+
+**Recommended: 2.** It keeps the record format and the chat model as they
+are, so old conversations draw unchanged, and it puts the v2 work in one
+crate. It loses whatever v2 says that v1 cannot hold. Where that loss turns
+out to matter, the IDE's event grows. The agent host and the keeper still
+need v2 for themselves, because they handle the wire before `taste-acp`
+does.
+
+## Phases
+
+1. **The connection.** Upgrade the crate (to 5.x if it builds cleanly,
+   else turn on `unstable_protocol_v2` in 3.6). Claude Code is spawned with
+   `CLAUDE_AGENT_ACP_PROTOCOL=v2`, and `initialize` asks for v2. Any other
+   agent, or a `LowerVersion` or `-32022` answer, gets v1 on a new
+   connection. The translation from the section above lives here. The stdio
+   MCP server the IDE hands the agent gets an absolute `command`, which v2
+   requires. Steering (`_session/steering`) is v1-only, and the IDE does not
+   use it: it queues and nudges by cancelling.
+2. **The agent host and the keeper.** The host's turn tracking reads
+   `state_update`. Its cached `initialize` is replayed with the version it
+   was made with, and an attach that asks for the other version gets a new
+   connection to the agent. `hosted.rs` waits on `idle`, not on the reply.
+   The keeper's permission handling reads a v2 `subject`. A send carries an
+   `idempotencyKey`.
+3. **Background work on the Tasks pane.** Each item in a `state_update`'s
+   `background` becomes a Tasks pane row, like the ad hoc rows. Its title is
+   the item's description, its Stop is `tool_call/cancel` or
+   `terminal/cancel` when `capabilities.cancel` allows it, and its output tab
+   draws `terminal_update` and `terminal_output_chunk`. For Claude Code on
+   v2, the IDE's own `ide_exec` `run_in_background` then duplicates the
+   adapter's `run_in_background`, and per the house rule it comes out of
+   that agent's tool list. It stays for v1 agents. `task_monitor` stays for
+   every agent, because adopting work the agent did not start (a process
+   already running, a log someone else writes) is something no agent's own
+   interface does.
+4. **Resume, close, and the file methods.** `session/resume` with replay
+   replaces `session/load`, and the snapshot after `replay_complete` puts
+   the background rows back. `session/close` ends a session on purpose.
+   Decide how buffer-aware reads and IDE-applied writes reach a v2 agent.
+   Until then, a v2 agent reads and writes the checkout directly, which in a
+   container is what it does anyway.
+5. **What v2 adds for the chat.** Subagents from `subagent_update` in the
+   Subagents tab, compaction from `compaction_update`, and `notice` as a
+   note, each replacing what the IDE now reads out of v1 `_meta`.
+
+Each phase ships on its own and keeps v1 working. A fake v2 agent beside
+`fake_agent.py` comes in phase 1, so the tests drive both versions.
+
+## Risks
+
+- **The draft moves.** A schema change breaks parsing. Pinning the crate
+  and the adapter together, and dropping what does not parse, keeps it to
+  missing rows rather than a dead chat.
+- **The record splits.** If phase 1's translation is skipped somewhere and
+  raw v2 lands in a record, replay has two formats to read forever. The
+  translation is the only writer.
+- **Continuity across the switch.** A conversation begun on v1 and resumed
+  on v2 must come back. The session id is the adapter's either way, and
+  `session/resume` on v2 is asked for it. This gets a test before phase 1
+  ships, because losing conversations is the failure the continuity work
+  exists to prevent.
