@@ -3,7 +3,8 @@
 David, 2026-12-06, after weighing how agents get background work onto the
 Tasks pane: "Let's pick up ACPv2." This note says what v2 is as of today,
 what it buys the IDE, what in the IDE speaks v1 and so has to change, and
-the order to build it in. Nothing here is built yet.
+the order to build it in. Phases 1 and 2 are built, behind a switch that is
+off (`TASTE_ACP_V2=1`); "As built" says how.
 
 ## Where v2 stands
 
@@ -116,10 +117,63 @@ Two ways to take v2 in:
 
 **Recommended: 2.** It keeps the record format and the chat model as they
 are, so old conversations draw unchanged, and it puts the v2 work in one
-crate. It loses whatever v2 says that v1 cannot hold. Where that loss turns
-out to matter, the IDE's event grows. The agent host and the keeper still
-need v2 for themselves, because they handle the wire before `taste-acp`
-does.
+place. It loses whatever v2 says that v1 cannot hold. Where that loss turns
+out to matter, the IDE's event grows.
+
+**Built: 2, in the agent host rather than in `taste-acp`.** Everything
+that reads an agent's messages sits after the host: its own journal and
+turn tracking, the IDE's `hosted.rs`, the chat, the record, and the keeper.
+Translating in `taste-acp` would leave the host and the keeper to learn v2
+for themselves. Translating in the host, before the journal, means none of
+them does, and the record cannot split, because the host is the only
+writer of what they read.
+
+## As built
+
+- **The switch.** `TASTE_ACP_V2=1` in the IDE's environment makes the
+  hosted start of Claude Code carry `CLAUDE_AGENT_ACP_PROTOCOL=v2`
+  (`taste_acp::relocate::hosted_agent_start`). It is an environment
+  variable of the exec, inside the `taste_core::oom::protected` wrapper.
+  The variable changes the start's fingerprint, so turning the switch on or
+  off restarts the agent once, and its conversation comes back by load.
+- **The bridge.** The host starts an agent whose environment says
+  `CLAUDE_AGENT_ACP_PROTOCOL=v2` with a bridge between them
+  (`crates/taste-devcontainer/src/acp2.js`, carried in the host's program).
+  `down` turns what a v1 client sends into v2: `initialize` asks for v2,
+  `authenticate` becomes `auth/login`, `session/load` becomes
+  `session/resume` from the start, a prompt gets an `idempotencyKey`, a
+  mode is set through the mode option, and a stdio MCP server gets
+  `type: "stdio"` and an absolute command, found on the agent's `PATH`.
+  `up` turns what the agent sends into v1: whole messages become chunks,
+  the `tool_call_update` upsert becomes `tool_call` the first time and
+  `tool_call_update` after with its `_meta` patches merged, a git patch
+  becomes the v1 diff's before and after text, terminal snapshots and
+  chunks become `_meta.terminal_output` and `terminal_exit` on the tool call
+  that owns the terminal (held until one names it, since the adapter sends
+  the terminal first), plans, commands, and config options take their v1
+  names, compaction becomes the "Compact conversation" step, and a
+  permission's `subject` becomes its `toolCall`.
+- **A turn's end.** The prompt's immediate reply is swallowed, and the
+  `state_update` `idle` becomes the v1 answer, `{stopReason, usage,
+  _meta}`, by the prompt's own id. The host's turn tracking, `hosted.rs`,
+  and the keeper wait on that answer as they always have.
+- **An agent that answers v1.** If `initialize` comes back with any version
+  but 2, the bridge turns itself off and passes everything through.
+- **The host's protocol** went to 6, so every running host is replaced once
+  its turn ends, with or without the switch.
+- **Tests.** `acp2_test.js` holds each mapping (`the_v2_bridge_translates_
+  both_ways` runs it), and `an_agent_on_v2_is_heard_in_v1` lives a session
+  through the host against `tests/fixtures/fake-acp2-agent.js`, a v2-only
+  agent: initialize, a session with an MCP server, a turn, a detach and
+  reattach mid-turn, a mode, and a load that replays.
+
+**What is lost under v2, for now.** Compaction steps lose the tokens freed
+and the trigger, which the adapter sends only to its own clients. `notice`,
+`subagent_update`, and the `background` list are not passed on (the list is
+kept by the bridge for phase 3). A turn the agent starts with no prompt
+waiting, which v1 has no word for, is not tracked as a turn. Before the
+switch goes on by default: a live check against the pinned adapter, with a
+conversation begun on v1 and resumed on v2.
 
 ## Phases
 
@@ -127,8 +181,7 @@ does.
    else turn on `unstable_protocol_v2` in 3.6). Claude Code is spawned with
    `CLAUDE_AGENT_ACP_PROTOCOL=v2`, and `initialize` asks for v2. Any other
    agent, or a `LowerVersion` or `-32022` answer, gets v1 on a new
-   connection. The translation from the section above lives here. The
-   spawn keeps the `taste_core::oom::protected` wrapper
+   connection. The spawn keeps the `taste_core::oom::protected` wrapper
    (`taste-acp/src/relocate.rs`, and the channel's and the keeper's in
    `taste-devcontainer`). Without it the agent runs at the workload's score
    of 1000 and is the first process the out-of-memory killer takes, so

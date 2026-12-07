@@ -377,7 +377,7 @@ pub fn meet(host: &HostHello) -> Meeting {
 /// would notice; a host of any other version is replaced once nothing
 /// uses it ([`meet`]). The hello itself, `{"v":…}` both ways, and the
 /// retire it can carry are fixed forever, so any IDE can ask any host.
-pub const HOST_PROTOCOL: u32 = 5;
+pub const HOST_PROTOCOL: u32 = 6;
 
 /// How long the host holds a connection opened while no IDE is attached,
 /// before closing it: long enough to ride out a quick restart or a dropped
@@ -480,6 +480,9 @@ const sopt = (name, dflt) => {
 };
 const HOLD = opt('hold', 10000);
 const CAP = opt('journal', 32 * 1024 * 1024);
+// ACP v2 behind a v1 face, for an agent started with
+// CLAUDE_AGENT_ACP_PROTOCOL=v2 (`acp2.js`).
+@ACP2@
 const ACP = 4, CONTROL = 5;
 const attachPath = path.join(dir, 'attach.sock'), errPath = path.join(dir, 'host.err');
 const fail = (m) => {
@@ -888,6 +891,9 @@ const start = (k, r) => {
     lastEnd: null, out: new Map(), nextId: 1, pending: new Map(), answered: new Set(), acp: null,
     away: Date.now(), queue: [], ready: false, err: '', gone: null, then: null, stopping: false,
     busy: null, after: [],
+    // The agent speaks ACP v2 and everything here v1: the adapter's own
+    // switch, in the environment the IDE starts it with, says which.
+    bridge: env.CLAUDE_AGENT_ACP_PROTOCOL === 'v2' ? acp2.make({ resolve: (c) => onPath(c, env.PATH, r.cwd) }) : null,
   };
   try {
     const jdir = path.join(dir, 'agents');
@@ -973,8 +979,22 @@ const record = (a, kind, m, o) => {
 };
 const deliver = (a, env) => { if (a.acp) writeLine(a.acp.att, a.acp.id, env); };
 const toAgent = (a, m) => {
-  const l = JSON.stringify(m) + '\n';
-  if (!a.ready) a.queue.push(l); else { try { a.proc.stdin.write(l); } catch (e) {} }
+  for (const x of a.bridge ? a.bridge.down(m) : [m]) {
+    const l = JSON.stringify(x) + '\n';
+    if (!a.ready) a.queue.push(l); else { try { a.proc.stdin.write(l); } catch (e) {} }
+  }
+};
+// A command as an absolute path, found on `PATH` as a shell would (v2's
+// stdio MCP servers are named that way), or as it was when it is not there.
+const onPath = (command, PATH, cwd) => {
+  if (typeof command !== 'string' || !command) return command;
+  if (command.includes('/')) return path.resolve(cwd || '/', command);
+  for (const d of String(PATH || '/usr/local/bin:/usr/bin:/bin').split(':')) {
+    if (!d) continue;
+    const p = path.join(d, command);
+    try { fs.accessSync(p, fs.constants.X_OK); if (fs.statSync(p).isFile()) return p; } catch (e) {}
+  }
+  return command;
 };
 const endOf = (session, m) => ({ session: session || '', result: m.result === undefined ? null : m.result,
   error: m.error === undefined ? null : m.error });
@@ -1047,6 +1067,9 @@ const learnUpdate = (a, m) => {
 const fromAgent = (a, l) => {
   const m = parse(l);
   if (!m) return;
+  for (const x of a.bridge ? a.bridge.up(m) : [m]) fromAgentMessage(a, x);
+};
+const fromAgentMessage = (a, m) => {
   if (isRequest(m)) {
     const e = record(a, 'req', m);
     const p = { m, seq: e.seq, timer: null };
@@ -1380,7 +1403,8 @@ fn host_argv(env: &EnvironmentId, node: &str, hold: Duration, version: u32) -> V
 fn host_program(version: u32) -> String {
     use taste_core::agent_host::{KEEP_AWAKE_TOOL, RELEASE_TOOL};
     use taste_core::busy;
-    HOST.replace("@VERSION@", &version.to_string())
+    HOST.replace("@ACP2@", ACP2)
+        .replace("@VERSION@", &version.to_string())
         .replace("@BUSYDIR@", busy::CONTAINER_DIR)
         .replace("@BUSYTTL@", &busy::TTL_SECS.to_string())
         .replace("@BUSYREFRESH@", &busy::REFRESH_SECS.to_string())
@@ -1391,6 +1415,11 @@ fn host_program(version: u32) -> String {
         .replace("@KEEPTOOL@", KEEP_AWAKE_TOOL)
         .replace("@RELEASETOOL@", RELEASE_TOOL)
 }
+
+/// ACP v2 behind a v1 face: the host's bridge for an agent started with
+/// `CLAUDE_AGENT_ACP_PROTOCOL=v2`, in a file of its own so it reads and is
+/// tested as the JavaScript it is (`acp2_test.js`).
+const ACP2: &str = include_str!("acp2.js");
 
 /// The bridge's argv: the host's attach socket, and the files the IDE
 /// writes into the channel's directory each time it attaches. Unprotected:
@@ -3636,6 +3665,173 @@ mod tests {
         )
         .unwrap();
         assert_eq!(journal.lines().count() as u64, first + 14);
+        kill(pid);
+        let _ = std::fs::remove_dir_all(environment::container_channel_dir(&env));
+    }
+
+    /// The deterministic ACP v2 agent the host's bridge is tested under.
+    const FAKE_AGENT_V2: &str = include_str!("../tests/fixtures/fake-acp2-agent.js");
+
+    /// The bridge's own tests (`acp2_test.js`), run on the bridge as the
+    /// host carries it: every mapping from v2 to v1 and back.
+    #[test]
+    fn the_v2_bridge_translates_both_ways() {
+        if !node_here() {
+            println!("no node here — skipped");
+            return;
+        }
+        let script = format!("{ACP2}\n{}", include_str!("acp2_test.js"));
+        let out = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.trim_end().ends_with("ok"),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// An agent started with `CLAUDE_AGENT_ACP_PROTOCOL=v2` is spoken to
+    /// in v2 and heard in v1: the attachment initializes and opens a
+    /// session as it always has, a stdio MCP server's command reaches the
+    /// agent absolute, a turn answered at once with a message id ends for
+    /// the IDE when the agent says idle, a turn the attachment left is
+    /// told as running and then as ended to the one that comes back, a
+    /// mode is set through the agent's mode option, and a load replays the
+    /// conversation through v2's resume.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_on_v2_is_heard_in_v1() {
+        if !node_here() {
+            println!("no node here — skipped");
+            return;
+        }
+        let env = fresh("acp2");
+        let attach = || {
+            EnvChannel::start_via(
+                env.clone(),
+                &Launch::Here,
+                "node",
+                quick_host,
+                Echo::new("V"),
+            )
+        };
+        let a = attach().await.unwrap();
+        let pid = a.host_pid();
+        let mut control = Talk::open(&a, Service::Control).await;
+        control
+            .send(serde_json::json!({
+                "op": "start", "agent": "chat", "argv": ["node", "-e", FAKE_AGENT_V2],
+                "env": [["CLAUDE_AGENT_ACP_PROTOCOL", "v2"]], "cwd": "/",
+                "fingerprint": "f", "stable": "s",
+            }))
+            .await;
+        let (_, started) = control.until(|l| l["agent"] == "chat").await;
+        assert_eq!(started["ev"], "started", "{started}");
+
+        let (mut acp, _) = attach_agent(&a, "chat", 0).await;
+        acp.send(request(1, "initialize")).await;
+        let (_, init) = acp.until(|l| l["msg"]["id"] == 1).await;
+        let init = &init["msg"]["result"];
+        assert_eq!(init["protocolVersion"], 1, "{init}");
+        assert_eq!(init["agentInfo"]["name"], "fake2", "{init}");
+        assert_eq!(init["agentCapabilities"]["loadSession"], true, "{init}");
+        acp.send(
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": "/", "mcpServers": [
+                {"name": "ide", "command": "node", "args": [], "env": []}]}}),
+        )
+        .await;
+        let (_, new) = acp.until(|l| l["msg"]["id"] == 2).await;
+        let session = new["msg"]["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            new["msg"]["result"]["modes"]["currentModeId"], "default",
+            "{new}"
+        );
+
+        acp.send(prompt(3, &session, "/servers")).await;
+        let (said, end) = acp.until(|l| l["msg"]["id"] == 3).await;
+        assert_eq!(end["msg"]["result"]["stopReason"], "end_turn", "{end}");
+        let named: Vec<String> = said.iter().filter_map(text_of).collect();
+        assert_eq!(named.len(), 1, "{said:?}");
+        assert!(
+            named[0].starts_with("stdio /") && named[0].ends_with("/node"),
+            "the command reaches the agent absolute: {named:?}"
+        );
+
+        // A turn the attachment leaves, and the one that comes back.
+        acp.send(prompt(4, &session, "/slow 8 150")).await;
+        let mut have = 0;
+        let mut parts = 0;
+        while parts < 2 {
+            let line = acp.next().await.unwrap();
+            have = line["seq"].as_u64().unwrap_or(have);
+            if text_of(&line).is_some() {
+                parts += 1;
+            }
+        }
+        drop(acp);
+        drop(control);
+        drop(a);
+        let b = attach().await.unwrap();
+        assert_eq!(b.host_pid(), pid);
+        let (mut acp, answer) = attach_agent(&b, "chat", have).await;
+        let attached = &answer["attached"];
+        assert_eq!(attached["initialize"]["protocolVersion"], 1, "{answer}");
+        assert_eq!(attached["sessions"][0]["session"], session.as_str());
+        assert_eq!(attached["turn"]["session"], session.as_str(), "{answer}");
+        let (rest, end) = acp.until(|l| l.get("ended").is_some()).await;
+        assert_eq!(end["ended"]["result"]["stopReason"], "end_turn", "{end}");
+        assert_eq!(rest.iter().filter_map(text_of).count(), 6, "{rest:?}");
+
+        // A mode, set as v1 sets it.
+        acp.send(
+            serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "session/set_mode",
+            "params": {"sessionId": session, "modeId": "plan"}}),
+        )
+        .await;
+        let (_, set) = acp.until(|l| l["msg"]["id"] == 5).await;
+        assert!(set["msg"]["error"].is_null(), "{set}");
+        let (_, mode) = acp
+            .until(|l| l["msg"]["params"]["update"]["sessionUpdate"] == "current_mode_update")
+            .await;
+        assert_eq!(
+            mode["msg"]["params"]["update"]["currentModeId"], "plan",
+            "{mode}"
+        );
+
+        // A load, which is how a conversation begun on v1 comes back: v2's
+        // resume from the start, its history replayed as v1 chunks.
+        acp.send(
+            serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "session/load",
+            "params": {"sessionId": session, "cwd": "/", "mcpServers": []}}),
+        )
+        .await;
+        let (replayed, loaded) = acp.until(|l| l["msg"]["id"] == 6).await;
+        assert!(loaded["msg"]["error"].is_null(), "{loaded}");
+        assert_eq!(
+            loaded["msg"]["result"]["modes"]["currentModeId"], "plan",
+            "{loaded}"
+        );
+        let kinds: Vec<(String, String)> = replayed
+            .iter()
+            .filter_map(|l| {
+                let u = &l["msg"]["params"]["update"];
+                Some((u["sessionUpdate"].as_str()?.to_string(), text_of(l)?))
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("user_message_chunk".to_string(), "before".to_string()),
+                ("agent_message_chunk".to_string(), "remembered".to_string()),
+            ],
+            "{replayed:?}"
+        );
         kill(pid);
         let _ = std::fs::remove_dir_all(environment::container_channel_dir(&env));
     }

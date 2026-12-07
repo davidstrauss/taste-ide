@@ -215,11 +215,29 @@ pub fn hosted_agent_start(
 ) -> HostedStart {
     let mut argv = in_container_argv(spec, relocation);
     argv.extend(extra.iter().cloned());
+    let mut env = agent_env(spec);
+    // ACP v2, which the container's agent host speaks to the adapter and
+    // turns into the v1 everything after it reads (`acp2.js` in
+    // `taste-devcontainer`). Off until a live check turns it on: only
+    // `TASTE_ACP_V2=1` in the IDE's own environment asks for it, and only
+    // the hosted start, since the host is where the translation lives.
+    if is_claude_code(spec) && acp_v2_asked() {
+        env.push((ACP_PROTOCOL.into(), "v2".into()));
+    }
     HostedStart {
         argv,
-        env: agent_env(spec),
+        env,
         cwd: cwd.display().to_string(),
     }
+}
+
+/// The adapter's own switch between ACP versions (its README:
+/// `CLAUDE_AGENT_ACP_PROTOCOL=v1|v2|auto`).
+pub const ACP_PROTOCOL: &str = "CLAUDE_AGENT_ACP_PROTOCOL";
+
+/// Whether the IDE was started with `TASTE_ACP_V2=1`.
+fn acp_v2_asked() -> bool {
+    std::env::var("TASTE_ACP_V2").is_ok_and(|v| v == "1")
 }
 
 /// The in-container auth forwarder, as a node program.
