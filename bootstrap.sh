@@ -13,6 +13,24 @@ NAME="$(basename "$ROOT")"
 WORKSPACE="/workspaces/$NAME"
 IMAGE="taste-ide-devcontainer"
 
+# A target/ that is a symlink to another disk (the build cache moved off a
+# full home disk) points at a path the container does not have, and cargo
+# fails with "Not a directory". So the directory it points to is mounted at
+# its own path, where the symlink finds it. Empty when target/ is a plain
+# directory or not there yet.
+TARGET_MOUNT=()
+TARGET_MOUNT_SHARED=()
+if [ -L "$ROOT/target" ]; then
+    target_dir="$(readlink -f "$ROOT/target")"
+    [ -d "$target_dir" ] || {
+        echo "$ROOT/target points to $target_dir, which is not there (is its disk mounted?)" >&2
+        exit 1
+    }
+    TARGET_MOUNT=(-v "$target_dir:$target_dir")
+    # :z for --host's build, as the workspace has it.
+    TARGET_MOUNT_SHARED=(-v "$target_dir:$target_dir:z")
+fi
+
 # Build the devcontainer image, showing the steps and — the part that
 # reads as a hang — saying so when a step goes quiet. After a RUN's last
 # line podman commits the layer, and under rootless fuse-overlayfs a
@@ -99,6 +117,7 @@ if [ "${1:-}" = "--host" ]; then
     # terminals included. Shared labelling leaves it reachable from both.
     podman run --rm --userns=keep-id:uid=1000,gid=1000 \
         -v "$ROOT:$WORKSPACE:z" -v taste-ide-cargo:/home/dev/.cargo \
+        ${TARGET_MOUNT_SHARED[@]+"${TARGET_MOUNT_SHARED[@]}"} \
         "$IMAGE" bash -c "cd '$WORKSPACE' && cargo build --workspace"
     export TASTE_AGENT_IMAGE="$IMAGE"
     # No folder: the binary takes the shell's working directory, so
@@ -204,6 +223,7 @@ podman run --rm \
     $INPUT_MOUNT \
     --mount "type=tmpfs,dst=/run/user/1000,tmpfs-mode=0700,U=true" \
     -v "$ROOT:$WORKSPACE" \
+    ${TARGET_MOUNT[@]+"${TARGET_MOUNT[@]}"} \
     -v taste-ide-home:/home/dev \
     -v taste-ide-cargo:/home/dev/.cargo \
     -v "${XDG_RUNTIME_DIR}/${WAYLAND}:/run/user/1000/${WAYLAND}" \
