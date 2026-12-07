@@ -963,6 +963,7 @@ pub fn ensure_container(
             // one tree cannot each relabel it for themselves.
             "-v".into(),
             format!("{}:{}:z", mount.display(), mount.display()),
+            crate::supervisor::KEEP_UP_INIT.into(),
             image,
             "sleep".into(),
             "infinity".into(),
@@ -976,7 +977,7 @@ pub fn ensure_container(
 /// started with: bumped when they change, so an existing keeper made with
 /// the old ones is made again.
 const KEEPER_LABEL: &str = "taste.keeper";
-const KEEPER_REVISION: &str = "5";
+const KEEPER_REVISION: &str = "6";
 
 fn podman_capture(substrate: &crate::substrate::Substrate, args: &[String]) -> Result<String> {
     let output = substrate

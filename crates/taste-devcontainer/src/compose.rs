@@ -489,6 +489,8 @@ fn service(
         }
         if cx.override_command {
             out.insert("command".into(), json!(["sleep", "infinity"]));
+            // `crate::supervisor::KEEP_UP_INIT`, as Compose says it.
+            out.insert("init".into(), json!(true));
         }
     } else {
         out.insert(
@@ -1182,7 +1184,8 @@ mod tests {
     }
 
     /// The command the files give the dev service runs, unless
-    /// overrideCommand says to keep it up with sleep.
+    /// overrideCommand says to keep it up with sleep, which then has an
+    /// init in front of it.
     #[test]
     fn the_dev_service_keeps_its_own_command_unless_told() {
         let mut model = good_job();
@@ -1201,6 +1204,10 @@ mod tests {
             kept.model["services"]["app"]["command"],
             json!(["sleep", "infinity"])
         );
+        // An init in front of the sleep, which reaps what is orphaned
+        // under it; a service on its own command keeps its own PID 1.
+        assert_eq!(kept.model["services"]["app"]["init"], json!(true));
+        assert_eq!(own.model["services"]["app"].get("init"), None);
     }
 
     /// The plan for a real model, printed, for bringing it up by hand

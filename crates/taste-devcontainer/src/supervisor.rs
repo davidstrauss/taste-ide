@@ -471,6 +471,20 @@ impl EnvironmentIdentity {
 
 /// How many times the hosting probe asks podman to run one of its
 /// questions before taking podman's failure as final (`run_probe`).
+/// The flag that puts an init in front of `sleep infinity`, wherever the
+/// IDE keeps a container up with it (a single container here, a Compose
+/// dev service's `init: true`, the keeper). `sleep` reaps nothing: every
+/// process orphaned in the container — a git's helper, a test's server,
+/// anything a command left behind — stayed a zombie under it, and a
+/// zombie keeps its credentials, its session keyring with them. Every
+/// `podman exec` makes a keyring, the guest allows its user 200, and
+/// after fourteen hours of Kubernetes conformance runs zanjero's container
+/// held 359 zombies and every exec into it failed with crun's "join
+/// keyctl: Disk quota exceeded" (2026-12-07). VS Code keeps a container up
+/// with a shell loop, which reaps; here podman's own init (catatonit, in
+/// the guest) does.
+pub(crate) const KEEP_UP_INIT: &str = "--init";
+
 const PROBE_TRIES: u32 = 4;
 
 /// How long the hosting probe waits before asking again when it could not
@@ -5266,8 +5280,12 @@ impl Supervisor {
             args.push(format!("{}m", grant.memory_mib));
             args.extend(priority_args(self.env.id.is_primary(), grant));
             *self.applied_grant.lock().unwrap() = Some(grant);
+            let sleeps = config.override_command != Some(false);
+            if sleeps {
+                args.push(KEEP_UP_INIT.into());
+            }
             args.push(image);
-            if config.override_command != Some(false) {
+            if sleeps {
                 args.push("sleep".into());
                 args.push("infinity".into());
             }

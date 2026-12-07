@@ -127,6 +127,17 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   proxy that was gone (ECONNRESET) until a window came back
   (2026-12-07). `taste_core::program::own_program` is that resolution,
   shared with the new-window path that had it since 2026-10-20.
+- A container the IDE keeps up with `sleep infinity` (a single one, a
+  Compose dev service, the keeper) has an init in front of it
+  (`supervisor::KEEP_UP_INIT`; Compose's `init: true`): `sleep` reaped
+  nothing, zombies kept their session keyrings, and the guest's 200-key
+  quota ran out under zanjero's conformance runs, failing every exec
+  (2026-12-07). Running containers are adopted as they are, so it applies
+  at their next creation; the keeper's revision is 6, so it is made again.
+  And the guest's podman makes no keyrings at all
+  (`provision::GUEST_PODMAN_KEYRING`, a `containers.conf.d` drop-in, in a
+  new VM's files and an old one's tuning, podman's service restarted with
+  the OOM drop-in's), so the quota is out of the picture whatever leaks.
 
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time

@@ -858,6 +858,24 @@ pub const GUEST_PODMAN_OOM: (&str, &str) = (
     "[Service]\nOOMScoreAdjust=1000\n",
 );
 
+/// The guest's podman makes no kernel keyring for a container, nor for an
+/// exec into one, which otherwise takes a session keyring each. The guest
+/// allows its user 200 keys, and a key is held as long as any process
+/// that has it, a zombie included: a day of Kubernetes conformance runs
+/// left 359 zombies under one container's `sleep`, the 200 ran out, and
+/// every exec into the VM's containers failed with crun's "join keyctl:
+/// Disk quota exceeded" (2026-12-07). Nothing the IDE or a dev container
+/// runs uses a container's keyring. Measured in the guest: with this, a
+/// run and an exec take no key. Written by a new VM's credentials, and
+/// into one that predates it at bring-up ([`VmSession::tune_guest`]),
+/// podman's service restarted with [`GUEST_PODMAN_OOM`]'s, since it reads
+/// its configuration when it starts; a container keeps the setting it was
+/// made with.
+pub const GUEST_PODMAN_KEYRING: (&str, &str) = (
+    "/etc/containers/containers.conf.d/10-taste-keyring.conf",
+    "[containers]\nkeyring = false\n",
+);
+
 /// The guest's idle power-off: a timer, every minute, that decides
 /// whether the VM may go, and powers it off when it may.
 ///
@@ -1478,6 +1496,7 @@ pub fn cloud_ignition(spec: &GuestSpec) -> Result<String> {
         GUEST_INOTIFY_SYSCTL,
         GUEST_SSHD_CONF,
         GUEST_PODMAN_OOM,
+        GUEST_PODMAN_KEYRING,
     ]) {
         files.push(serde_json::json!({
             "path": path,
@@ -1680,6 +1699,7 @@ fn guest_files(spec: &GuestSpec) -> Vec<(String, u32, String)> {
             GUEST_INOTIFY_SYSCTL,
             GUEST_SSHD_CONF,
             GUEST_PODMAN_OOM,
+            GUEST_PODMAN_KEYRING,
             GUEST_JOURNALD_CONF,
         ])
         .map(|(path, contents)| (path.to_string(), 0o644, contents.to_string()))
@@ -3643,7 +3663,7 @@ impl VmSession {
                 "guest tuned: stop timeouts of 10s per unit and 15s for the user manager, a \
                  power-off five minutes after the IDE's last use of it, sshd's connection \
                  limits sized for the IDE, what containers run first in the out-of-memory \
-                 killer's way, cold page cache handed back and memory compacted every \
+                 killer's way and making them no kernel keyrings, cold page cache handed back and memory compacted every \
                  minute, stale images collected and the disk trimmed every hour, the \
                  journal held to 256 MiB, zincati and Fedora's countme, firmware, and RAID \
                  timers masked, \
@@ -4525,18 +4545,23 @@ fn guest_tuning_script() -> String {
             "cat > /tmp/taste-tune-{index} <<'TASTE_EOF'\n{contents}TASTE_EOF\nput /tmp/taste-tune-{index} {path} {mode}\n"
         ));
     }
-    // The podman service's score, apart from the rest because applying it
-    // means restarting the service, and only when it is new: this runs
-    // once podman answers and before the IDE attaches anything, so nothing
-    // of the IDE's rides the service it restarts.
+    // The podman service's score and its keyrings, apart from the rest
+    // because applying them means restarting the service, and only when
+    // one is new: this runs once podman answers and before the IDE
+    // attaches anything, so nothing of the IDE's rides the service it
+    // restarts.
+    script.push_str("podman_new=0\n");
+    for (name, (path, contents)) in [("oom", GUEST_PODMAN_OOM), ("keyring", GUEST_PODMAN_KEYRING)] {
+        script.push_str(&format!(
+            "cat > /tmp/taste-tune-{name} <<'TASTE_EOF'\n{contents}TASTE_EOF\n\
+             cmp -s /tmp/taste-tune-{name} {path} || podman_new=1\n\
+             put /tmp/taste-tune-{name} {path} 644\n"
+        ));
+    }
     script.push_str(&format!(
-        "podman_oom=0\ncat > /tmp/taste-tune-oom <<'TASTE_EOF'\n{contents}TASTE_EOF\n\
-         cmp -s /tmp/taste-tune-oom {path} || podman_oom=1\nput /tmp/taste-tune-oom {path} 644\n\
-         if [ \"$podman_oom\" = 1 ]; then systemctl --user -M {GUEST_USER}@ daemon-reload \
+        "if [ \"$podman_new\" = 1 ]; then systemctl --user -M {GUEST_USER}@ daemon-reload \
          >/dev/null 2>&1 && systemctl --user -M {GUEST_USER}@ try-restart podman.service \
          >/dev/null 2>&1 || true; fi\n",
-        path = GUEST_PODMAN_OOM.0,
-        contents = GUEST_PODMAN_OOM.1,
     ));
     // systemd's vsock ssh let through SELinux (`GUEST_VSOCK_SSH_POLICY`),
     // installed once and its socket started again, since it failed to
@@ -4962,10 +4987,21 @@ mod tests {
     }
 
     /// What an environment runs is the out-of-memory killer's first
-    /// choice in a new VM and in an old one alike, and an old one's podman
-    /// service is restarted to take it only when the drop-in is new.
+    /// choice, and makes no kernel keyring, in a new VM and in an old one
+    /// alike, and an old one's podman service is restarted to take them
+    /// only when a drop-in is new.
     #[test]
     fn the_guests_podman_starts_what_it_runs_at_the_workload_score() {
+        let tuning = super::guest_tuning_script();
+        let restart = tuning.find("try-restart podman.service").unwrap();
+        let (keyring, keyring_contents) = super::GUEST_PODMAN_KEYRING;
+        assert_eq!(whole(&isolated())[keyring].argument, keyring_contents);
+        let compared = tuning
+            .find(&format!(
+                "|| podman_new=1\nput /tmp/taste-tune-keyring {keyring}"
+            ))
+            .unwrap();
+        assert!(compared < restart, "{tuning}");
         let (path, contents) = super::GUEST_PODMAN_OOM;
         assert_eq!(
             contents,
@@ -4979,13 +5015,11 @@ mod tests {
             contents,
             "{path} missing from the credentials"
         );
-        let tuning = super::guest_tuning_script();
-        let restart = tuning.find("try-restart podman.service").unwrap();
         let compared = tuning
-            .find(&format!("|| podman_oom=1\nput /tmp/taste-tune-oom {path}"))
+            .find(&format!("|| podman_new=1\nput /tmp/taste-tune-oom {path}"))
             .unwrap();
         assert!(compared < restart, "{tuning}");
-        assert!(tuning.contains("if [ \"$podman_oom\" = 1 ]"), "{tuning}");
+        assert!(tuning.contains("if [ \"$podman_new\" = 1 ]"), "{tuning}");
         // And the whole script is one a shell can read.
         let checked = std::process::Command::new("sh")
             .args(["-n", "-c", &tuning])
