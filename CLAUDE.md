@@ -132,7 +132,8 @@ a spinner in the middle of the empty transcript over "Starting Claude
 Code" and the phase it waits on, `TASTE_PROBE_LOADING` naming which
 (`container`, the default — its container starting —, `vm`, `hosting` —
 the container being asked whether it can run the agent, the wait a
-spawn is now held for —, `agent`, `conversation`, or `reattaching` —
+spawn is now held for —, `paused` — its VM paused by the disk guard
+while the host's disk is nearly full —, `agent`, `conversation`, or `reattaching` —
 an agent that kept running while no IDE was attached, the chat catching
 up on what it did meanwhile —; `chat.rs`'s `loading`) —, `loading-sent` — the same with a message sent while
 waiting, its held card and the `starting` line under it —,

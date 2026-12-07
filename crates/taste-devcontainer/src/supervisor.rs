@@ -3622,6 +3622,19 @@ impl Supervisor {
         logs.iter().rev().take(n).rev().cloned().collect()
     }
 
+    /// Say a running environment's state again, after its VM was paused
+    /// or went on: nothing about the container changed, so nothing else
+    /// would, and a chat that tried its channel once while the VM was
+    /// frozen waits on a settled state to try again (`chat.rs`,
+    /// `on_environment_state`). `Running` is republished already when the
+    /// hosting probe answers, so a listener takes it twice without harm.
+    pub fn republish_running(&self) {
+        let state = self.state();
+        if matches!(state, SupervisorState::Running { .. }) {
+            self.set_state(state);
+        }
+    }
+
     fn set_state(&self, state: SupervisorState) {
         // Mid-move, what the move is doing is the state, whatever the
         // steps of it would otherwise have said.

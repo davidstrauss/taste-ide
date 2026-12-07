@@ -45,6 +45,13 @@ other machine when he pushes it and that agent rebases.
   container with its own graphs (0a29faa; `taste_devcontainer::resources`,
   and `EnvironmentRegistry::{workspace_resources, container_usage}`).
 
+- A VM the disk guard paused comes back whole when it goes on: the
+  registry's meter notices the pause end, reconnects the files service, and
+  republishes each running environment's state, so a chat holding its
+  agent tries the channel again (`Supervisor::republish_running`,
+  `EnvironmentRegistry::paused_vm_of`). While paused, the chat's loading
+  line says so (`Loading::Paused`) and spends no channel retry.
+
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time
 rather than on an event: `an_outdated_host_is_replaced_once_no_turn_runs_under_it`

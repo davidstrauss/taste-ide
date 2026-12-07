@@ -501,6 +501,11 @@ pub struct EnvironmentRegistry {
     /// Per VM, what its counters have said every five seconds
     /// (`start_vm_meter`), as the Resources view's sparklines read it.
     vm_meters: Mutex<BTreeMap<String, VmMeter>>,
+    /// The VMs the meter last read frozen — the disk guard's pause, this
+    /// window's or another's, since one host has one guard — so a pause
+    /// and the going on after it are each acted on once
+    /// ([`Self::vm_paused_changed`]).
+    paused_vms: Mutex<std::collections::BTreeSet<String>>,
     /// The running containers' meters, by container name, read on the VM
     /// meter's clock (David, 2026-12-06: "sparklines per container, not
     /// just per VM").
@@ -657,6 +662,7 @@ impl EnvironmentRegistry {
             reconciling: tokio::sync::Mutex::new(()),
             restored: AtomicBool::new(false),
             vm_meters: Mutex::new(BTreeMap::new()),
+            paused_vms: Mutex::new(std::collections::BTreeSet::new()),
             container_meters: Mutex::new(BTreeMap::new()),
             vm_meter_started: AtomicBool::new(false),
             me: std::sync::OnceLock::new(),
@@ -1926,6 +1932,17 @@ impl EnvironmentRegistry {
                         }
                         meter.last = Some((now, stats));
                     }
+                    let changed = {
+                        let mut paused = registry.paused_vms.lock().unwrap();
+                        if stats.frozen {
+                            paused.insert(domain.clone())
+                        } else {
+                            paused.remove(&domain)
+                        }
+                    };
+                    if changed {
+                        registry.vm_paused_changed(&domain, stats.frozen);
+                    }
                     // The ports' counters, from the same VM on the same
                     // cadence: one `nft -j list` over ssh, off the reactor —
                     // and not from a frozen guest, which answers nothing.
@@ -1946,6 +1963,59 @@ impl EnvironmentRegistry {
                     }
                 }
                 drop(registry);
+            }
+        });
+    }
+
+    /// Whether `env`'s VM is paused, and why, as its row says it: a chat
+    /// waiting on that environment says so rather than waiting on a
+    /// channel that cannot open while its VM is frozen.
+    pub fn paused_vm_of(&self, env: &EnvironmentId) -> Option<String> {
+        let domain = self.get(env)?.checkout().vm()?.to_string();
+        self.paused_vms
+            .lock()
+            .unwrap()
+            .contains(&domain)
+            .then(|| crate::provision::paused_reason(&domain))
+    }
+
+    /// `domain` was paused, or went on. Either way its running
+    /// environments say their state again, so what waits on them reads
+    /// the change (a chat's line names the pause; its held agent tries its
+    /// channel again once the VM goes on). Going on, its files service is
+    /// connected again first: the pause outlasts the ssh under the
+    /// keeper's pipe and the forwarded podman socket, and before this a
+    /// VM that went on came back with neither its files nor its agents
+    /// until a Refresh (2026-12-06).
+    fn vm_paused_changed(self: &Arc<Self>, domain: &str, paused: bool) {
+        tracing::info!(
+            "{domain}: {}",
+            if paused {
+                "read paused; its environments say so"
+            } else {
+                "going on; its files service and channels are connected again"
+            }
+        );
+        let registry = self.clone();
+        let domain = domain.to_string();
+        tokio::spawn(async move {
+            if !paused {
+                let revived = {
+                    let registry = registry.clone();
+                    tokio::task::spawn_blocking(move || registry.revive_keepers()).await
+                };
+                match revived {
+                    Ok(Err(e)) => tracing::warn!("{domain}: reconnecting its files service: {e:#}"),
+                    Ok(Ok(n)) if n > 0 => {
+                        tracing::info!("{domain}: its files service reconnected")
+                    }
+                    _ => {}
+                }
+            }
+            for supervisor in registry.list() {
+                if supervisor.checkout().vm() == Some(domain.as_str()) {
+                    supervisor.republish_running();
+                }
             }
         });
     }

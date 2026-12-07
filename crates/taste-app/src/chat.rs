@@ -391,6 +391,10 @@ enum Loading {
     Hosting,
     /// Up and able to host it, its channel to the IDE being opened.
     Channel,
+    /// Its VM paused by the disk guard, with a host short of room: nothing
+    /// in it answers until it goes on, which it does by itself once space
+    /// is freed (`EnvironmentRegistry::paused_vm_of`).
+    Paused,
     /// The agent's process spawned, its session not yet open.
     Agent { in_container: bool },
     /// A `session/load`, or the record being drawn once it answers.
@@ -414,6 +418,9 @@ impl Loading {
             Loading::Container => "waiting for the environment's container".into(),
             Loading::Hosting => "asking the container whether it can run the agent".into(),
             Loading::Channel => "opening the container's channel to the IDE".into(),
+            Loading::Paused => "waiting for its VM, paused while this host's disk is nearly \
+                                full; it goes on by itself once space is freed"
+                .into(),
             // Under "Starting Claude Code", what is left to say is the
             // session: the process is up, and `initialize` and
             // `session/new` are what it waits on.
@@ -6565,6 +6572,9 @@ impl ChatPane {
     fn container_standing(&self) -> Option<String> {
         use taste_devcontainer::{AgentHosting, SupervisorState};
         let supervisor = self.environments.get(&self.environment)?;
+        if let Some(why) = self.environments.paused_vm_of(&self.environment) {
+            return Some(format!("its VM is paused: {why}"));
+        }
         if supervisor.exec().has_exec_target() {
             return Some(match supervisor.agent_hosting() {
                 AgentHosting::No { reason } => {
@@ -6637,6 +6647,11 @@ impl ChatPane {
         match supervisor.agent_hosting() {
             taste_devcontainer::AgentHosting::Unknown => self.ask_hosting(),
             taste_devcontainer::AgentHosting::No { .. } => {}
+            // Paused, the one try would be spent on a VM that answers
+            // nothing; it goes on with its state said again, which is
+            // when the try is made.
+            taste_devcontainer::AgentHosting::Yes
+                if self.environments.paused_vm_of(&self.environment).is_some() => {}
             taste_devcontainer::AgentHosting::Yes => {
                 if self.channel_retried.replace(true) {
                     return;
@@ -9282,6 +9297,12 @@ impl ChatPane {
             _ => {}
         }
         if supervisor.exec().has_exec_target() {
+            // Before the hosting question: a frozen VM answers none, and a
+            // channel waited on there was the whole of what a chat said
+            // while the host's disk was full (2026-12-06).
+            if self.environments.paused_vm_of(&self.environment).is_some() {
+                return Some(Loading::Paused);
+            }
             return match supervisor.agent_hosting() {
                 AgentHosting::Unknown => Some(Loading::Hosting),
                 AgentHosting::Yes
@@ -13404,6 +13425,7 @@ impl ChatPane {
         let phase = match std::env::var("TASTE_PROBE_LOADING").as_deref() {
             Ok("vm") => Loading::Preparing("bringing up the workspace's VM".into()),
             Ok("hosting") => Loading::Hosting,
+            Ok("paused") => Loading::Paused,
             Ok("agent") => Loading::Agent { in_container: true },
             Ok("conversation") => Loading::Conversation,
             Ok("reattaching") => Loading::Reattaching,
