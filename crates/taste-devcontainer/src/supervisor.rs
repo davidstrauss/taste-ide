@@ -469,6 +469,33 @@ impl EnvironmentIdentity {
     }
 }
 
+/// How many times the hosting probe asks podman to run one of its
+/// questions before taking podman's failure as final (`run_probe`).
+const PROBE_TRIES: u32 = 4;
+
+/// Podman failing to run a command at all, as opposed to the command
+/// running and failing: what the hosting probe asks again about.
+#[derive(Debug)]
+struct PodmanFault(String);
+
+impl std::fmt::Display for PodmanFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "podman could not run it: {}", self.0)
+    }
+}
+
+impl std::error::Error for PodmanFault {}
+
+/// Whether a failed `podman exec` failed in podman rather than in the
+/// command: podman's own exit status (125), 255, none at all, or an exec
+/// whose attach went away. A command's own failures — 1, 126 cannot run,
+/// 127 not found, a signal's 128 and up — are its answers.
+fn podman_side(code: Option<i32>, stderr: &str) -> bool {
+    matches!(code, None | Some(125) | Some(255))
+        || stderr.contains("connection reset by peer")
+        || stderr.contains("read unixpacket")
+}
+
 /// Whether this environment's container can host the chat's agent process
 /// itself, rather than merely running the commands it brokers.
 ///
@@ -3286,9 +3313,15 @@ impl Supervisor {
         let writable = format!("mkdir -p {home} 2>/dev/null; test -w {home}");
 
         // Our node first (`crate::agentnode`), the image's own after it.
-        let probed = self.run_captured(sh(crate::agentnode::PROBE.into())).await;
+        let probed = self.run_probe(sh(crate::agentnode::PROBE.into())).await;
         // What our node said when it was there and would not run — the
         // probe's last line, after podman's own words for a failed exec.
+        // Podman failing to run the check at all is no answer about node.
+        let podman_failed = probed
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<PodmanFault>())
+            .map(|fault| fault.0.clone());
         let ours_said = probed.as_ref().err().and_then(|e| {
             let said = e.to_string();
             let said = said
@@ -3306,7 +3339,7 @@ impl Supervisor {
         // The IDE's Task, which is static and so runs where its node may
         // not (an Alpine image).
         let task = self
-            .run_captured(sh(crate::agentnode::task_probe()))
+            .run_probe(sh(crate::agentnode::task_probe()))
             .await
             .ok()
             .map(|dir| dir.trim().to_string())
@@ -3315,7 +3348,7 @@ impl Supervisor {
         // Who the container's commands run as, for `ide_exec` to know a
         // package install it would run can only fail.
         let owner: Option<(u32, u32)> = self
-            .run_captured(sh("id -u; id -g".into()))
+            .run_probe(sh("id -u; id -g".into()))
             .await
             .ok()
             .and_then(|ids| {
@@ -3326,40 +3359,40 @@ impl Supervisor {
         if let Some((uid, gid)) = owner {
             self.settle_ownership(&name, uid, gid).await;
         }
-        let hosting = if ours.is_none()
-            && self
-                .run_captured(sh("command -v node".into()))
-                .await
-                .is_err()
-        {
-            AgentHosting::No {
-                reason: match ours_said {
-                    Some(said) => format!(
-                        "{name} has no node the agent can run on: the IDE's own would not \
+        let hosting =
+            if ours.is_none() && self.run_probe(sh("command -v node".into())).await.is_err() {
+                AgentHosting::No {
+                    reason: match (podman_failed, ours_said) {
+                        (Some(said), _) => format!(
+                            "podman could not run a command in {name}, asked {PROBE_TRIES} times \
+                         ({said}); restart the environment to ask again"
+                        ),
+                        (None, Some(said)) => format!(
+                            "{name} has no node the agent can run on: the IDE's own would not \
                          run there ({said}), and the image carries none"
-                    ),
-                    None => format!(
-                        "{name} has no node the agent can run on: the IDE's own is not \
+                        ),
+                        (None, None) => format!(
+                            "{name} has no node the agent can run on: the IDE's own is not \
                          mounted there, and the image carries none"
-                    ),
-                },
-            }
-        } else {
-            match self.run_captured(sh(writable)).await {
-                Err(e) => AgentHosting::No {
-                    reason: format!("{name} cannot write the agent home at {home} ({e})"),
-                },
-                Ok(_) => match self.probe_channel(&name).await {
-                    Ok(()) => AgentHosting::Yes,
-                    Err(e) => AgentHosting::No {
-                        reason: format!(
-                            "{name} cannot reach the IDE through its environment \
-                             channel ({e})"
                         ),
                     },
-                },
-            }
-        };
+                }
+            } else {
+                match self.run_probe(sh(writable)).await {
+                    Err(e) => AgentHosting::No {
+                        reason: format!("{name} cannot write the agent home at {home} ({e})"),
+                    },
+                    Ok(_) => match self.probe_channel(&name).await {
+                        Ok(()) => AgentHosting::Yes,
+                        Err(e) => AgentHosting::No {
+                            reason: format!(
+                                "{name} cannot reach the IDE through its environment \
+                             channel ({e})"
+                            ),
+                        },
+                    },
+                }
+            };
         // The reason is the fact alone; its consequence is said here and
         // by each chat in its own terms (where its agent goes instead).
         if let AgentHosting::No { reason } = &hosting {
@@ -3373,12 +3406,12 @@ impl Supervisor {
         if self.config_authority() == ConfigAuthority::Project {
             let root = self.checkout().path().display().to_string();
             if self
-                .run_captured(sh(format!("test -w '{root}'")))
+                .run_probe(sh(format!("test -w '{root}'")))
                 .await
                 .is_err()
             {
                 let who = self
-                    .run_captured(sh("id -u".into()))
+                    .run_probe(sh("id -u".into()))
                     .await
                     .unwrap_or_else(|_| "?".into());
                 let line = format!(
@@ -4381,6 +4414,59 @@ impl Supervisor {
             bail!("podman {verb} failed: {last}");
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// [`Self::run_captured`] for the hosting probe's questions, whose
+    /// failures are answers: a script that exits 1 has said no. Podman
+    /// failing to run the script at all — its own exit, 125, a signal, or
+    /// an exec whose attach socket reset under it (`read unixpacket …:
+    /// connection reset by peer`, 2026-12-06) — says nothing about the
+    /// container, and taking it for "the IDE's node would not run there"
+    /// refused the chat its agent for as long as the container lived. So
+    /// that is asked again, [`PROBE_TRIES`] times in all with a growing
+    /// pause, and still failing it is a [`PodmanFault`], which the probe
+    /// reports as podman's failure rather than the container's answer.
+    async fn run_probe(&self, args: Vec<String>) -> Result<String> {
+        let mut pause = std::time::Duration::from_millis(500);
+        for attempt in 1..=PROBE_TRIES {
+            let output = self
+                .podman(&args)
+                .output()
+                .await
+                .context("running podman")?;
+            if output.status.success() {
+                return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
+            }
+            let err = String::from_utf8_lossy(&output.stderr).to_string();
+            let last = err
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("no output")
+                .to_string();
+            if !podman_side(output.status.code(), &err) {
+                self.log(format!("$ podman {}", args.join(" ")));
+                for line in err.lines().filter(|l| !l.trim().is_empty()) {
+                    self.log(line.to_string());
+                }
+                bail!("podman exec failed: {last}");
+            }
+            if attempt == PROBE_TRIES {
+                self.log(format!("$ podman {}", args.join(" ")));
+                self.log(format!(
+                    "podman itself failed {PROBE_TRIES} times running that: {last}"
+                ));
+                return Err(PodmanFault(last).into());
+            }
+            self.log(format!(
+                "podman itself failed running a hosting check ({last}); asking again in {}ms",
+                pause.as_millis()
+            ));
+            tokio::time::sleep(pause).await;
+            pause *= 2;
+        }
+        unreachable!("the last try returns")
     }
 
     /// Full (re)build-and-start cycle. Idempotent: tears down any previous
@@ -7238,6 +7324,22 @@ fn podman_event_line(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Podman failing to run a hosting check is told from the check's own
+    /// answer: the attach that reset under an exec (2026-12-06) is asked
+    /// again, and a script's exit 1, 127, or a crash is the container's no.
+    #[test]
+    fn a_failed_exec_is_podmans_or_the_commands() {
+        let reset =
+            "Error: read unixpacket @->/proc/self/fd/13/attach: read: connection reset by peer";
+        assert!(podman_side(Some(125), ""));
+        assert!(podman_side(Some(255), ""));
+        assert!(podman_side(None, ""));
+        assert!(podman_side(Some(1), reset));
+        for answer in [1, 126, 127, 139] {
+            assert!(!podman_side(Some(answer), "node: not found"), "{answer}");
+        }
+    }
+
     /// A slow pass's log line names each phase once, with how long it
     /// took: git's progress through one transfer is the phase it is in.
     #[test]
