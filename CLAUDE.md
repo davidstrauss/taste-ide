@@ -126,7 +126,7 @@ for mains instead, a struck plug in the minutes' place) —,
 Unstash and held trash in the frame, against the checkout's own stash)
 and `TASTE_PROBE_CHAT` the transcript's
 (`empty`, `top`, `busy`, `quiet` — `busy` silent for over a minute, the
-working line saying for how long and naming Stop —, `queued` — `busy` with a message sent during the turn waiting behind it, its fast-forward (a click asks for a turn, `taste_core::nudge`; a two-second hold stops the turn and sends it alone) and its trash can at the badge's end —, `refused` — `busy` with a message the agent refused, kept where it was sent and marked so —, `starting` — the line above the composer while the environment comes up,
+working line saying for how long and naming Stop —, `background` — a command the agent moved to the background, its step finished and printing on, wearing Stop because the agent says it can stop it (the ACP v2 bridge's `tasteTerminalCancel`, `taste_core::agent_host`) —, `queued` — `busy` with a message sent during the turn waiting behind it, its fast-forward (a click asks for a turn, `taste_core::nudge`; a two-second hold stops the turn and sends it alone) and its trash can at the badge's end —, `refused` — `busy` with a message the agent refused, kept where it was sent and marked so —, `starting` — the line above the composer while the environment comes up,
 a message waiting on it —, `loading` — a chat whose agent is not up yet:
 a spinner in the middle of the empty transcript over "Starting Claude
 Code" and the phase it waits on, `TASTE_PROBE_LOADING` naming which

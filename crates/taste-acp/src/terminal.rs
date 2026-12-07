@@ -534,11 +534,14 @@ fn signal_name(signal: i32) -> String {
 ///
 /// # What it honestly cannot do
 ///
-/// **No Kill.** The process lives inside the adapter; there is no child of
-/// ours to signal and no ACP request to ask for one. Rows registered here
-/// are not killable, and the console renders the button insensitive rather
-/// than offering a control that would do nothing. The user's lever is
-/// cancelling the turn.
+/// **No Kill, unless the agent offers one.** The process lives inside the
+/// adapter; there is no child of ours to signal, and ACP v1 has no request
+/// to ask for one. Rows registered here are not killable, and the chat
+/// offers no Stop rather than a control that would do nothing; the user's
+/// lever is cancelling the turn. The exception is a command the agent says
+/// it can stop ([`TERMINAL_CANCEL_META`], which the host's ACP v2 bridge
+/// sets for a command running in the background): its row is given a
+/// control that asks the agent to, through [`AgentOwnedTerminals::set_cancel`].
 ///
 /// **Output arrives once, at the end.** The adapter emits the whole capture
 /// with the tool result, not as it is produced, so these tabs fill in when
@@ -547,7 +550,14 @@ fn signal_name(signal: i32) -> String {
 pub struct AgentOwnedTerminals {
     host: TerminalHost,
     rows: Mutex<HashMap<String, ShellSink>>,
+    cancel: Arc<Mutex<Option<CancelTerminal>>>,
 }
+
+/// How a row's Stop asks the agent to stop a command: given the session's
+/// id and the terminal's.
+pub type CancelTerminal = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+use taste_core::agent_host::TERMINAL_CANCEL_META;
 
 /// The `_meta` key the adapter gates its terminal reporting on. Advertised
 /// only where [`Terminals`] is served, so one gate still decides.
@@ -558,13 +568,31 @@ impl AgentOwnedTerminals {
         Self {
             host,
             rows: Mutex::new(HashMap::new()),
+            cancel: Arc::default(),
         }
+    }
+
+    /// How a Stop reaches the agent, once there is a connection to send it
+    /// on. Until then, and on a connection that never sets it, a command
+    /// the agent says it can stop is still not killable here.
+    pub fn set_cancel(&self, cancel: CancelTerminal) {
+        *self.cancel.lock().unwrap() = Some(cancel);
+    }
+
+    /// [`Self::observe_in`] for an update whose session does not matter.
+    pub fn observe(&self, update: &agent_client_protocol::schema::v1::SessionUpdate) {
+        self.observe_in("", update);
     }
 
     /// Fold one session update into the roster. Called for every update
     /// before it reaches the UI; anything that is not a terminal-bearing
-    /// tool call is ignored.
-    pub fn observe(&self, update: &agent_client_protocol::schema::v1::SessionUpdate) {
+    /// tool call is ignored. `session` is the update's session, which a
+    /// Stop names.
+    pub fn observe_in(
+        &self,
+        session: &str,
+        update: &agent_client_protocol::schema::v1::SessionUpdate,
+    ) {
         use agent_client_protocol::schema::v1::SessionUpdate;
         let (terminals, title, meta) = match update {
             SessionUpdate::ToolCall(call) => (
@@ -606,6 +634,23 @@ impl AgentOwnedTerminals {
                 }
             }
         }
+        if let Some(id) = meta_terminal_id(meta.get(TERMINAL_CANCEL_META)) {
+            self.ensure_row(&id, title.as_deref());
+            if self.cancel.lock().unwrap().is_some() {
+                let cancel = self.cancel.clone();
+                let session = session.to_string();
+                let terminal = id.clone();
+                let control: Arc<dyn ShellControl> = Arc::new(move || {
+                    let cancel = cancel.lock().unwrap().clone();
+                    if let Some(cancel) = cancel {
+                        cancel(&session, &terminal);
+                    }
+                });
+                if let Some(row) = self.rows.lock().unwrap().get(&id) {
+                    row.control(control);
+                }
+            }
+        }
         if let Some(exit) = meta.get("terminal_exit") {
             if let Some(id) = meta_terminal_id(Some(exit)) {
                 self.ensure_row(&id, title.as_deref());
@@ -639,20 +684,19 @@ impl AgentOwnedTerminals {
         if rows.contains_key(id) {
             return;
         }
-        rows.insert(
-            id.to_string(),
-            self.host.roster.register(
-                self.host.environment.clone(),
-                ShellKind::Agent,
-                // No title yet means the update that named this terminal
-                // carried none; the id is a poor label but an honest one.
-                title.unwrap_or(id),
-                // Not killable: the process is inside the adapter. See the
-                // type docs — offering a button that cannot work is worse
-                // than not offering one.
-                None,
-            ),
+        let sink = self.host.roster.register(
+            self.host.environment.clone(),
+            ShellKind::Agent,
+            // No title yet means the update that named this terminal
+            // carried none; the id is a poor label but an honest one.
+            title.unwrap_or(id),
+            // Not killable: the process is inside the adapter. See the
+            // type docs — offering a button that cannot work is worse
+            // than not offering one.
+            None,
         );
+        sink.name(id);
+        rows.insert(id.to_string(), sink);
     }
 }
 
@@ -1022,6 +1066,63 @@ mod tests {
         // 4. ...and it goes with the session.
         observed.release_all();
         assert!(roster.list(None).is_empty());
+    }
+
+    /// A command the agent says it can stop (`tasteTerminalCancel`, the
+    /// v2 bridge's word for a background command) gets a Stop that asks
+    /// the agent, naming the session and the terminal; its row is found by
+    /// the terminal's id, and once it has ended it is not killable again.
+    #[test]
+    fn a_command_the_agent_can_stop_is_stopped_through_it() {
+        use agent_client_protocol::schema::v1::{
+            SessionUpdate, ToolCall, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
+            ToolKind,
+        };
+
+        let roster = ShellRoster::new();
+        let observed = AgentOwnedTerminals::new(host(&roster));
+        let asked: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let into = asked.clone();
+        observed.set_cancel(Arc::new(move |session: &str, terminal: &str| {
+            into.lock()
+                .unwrap()
+                .push((session.to_string(), terminal.to_string()));
+        }));
+        let call = ToolCall::new("toolu_02", "Terminal")
+            .kind(ToolKind::Execute)
+            .content(vec![ToolCallContent::Terminal(
+                agent_client_protocol::schema::v1::Terminal::new("toolu_02"),
+            )]);
+        observed.observe_in("s1", &SessionUpdate::ToolCall(call));
+        let row = roster.list(None)[0].clone();
+        assert!(!row.killable);
+        assert_eq!(row.terminal.as_deref(), Some("toolu_02"));
+
+        let said = |meta: serde_json::Value| {
+            let serde_json::Value::Object(meta) = meta else {
+                unreachable!()
+            };
+            SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new("toolu_02", ToolCallUpdateFields::new()).meta(meta),
+            )
+        };
+        observed.observe_in(
+            "s1",
+            &said(serde_json::json!({ TERMINAL_CANCEL_META: {"terminal_id": "toolu_02"} })),
+        );
+        assert!(roster.get(row.id).unwrap().killable);
+        roster.kill(row.id);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [("s1".to_string(), "toolu_02".to_string())]
+        );
+
+        observed.observe_in(
+            "s1",
+            &said(serde_json::json!({"terminal_exit":
+                {"terminal_id": "toolu_02", "exit_code": null, "signal": "SIGTERM"}})),
+        );
+        assert!(!roster.get(row.id).unwrap().killable);
     }
 
     /// A signal death reported by the adapter reads as one, and updates

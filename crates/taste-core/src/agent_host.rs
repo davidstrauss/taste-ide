@@ -363,6 +363,16 @@ pub const TURN_BEGAN_META: &str = "tasteTurnBegan";
 /// never reaches the host.
 pub const AWAIT_TURN: &str = "_taste/await_turn";
 
+/// The `_meta` key, on a tool call, that says the agent can stop the
+/// command its terminal runs: `{"terminal_id": …}`. The host's ACP v2
+/// bridge (`acp2.js`) sets it from v2's `capabilities.cancel`, which the
+/// Claude Code adapter gives a command running in the background.
+pub const TERMINAL_CANCEL_META: &str = "tasteTerminalCancel";
+
+/// The extension request that stops such a command, `{"sessionId",
+/// "terminalId"}`: the bridge sends it on as v2's `terminal/cancel`.
+pub const TERMINAL_CANCEL: &str = "_taste/terminal_cancel";
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -116,6 +116,25 @@ u = updates(up(upd('s1', { sessionUpdate: 'tool_call_update', toolCallId: 'c2', 
 assert.strictEqual(u.length, 2);
 assert.deepStrictEqual(u[1]._meta.terminal_output, { terminal_id: 'c2', data: 'done\n' });
 assert.deepStrictEqual(u[1]._meta.terminal_exit, { terminal_id: 'c2', exit_code: 0, signal: null });
+// A command in the background: the agent says it can be stopped, which is
+// told once, and the IDE's stop goes down as terminal/cancel.
+up(upd('s1', { sessionUpdate: 'tool_call_update', toolCallId: 'c3', name: 'Bash', title: 'sleep 9', status: 'completed',
+  content: [{ type: 'terminal', terminalId: 'c3' }] }));
+u = updates(up(upd('s1', { sessionUpdate: 'terminal_update', terminalId: 'c3', command: 'sleep 9', capabilities: { cancel: {} } })));
+assert.deepStrictEqual(u[0]._meta.tasteTerminalCancel, { terminal_id: 'c3' });
+assert.deepStrictEqual(up(upd('s1', { sessionUpdate: 'terminal_update', terminalId: 'c3', capabilities: { cancel: {} } })), []);
+u = updates(up(upd('s1', { sessionUpdate: 'terminal_output_chunk', terminalId: 'c3', data: b64('z\r\n') })));
+assert.strictEqual(u[0]._meta.tasteTerminalCancel, undefined);
+m = only(down({ jsonrpc: '2.0', id: 'k1', method: '_taste/terminal_cancel', params: { sessionId: 's1', terminalId: 'c3' } }));
+assert.deepStrictEqual(m, { jsonrpc: '2.0', id: 'k1', method: 'terminal/cancel', params: { sessionId: 's1', terminalId: 'c3' } });
+assert.deepStrictEqual(up({ jsonrpc: '2.0', id: 'k1', result: {} }), [{ jsonrpc: '2.0', id: 'k1', result: {} }]);
+// One that says so before its call does, and ends before anyone stops it.
+up(upd('s1', { sessionUpdate: 'terminal_update', terminalId: 'c4', capabilities: { cancel: {} } }));
+u = updates(up(upd('s1', { sessionUpdate: 'tool_call_update', toolCallId: 'c4', name: 'Bash', title: 'x', status: 'completed',
+  content: [{ type: 'terminal', terminalId: 'c4' }] })));
+assert.deepStrictEqual(u[1]._meta.tasteTerminalCancel, { terminal_id: 'c4' });
+u = updates(up(upd('s1', { sessionUpdate: 'terminal_update', terminalId: 'c4', exitStatus: { exitCode: 0 } })));
+assert.deepStrictEqual(u[0]._meta.terminal_exit, { terminal_id: 'c4', exit_code: 0, signal: null });
 
 // An edit's diff: v2's change and git patch, as v1's before and after.
 u = updates(up(upd('s1', { sessionUpdate: 'tool_call_update', toolCallId: 'e1', name: 'Edit', title: 'Edit a.rs', kind: 'edit',

@@ -813,6 +813,7 @@ impl AgentClient {
             .map(std::sync::Arc::new);
         let observed_for_notify = observed.clone();
         let observed_for_close = observed.clone();
+        let observed_for_cancel = observed.clone();
         let terminals_for_create = terminals.clone();
         let terminals_for_output = terminals.clone();
         let terminals_for_wait = terminals.clone();
@@ -898,7 +899,10 @@ impl AgentClient {
                         // couple of map lookups on updates that carry one,
                         // and nothing at all on the ones that do not.
                         if let Some(observed) = &observed_for_notify {
-                            observed.observe(&notification.update);
+                            observed.observe_in(
+                                &notification.session_id.to_string(),
+                                &notification.update,
+                            );
                         }
                         // The agent host's number, which its line pump put
                         // in `_meta` on the way past (`crate::hosted`).
@@ -1136,6 +1140,12 @@ impl AgentClient {
                     agent_client_protocol::on_receive_request!(),
                 )
                 .connect_with(agent, |connection: ConnectionTo<Agent>| async move {
+                    // A Stop on a command the agent says it can stop is
+                    // asked of the agent on this connection
+                    // (`crate::terminal::AgentOwnedTerminals`).
+                    if let Some(observed) = &observed_for_cancel {
+                        observed.set_cancel(cancel_terminal(connection.clone()));
+                    }
                     run_session(
                         connection,
                         cwd,
@@ -1957,6 +1967,32 @@ async fn serve_commands(
             }
         }
     }
+}
+
+/// How a Stop reaches the agent: [`taste_core::agent_host::TERMINAL_CANCEL`]
+/// on `connection`, sent from a task of its own, since the Stop is pressed on
+/// the GTK thread. A refusal (the command ended meanwhile) is logged; the
+/// command's own end is what the chat draws.
+fn cancel_terminal(connection: ConnectionTo<Agent>) -> crate::terminal::CancelTerminal {
+    let runtime = tokio::runtime::Handle::current();
+    std::sync::Arc::new(move |session: &str, terminal: &str| {
+        let connection = connection.clone();
+        let params = serde_json::json!({ "sessionId": session, "terminalId": terminal });
+        runtime.spawn(async move {
+            let asked = agent_client_protocol::UntypedMessage::new(
+                taste_core::agent_host::TERMINAL_CANCEL,
+                params,
+            )
+            .map(|request| connection.send_request(request));
+            let answer = match asked {
+                Ok(sent) => sent.block_task().await.map(drop),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = answer {
+                tracing::warn!("the agent did not stop the command: {e}");
+            }
+        });
+    })
 }
 
 /// Follow a turn this session did not start — one running when it

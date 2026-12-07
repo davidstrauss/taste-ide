@@ -1025,10 +1025,30 @@ impl ChatPane {
             header.append(&permission);
         }
         let has_content = step_has_content(step);
-        let killable = step.running
-            && step.kind == ToolKind::Execute
-            && running_shell(&self.workspace.shells, &self.environment, &step.title)
-                .is_some_and(|entry| entry.killable);
+        // What a Stop would stop: the agent's own terminal for this call,
+        // found by its id — running on in the background after the call has
+        // finished, when the agent says it can stop it — or, while the call
+        // runs, a shell of the IDE's by its command.
+        let shell = (step.kind == ToolKind::Execute)
+            .then(|| {
+                step.stoppable
+                    .then(|| call_shell(&self.workspace.shells, &self.environment, &step.call))
+                    .flatten()
+                    .or_else(|| {
+                        step.running
+                            .then(|| {
+                                running_shell(
+                                    &self.workspace.shells,
+                                    &self.environment,
+                                    &step.title,
+                                )
+                            })
+                            .flatten()
+                    })
+            })
+            .flatten()
+            .filter(|entry| entry.killable);
+        let killable = shell.is_some();
         // The disclosure, at the END of the line, only once there is
         // something to open onto; it shares its slot with the Kill.
         if has_content && !killable {
@@ -1087,12 +1107,11 @@ impl ChatPane {
                 .tooltip_text("Stop this command. The output stays, and the agent is told it died.")
                 .build();
             let shells = self.workspace.shells.clone();
-            let env = self.environment.clone();
-            let command = step.title.clone();
+            let id = shell.as_ref().map(|entry| entry.id);
             kill.connect_clicked(move |button| {
                 button.set_sensitive(false);
-                if let Some(entry) = running_shell(&shells, &env, &command) {
-                    shells.kill(entry.id);
+                if let Some(id) = id {
+                    shells.kill(id);
                 }
             });
             let head_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);

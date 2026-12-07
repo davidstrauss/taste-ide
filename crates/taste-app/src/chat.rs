@@ -13890,6 +13890,47 @@ impl ChatPane {
         }
         match std::env::var("TASTE_PROBE_CHAT").as_deref() {
             Ok("busy") => self.set_activity("cargo test -p taste-app filetree"),
+            // `background`: a command the agent moved to the background —
+            // its call finished at once, the command runs on, printing —
+            // which the agent says it can stop, so its step wears Stop
+            // (`TERMINAL_CANCEL_META`, the ACP v2 bridge's). The roster row
+            // is registered as `AgentOwnedTerminals` leaves one: named by
+            // the call, with a control.
+            Ok("background") => {
+                self.set_activity("waiting on the deploy");
+                let call = "probe-background";
+                let sink = self.workspace.shells.register(
+                    self.environment.clone(),
+                    taste_core::ShellKind::Agent,
+                    "Terminal",
+                    Some(std::sync::Arc::new(|| {})),
+                );
+                sink.name(call);
+                for update in [
+                    serde_json::json!({
+                        "sessionUpdate": "tool_call", "toolCallId": call,
+                        "title": PROBE_BACKGROUND_COMMAND, "kind": "execute", "status": "completed",
+                        "content": [{"type": "terminal", "terminalId": call}],
+                        "_meta": { "claudeCode": { "toolName": "Bash" },
+                                   "terminal_info": { "terminal_id": call } },
+                    }),
+                    serde_json::json!({
+                        "sessionUpdate": "tool_call_update", "toolCallId": call,
+                        "_meta": { "claudeCode": { "toolName": "Bash" },
+                                   taste_core::agent_host::TERMINAL_CANCEL_META: { "terminal_id": call },
+                                   "terminal_output": { "terminal_id": call,
+                                       "data": "Command running in background with ID: b7c41e09.\n\
+                                                staging: rolling out web (2 of 6)\n" } },
+                    }),
+                ] {
+                    match serde_json::from_value::<SessionUpdate>(update) {
+                        Ok(update) => self.render_update(update),
+                        Err(e) => {
+                            tracing::warn!("probe: the background fixture did not parse: {e}")
+                        }
+                    }
+                }
+            }
             // `queued`: the same turn, with a message sent during it waiting
             // behind it — its badge, and fast-forward and stop at the badge's end
             // (`taste_core::nudge`).
@@ -17858,6 +17899,19 @@ pub(crate) fn single_line(text: &str, max: usize) -> String {
 /// exact, in this chat's environment, still running. Two identical
 /// commands running at once is the only ambiguity, and stopping either of
 /// them is what the user asked for.
+/// The agent's own terminal for tool call `call`, while it runs
+/// ([`taste_core::ShellEntry::terminal`]).
+fn call_shell(
+    roster: &taste_core::ShellRoster,
+    env: &EnvironmentId,
+    call: &str,
+) -> Option<taste_core::ShellEntry> {
+    roster
+        .list(Some(env))
+        .into_iter()
+        .find(|entry| entry.terminal.as_deref() == Some(call) && entry.state.is_running())
+}
+
 fn running_shell(
     roster: &taste_core::ShellRoster,
     env: &EnvironmentId,
@@ -18263,6 +18317,9 @@ const PROBE_SHELL_COMMAND: &str = "cargo test -p taste-app filetree";
 /// The command the seeded transcript leaves RUNNING, matched by
 /// `running_shell` against the roster entry the probe registers for it.
 const PROBE_RUNNING_COMMAND: &str = "cargo clippy --workspace --all-targets";
+
+/// The command `TASTE_PROBE_CHAT=background` runs in the background.
+const PROBE_BACKGROUND_COMMAND: &str = "./deploy.sh staging --watch";
 const PROBE_RUNNING_OUTPUT: &str = "\u{1b}[32m   Compiling\u{1b}[0m taste-core v0.1.0\n\
      \u{1b}[32m   Compiling\u{1b}[0m taste-git v0.1.0\n";
 const PROBE_SHELL_OUTPUT: &str = "\u{1b}[32m   Compiling\u{1b}[0m taste-app v0.1.0\n\

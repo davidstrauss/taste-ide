@@ -189,10 +189,47 @@ both) come out the same, but for three differences, each deliberate:
 A turn that runs tools has not been lived on v2 against the adapter, since
 that needs a model behind it.
 
+**A turn lived on v2, 2026-12-06,** on the project's own credential, Haiku,
+in a scratch container: a todo list, a command, a file written and edited,
+and a command in the background waited for, once on v1 and once on v2
+behind the bridge. The two streams the IDE would have read match, call for
+call, in titles, kinds, statuses, tool names, terminals, diffs, and the
+turn's end, but for two things:
+
+- **v2 streams a background command's output.** v1 sends a background
+  Bash's output once, at the end, if at all. v2's adapter tails it and
+  sends each line as it comes, which the bridge passes on as
+  `terminal_output`, so the step fills in while the command runs.
+- **`_meta.claudeCode.toolResponse` is cut to two markers** (`status`,
+  `isAsync`; the adapter's `toolResponseMarkers`) for a client that keeps a
+  call's `_meta`, which a v2 client does. The Subagents tab reads a
+  subagent's model, duration, tokens, tool uses, and handback report from
+  the full response (`chat/subagents.rs`), and v2 sends those in
+  `subagent_update` instead. Until the bridge turns `subagent_update` into
+  those fields, the Subagents tab under v2 shows a subagent's launch and
+  state but not its numbers or its report. This is the one gap left before
+  v2 can be on by default.
+
+**Stop, for a command in the background.** A v2 `terminal_update` with
+`capabilities.cancel`, which the adapter gives a command while it runs in
+the background, becomes `tasteTerminalCancel` on the call that owns the
+terminal (`taste_core::agent_host::TERMINAL_CANCEL_META`). The IDE's
+`AgentOwnedTerminals` gives that terminal's roster row a control, and the
+chat's step for the call wears Stop, found by the call's id, although the
+call itself finished when the command went to the background. A Stop sends
+`_taste/terminal_cancel` (`TERMINAL_CANCEL`), which the bridge sends on as
+`terminal/cancel`; the command's end comes back as `terminal_exit`, and the
+Stop goes. Checked against the adapter: a background `sleep 120` was
+stopped this way, and its exit reported. `TASTE_PROBE_CHAT=background`
+poses the step. This replaces phase 3's plan of Tasks rows: the step is
+where the command and its output already are, and a row on the Tasks pane
+would show the same command twice.
+
 **What is lost under v2, for now.** Compaction steps lose the tokens freed
 and the trigger, which the adapter sends only to its own clients. `notice`,
 `subagent_update`, and the `background` list are not passed on (the list is
-kept by the bridge for phase 3). A turn the agent starts with no prompt
+kept by the bridge; a background command's Stop comes from its terminal's
+own `capabilities.cancel` instead). A turn the agent starts with no prompt
 waiting, which v1 has no word for, is not tracked as a turn. Before the
 switch goes on by default: a turn that runs tools, lived on v2 with a
 credential, and a conversation begun on v1 and resumed on v2.

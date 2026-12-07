@@ -134,6 +134,10 @@ pub struct ShellEntry {
     pub state: ShellState,
     /// Whether anything can stop it from here.
     pub killable: bool,
+    /// The agent's own id for it, for a terminal the agent owns and reports
+    /// (`taste_acp::terminal::AgentOwnedTerminals`): the tool call's id, which
+    /// is how the chat's step for that call finds it.
+    pub terminal: Option<String>,
 }
 
 impl ShellEntry {
@@ -237,6 +241,7 @@ impl ShellRoster {
                 command: command.into(),
                 state: ShellState::Running,
                 killable: control.is_some(),
+                terminal: None,
             };
             inner.shells.insert(
                 id,
@@ -372,6 +377,32 @@ impl ShellRoster {
         }
     }
 
+    /// Name a shell by the agent's id for it ([`ShellEntry::terminal`]).
+    fn name(&self, id: ShellId, terminal: &str) {
+        if let Some(shell) = self.inner.lock().unwrap().shells.get_mut(&id) {
+            shell.entry.terminal = Some(terminal.to_string());
+        }
+    }
+
+    /// Give a shell registered with no control one, once something can
+    /// stop it after all: a command the agent moved to the background,
+    /// which it says it can stop. A shell that has ended stays unkillable.
+    fn control(&self, id: ShellId, control: Arc<dyn ShellControl>) {
+        let (env, events) = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(shell) = inner.shells.get_mut(&id) else {
+                return;
+            };
+            if !shell.entry.state.is_running() {
+                return;
+            }
+            shell.control = Some(control);
+            shell.entry.killable = true;
+            (shell.entry.env.clone(), inner.events.clone())
+        };
+        announce(events, env);
+    }
+
     fn finish(&self, id: ShellId, state: ShellState) {
         let (env, events) = {
             let mut inner = self.inner.lock().unwrap();
@@ -422,6 +453,17 @@ impl ShellSink {
         self.roster.finish(self.id, state);
     }
 
+    /// Name it by the agent's id for it ([`ShellEntry::terminal`]).
+    pub fn name(&self, terminal: &str) {
+        self.roster.name(self.id, terminal);
+    }
+
+    /// Give it a control it was registered without
+    /// ([`ShellRoster::kill`] then reaches it), while it runs.
+    pub fn control(&self, control: Arc<dyn ShellControl>) {
+        self.roster.control(self.id, control);
+    }
+
     /// Take this entry out of the roster (ACP `terminal/release`, a job
     /// collected).
     pub fn remove(self) {
@@ -451,6 +493,34 @@ mod tests {
         assert_eq!(mine[0].kind, ShellKind::Agent);
         assert_eq!(mine[0].label(), "review · cargo test");
         assert_eq!(roster.list(Some(&other))[0].kind, ShellKind::User);
+    }
+
+    /// A shell registered with no control gets one later, and Kill then
+    /// reaches it; once it has ended, a control given late changes nothing.
+    #[test]
+    fn a_control_given_late_makes_a_running_shell_killable() {
+        let roster = ShellRoster::new();
+        let sink = roster.register(env(), ShellKind::Agent, "Terminal", None);
+        sink.name("toolu_1");
+        assert!(!roster.get(sink.id()).unwrap().killable);
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = killed.clone();
+        sink.control(Arc::new(move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst)
+        }));
+        let entry = roster.get(sink.id()).unwrap();
+        assert!(entry.killable);
+        assert_eq!(entry.terminal.as_deref(), Some("toolu_1"));
+        roster.kill(sink.id());
+        assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
+
+        let ended = roster.register(env(), ShellKind::Agent, "Terminal", None);
+        ended.finish(ShellState::Exited {
+            code: Some(0),
+            signal: None,
+        });
+        ended.control(Arc::new(|| {}));
+        assert!(!roster.get(ended.id()).unwrap().killable);
     }
 
     /// A tab opened mid-run must see what already happened AND what comes

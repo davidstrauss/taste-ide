@@ -196,6 +196,8 @@ const acp2 = (() => {
           return as('session/set_config_option', { sessionId: p.sessionId,
             configId: option ? option.configId : 'mode', type: 'id', value: p.modeId });
         }
+        case '_taste/terminal_cancel':
+          return as('terminal/cancel', { sessionId: p.sessionId, terminalId: p.terminalId });
         case 'session/set_config_option':
           return as('session/set_config_option', { ...p,
             type: p.type || (typeof p.value === 'boolean' ? 'boolean' : 'id') });
@@ -374,16 +376,24 @@ const acp2 = (() => {
     // A terminal's output and exit, as v1 carries them: on its tool call's
     // update, under `_meta`, the output appended to what was given before.
     // Held while no tool call has named the terminal.
-    const terminal = (session, terminalId, output, exit) => {
+    const terminal = (session, terminalId, output, exit, cancel) => {
       const t = term(session, terminalId);
       if (!t.call && call(session, terminalId)) t.call = terminalId;
-      if (!t.call) { t.early.push({ output, exit }); return []; }
-      return said(session, terminalId, t, output, exit);
+      if (!t.call) { t.early.push({ output, exit, cancel }); return []; }
+      return said(session, terminalId, t, output, exit, cancel);
     };
-    const said = (session, terminalId, t, output, exit) => {
+    // `cancel`: the agent says the terminal's command can be stopped
+    // (`capabilities.cancel`, which the adapter gives a command running in
+    // the background), told once as `tasteTerminalCancel`, and stopped with
+    // `_taste/terminal_cancel` (`taste_core::agent_host::TERMINAL_CANCEL`).
+    const said = (session, terminalId, t, output, exit, cancel) => {
       const c = call(session, t.call);
       const meta = c ? metaOf(c) : {};
       if (!t.told) { meta.terminal_info = { terminal_id: terminalId }; t.told = true; }
+      if (cancel && !exit && !t.cancellable) {
+        meta.tasteTerminalCancel = { terminal_id: terminalId };
+        t.cancellable = true;
+      }
       if (output) meta.terminal_output = { terminal_id: terminalId, data: output };
       if (exit) {
         meta.terminal_exit = { terminal_id: terminalId, exit_code: exit.exitCode == null ? null : exit.exitCode,
@@ -396,7 +406,7 @@ const acp2 = (() => {
       t.early = [];
       const output = early.map((e) => e.output || '').join('');
       const exit = early.reduce((x, e) => e.exit || x, null);
-      return said(session, terminalId, t, output, exit);
+      return said(session, terminalId, t, output, exit, early.some((e) => e.cancel));
     };
     // Compaction, as the tool call the adapter draws it as for v1.
     const compaction = (session, u) => {
@@ -447,14 +457,15 @@ const acp2 = (() => {
             delta = whole.startsWith(t.sent) ? whole.slice(t.sent.length) : whole;
             t.sent = whole;
           }
-          if (!delta && !u.exitStatus && t.told) return [];
-          return terminal(session, u.terminalId, delta, u.exitStatus || null);
+          const cancel = obj(u.capabilities) && obj(u.capabilities.cancel);
+          if (!delta && !u.exitStatus && t.told && (!cancel || t.cancellable)) return [];
+          return terminal(session, u.terminalId, delta, u.exitStatus || null, cancel);
         }
         case 'terminal_output_chunk': {
           const t = term(session, u.terminalId);
           const data = text(u.data);
           t.sent += data;
-          return data ? terminal(session, u.terminalId, data, null) : [];
+          return data ? terminal(session, u.terminalId, data, null, false) : [];
         }
         case 'plan_update': {
           const plan = u.plan || {};

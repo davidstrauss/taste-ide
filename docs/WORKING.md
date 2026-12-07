@@ -96,9 +96,11 @@ v2 work, since `ide_exec`, `task_output`, and `wait` are yours:
 
 **Touching:** the agent host's JS in `crates/taste-devcontainer/src/channel.rs`
 and its v2 bridge beside it (`acp2.js`, `acp2_test.js`), the hosted start
-in `crates/taste-acp/src/relocate.rs`, and next the Tasks rows in
-`crates/taste-app/src/{filetree,window,editor}.rs` for the agent's own
-background list.
+in `crates/taste-acp/src/relocate.rs`, `AgentOwnedTerminals` in
+`crates/taste-acp/src/terminal.rs`, the roster in
+`crates/taste-core/src/shells.rs` (`ShellEntry::terminal`, a control given
+late), the chat step's Stop in `crates/taste-app/src/chat/{rows,model}.rs`,
+and next `chat/subagents.rs` for `subagent_update`.
 
 **Landed:**
 - A refused agent launch keeps the conversation's resume id for the next
@@ -115,8 +117,14 @@ background list.
   journal, the IDE, and the keeper. `HOST_PROTOCOL` is 6, so every running
   host is replaced once its turn ends, whether or not the switch is on.
 
-**In flight:** a live check of v2 against the pinned adapter, then the
-agent's background list as Tasks rows (phase 3).
+- Checked against the pinned adapter, and a turn lived on v2 with the
+  project's credential: the bridge drops the prompt v2 says back, and
+  background output streams. A command the agent runs in the background
+  wears Stop on its chat step under v2 (`tasteTerminalCancel`,
+  `_taste/terminal_cancel`), in place of phase 3's Tasks rows.
+
+**In flight:** `subagent_update` into the fields the Subagents tab reads,
+the one gap before v2 can be on by default.
 
 **For the others:** what the IDE reads from an agent is still v1, and stays
 so: under v2 the host's bridge makes it. A v2 message the bridge has no

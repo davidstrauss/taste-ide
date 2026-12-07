@@ -178,6 +178,10 @@ pub(super) struct Step {
     pub act_output: Option<serde_json::Value>,
     /// Still going, from the last status that said.
     pub running: bool,
+    /// Its command runs on in the background, and the agent says it can
+    /// stop it (`taste_core::agent_host::TERMINAL_CANCEL_META`) until the
+    /// command's end: the step offers Stop where the roster has its shell.
+    pub stoppable: bool,
     /// The dot's tone: `ok`, `fail`, `live`, or `cut` for a call its turn
     /// ended under without saying how it went.
     pub tone: &'static str,
@@ -312,6 +316,20 @@ impl KeptCard {
 /// A moment, RFC 3339, in this machine's local time: `14:02`, or with its
 /// day when `with_day` (`2026-12-01 14:02`). The text itself when it does
 /// not read.
+/// What an update says of whether its call's command can be stopped: yes
+/// when the agent says it can (`TERMINAL_CANCEL_META`), no once the
+/// command has ended (`terminal_exit`), and nothing otherwise.
+fn stoppable_from(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<bool> {
+    let meta = meta?;
+    if meta.contains_key("terminal_exit") {
+        Some(false)
+    } else if meta.contains_key(taste_core::agent_host::TERMINAL_CANCEL_META) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 pub(super) fn local_time(rfc3339: &str, with_day: bool) -> String {
     gtk::glib::DateTime::from_iso8601(rfc3339, None)
         .and_then(|moment| moment.to_local())
@@ -1078,6 +1096,7 @@ impl Model {
                     }
                 }
                 self.note_terminal(&id, update.meta.as_ref());
+                let stoppable = stoppable_from(update.meta.as_ref());
                 let title = update.fields.title.clone();
                 let name = update.fields.name.clone();
                 let input = update.fields.raw_input.clone();
@@ -1094,6 +1113,9 @@ impl Model {
                     update.fields.raw_output,
                     in_transition,
                 );
+                if let Some(stoppable) = stoppable {
+                    self.set_stoppable(&id, stoppable);
+                }
                 self.subagent_tool(
                     &id,
                     name.as_deref(),
@@ -1144,6 +1166,23 @@ impl Model {
             line,
             row,
         });
+    }
+
+    /// Whether step `call`'s command can be stopped, as an update said.
+    fn set_stoppable(&mut self, call: &str, stoppable: bool) {
+        let Some(id) = self.steps.get(call).copied() else {
+            return;
+        };
+        if let Some(Row {
+            kind: Kind::Step(step),
+            ..
+        }) = self.row_mut(id)
+        {
+            if step.stoppable != stoppable {
+                step.stoppable = stoppable;
+                self.changed(id);
+            }
+        }
     }
 
     /// Keep what a shell call printed, when the update reports it.
@@ -1205,6 +1244,7 @@ impl Model {
                         act: None,
                         act_output: None,
                         running: false,
+                        stoppable: false,
                         tone: "live",
                         rebuild_took_the_agent: false,
                         waiting: false,
@@ -2744,6 +2784,55 @@ mod tests {
         let mut model = Model::default();
         model.apply(SessionUpdate::AgentMessageChunk(text(LOST)), true);
         assert_eq!(answers(&model), 0);
+    }
+
+    /// A command the agent moved to the background is stoppable from when
+    /// the agent says it can stop it until the command's end, and the step
+    /// is drawn again each time that changes.
+    #[test]
+    fn a_background_command_is_stoppable_until_it_ends() {
+        let mut model = Model::default();
+        let mut call = ToolCall::new("b1", "sleep 60");
+        call.name = Some("Bash".into());
+        call.kind = ToolKind::Execute;
+        call.status = ToolCallStatus::Completed;
+        model.apply(SessionUpdate::ToolCall(call), false);
+        let stoppable = |model: &Model| {
+            model.rows().iter().find_map(|row| match &row.kind {
+                Kind::Step(step) => Some(step.stoppable),
+                _ => None,
+            })
+        };
+        assert_eq!(stoppable(&model), Some(false));
+        let said = |meta: serde_json::Value| {
+            let serde_json::Value::Object(meta) = meta else {
+                unreachable!()
+            };
+            SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new("b1", ToolCallUpdateFields::new()).meta(meta),
+            )
+        };
+        model.take_changes();
+        model.apply(
+            said(
+                serde_json::json!({ taste_core::agent_host::TERMINAL_CANCEL_META:
+                {"terminal_id": "b1"} }),
+            ),
+            false,
+        );
+        assert_eq!(stoppable(&model), Some(true));
+        assert!(!model.take_changes().is_empty(), "drawn again");
+        model.apply(
+            said(serde_json::json!({"terminal_output": {"terminal_id": "b1", "data": "x"}})),
+            false,
+        );
+        assert_eq!(stoppable(&model), Some(true));
+        model.apply(
+            said(serde_json::json!({"terminal_exit":
+                {"terminal_id": "b1", "exit_code": 0, "signal": null}})),
+            false,
+        );
+        assert_eq!(stoppable(&model), Some(false));
     }
 
     /// A call is the tool its name says, whatever its title: the agent's
