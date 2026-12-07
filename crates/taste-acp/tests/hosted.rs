@@ -534,10 +534,17 @@ async fn a_client_superseded_mid_turn_does_not_stop_the_agent_it_lost() {
     };
     first.prompt("/slow 12 150").unwrap();
     let mut said = Vec::new();
+    // By the journal's number: what the first heard after `have` was read
+    // and before the second took over, the second is sent again, and the
+    // record keeps it once, as this does.
+    let mut seen = std::collections::BTreeSet::new();
     while said.len() < 2 {
         if let SessionEvent::Update(update, numbered) = next(&first).await {
+            let fresh = numbered.as_ref().is_none_or(|n| seen.insert(n.seq));
             record.keep(&update, numbered);
-            said.extend(text(&update));
+            if fresh {
+                said.extend(text(&update));
+            }
         }
     }
     let have = record
@@ -570,8 +577,11 @@ async fn a_client_superseded_mid_turn_does_not_stop_the_agent_it_lost() {
                 break;
             }
             SessionEvent::Update(update, numbered) => {
+                let fresh = numbered.as_ref().is_none_or(|n| seen.insert(n.seq));
                 record.keep(&update, numbered);
-                said.extend(text(&update));
+                if fresh {
+                    said.extend(text(&update));
+                }
             }
             _ => {}
         }
@@ -582,8 +592,11 @@ async fn a_client_superseded_mid_turn_does_not_stop_the_agent_it_lost() {
     loop {
         match next(&second).await {
             SessionEvent::Update(update, numbered) => {
+                let fresh = numbered.as_ref().is_none_or(|n| seen.insert(n.seq));
                 record.keep(&update, numbered);
-                said.extend(text(&update));
+                if fresh {
+                    said.extend(text(&update));
+                }
             }
             SessionEvent::TurnEnded { .. } => break,
             SessionEvent::Closed(e) => panic!("the agent ended under the second: {e:?}"),
