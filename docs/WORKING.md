@@ -97,6 +97,11 @@ v2 work, since `ide_exec`, `task_output`, and `wait` are yours:
   `grep`, `head`, or `tail`, the refusal giving the corrected call. Held
   until the fields and the guidance show whether agents still pipe.
 
+*(ACP v2 stream: landed, as asked, but for the refusal, which is still
+held. `crates/taste-mcp/src/readfilter.rs` is the filter; the task board
+keeps each run's exit code (`TaskBoard::exit_code`), which `task_output`
+and `wait` report; `GUIDANCE_REVISION` is 34.)*
+
 ## Agents' background work, and ACP v2
 
 **Touching:** the agent host's JS in `crates/taste-devcontainer/src/channel.rs`
@@ -105,7 +110,10 @@ in `crates/taste-acp/src/relocate.rs`, `AgentOwnedTerminals` in
 `crates/taste-acp/src/terminal.rs`, the roster in
 `crates/taste-core/src/shells.rs` (`ShellEntry::terminal`, a control given
 late), the chat step's Stop in `crates/taste-app/src/chat/{rows,model}.rs`,
-and next `chat/subagents.rs` for `subagent_update`.
+`ide_exec`, `ide_exec_output`, `task_output`, and `wait` in
+`crates/taste-mcp/src/server.rs` with `readfilter.rs`, the board's exit
+code in `crates/taste-core/src/tasks.rs`, and next `chat/subagents.rs` for
+`subagent_update`.
 
 **Landed:**
 - A refused agent launch keeps the conversation's resume id for the next
@@ -134,6 +142,13 @@ and next `chat/subagents.rs` for `subagent_update`.
   `channel.rs` tests and `transfers::a_burst_is_published_at_the_pace_not_per_file`
   wait on events, or are bounded by the time they took, instead of a
   fixed time.
+
+- An agent's read of a command is narrowed by typed fields, not a pipe:
+  `match`, `context`, `head`, and `tail` on `ide_exec`, `ide_exec_output`,
+  and `task_output`, each answer with the real exit code; the user's Tasks
+  tab shows the whole run. `GUIDANCE_REVISION` 34. With it, the
+  supervisor's config-port test picks its port below the kernel's
+  ephemeral range, where a parallel test's port 0 once took it.
 
 **In flight:** `subagent_update` into the fields the Subagents tab reads,
 the one gap before v2 can be on by default.

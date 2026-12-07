@@ -701,6 +701,8 @@ const REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// One run's record: what it said, how it ended, and how to stop it.
 struct Run {
+    /// How it ended: its exit status, once it has, when it said one.
+    code: Option<i32>,
     lines: Vec<String>,
     state: RunState,
     stop: Option<Arc<tokio::sync::Notify>>,
@@ -737,6 +739,17 @@ impl TaskBoard {
             .unwrap()
             .get(&(env.clone(), name.to_string()))
             .map_or(RunState::Idle, |run| run.state)
+    }
+
+    /// The exit status the last run of `name` ended with: `None` while it
+    /// runs, and for a run that ended without one (a signal, its
+    /// container gone).
+    pub fn exit_code(&self, env: &EnvironmentId, name: &str) -> Option<i32> {
+        self.runs
+            .lock()
+            .unwrap()
+            .get(&(env.clone(), name.to_string()))
+            .and_then(|run| run.code)
     }
 
     /// What the last run of `name` has said so far.
@@ -862,6 +875,7 @@ impl TaskBoard {
         self.runs.lock().unwrap().insert(
             key.clone(),
             Run {
+                code: None,
                 lines: Vec::new(),
                 state: RunState::Running,
                 stop: Some(stop.clone()),
@@ -945,12 +959,15 @@ impl TaskBoard {
             if !batch.is_empty() {
                 board.publish_lines(&key, batch);
             }
-            let (state, last) = match child.wait().await {
+            let waited = child.wait().await;
+            let code = waited.as_ref().ok().and_then(|status| status.code());
+            let (state, last) = match waited {
                 Ok(status) if status.success() => (RunState::Succeeded, "— done —".to_string()),
                 Ok(status) => (RunState::Failed, format!("— failed: {status} —")),
                 Err(e) => (RunState::Failed, format!("— could not run: {e} —")),
             };
             if let Some(run) = board.runs.lock().unwrap().get_mut(&key) {
+                run.code = code;
                 run.state = state;
                 run.stop = None;
             }
@@ -1099,6 +1116,7 @@ impl TaskBoard {
         self.runs.lock().unwrap().insert(
             key.clone(),
             Run {
+                code: None,
                 lines: Vec::new(),
                 state: RunState::Running,
                 stop: Some(stop.clone()),
@@ -1136,6 +1154,7 @@ impl TaskBoard {
             ),
         };
         if let Some(run) = self.runs.lock().unwrap().get_mut(&key) {
+            run.code = code;
             run.state = state;
             run.stop = None;
         }
@@ -1181,6 +1200,7 @@ impl TaskBoard {
         self.runs.lock().unwrap().insert(
             key.clone(),
             Run {
+                code: None,
                 lines: Vec::new(),
                 state: RunState::Running,
                 stop: Some(Arc::new(tokio::sync::Notify::new())),
@@ -1297,6 +1317,7 @@ impl TaskBoard {
             runs.insert(
                 key.clone(),
                 Run {
+                    code: if cut { None } else { code },
                     lines: Vec::new(),
                     state,
                     stop: None,
@@ -1369,6 +1390,7 @@ mod tests {
             board.runs.lock().unwrap().insert(
                 (env.clone(), name.to_string()),
                 Run {
+                    code: None,
                     lines: vec![format!("$ task {name}")],
                     state: RunState::Running,
                     stop: Some(Arc::new(tokio::sync::Notify::new())),
@@ -1660,8 +1682,11 @@ mod tests {
         assert_eq!(board.lines(&env, "build")[0], "$ cargo build");
 
         assert!(!board.forget(&env, "build"), "a running one stays");
+        assert_eq!(board.exit_code(&env, "build"), None, "running: no code yet");
         board.end_external(&env, "build", Some(0));
-        board.end_external(&env, "lint", Some(0));
+        board.end_external(&env, "lint", Some(2));
+        assert_eq!(board.exit_code(&env, "build"), Some(0));
+        assert_eq!(board.exit_code(&env, "lint"), Some(2), "the run's own code");
         assert!(!board.forget(&env, "lint"), "a task's run is not ad hoc");
         assert!(board.forget(&env, "build"));
         assert_eq!(board.state(&env, "build"), RunState::Idle);
@@ -1678,6 +1703,7 @@ mod tests {
             Some(build),
         );
         assert_eq!(board.adhoc_runs(&env).len(), 2);
+        assert_eq!(board.exit_code(&env, "build"), Some(1));
     }
 
     /// The wrapper's report and the tools' names, as the two sides read them.

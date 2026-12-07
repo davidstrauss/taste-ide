@@ -33,6 +33,8 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use taste_core::environment::{self, EnvironmentId};
 use taste_core::Event;
+
+use crate::readfilter::ReadFilter;
 use taste_devcontainer::{EnvironmentRegistry, Supervisor, SupervisorState};
 use taste_flatpak::{Packager, PackagerState};
 use taste_git::{GitWorkspace, PublishMode, PublishOutcome, PublishStatus, RefUpdate};
@@ -469,7 +471,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 33;
+pub const GUIDANCE_REVISION: u32 = 34;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -605,7 +607,11 @@ fn compose_guidance(env: &EnvironmentId, memory: Option<&str>) -> String {
              task_run when the Taskfile has a task for it, else with ide_exec and \
              `run_in_background: true`, with a `description` of a few words. Either puts it \
              on the user's Tasks list with its output and returns at once; a background \
-             command answers with a `task_id`. Do not run such work in the foreground or in \
+             command answers with a `task_id`. Pass a command whole, never through `| grep`, \
+             `| head`, or `| tail`: the user sees what it prints, and a pipe's exit code is \
+             its last stage's. Narrow what you read instead with `match` (a regex), \
+             `context`, `head`, and `tail` on ide_exec, ide_exec_output, and task_output; \
+             each answer carries the command's real `exit_code`. Do not run such work in the foreground or in \
              your own shell: the user cannot see what is busy there. When the user asks \
              about work already running that is on no list (a process started earlier, a \
              job, a deploy), call task_monitor to put it on their list before you answer: \
@@ -1765,7 +1771,7 @@ impl McpServer {
                 board.state(env, &id) != RunState::Running
             })
             .await;
-        let mut report = task_report(board, env, &id, 100);
+        let mut report = task_report(board, env, &id, &ReadFilter::last(100), false);
         report["task_id"] = json!(id);
         report["description"] = json!(adhoc.description());
         if let Some(task) = report.as_object_mut() {
@@ -1867,11 +1873,15 @@ impl McpServer {
                     .map(|line| taste_core::tasks::plain_line(line))
                     .find(|line| !line.trim().is_empty())
                     .unwrap_or_default();
-                json!({
+                let mut row = json!({
                     "task": name,
                     "state": task_state_word(board.state(env, name)),
                     "last_line": last,
-                })
+                });
+                if let Some(code) = board.exit_code(env, name) {
+                    row["exit_code"] = json!(code);
+                }
+                row
             })
             .collect();
         let command_rows: Vec<Value> = commands
@@ -2160,7 +2170,7 @@ impl McpServer {
                 json!({
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "a shell command line, as typed in a terminal, e.g. cargo test --workspace | tail -20" },
+                        "command": { "type": "string", "description": "a shell command line, as typed in a terminal, e.g. cargo test --workspace. Pass it whole: narrow what you read with match and tail, not with a pipe" },
                         "args": {
                             "type": "array",
                             "items": { "type": "string" },
@@ -2168,7 +2178,11 @@ impl McpServer {
                         },
                         "timeout_seconds": { "type": "integer", "description": "how long to wait before handing back a handle (default 60, max 120)" },
                         "run_in_background": { "type": "boolean", "description": "run it on the user's Tasks list and return a task_id at once; task_output reads it, task_stop stops it, and wait with tasks [task_id] returns when it ends" },
-                        "description": { "type": "string", "description": "with run_in_background: what it does, in a few words, as the user's Tasks list shows it (e.g. Build the workspace)" }
+                        "description": { "type": "string", "description": "with run_in_background: what it does, in a few words, as the user's Tasks list shows it (e.g. Build the workspace)" },
+                        "match": { "type": "string", "description": "optional: a regex; you read only the lines it matches (e.g. ^(error|warning)). The command still runs whole, and the user sees all of it" },
+                        "context": { "type": "integer", "description": "with match: lines to keep before and after each match" },
+                        "head": { "type": "integer", "description": "optional: read only the first this many lines (after match)" },
+                        "tail": { "type": "integer", "description": "optional: read only the last this many lines (after match)" }
                     },
                     "required": ["command"]
                 }),
@@ -2182,7 +2196,11 @@ impl McpServer {
                     "type": "object",
                     "properties": {
                         "handle": { "type": "integer", "description": "the handle ide_exec returned" },
-                        "wait_seconds": { "type": "integer", "description": "how long to wait for completion (default 60, max 120)" }
+                        "wait_seconds": { "type": "integer", "description": "how long to wait for completion (default 60, max 120)" },
+                        "match": { "type": "string", "description": "optional: a regex; you read only the lines it matches (e.g. ^(error|warning)). The command still runs whole, and the user sees all of it" },
+                        "context": { "type": "integer", "description": "with match: lines to keep before and after each match" },
+                        "head": { "type": "integer", "description": "optional: read only the first this many lines (after match)" },
+                        "tail": { "type": "integer", "description": "optional: read only the last this many lines (after match)" }
                     },
                     "required": ["handle"]
                 }),
@@ -2597,14 +2615,19 @@ impl McpServer {
         ));
         tools.push(tool(
             "task_output",
-            "A task's last run in this environment, or a background command's: its state \
-             and the last `lines` of its output (default 100, at most 1000).",
+            "A task's last run in this environment, or a background command's: its state, \
+             its exit_code once it has ended, and its output, the last 100 lines unless \
+             match, head, or tail say otherwise. Read the same run again with another \
+             match as often as you like.",
             json!({
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "the task, as task_list names it" },
                     "task_id": { "type": "string", "description": "or the task_id ide_exec or task_monitor returned" },
-                    "lines": { "type": "integer", "description": "how many of the last lines" }
+                    "match": { "type": "string", "description": "optional: a regex; read only the lines it matches (e.g. ^(error|warning))" },
+                    "context": { "type": "integer", "description": "with match: lines to keep before and after each match" },
+                    "head": { "type": "integer", "description": "optional: read only the first this many lines (after match)" },
+                    "tail": { "type": "integer", "description": "optional: read only the last this many lines (after match; default 100)" }
                 }
             }),
         ));
@@ -3249,7 +3272,7 @@ impl McpServer {
                     .as_str()
                     .context(
                         "ide_exec needs a `command`: a shell command line, e.g. \
-                         \"cargo test --workspace | tail -20\"",
+                         \"cargo test --workspace\"",
                     )?;
                 let argv: Vec<String> = args["args"]
                     .as_array()
@@ -3259,6 +3282,9 @@ impl McpServer {
                             .collect()
                     })
                     .unwrap_or_default();
+                // What the agent reads of it, refused before anything runs
+                // when its pattern does not compile (`crate::readfilter`).
+                let filter = ReadFilter::from_args(&args, None)?;
                 // Two forms, told apart by `args`. With none, `command` is
                 // a line as a terminal takes one, and the container's
                 // shell runs it: a pipe, a `&&`, a `cd` are what commands
@@ -3386,7 +3412,14 @@ impl McpServer {
                         command: background_line,
                         description: description.to_string(),
                     };
-                    return self.start_background(env, adhoc, 3).await;
+                    let mut started = self.start_background(env, adhoc, 3).await?;
+                    if ReadFilter::asked(&args) {
+                        started["note"] = json!(
+                            "match, context, head, and tail narrow a read: pass them to \
+                             task_output with this task_id"
+                        );
+                    }
+                    return Ok(started);
                 }
                 let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
                 // This environment's ExecContext: the container the command
@@ -3449,7 +3482,7 @@ impl McpServer {
                     ));
                 }
                 let finished = snapshot.exit_code.is_some();
-                let mut result = exec_result(handle, snapshot);
+                let mut result = exec_result(handle, snapshot, &filter);
                 if finished {
                     self.note_config_change(env, &services, handle, &mut result)
                         .await;
@@ -3461,6 +3494,7 @@ impl McpServer {
                     "this tool needs a `handle`: the number ide_exec returned with its output",
                 )?;
                 let wait = tasks::wait_secs(args["wait_seconds"].as_u64(), 60, 120).max(1);
+                let filter = ReadFilter::from_args(&args, None)?;
                 // Handles are per environment, so one is meaningless in
                 // another's namespace — which is the point: two agents
                 // polling handle 1 collect their own builds.
@@ -3476,7 +3510,7 @@ impl McpServer {
                     .wait(handle, std::time::Duration::ZERO)
                     .await?;
                 let finished = snapshot.exit_code.is_some();
-                let mut result = exec_result(handle, snapshot);
+                let mut result = exec_result(handle, snapshot, &filter);
                 if woke == Woke::Message && !finished {
                     result["next"] = json!(self.woken_by_message(env));
                 }
@@ -4251,7 +4285,7 @@ impl McpServer {
                     })
                     .await;
                 owned.0 = None;
-                let mut report = task_report(board, env, &name, 100);
+                let mut report = task_report(board, env, &name, &ReadFilter::last(100), false);
                 if woke == Woke::Message {
                     report["next"] = json!(self.woken_by_message(env));
                 }
@@ -4289,8 +4323,16 @@ impl McpServer {
                     .as_str()
                     .or(args["name"].as_str())
                     .context("task_output needs `name` (a task) or `task_id`")?;
+                // `lines`, the field before `tail`, is still its default.
                 let lines = lines_arg(&args).clamp(1, 1000);
-                Ok(task_report(&self.workspace.tasks, env, name, lines))
+                let filter = ReadFilter::from_args(&args, Some(lines))?;
+                Ok(task_report(
+                    &self.workspace.tasks,
+                    env,
+                    name,
+                    &filter,
+                    ReadFilter::asked(&args),
+                ))
             }
             "task_stop" => {
                 let name = args["task_id"]
@@ -5899,24 +5941,29 @@ fn task_report(
     board: &taste_core::tasks::TaskBoard,
     env: &EnvironmentId,
     name: &str,
-    lines: usize,
+    filter: &ReadFilter,
+    asked: bool,
 ) -> Value {
     let state = board.state(env, name);
-    let output = board.lines(env, name);
     // Without the terminal's colour: the run is in one so the user's tab
-    // is in colour, and escapes are nothing an agent reads.
-    let tail: Vec<String> = output
+    // is in colour, and escapes are nothing an agent reads — nor matches.
+    let output: Vec<String> = board
+        .lines(env, name)
         .iter()
-        .rev()
-        .take(lines)
-        .rev()
         .map(|line| taste_core::tasks::plain_line(line))
         .collect();
+    let read = filter.apply(&output);
     let mut out = json!({
         "task": name,
         "state": task_state_word(state),
-        "output": tail,
+        "output": read.lines,
     });
+    if let Some(code) = board.exit_code(env, name) {
+        out["exit_code"] = json!(code);
+    }
+    if asked {
+        out["filtered"] = read.counts();
+    }
     if state == taste_core::tasks::RunState::Running {
         out["next"] = json!(format!(
             "still running: wait with tasks [\"{name}\"] returns when it ends, or at once if \
@@ -6221,20 +6268,32 @@ const MAX_REPLY_DESCRIPTION_CHARS: usize = 240;
 /// as a handle rather than a result, and says so in the shape of the
 /// answer: an agent that sees `exit_code` has a finished command, and
 /// there is no reading under which a partial run looks like a passing one.
-fn exec_result(handle: u64, snapshot: crate::exec::Snapshot) -> Value {
-    match snapshot.exit_code {
+fn exec_result(handle: u64, snapshot: crate::exec::Snapshot, filter: &ReadFilter) -> Value {
+    // What the agent reads of each stream, and, when it narrowed them, how
+    // many lines there were (`crate::readfilter`). Unnarrowed, a stream is
+    // given as the command printed it, byte for byte.
+    let (stdout, stderr, filtered) = if filter.is_empty() {
+        (snapshot.stdout.clone(), snapshot.stderr.clone(), None)
+    } else {
+        let stdout = filter.apply_text(&snapshot.stdout);
+        let stderr = filter.apply_text(&snapshot.stderr);
+        let counts = json!({ "stdout": stdout.counts(), "stderr": stderr.counts() });
+        (stdout.text(), stderr.text(), Some(counts))
+    };
+    let mut result = match snapshot.exit_code {
         Some(exit_code) => {
             // Git's refusal to commit without an author comes with its own
             // advice, to set one: what the project needs is said beside it
-            // instead (`NO_AUTHOR`).
+            // instead (`NO_AUTHOR`). Read from the whole output, whatever
+            // the agent narrowed it to.
             let authorless = [&snapshot.stdout, &snapshot.stderr]
                 .iter()
                 .any(|out| out.contains("Author identity unknown"));
             let mut result = json!({
                 "command": snapshot.command,
                 "exit_code": exit_code,
-                "stdout": snapshot.stdout,
-                "stderr": snapshot.stderr,
+                "stdout": stdout,
+                "stderr": stderr,
                 "output_truncated": snapshot.truncated,
                 "failure": snapshot.failure,
             });
@@ -6247,12 +6306,16 @@ fn exec_result(handle: u64, snapshot: crate::exec::Snapshot) -> Value {
             "command": snapshot.command,
             "running": true,
             "handle": handle,
-            "stdout_so_far": snapshot.stdout,
-            "stderr_so_far": snapshot.stderr,
+            "stdout_so_far": stdout,
+            "stderr_so_far": stderr,
             "note": "still running — collect the result with ide_exec_output, \
                      or stop it with ide_exec_kill",
         }),
+    };
+    if let Some(filtered) = filtered {
+        result["filtered"] = filtered;
     }
+    result
 }
 
 /// Bridge stdio ↔ the IDE's MCP socket. Agents get this as a normal MCP
@@ -6477,9 +6540,14 @@ mod tests {
         let refused = exec_result(
             1,
             snapshot("Author identity unknown\n\n*** Please tell me who you are."),
+            &ReadFilter::default(),
         );
         assert_eq!(refused["next"], taste_devcontainer::supervisor::NO_AUTHOR);
-        let other = exec_result(1, snapshot("fatal: not a git repository"));
+        let other = exec_result(
+            1,
+            snapshot("fatal: not a git repository"),
+            &ReadFilter::default(),
+        );
         assert!(other.get("next").is_none(), "{other}");
     }
 
@@ -6518,8 +6586,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "1cd6a843e33a06102c982e5f8f45913819cae606278664d37828e1f3dadea3ac";
-        const AT_REVISION: u32 = 33;
+            "bc55ab7ad2e3989b09a792b1b007ac152822ced96506cecab5398fea236ebec1";
+        const AT_REVISION: u32 = 34;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"
@@ -8846,6 +8914,50 @@ mod tests {
                 .contains("devcontainer_reload"),
             "{edited}"
         );
+    }
+
+    /// A command runs whole and the agent reads what its `match` leaves,
+    /// with the command's own exit code and how many lines there were; a
+    /// pattern that does not compile is refused before anything runs.
+    #[tokio::test]
+    async fn ide_exec_reads_through_a_match_and_keeps_the_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (socket, _workspace) = self_hosted_server(root).await;
+        let mut client = Client::connect(&socket).await;
+        client
+            .send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "ide_exec", "arguments": {
+                    "command": "printf 'compiling\\nerror: one\\n  at a.rs\\nfinished\\n'; exit 3",
+                    "match": "^error", "context": 1}}}))
+            .await;
+        let answer = client
+            .next(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let result: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(result["exit_code"], 3, "{result}");
+        assert_eq!(
+            result["stdout"], "compiling\nerror: one\n  at a.rs\n",
+            "{result}"
+        );
+        assert_eq!(
+            result["filtered"]["stdout"],
+            json!({"lines": 4, "shown": 3, "matched": 1})
+        );
+
+        client
+            .send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "ide_exec", "arguments": {
+                    "command": "touch ran", "match": "(unclosed"}}}))
+            .await;
+        let refused = client
+            .next(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(!root.join("ran").exists(), "nothing ran");
     }
 
     /// A server in the self-hosting shape — an exec target, no podman —

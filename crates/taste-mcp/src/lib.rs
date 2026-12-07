@@ -17,6 +17,7 @@ mod exec;
 mod lsp;
 mod orchestration;
 mod protocol;
+mod readfilter;
 mod server;
 mod tasks;
 

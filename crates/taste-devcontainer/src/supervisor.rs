@@ -7565,9 +7565,11 @@ mod tests {
     #[test]
     fn an_agents_environment_leaves_the_configs_port_to_personal() {
         let dir = tempfile::tempdir().unwrap();
-        // A free number, and a few free above it, in a range no other test
-        // holds.
-        let port = (20_000..60_000)
+        // A free number, and a few free above it, below the kernel's
+        // ephemeral range (32768 up), where every test binding port 0 in
+        // parallel lands: a number found free there was once taken before
+        // Personal published.
+        let port = (20_000..32_000)
             .step_by(97)
             .find(|p| (0..4).all(|i| port_is_free(p + i)))
             .unwrap();
