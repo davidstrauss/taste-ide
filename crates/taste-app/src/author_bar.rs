@@ -252,14 +252,16 @@ impl AuthorBar {
                 };
                 if untouched {
                     *self.filled.borrow_mut() = Some(identity.clone());
-                    self.name.set_text(&identity.name);
-                    self.email.set_text(&identity.email);
+                    refill(&self.name, &identity.name);
+                    refill(&self.email, &identity.email);
                     self.pose_for_probe();
                 }
                 self.widget.set_reveal_child(true);
             }
+            // `filled` stays: an offer that goes away for one refresh and
+            // comes back (a save racing a status read) must find the
+            // fields as typed, and they are compared with it again then.
             None => {
-                *self.filled.borrow_mut() = None;
                 self.save_to.activate(Some(&JUST_THIS.to_variant()));
                 self.widget.set_reveal_child(false);
             }
@@ -372,6 +374,17 @@ fn field(tooltip: &str) -> gtk::Entry {
         .width_chars(1)
         .tooltip_text(tooltip)
         .build()
+}
+
+/// Put `text` in `entry` only when it differs from what is there:
+/// `gtk_editable_set_text` deletes and reinserts even the same text, which
+/// puts the cursor back at the start, and a status refresh (several a
+/// second while an environment starts) offers the same suggestion again
+/// under a cursor the user placed in it.
+fn refill(entry: &gtk::Entry, text: &str) {
+    if entry.text() != text {
+        entry.set_text(text);
+    }
 }
 
 /// `path` with the home folder written `~`, as the user knows it.
