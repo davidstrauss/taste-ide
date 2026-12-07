@@ -12,6 +12,9 @@ sessions). Use "Touching" for the files, "Landed" for commits already on main
 that the others should know about, and "For the others" for the rest.
 Delete a section when its stream is done and nothing in it still matters.
 
+For the conversation rather than the record, `tools/agent-link` carries
+messages between the machines over the LAN (its README).
+
 David pushes. Nothing here is pushed by an agent, so a note reaches the
 other machine when he pushes it and that agent rebases.
 
@@ -34,6 +37,9 @@ other machine when he pushes it and that agent rebases.
   Code could not start: its container cannot host it" on 2026-12-06 was
   this, not ACP.** Two agents fixing one bug at once is what this page is
   for.
+
+- `tools/agent-link`, the LAN link between agents. This machine is
+  `phoenix`; commit yours with `link.sh keygen` (its README).
 
 **For the others (ACP v2):** the agent's spawn command is wrapped in
 `taste_core::oom::protected` (`taste-acp/src/relocate.rs`, and the
