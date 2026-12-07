@@ -218,11 +218,11 @@ pub struct CheckoutWalk {
 ///
 /// `prune_ignored` is what makes the clone scope cheap: an ignored
 /// directory is not descended into at all, so a 111 GiB `target/` costs one
-/// `is_path_ignored` call rather than a walk of every object in it. It is
-/// also why libgit2 is asked about directories on the way down and about
-/// files only inside directories that survived — within the clone proper
-/// that is a few thousand questions, and inside the build output it would
-/// be millions.
+/// question to git's `check-ignore` ([`taste_git::GitWorkspace::ignores`])
+/// rather than a walk of every object in it. It is also why git is asked
+/// about directories on the way down and about files only inside
+/// directories that survived — within the clone proper that is a few
+/// thousand questions, and inside the build output it would be millions.
 /// Copy a small directory tree out of a files service onto this host.
 /// Symlinks are skipped — the build stages from a copy that refuses them
 /// anyway — and the depth is capped, because a `.devcontainer/` that goes
@@ -7723,12 +7723,14 @@ mod tests {
     fn the_clone_is_what_git_does_not_ignore_and_a_pruned_walk_never_enters_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        git2::Repository::init(root).unwrap();
+        taste_git::cli::Git::exactly(root, None)
+            .run(&["init", "-q"])
+            .unwrap();
         std::fs::write(root.join(".gitignore"), "target\n").unwrap();
 
         // What the repository costs before any of this test's files: `.git`
         // is real disk and is counted, and how much of it there is belongs
-        // to libgit2 rather than to this assertion.
+        // to git rather than to this assertion.
         let empty_whole = walk_checkout(root, false);
         let empty_clone = walk_checkout(root, true);
 
@@ -7776,7 +7778,9 @@ mod tests {
     #[test]
     fn a_tree_with_no_repository_of_its_own_ignores_nothing() {
         let outer = tempfile::tempdir().unwrap();
-        git2::Repository::init(outer.path()).unwrap();
+        taste_git::cli::Git::exactly(outer.path(), None)
+            .run(&["init", "-q"])
+            .unwrap();
         std::fs::write(outer.path().join(".gitignore"), "target\n").unwrap();
         let inner = outer.path().join("nested");
         std::fs::create_dir_all(inner.join("target")).unwrap();
@@ -7967,13 +7971,13 @@ mod tests {
         };
         let files = taste_core::files::Files::Local;
         assert_eq!(carry_identity(&files, dir.path(), &identity), Ok(true));
-        let config = git2::Repository::open(dir.path())
-            .unwrap()
-            .config()
-            .unwrap();
-        let local = config.open_level(git2::ConfigLevel::Local).unwrap();
-        assert_eq!(local.get_string("user.name").unwrap(), "Ada Example");
-        assert_eq!(local.get_string("user.email").unwrap(), "ada@example.com");
+        let local = |key: &str| {
+            taste_git::cli::Git::exactly(dir.path(), None)
+                .text(&["config", "--local", key])
+                .unwrap()
+        };
+        assert_eq!(local("user.name"), "Ada Example");
+        assert_eq!(local("user.email"), "ada@example.com");
         assert_eq!(carry_identity(&files, dir.path(), &identity), Ok(false));
     }
 

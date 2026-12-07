@@ -323,8 +323,10 @@ git host-side and their own shell executes it.
 
 What blunts it: `core.hooksPath` (`taste_core::policy::agent_git_config`)
 points agent git at an empty path, so a repo cannot hijack the agent's
-commits either; and the IDE's own git is libgit2 (`taste-git`), which does
-not run hooks for the operations it performs. What would close it is a
+commits either; and the IDE's own git is the host's `git` run through
+`taste_git::cli`, with `core.hooksPath=/dev/null` and no filter or merge
+driver the repository names, so it runs no hooks for the operations it
+performs. What would close it is a
 `.git`-aware confinement that rootless podman's single-uid mapping cannot
 express today. Worth knowing rather than worth pretending about.
 
@@ -600,7 +602,7 @@ The escape hatch (direct SDK embedding) follows the same topology.
 | `taste-core` | Shared state, event bus, workspace model, config. No GTK. |
 | `taste-acp` | ACP client: agent registry, subprocess lifecycle, session model, the SDK escape hatch trait. No GTK. |
 | `taste-authproxy` | HTTP proxy holding the Anthropic credential so agent processes hold only a revocable placeholder. Serves loopback, plus any byte stream handed to `serve_stream` — which is how a relocated agent reaches it, over its environment's channel, from inside a container that can neither route to the IDE's loopback nor dial a socket the IDE bound. On by default; `TASTE_AUTH_PROXY=0` opts out. No GTK. |
-| `taste-git` | Status/stage/unstage/commit/push over libgit2, the `refs/taste/*` substrate (compare-and-swap writes that touch neither HEAD, index nor working tree). No GTK. |
+| `taste-git` | Status/stage/unstage/commit/push over the host's `git`, run one constrained way (`cli`: no hooks, no drivers, no machine config) in either object format, and the `refs/taste/*` substrate (compare-and-swap writes that touch neither HEAD, index nor working tree). No GTK. |
 | `taste-devcontainer` | devcontainer.json discovery, config-change detection, Podman lifecycle state machine, the **environment channel** (`channel`) that carries the IDE's services into a container that may not dial out to them, and the **substrate** (`substrate`, `machine`) that decides *which* podman all of that reaches. No GTK. |
 | `taste-flatpak` | Flatpak manifest discovery and the build→install→launch pipeline (user-triggered only). No GTK. |
 | `taste-mcp` | MCP server exposing IDE state and control tools. No GTK. |
@@ -706,8 +708,8 @@ copy, like every agent environment's, lives in the workspace's VM, and
 the folder the user opened is its git peer. So every pane that reads
 files does it through `taste_core::files::Files` — this host's filesystem
 or the VM's files service, one API — and every working-tree operation
-the tree offers goes through `taste_devcontainer::Worktree`, libgit2 here
-and `git` beside the files there. The git views that read refs (log,
+the tree offers goes through `taste_devcontainer::Worktree`, the host's
+`git` through `taste_git` here and `git` beside the files there. The git views that read refs (log,
 branches, ahead/behind, review, and the fetch and push that carry
 the user's keys) read the peer. `Workspace::checkout_path()` is what the
 tree lists and the editor opens; `Workspace::root()` is the folder, and
@@ -995,7 +997,7 @@ no-op at every other width.
   review nobody left. **Open Review**, on the Environments row's `⋮` menu, is
   what aims it here; the judgment is on the review *tab* the list opens
   (`editor.rs`), under the line that says which two things are being
-  compared — so merge (host-side libgit2, computed in the object database
+  compared — so merge (the host's git, computed in the object database
   and refused whole if it would conflict) is unreachable until
   a file of the branch is on screen. The console does the git and keeps the
   mergedness, and hands it to whatever tab is showing that branch.
@@ -2374,7 +2376,7 @@ Tool surface:
   environments only. Publish fetches one branch out of the caller's clone
   into the main checkout at `agents/<env>` — the environment's one branch
   of record, derived from its id, moved by every publish — host-side,
-  libgit2, no hooks. A publish that does not build on the last one
+  the host's git through `taste_git::cli`, no hooks. A publish that does not build on the last one
   replaces it, asking nobody, and says in `replaced_commits` how many it
   replaced: the branch is the environment's own, and its rewrites are not
   the user's to approve (David, 2026-10-17: "I don't need to review these

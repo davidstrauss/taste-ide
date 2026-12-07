@@ -2,18 +2,18 @@
 //!
 //! The file tree is the git interface (ARCHITECTURE.md), and every one of
 //! its verbs — status, stage, unstage, commit, discard, switch, stash — is
-//! about a working tree. On this host that is libgit2 through
-//! [`taste_git::GitWorkspace`], as it always was. For a checkout in a VM
-//! there is no working tree here to open, so the same verbs run as `git`
-//! beside the files, through the files service, and only their output
-//! comes back. [`Worktree`] is one value for both, so the panes ask one
+//! about a working tree. On this host that is the host's `git` through
+//! [`taste_git::GitWorkspace`] (libgit2 until 2026-12-06). For a checkout
+//! in a VM there is no working tree here to open, so the same verbs run as
+//! `git` beside the files, through the files service, and only their
+//! output comes back. [`Worktree`] is one value for both, so the panes ask one
 //! question and never know which arm answered.
 //!
 //! # What stays on the peer
 //!
 //! Everything about **refs and history** — branches, ahead/behind, the
 //! upstream, review, publish, push, fetch — reads the peer on this
-//! host, where libgit2 has always read it and where the user's remote and
+//! host, where the IDE has always read it and where the user's remote and
 //! keys are. A remote working tree changes refs (a commit, a switch), so a
 //! [`Worktree::Remote`] carries `after_ref_change`: what the registry does
 //! to bring the peer up to date when one of those has happened, which is a
@@ -127,7 +127,7 @@ fn succeeded(out: ExecOutput) -> Result<String> {
 /// The working tree of one environment, on this host or in a VM.
 #[derive(Clone)]
 pub enum Worktree {
-    /// On this host, at this path: libgit2.
+    /// On this host, at this path: [`taste_git::GitWorkspace`].
     Local(PathBuf),
     /// In a VM, at this path there: `git` through the files service.
     Remote {
@@ -684,7 +684,7 @@ impl Worktree {
     ///
     /// With the repository's attributes read, so git's own conversions —
     /// `ident`, `text` and `eol`, `working-tree-encoding` — are undone
-    /// before a file is compared, as the user's git and libgit2 do. Without
+    /// before a file is compared, as the user's own git does. Without
     /// them every file php-src marks `ident` read as modified, its
     /// `$Id: <blob> $` lines against the committed `$Id$` (2026-10-26).
     /// What a repository's config could run in their place, a filter
@@ -984,7 +984,7 @@ impl Worktree {
     /// `restore` refuses it; there HEAD's version goes back over the index
     /// and the file both, which resolves it (`git checkout HEAD -- path`,
     /// which every Discard used to be). A path the index does not have is
-    /// left alone, as libgit2 leaves it.
+    /// left alone, as the local arm leaves it.
     pub fn restore_file(&self, rel: &Path) -> Result<()> {
         match self {
             Worktree::Local(_) => self.local()?.restore_file(rel),
@@ -1959,25 +1959,21 @@ mod tests {
             .is_ok()
     }
 
-    fn repo_with_commit(root: &Path) -> git2::Repository {
-        let repo = git2::Repository::init(root).unwrap();
+    /// A repository on `main` with `a.txt` and `b.txt` committed, its
+    /// author `t <t@t>` in its own config.
+    fn repo_with_commit(root: &Path) {
         std::fs::write(root.join("a.txt"), "a\n").unwrap();
         std::fs::write(root.join("b.txt"), "b\n").unwrap();
-        let mut index = repo.index().unwrap();
-        index
-            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
-            .unwrap();
-        index.write().unwrap();
-        {
-            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-            let sig = git2::Signature::now("t", "t@t").unwrap();
-            repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
-                .unwrap();
-            let mut config = repo.config().unwrap();
-            config.set_str("user.name", "t").unwrap();
-            config.set_str("user.email", "t@t").unwrap();
+        let git = taste_git::cli::Git::exactly(root, None);
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@t"],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "base"],
+        ] {
+            git.run(args).unwrap();
         }
-        repo
     }
 
     /// Sync Ignored Files on a directory and on a file: each a line in the
@@ -2177,7 +2173,7 @@ mod tests {
     /// arm here is the local files service running `git`, which is the
     /// keeper's shape with the VM taken out.
     #[test]
-    fn the_remote_arm_answers_like_libgit2() {
+    fn the_remote_arm_answers_like_the_local_one() {
         if !git_present() {
             eprintln!("SKIP: no git");
             return;

@@ -398,8 +398,9 @@ impl GitWorkspace {
     /// this environment moves that one ref. `source_branch` is the branch in
     /// the clone to take (`None` = whatever its HEAD is on), and the
     /// fast-forward/divergence/force semantics are
-    /// [`GitWorkspace::publish_from`]'s unchanged — host-side libgit2, no
-    /// hooks, no working tree touched on either side.
+    /// [`GitWorkspace::publish_from`]'s unchanged — the host's git through
+    /// the constrained runner, no hooks, no working tree touched on either
+    /// side.
     pub fn publish_env(
         &self,
         source_repo: &Path,
@@ -412,7 +413,7 @@ impl GitWorkspace {
 
         // A leftover `agents/<env>/<topic>` makes `agents/<env>` unwritable
         // — git cannot hold a ref and a directory of the same name — so say
-        // that in words rather than letting libgit2 report a lock failure.
+        // that in words rather than letting git report a lock failure.
         let nested = format!("{}/", env_branch(env));
         let blocking: Vec<String> = self
             .branches_matching(&nested)?
@@ -676,11 +677,6 @@ mod tests {
         head(dir)
     }
 
-    /// The formats the tests of `publish_env` and the branch listing run
-    /// in until `mediate.rs` and `refs.rs`, which they call, have moved to
-    /// the git command (batch 6: then this is [`FORMATS`]).
-    const UNTIL_PUBLISH_MOVES: [&str; 1] = ["sha1"];
-
     /// A hub (the user's checkout, on `main` with one commit) and a clone
     /// of it in an environment's directory.
     fn hub_and_clone(
@@ -757,7 +753,7 @@ mod tests {
     /// ref rather than leaving two behind.
     #[test]
     fn publishing_twice_moves_one_branch() {
-        for format in UNTIL_PUBLISH_MOVES {
+        for format in FORMATS {
             let (_hub_dir, hub, _clone_dir, clone_path) = hub_and_clone(format);
             let first = commit(&clone_path, "work", "one\n");
 
@@ -795,7 +791,7 @@ mod tests {
     /// destination, not its mechanism.
     #[test]
     fn publish_env_runs_no_hooks() {
-        for format in UNTIL_PUBLISH_MOVES {
+        for format in FORMATS {
             let (hub_dir, hub, _clone_dir, clone_path) = hub_and_clone(format);
             let marker = hub_dir.path().join("hook-ran");
             for repo_dir in [hub_dir.path(), clone_path.as_path()] {
@@ -839,7 +835,7 @@ mod tests {
     /// words — this is the one place a user meets the dead generation.
     #[test]
     fn a_dead_generation_branch_is_reported_not_worked_around() {
-        for format in UNTIL_PUBLISH_MOVES {
+        for format in FORMATS {
             let (hub_dir, hub, _clone_dir, clone_path) = hub_and_clone(format);
             commit(&clone_path, "work", "one\n");
             // A leftover from the previous generation, pointing at whatever
@@ -870,7 +866,7 @@ mod tests {
 
     #[test]
     fn env_branches_pair_each_environment_with_its_relation() {
-        for format in UNTIL_PUBLISH_MOVES {
+        for format in FORMATS {
             let (hub_dir, hub, _clone_dir, clone_path) = hub_and_clone(format);
             commit(&clone_path, "work", "one\n");
             land(

@@ -122,8 +122,8 @@ How Taste meets it:
 - **What is left is written down**, not implied: the residual list in
   [docs/ENVIRONMENTS.md](docs/ENVIRONMENTS.md) → "The residual, as it
   stands" names every host process that still parses project-controlled
-  bytes — the host `git` fetching from the VM, libgit2 fast-forwarding
-  your folder, WebKit on a dev server's page, qemu itself.
+  bytes — the host `git` fetching from the VM and fast-forwarding your
+  folder, WebKit on a dev server's page, qemu itself.
 
 Compared with the IDEs most people are coming from, as they work by
 default and as their own documentation describes them:

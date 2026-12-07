@@ -3,10 +3,9 @@
 //! 40 hex digits for SHA-1, 64 for SHA-256, kept as the lowercase hex
 //! `git` prints. Two of different lengths are never equal, which is right:
 //! they are names in different repositories. This is `taste_git::Oid`,
-//! and the only object-id type the crate hands out; libgit2's, which is
-//! twenty bytes and so SHA-1 only, stays inside the bodies that still run
-//! on libgit2 until the last of them has moved to the git command
-//! (docs/spikes/git-cli.md → "The type that changes").
+//! and the only object-id type the crate has: until 2026-12-06 it was
+//! libgit2's, twenty bytes and so SHA-1 only (docs/spikes/git-cli.md →
+//! "The type that changes").
 //!
 //! **Kept in a fixed buffer rather than a `String`**, so it is `Copy` as
 //! libgit2's was: every caller that passed one by value, compared two, or
@@ -98,26 +97,6 @@ impl Oid {
         let digits = self.as_str();
         &digits[..n.min(digits.len())]
     }
-
-    /// libgit2's name for a name of ours. Only the tests still
-    /// build fixtures with libgit2; batch 6 converts them and removes this.
-    #[cfg(test)]
-    pub(crate) fn from_git2(oid: git2::Oid) -> Oid {
-        Oid::parse(&oid.to_string()).expect("libgit2 prints a SHA-1 name")
-    }
-
-    /// Ours as libgit2's, refused for a SHA-256 name, which libgit2 cannot
-    /// hold. Batch 6 removes this with the last of libgit2.
-    #[cfg(test)]
-    pub(crate) fn to_git2(self) -> Result<git2::Oid> {
-        if self.is_sha256() {
-            bail!(
-                "{} is a SHA-256 object name, which the IDE's git library cannot read",
-                self.short(12)
-            );
-        }
-        Ok(git2::Oid::from_str(self.as_str())?)
-    }
 }
 
 impl PartialEq for Oid {
@@ -191,19 +170,6 @@ mod tests {
         for bad in ["", "abc", &"g".repeat(40), &"a".repeat(41)] {
             assert!(Oid::parse(bad).is_err(), "{bad}");
         }
-    }
-
-    /// The bridge to libgit2 carries a SHA-1 name both ways and refuses a
-    /// SHA-256 one by name.
-    #[test]
-    fn the_bridge_to_libgit2_carries_sha1_and_refuses_sha256() {
-        let sha1 = Oid::parse(&"ab".repeat(20)).unwrap();
-        let raw = sha1.to_git2().unwrap();
-        assert_eq!(raw.to_string(), sha1.as_str());
-        assert_eq!(Oid::from_git2(raw), sha1);
-        let sha256 = Oid::parse(&"ab".repeat(32)).unwrap();
-        let refused = sha256.to_git2().unwrap_err().to_string();
-        assert!(refused.contains("SHA-256"), "{refused}");
     }
 
     #[test]

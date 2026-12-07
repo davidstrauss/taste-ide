@@ -30,7 +30,6 @@ tempfile = "3"
 taste-devcontainer.workspace = true
 taste-flatpak.workspace = true
 taste-mcp.workspace = true
-git2.workspace = true
 # The relocation test stands up a mock upstream so the live auth chain can
 # be exercised without spending a token.
 bytes.workspace = true

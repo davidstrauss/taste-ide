@@ -608,42 +608,44 @@ mod tests {
         }
     }
 
-    /// The parent's remotes and a submodule's, each URL once. On SHA-1
-    /// only for now: the submodules are listed by `GitWorkspace::submodules`
-    /// (lib.rs), which reads them through libgit2 until its own batch.
+    /// The parent's remotes and a submodule's, each URL once.
     #[test]
     fn a_fetch_reaches_every_remote_and_each_submodules_once() {
-        let repo = crate::cli::fixtures::repository("sha1");
-        let git = git_in(repo.path());
-        // No upstream for the branch: what a fetch reaches is still every
-        // remote, which is what the keys are prepared for.
-        git.run(&["remote", "add", "origin", "git@github.com:example/app.git"])
+        for format in FORMATS {
+            let repo = crate::cli::fixtures::repository(format);
+            let git = git_in(repo.path());
+            // No upstream for the branch: what a fetch reaches is still
+            // every remote, which is what the keys are prepared for.
+            git.run(&["remote", "add", "origin", "git@github.com:example/app.git"])
+                .unwrap();
+            git.run(&["remote", "add", "fork", "ssh://git@example.org/me/app.git"])
+                .unwrap();
+            fs::write(
+                repo.path().join(".gitmodules"),
+                "[submodule \"lib\"]\n\tpath = lib\n\turl = git@github.com:example/lib.git\n",
+            )
             .unwrap();
-        git.run(&["remote", "add", "fork", "ssh://git@example.org/me/app.git"])
-            .unwrap();
-        fs::write(
-            repo.path().join(".gitmodules"),
-            "[submodule \"lib\"]\n\tpath = lib\n\turl = git@github.com:example/lib.git\n",
-        )
-        .unwrap();
-        let lib = repo.path().join("lib");
-        fs::create_dir(&lib).unwrap();
-        let sub = git_in(&lib);
-        sub.run(&["init", "-q"]).unwrap();
-        sub.run(&["remote", "add", "origin", "git@github.com:example/lib.git"])
-            .unwrap();
-        // The same URL as the parent's fork: listed once.
-        sub.run(&["remote", "add", "mine", "ssh://git@example.org/me/app.git"])
-            .unwrap();
-        let ws = GitWorkspace::discover(repo.path()).unwrap();
-        assert_eq!(
-            ws.fetch_urls(),
-            [
-                "ssh://git@example.org/me/app.git",
-                "git@github.com:example/app.git",
-                "git@github.com:example/lib.git",
-            ]
-        );
+            let lib = repo.path().join("lib");
+            fs::create_dir(&lib).unwrap();
+            let sub = git_in(&lib);
+            sub.run(&["init", "-q", &format!("--object-format={format}")])
+                .unwrap();
+            sub.run(&["remote", "add", "origin", "git@github.com:example/lib.git"])
+                .unwrap();
+            // The same URL as the parent's fork: listed once.
+            sub.run(&["remote", "add", "mine", "ssh://git@example.org/me/app.git"])
+                .unwrap();
+            let ws = GitWorkspace::discover(repo.path()).unwrap();
+            assert_eq!(
+                ws.fetch_urls(),
+                [
+                    "ssh://git@example.org/me/app.git",
+                    "git@github.com:example/app.git",
+                    "git@github.com:example/lib.git",
+                ],
+                "{format}"
+            );
+        }
     }
 
     const AGENT_REF: &str = "refs/heads/agents/env-1/topic";

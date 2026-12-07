@@ -98,8 +98,7 @@ environment, forever.
 
 **A clone shares no inode with anything, and that is a boundary
 requirement.** A local clone's default is to hardlink the whole of
-`.git/objects` — libgit2 does it exactly as `git clone --local` does, and
-it is normally free. It is not free here. Every clone is bind-mounted into
+`.git/objects` — `git clone --local` does, and it is normally free. It is not free here. Every clone is bind-mounted into
 a container with `:Z`, and `:Z` means *relabel this tree with a custom
 SELinux MCS category*; a label belongs to the **inode**, so relabelling
 one end of a hardlink relabels the other. Starting one environment
@@ -115,13 +114,13 @@ metadata on files in `~`, through inodes nobody meant to share. And *the
 boundary is the host, not the agent*: so the fix is to stop the sharing,
 not to drop `:Z` to a shared label — the private label is what keeps one
 environment's checkout out of another container's reach, and it was doing
-its job. `taste_git::clone_local` passes `CloneLocal::NoLinks`, which
-still bypasses the git-aware transport (no negotiation over a path on the
+its job. `taste_git::clone_local` runs `git clone --local
+--no-hardlinks`, which still bypasses the git-aware transport (no negotiation over a path on the
 same disk) and copies the objects rather than linking them; one object
 store per environment on disk is the honest price of an environment being
 a separate world.
 
-`taste_git::unshare_inodes` holds that postcondition whatever libgit2
+`taste_git::unshare_inodes` holds that postcondition whatever the clone
 did, and repairs the clones made before any of this was known: `reconcile`
 runs it over every restored environment at startup, before anything mounts
 one. It is idempotent and costs one `stat` per file in `.git` once there
@@ -765,8 +764,10 @@ sharp edge in any "local GitHub" design is shared writable git: a
 container that can write another repo's `.git` can plant hooks the
 user's host-side git later executes — a host-boundary crossing — or
 corrupt refs other environments depend on. So all inter-repo git flows
-run **host-side, in the IDE, via libgit2** (which executes no hooks),
-between two repos only the IDE can see as a pair:
+run **host-side, in the IDE, via the host's `git` run one constrained
+way** (`taste_git::cli`: no hooks, no filter or merge drivers, no machine
+config; a fetch from a path runs `upload-pack`, git's own server for
+untrusted repositories), between two repos only the IDE can see as a pair:
 
 - **Publish** (agent → user): the agent commits in its clone, then calls
   the `publish` MCP tool. The IDE fetches that branch from the env clone
@@ -829,7 +830,7 @@ Consequences worth stating:
   an environment integrating N others' work — an integration environment the
   coordinator creates — merges N branches and publishes the
   result as *its own* branch of record.
-- The mediation itself is untouched: host-side libgit2, no hooks, no
+- The mediation itself is untouched: host-side git, no hooks, no
   working tree moved on either side, fast-forward by default with force
   gated on the user.
 - **Review is fast-forward only, in both directions.** The user merges
@@ -3787,8 +3788,9 @@ it — but it is what stands today, and it is what stands for any project
 the user keeps locally:
 
 - **The IDE parses attacker-controlled bytes on the host.**
-  `devcontainer.json`, git objects through libgit2, markdown through
-  pulldown-cmark, source through GtkSourceView, `.editorconfig` through
+  `devcontainer.json`, what the host's `git` prints about git objects
+  (the objects themselves git parses, in a process of its own), markdown
+  through pulldown-cmark, source through GtkSourceView, `.editorconfig` through
   `ec4rs`, and — the widest of them — **WebKitGTK rendering whatever a
   project's dev server serves** on the port tab's browser face. No
   substrate helps here: the process doing the parsing is the IDE.
@@ -3893,20 +3895,22 @@ they do not run.
   ref names; that is git's own protocol, built for untrusted peers, and
   it runs no hooks. Objects and refs are the only things that cross:
   never `.git/hooks`, `.git/config`, or a filter definition.
-- **libgit2 writes the folder's working tree** when it fast-forwards a
-  clean folder to what the VM has (`taste_git::merge`). No hooks, no
-  external filter drivers, git's own path checks on `.git`; a checkout
-  bug in libgit2 would be exposed here, on commits the VM already holds.
-  The IDE's own writes from VM data (the mirror and `adopt_first_commit`)
-  do not go through libgit2's checkout and carry
+- **The host's `git` writes the folder's working tree** when it
+  fast-forwards a clean folder to what the VM has (`taste_git::merge`,
+  `read-tree -m -u` through `taste_git::cli`). No hooks, no filter or
+  merge drivers, git's own path checks on `.git`; a checkout bug in git
+  would be exposed here, on commits the VM already holds. (libgit2 did
+  this until 2026-12-06.) The IDE's own writes from VM data (the mirror
+  and `adopt_first_commit`) do not go through git's checkout and carry
   their own checks (`taste_git::beneath`).
 - **Your own Push and Pull run the host `git` with your config and your
   keys**, against your remotes. That is the point — the credential never
   enters the VM — and it means your `.gitconfig` (aliases, a hooks path,
   helpers) applies to those two operations. The folder's hooks are yours,
   never the project's: nothing copies them from the VM.
-- **libgit2 reads the peer's objects** for the log, the branches, the
-  ahead/behind, and the review diffs — bytes the VM's git produced.
+- **The host's `git` reads the peer's objects** for the log, the
+  branches, the ahead/behind, and the review diffs — bytes the VM's git
+  produced.
 - **The IDE renders what it reads through the files service**: source
   through GtkSourceView, markdown through pulldown-cmark,
   `devcontainer.json` through serde (vetted, but parsed first),
@@ -4655,8 +4659,8 @@ VM is the working copy of record, and the panes read it —
 (`git check-ignore` beside the files answers what the walk here decided
 from `.gitignore`); status, stage, unstage, discard, commit, switch,
 stash, unstash, conflict sides, and rebase go through
-`taste_devcontainer::Worktree`, one call per operation, libgit2 here and
-`git` there; the editor opens, reloads, saves, reverts, and diffs against
+`taste_devcontainer::Worktree`, one call per operation, the host's `git`
+here and `git` there; the editor opens, reloads, saves, reverts, and diffs against
 HEAD through the checkout's files, and reopens its clean tabs at the new
 place when the checkout moves; content search and the file index are
 `rg` beside the files; the semantic index is built over `Files`; Dispatch
@@ -4991,7 +4995,7 @@ Detailed sequencing lives in ROADMAP.md. In outline:
    in one `taste_core::environment` module; per-env volumes, ExecContexts,
    staging and sockets; images keyed by build hash and shared;
    `taste.workspace`/`taste.env` labels with reconciliation by label; the
-   clone lifecycle (`create` clones with libgit2, `destroy` enumerates
+   clone lifecycle (`create` clones without hooks, `destroy` enumerates
    unpublished work first); old-scheme containers and images swept and
    reported once; tagged devcontainer events with every subscriber
    rewritten; WorkspaceState v3 (`ChatEntry::environment`, environment
@@ -5016,9 +5020,10 @@ Detailed sequencing lives in ROADMAP.md. In outline:
    with slugs the clone directory already carries would make it a second
    inventory that can disagree with the first.
 3a. ~~**Mediated git plumbing**~~ — **shipped.** `publish_from` /
-   `update_refs_from` between two local paths, libgit2 only (a `git fetch`
-   would run the other repository's hooks — the host-boundary crossing this
-   design refuses); `refs/taste/*` read/write without HEAD, index or
+   `update_refs_from` between two local paths, libgit2 only when it
+   shipped (the host's constrained `git` since 2026-12-06, whose fetch from
+   a path runs none of the other repository's hooks — the host-boundary
+   crossing this design refuses); `refs/taste/*` read/write without HEAD, index or
    working tree; branch enumeration by prefix with ahead/behind.
 3b. ~~**Mediated publish + review inbox**~~ — **shipped, and the inbox
    half has since been REPLACED by the review lifecycle (phase 9); what

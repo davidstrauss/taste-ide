@@ -120,3 +120,38 @@ runs them on a SHA-1 and a SHA-256 repository made by `git` itself.
   pinned libgit2's answer is corrected rather than kept.
 - **Zanjero's checkout.** Personal's checkout in that VM was seeded from
   the stand-in; it is thrown away and placed again once batch 5 lands.
+
+## Status
+
+**Landed, 2026-12-06.** Every git operation the IDE runs on this host goes
+through `taste_git::cli`, and libgit2 is out of the build: no crate depends
+on `git2`, and the tests make their repositories with `git` itself, each
+migrated operation in a SHA-1 and a SHA-256 repository.
+
+What it changed in behaviour:
+
+- **git's answers won.** Where libgit2 and git disagreed — ignore rules,
+  line endings, submodules, an `ident` file's length — the IDE now says
+  what the user's terminal says, and the tests that pinned libgit2's
+  answer were corrected rather than kept.
+- **A repository is unreadable only when git refuses it.**
+  `taste_git::private::unreadable_repository` asks `git rev-parse
+  --git-dir` and gives git's own words when it fails — an extension the
+  host's git does not know, a config it cannot parse, a git too old for
+  the object format. A SHA-256 or reftable repository is a repository like
+  any other: it is never given a private stand-in, `place_primary` places
+  it, and the file tree shows it once Personal's checkout is in the VM.
+  The file tree still waits for the VM before showing Personal's git.
+- **Placement keeps the format.** The repository a checkout in the VM is
+  seeded into is made with `--object-format` of the one it is seeded
+  from — Personal's from the folder, an agent environment's from its
+  peer, a submodule's staging repository from the folder's clone — since
+  git refuses a push between two formats.
+- **A driver the repository names is never run.** Filter drivers are
+  emptied for the commands that touch the working tree, and a merge whose
+  file has a merge driver the repository's attributes name comes back
+  conflicted, nothing written, rather than running it (David, 2026-12-06).
+
+Still to do: **zanjero's checkout** in its VM was seeded from the stand-in
+and is to be thrown away and placed again, now that placement carries a
+SHA-256 folder's own history.

@@ -2710,16 +2710,11 @@ mod tests {
         }
     }
 
-    /// The formats the test of `track_personal` runs in until `mediate.rs`,
-    /// whose fetch it makes, has moved to the git command (batch 6: then
-    /// this is [`FORMATS`]).
-    const UNTIL_FETCH_MOVES: [&str; 1] = ["sha1"];
-
     /// An environment's peer pulls from Personal: the branch's upstream
     /// becomes `personal/<branch>`, its push remote stays where it was.
     #[test]
     fn a_peer_branch_pulls_from_personal_and_pushes_where_it_did() {
-        for format in UNTIL_FETCH_MOVES {
+        for format in FORMATS {
             let folder = repository(format);
             let main = "main";
             run(folder.path(), &["update-ref", "refs/taste/vm/main", "HEAD"]);

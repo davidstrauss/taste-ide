@@ -862,8 +862,8 @@ pub struct FileTree {
     /// works.
     git_refused_since: RefCell<Option<std::time::Instant>>,
     /// Personal's checkout is still on this host, so its git waits for the
-    /// VM ([`FileTree::apply_awaiting`]); inside, why the repository cannot
-    /// be read at all, when that is the reason.
+    /// VM ([`FileTree::apply_awaiting`]); inside, why the host's git
+    /// refuses the repository, when that is the reason.
     awaiting: RefCell<Option<Option<String>>>,
     unreachable_retry_armed: Cell<bool>,
 }
@@ -5281,8 +5281,8 @@ impl FileTree {
         }
         // The diff of the WORKING tree's index, which is in the VM when
         // the checkout is: the peer's index is not where staging happens.
-        // Off the main thread, since for a remote checkout it is a `git`
-        // through the keeper and not a libgit2 call.
+        // Off the main thread, since it is a `git` either way: on this host,
+        // or through the keeper for a remote checkout.
         let worktree = self.worktree();
         button.set_sensitive(false);
         let weak = Rc::downgrade(self);
@@ -6500,14 +6500,13 @@ impl FileTree {
         let project_root = self.workspace.root().to_path_buf();
         // Personal's git is the checkout's in the VM, and shown from there
         // only: before that checkout is placed, the folder on this host is
-        // not what the panes will act on, and libgit2 reading it there is
-        // what told a SHA-256 clone it was no repository and offered to
-        // initialize one (David, 2026-12-06: "I would hold off on showing
-        // git status until it can all run in the VM"). A probe opens a
-        // folder on this host on purpose, and keeps its status.
+        // not what the panes will act on (David, 2026-12-06: "I would hold
+        // off on showing git status until it can all run in the VM"). A
+        // probe opens a folder on this host on purpose, and keeps its
+        // status.
         //
         // `TASTE_PROBE_AWAITING` poses it anyway: `=1` as a start shows it,
-        // `=sha256` as a repository the IDE cannot read does.
+        // `=refused` as a repository the host's git refuses does.
         let posed = std::env::var("TASTE_PROBE_AWAITING").ok();
         let awaiting = self.watching.borrow().is_none()
             && worktree.is_local()
@@ -6521,7 +6520,9 @@ impl FileTree {
             let handle = crate::runtime::runtime().spawn_blocking(move || {
                 if awaiting {
                     return Err(StatusFail::Awaiting(match posed.as_deref() {
-                        Some("sha256") => Some("uses SHA-256 object IDs".to_string()),
+                        Some("refused") => {
+                            Some("unknown repository extension found: frobnicate".to_string())
+                        }
                         Some(_) => None,
                         None => taste_git::private::unreadable_repository(&root),
                     }));
@@ -6675,7 +6676,8 @@ impl FileTree {
     /// Personal's checkout is not in the VM yet, so there is no git to show:
     /// the branch, the sync tools, and the git filters give way to a line
     /// saying what comes first — the environment's own words while it comes
-    /// up — or, for a repository the IDE cannot read, why git stays off.
+    /// up — or, for a repository the host's git refuses, that it does, and
+    /// git's own reason as the tooltip.
     /// Never Initialize Repository: a folder this is said of may be a
     /// repository already.
     fn apply_awaiting(self: &Rc<Self>, root: &Path, unreadable: Option<String>) {
@@ -6687,13 +6689,9 @@ impl FileTree {
         // tooltip.
         let (words, whole) = match &unreadable {
             Some(why) => (
-                if why.contains("SHA-256") {
-                    "Git is off: a SHA-256 repository".to_string()
-                } else {
-                    "Git is off: this repository will not open".to_string()
-                },
+                "Git refuses this repository".to_string(),
                 Some(format!(
-                    "This repository {why}, which the IDE cannot read yet."
+                    "The host's git will not read this repository: {why}"
                 )),
             ),
             None => {
@@ -12237,8 +12235,8 @@ enum StatusFail {
     Unreachable,
     /// git, beside a checkout in a VM, refused; what it said.
     Git(String),
-    /// Personal's checkout is still on this host; why its repository
-    /// cannot be read, when that is so ([`FileTree::apply_awaiting`]).
+    /// Personal's checkout is still on this host; why the host's git
+    /// refuses its repository, when it does ([`FileTree::apply_awaiting`]).
     Awaiting(Option<String>),
 }
 

@@ -29,11 +29,12 @@
 //! # `exec` is for the remote world
 //!
 //! [`Files::exec`] runs a program beside the files: `git`, `rg`, `tar`. A
-//! local checkout has libgit2 and the in-process search for that, and
-//! those stay the right answer on this host; `exec` exists so the remote
-//! implementation can run the same tools where the files are. The local
-//! arm is implemented so a caller can be written once and tested locally,
-//! not as an invitation to shell out where a library already serves.
+//! local checkout has `taste_git`'s constrained git and the in-process
+//! search for that, and those stay the right answer on this host; `exec`
+//! exists so the remote implementation can run the same tools where the
+//! files are. The local arm is implemented so a caller can be written once
+//! and tested locally, not as an invitation to shell out where the IDE's
+//! own code already serves.
 
 use std::fmt;
 use std::io;

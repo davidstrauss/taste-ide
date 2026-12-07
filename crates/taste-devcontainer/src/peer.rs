@@ -9,10 +9,10 @@
 //!
 //! # The `git` CLI, on purpose
 //!
-//! libgit2 here is built without ssh (`Cargo.toml`), and stays so: the
-//! user's own push already goes through the `git` CLI so that ssh, its
-//! keys, and its prompts are the system's. This module runs the same CLI
-//! with the **workspace's** identity and `known_hosts`
+//! The IDE's own git (`taste_git::cli`) reaches no network, and stays so:
+//! the user's own push goes through the `git` CLI with the user's config
+//! so that ssh, its keys, and its prompts are the system's. This module
+//! runs the same CLI with the **workspace's** identity and `known_hosts`
 //! (`crate::keys`), never the user's — the VM is the project's, and so is
 //! the trust. `receive-pack` and `upload-pack` run in the VM, which is the
 //! untrusted side; this host runs only its own client.
@@ -825,7 +825,7 @@ fn share_submodules(
 
 /// Where the folder's clone of a submodule is, as [`SUBMODULE_SCRIPT`]
 /// takes it: `branch:<name>` on a branch, else `detached`. Not
-/// `branch_name`, which is libgit2's shorthand and says "HEAD" for a
+/// `branch_name`, which was libgit2's shorthand and said "HEAD" for a
 /// detached HEAD — the way `git submodule update` leaves every submodule —
 /// so the script ran `checkout -B HEAD`, which git refuses, after the clone
 /// and before anything was checked out (2026-10-13).
@@ -905,6 +905,11 @@ fn share_submodule(
             return Ok(());
         }
     }
+    // In the clone's own object format: git refuses a push between
+    // repositories of two.
+    let format = taste_git::cli::Git::exactly(&clone, None)
+        .object_format()
+        .with_context(|| format!("reading {}'s object format", clone.display()))?;
     let made = files.exec(
         path,
         &[
@@ -912,6 +917,7 @@ fn share_submodule(
             "init".into(),
             "-q".into(),
             "--bare".into(),
+            format!("--object-format={format}"),
             staging.display().to_string(),
         ],
     )?;

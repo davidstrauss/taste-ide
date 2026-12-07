@@ -1725,7 +1725,7 @@ impl Console {
     /// The tab knows the branch; the console knows which environment that
     /// branch belongs to, and owns the git. USER-initiated — a button on
     /// the review tab is the only thing that presses it — which is what
-    /// makes Merge's host-side libgit2 fine here.
+    /// makes Merge's host-side git fine here.
     pub fn rule_on_review(self: &Rc<Self>, branch: &str, action: &str) {
         let found = self
             .review_facts
@@ -1765,8 +1765,9 @@ impl Console {
 
     /// Merge an environment's branch into the user's checkout.
     ///
-    /// Host-side libgit2 (`fast_forward_branch`), which runs no hooks and
-    /// touches no container — the same mediation publish uses in the other
+    /// The host's git through the constrained runner
+    /// (`fast_forward_branch`), which runs no hooks and touches no
+    /// container — the same mediation publish uses in the other
     /// direction. USER-initiated, and the only thing that ever presses it
     /// is this button. Fast-forward only: a branch the target has moved
     /// past is refused, nothing is written, and the toast says what the

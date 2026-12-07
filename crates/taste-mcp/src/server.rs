@@ -3988,8 +3988,9 @@ impl McpServer {
             }
             // Mediated publish: env → hub. The agent has no push target and
             // no credentials; the IDE fetches out of its clone, host-side,
-            // with libgit2 (no hooks). See docs/ENVIRONMENTS.md, "Git
-            // topology: mediated publish".
+            // with the host's git through the constrained runner (no
+            // hooks). See docs/ENVIRONMENTS.md, "Git topology: mediated
+            // publish".
             "publish" => {
                 let clone_root = self.mediating_env(env, "publish")?;
                 let named = args["branch"]
@@ -4467,8 +4468,8 @@ impl McpServer {
                 let id = EnvironmentId::parse(id.trim()).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let branch = format!("agents/{id}");
                 // In the user's main checkout, as the review's own Merge
-                // does (`fast_forward_branch`: libgit2, no hooks, never a
-                // merge commit) — and only onto the user's branch: a
+                // does (`fast_forward_branch`: the host's git, no hooks,
+                // never a merge commit) — and only onto the user's branch: a
                 // checkout borrowed for an environment's branch is not
                 // where its work lands.
                 let merging = branch.clone();
@@ -5721,8 +5722,9 @@ struct PublishAttempt {
 /// Run one publish off the reactor and measure the divergence while the
 /// fetched objects are still to hand.
 ///
-/// libgit2 is blocking and a publish is a fetch: doing it inline would park
-/// a tokio worker for the duration, and there are only so many.
+/// A publish is a fetch, made by a `git` command the thread waits on:
+/// doing it inline would park a tokio worker for the duration, and there
+/// are only so many.
 async fn publish_attempt(
     hub: &Path,
     source: &Path,
@@ -6840,7 +6842,7 @@ mod tests {
     async fn the_coordinator_can_start_and_move_environments_in_the_cloud() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        git2::Repository::init(root).unwrap();
+        git(root, &["init", "-q"]);
         let (server, _workspace, _environments) = build_test_server(root);
         let tools = server.tool_list(&EnvironmentId::primary());
         let start = tools
@@ -6893,7 +6895,7 @@ mod tests {
     async fn every_tool_says_what_it_does() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        git2::Repository::init(root).unwrap();
+        git(root, &["init", "-q"]);
         let (server, _workspace, _environments) = build_test_server(root);
 
         // BOTH sockets. The primary's is the widest in one direction — it
@@ -7120,18 +7122,11 @@ mod tests {
     async fn tools_route_on_the_socket_they_arrived_on() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let repo = git2::Repository::init(root).unwrap();
-        {
-            // A commit, so there is something for the clone to check out.
-            std::fs::write(root.join("main-only.rs"), "fn main() {}\n").unwrap();
-            let mut index = repo.index().unwrap();
-            index.add_path(Path::new("main-only.rs")).unwrap();
-            index.write().unwrap();
-            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-            let sig = git2::Signature::now("Test", "test@example.invalid").unwrap();
-            repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
-                .unwrap();
-        }
+        git(root, &["init", "-q"]);
+        // A commit, so there is something for the clone to check out.
+        std::fs::write(root.join("main-only.rs"), "fn main() {}\n").unwrap();
+        git(root, &["add", "main-only.rs"]);
+        git(root, &["commit", "-q", "-m", "base"]);
 
         let (server, _workspace, environments) = build_test_server(root);
         let review = EnvironmentId::parse("review").unwrap();
@@ -7231,17 +7226,10 @@ mod tests {
     async fn a_destroyed_environment_stops_answering() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let repo = git2::Repository::init(root).unwrap();
-        {
-            std::fs::write(root.join("f"), "x").unwrap();
-            let mut index = repo.index().unwrap();
-            index.add_path(Path::new("f")).unwrap();
-            index.write().unwrap();
-            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-            let sig = git2::Signature::now("T", "t@example.invalid").unwrap();
-            repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
-                .unwrap();
-        }
+        git(root, &["init", "-q"]);
+        std::fs::write(root.join("f"), "x").unwrap();
+        git(root, &["add", "f"]);
+        git(root, &["commit", "-q", "-m", "base"]);
         let (server, _workspace, environments) = build_test_server(root);
         let scratch = EnvironmentId::parse("scratch").unwrap();
         environments.create(scratch.clone()).unwrap();
@@ -7260,18 +7248,22 @@ mod tests {
         assert!(error.contains("another environment"), "{error}");
     }
 
+    /// `git` in `root`, as the IDE runs it, what it printed trimmed; a
+    /// commit made here is by `T`.
+    fn git(root: &Path, args: &[&str]) -> String {
+        taste_git::cli::Git::exactly(root, None)
+            .author("T", "t@example.invalid")
+            .text(args)
+            .unwrap()
+    }
+
     /// A repository with one commit, so an environment clone has something
     /// to check out.
     fn init_repo(root: &Path) {
-        let repo = git2::Repository::init(root).unwrap();
+        git(root, &["init", "-q"]);
         std::fs::write(root.join("base.txt"), "base\n").unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(Path::new("base.txt")).unwrap();
-        index.write().unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let sig = git2::Signature::now("T", "t@example.invalid").unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
-            .unwrap();
+        git(root, &["add", "base.txt"]);
+        git(root, &["commit", "-q", "-m", "base"]);
     }
 
     /// Commit one file onto `ref_name` without checking it out — the shape
@@ -7285,10 +7277,7 @@ mod tests {
         let git = GitWorkspace::discover(repo_root).unwrap();
         if git.read_ref(ref_name).unwrap().is_none() {
             let head = git.read_ref("HEAD").unwrap().unwrap();
-            git2::Repository::open(repo_root)
-                .unwrap()
-                .reference(ref_name, raw(head), false, "branch")
-                .unwrap();
+            self::git(repo_root, &["update-ref", ref_name, head.as_str()]);
         }
         git.commit_to_ref(
             ref_name,
@@ -7301,16 +7290,7 @@ mod tests {
     /// Move a ref backwards, so the next commit on it diverges from what
     /// was already published.
     fn reset_ref(repo_root: &Path, ref_name: &str, to: taste_git::Oid) {
-        git2::Repository::open(repo_root)
-            .unwrap()
-            .reference(ref_name, raw(to), true, "reset")
-            .unwrap();
-    }
-
-    /// libgit2's name for an object id, for the tests that still make
-    /// repositories with it.
-    fn raw(oid: taste_git::Oid) -> git2::Oid {
-        git2::Oid::from_str(oid.as_str()).unwrap()
+        git(repo_root, &["update-ref", ref_name, to.as_str()]);
     }
 
     /// A test UI that answers every Confirm the same way, and records the
@@ -7409,14 +7389,8 @@ mod tests {
         init_repo(root);
         let (server, _workspace, _environments) = build_test_server(root);
         let hub = GitWorkspace::discover(root).unwrap();
-        {
-            let repo = git2::Repository::open(root).unwrap();
-            let mut config = repo.config().unwrap();
-            config.set_str("user.name", "Test").unwrap();
-            config
-                .set_str("user.email", "test@example.invalid")
-                .unwrap();
-        }
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "user.email", "test@example.invalid"]);
         let target = hub.target_branch();
         commit_on_ref(
             root,
@@ -7475,10 +7449,7 @@ mod tests {
         assert_eq!(hub.read_ref("HEAD").unwrap(), Some(tip));
 
         // The user's checkout borrowed for the branch: not where it lands.
-        git2::Repository::open(root)
-            .unwrap()
-            .set_head("refs/heads/agents/worker")
-            .unwrap();
+        git(root, &["symbolic-ref", "HEAD", "refs/heads/agents/worker"]);
         let borrowed = call_tool(
             &mut stream,
             "review_merge",
@@ -7514,14 +7485,8 @@ mod tests {
         );
         // The user moves on while the agent works, so the branch is behind.
         let hub = GitWorkspace::discover(root).unwrap();
-        {
-            let repo = git2::Repository::open(root).unwrap();
-            let mut config = repo.config().unwrap();
-            config.set_str("user.name", "Test").unwrap();
-            config
-                .set_str("user.email", "test@example.invalid")
-                .unwrap();
-        }
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "user.email", "test@example.invalid"]);
         std::fs::write(root.join("user.rs"), "fn user() {}\n").unwrap();
         hub.stage(Path::new("user.rs")).unwrap();
         hub.commit("user work").unwrap();
@@ -7585,14 +7550,8 @@ mod tests {
         assert_eq!(checkpoint["status"], "created", "{checkpoint}");
 
         let hub = GitWorkspace::discover(root).unwrap();
-        {
-            let repo = git2::Repository::open(root).unwrap();
-            let mut config = repo.config().unwrap();
-            config.set_str("user.name", "Test").unwrap();
-            config
-                .set_str("user.email", "test@example.invalid")
-                .unwrap();
-        }
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "user.email", "test@example.invalid"]);
         std::fs::write(root.join("user.rs"), "fn user() {}\n").unwrap();
         hub.stage(Path::new("user.rs")).unwrap();
         hub.commit("user work").unwrap();
@@ -8011,7 +7970,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        git2::Repository::init(root).unwrap();
+        git(root, &["init", "-q"]);
         let (server, _workspace, _environments) = build_test_server(root);
         let sink = Arc::new(Sink::default());
         let (drain, draining) = tokio::sync::watch::channel(false);

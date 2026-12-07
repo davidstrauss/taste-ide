@@ -412,8 +412,8 @@ fn files_among(path: &Path, access: &[(PathBuf, Files)]) -> Files {
         .unwrap_or(Files::Local)
 }
 
-/// The working tree `root` is, reached through `files`: libgit2 on this
-/// host, `git` beside the files in a VM.
+/// The working tree `root` is, reached through `files`: the host's `git`
+/// through `taste_git` on this host, `git` beside the files in a VM.
 fn worktree_at(root: &Path, files: &Files) -> Worktree {
     if files.is_local() {
         Worktree::Local(root.to_path_buf())

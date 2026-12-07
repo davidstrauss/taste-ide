@@ -798,8 +798,8 @@ impl FileState {
 }
 
 /// A repository with a working tree, as the IDE works on it: the host's
-/// `git` through [`cli::Git`], and libgit2 beside it for what has not moved
-/// to the command yet (docs/spikes/git-cli.md).
+/// `git` through [`cli::Git`], for every question and every write
+/// (docs/spikes/git-cli.md).
 pub struct GitWorkspace {
     /// The command, aimed at this working tree and its repository.
     git: cli::Git,
@@ -1020,8 +1020,8 @@ impl GitWorkspace {
     /// The repository `root` is in, with its working tree: the folder's own
     /// (a bare one is not a workspace), else the IDE's private one for a
     /// folder without git (`private`), whose working tree it is. Found by
-    /// `git rev-parse`, so a repository libgit2 cannot open — a SHA-256
-    /// one — is found too, and answers whatever has moved to the command.
+    /// `git rev-parse`, so a repository in either object format is found,
+    /// SHA-256 as well as SHA-1, and whatever else the host's git reads.
     pub fn discover(root: &Path) -> Option<Self> {
         Self::discover_own(root).or_else(|| {
             let git_dir = private::find_private(root)?;
@@ -1257,8 +1257,7 @@ impl GitWorkspace {
         })
     }
 
-    /// argv for stashing a single file (the CLI, because libgit2's stash
-    /// has no pathspec support).
+    /// argv for stashing a single file, by pathspec.
     pub fn stash_file_command(&self, rel_path: &Path, message: &str) -> (String, Vec<String>) {
         let mut argv = vec!["-C".into(), self.workdir.display().to_string()];
         argv.extend(self.identity_args());
@@ -1759,8 +1758,9 @@ impl GitWorkspace {
 
     /// Push the current branch to its upstream (or origin by default).
     ///
-    /// Uses the git CLI rather than libgit2 so that the user's existing
-    /// credential helpers, SSH agent, and remote helpers all just work.
+    /// An argv for the user's own `git`, not the constrained runner
+    /// ([`cli`]), so that the user's existing credential helpers, SSH
+    /// agent, and remote helpers all just work.
     /// Push is a *user* action only: it is never exposed to agents (their
     /// sandbox blocks push at the git layer) nor over MCP.
     ///
@@ -2179,10 +2179,19 @@ fn commits_with_paths(out: &[u8]) -> Vec<(String, Vec<PathBuf>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use git2::Repository;
+
+    /// `git` in `dir`, what it printed trimmed: how a test sets a
+    /// repository up beyond what the workspace's own calls do. A commit
+    /// made here is by `Upstream`, the one author such a commit has.
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        cli::Git::exactly(dir, None)
+            .author("Upstream", "u@example.invalid")
+            .text(args)
+            .unwrap()
+    }
 
     /// A repository is found by `git`, in either format: a SHA-256 one,
-    /// which libgit2 cannot open, is a workspace with its working tree,
+    /// which libgit2 never opened, is a workspace with its working tree,
     /// its own directory, and the command aimed at both, and answers what
     /// has moved to the command as a SHA-1 one does.
     #[test]
@@ -2232,8 +2241,8 @@ mod tests {
         (dir, ws)
     }
 
-    /// [`temp_repo_in`] in SHA-1, for the tests of what is still on
-    /// libgit2, which reads no other format.
+    /// [`temp_repo_in`] in SHA-1, for the tests whose subject is not the
+    /// format: what they ask of git is the same in either.
     fn temp_repo() -> (tempfile::TempDir, GitWorkspace) {
         temp_repo_in("sha1")
     }
@@ -2871,13 +2880,20 @@ mod tests {
         ws.stage(Path::new("a.txt")).unwrap();
         ws.commit("first").unwrap();
         let main = ws.branch_name().unwrap();
-        let repo = Repository::open(dir.path()).unwrap();
-        repo.remote("origin", "https://example.invalid/repo.git")
-            .unwrap();
+        git_in(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
+        );
         // origin has main, as a fetch would have left it.
-        let tip = repo.head().unwrap().target().unwrap();
-        repo.reference(&format!("refs/remotes/origin/{main}"), tip, true, "fetched")
-            .unwrap();
+        git_in(
+            dir.path(),
+            &["update-ref", &format!("refs/remotes/origin/{main}"), "HEAD"],
+        );
         ws.create_branch("devcontainer").unwrap();
         fs::write(dir.path().join("b.txt"), "two\n").unwrap();
         ws.stage(Path::new("b.txt")).unwrap();
@@ -2913,49 +2929,58 @@ mod tests {
         ws.stage(Path::new("a.txt")).unwrap();
         ws.commit("first").unwrap();
         let main = ws.branch_name().unwrap();
-        let repo = Repository::open(dir.path()).unwrap();
-        repo.remote("origin", "https://example.invalid/upstream.git")
-            .unwrap();
-        let tip = repo.head().unwrap().target().unwrap();
-        repo.reference(&format!("refs/remotes/origin/{main}"), tip, true, "fetched")
-            .unwrap();
-        repo.reference_symbolic(
-            "refs/remotes/origin/HEAD",
-            &format!("refs/remotes/origin/{main}"),
-            true,
-            "clone",
-        )
-        .unwrap();
+        let root = dir.path();
+        git_in(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/upstream.git",
+            ],
+        );
+        let tip = Oid::parse(&git_in(root, &["rev-parse", "HEAD"])).unwrap();
+        git_in(
+            root,
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/{main}"),
+                tip.as_str(),
+            ],
+        );
+        git_in(
+            root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                &format!("refs/remotes/origin/{main}"),
+            ],
+        );
         ws.create_branch("topic").unwrap();
         fs::write(dir.path().join("b.txt"), "two\n").unwrap();
         ws.stage(Path::new("b.txt")).unwrap();
         ws.commit("second").unwrap();
-        (dir, ws, main, Oid::from_git2(tip))
+        (dir, ws, main, tip)
     }
 
     /// Upstream moves on: a commit on `origin/<main>` this branch lacks.
     fn upstream_moves(dir: &Path, main: &str, from: Oid) -> Oid {
-        let repo = Repository::open(dir).unwrap();
-        let parent = repo.find_commit(from.to_git2().unwrap()).unwrap();
-        let sig = git2::Signature::now("Upstream", "u@example.invalid").unwrap();
-        let moved = repo
-            .commit(
-                None,
-                &sig,
-                &sig,
+        let moved = git_in(
+            dir,
+            &[
+                "commit-tree",
+                &format!("{from}^{{tree}}"),
+                "-p",
+                from.as_str(),
+                "-m",
                 "upstream",
-                &parent.tree().unwrap(),
-                &[&parent],
-            )
-            .unwrap();
-        repo.reference(
-            &format!("refs/remotes/origin/{main}"),
-            moved,
-            true,
-            "fetched",
-        )
-        .unwrap();
-        Oid::from_git2(moved)
+            ],
+        );
+        git_in(
+            dir,
+            &["update-ref", &format!("refs/remotes/origin/{main}"), &moved],
+        );
+        Oid::parse(&moved).unwrap()
     }
 
     /// What `gh pr checkout` writes for a pull request from a fork: the
@@ -2966,14 +2991,13 @@ mod tests {
     #[test]
     fn a_gh_pr_checkout_pushes_to_the_fork_and_rebases_onto_upstream() {
         let (dir, ws, main, origin_tip) = cloned_with_topic();
-        let repo = Repository::open(dir.path()).unwrap();
-        let mut config = repo.config().unwrap();
         let fork = "https://example.invalid/fork.git";
-        config.set_str("branch.topic.remote", fork).unwrap();
-        config.set_str("branch.topic.pushremote", fork).unwrap();
-        config
-            .set_str("branch.topic.merge", "refs/heads/topic")
-            .unwrap();
+        git_in(dir.path(), &["config", "branch.topic.remote", fork]);
+        git_in(dir.path(), &["config", "branch.topic.pushremote", fork]);
+        git_in(
+            dir.path(),
+            &["config", "branch.topic.merge", "refs/heads/topic"],
+        );
         upstream_moves(dir.path(), &main, origin_tip);
 
         // Not asked yet: a ceiling, flagged.
@@ -2991,7 +3015,7 @@ mod tests {
         );
 
         // The fork has exactly this branch (the IDE asked): nothing to push.
-        let topic = repo.head().unwrap().target().unwrap();
+        let topic = git_in(dir.path(), &["rev-parse", "HEAD"]);
         let (_, ask, target) = ws.ask_push_tip_command("topic").unwrap();
         assert_eq!(
             &ask[ask.len() - 3..],
@@ -3043,7 +3067,15 @@ mod tests {
         folder_ws.commit("first").unwrap();
         let main = folder_ws.branch_name().unwrap();
         let peer = tempfile::tempdir().unwrap();
-        Repository::clone(folder.path().to_str().unwrap(), peer.path()).unwrap();
+        git_in(
+            folder.path(),
+            &[
+                "clone",
+                "-q",
+                &folder.path().display().to_string(),
+                &peer.path().display().to_string(),
+            ],
+        );
         let ws = GitWorkspace::discover(peer.path()).unwrap();
         // Personal commits: the folder's copy of its branch moves, the
         // folder's own branch does not.
@@ -3081,15 +3113,21 @@ mod tests {
     #[test]
     fn a_push_remote_apart_from_the_upstream_splits_the_counts() {
         let (dir, ws, main, origin_tip) = cloned_with_topic();
-        let repo = Repository::open(dir.path()).unwrap();
-        repo.remote("fork", "https://example.invalid/fork.git")
-            .unwrap();
-        let mut config = repo.config().unwrap();
-        config.set_str("branch.topic.remote", "origin").unwrap();
-        config
-            .set_str("branch.topic.merge", &format!("refs/heads/{main}"))
-            .unwrap();
-        config.set_str("branch.topic.pushRemote", "fork").unwrap();
+        let root = dir.path();
+        git_in(
+            root,
+            &["remote", "add", "fork", "https://example.invalid/fork.git"],
+        );
+        git_in(root, &["config", "branch.topic.remote", "origin"]);
+        git_in(
+            root,
+            &[
+                "config",
+                "branch.topic.merge",
+                &format!("refs/heads/{main}"),
+            ],
+        );
+        git_in(root, &["config", "branch.topic.pushRemote", "fork"]);
         upstream_moves(dir.path(), &main, origin_tip);
 
         let sync = ws.sync_status_of("topic").unwrap();
@@ -3117,17 +3155,14 @@ mod tests {
 
         // Pushed once, then rebased onto upstream: the fork's copy is the
         // old one, which the next push replaces.
-        let topic = repo.head().unwrap().target().unwrap();
-        repo.reference("refs/remotes/fork/topic", topic, true, "pushed")
-            .unwrap();
+        let topic = git_in(root, &["rev-parse", "HEAD"]);
+        git_in(root, &["update-ref", "refs/remotes/fork/topic", &topic]);
         let sync = ws.sync_status_of("topic").unwrap();
         assert_eq!((sync.ahead, sync.replaces.clone()), (0, None), "{sync:?}");
-        let parent = repo.find_commit(topic).unwrap().parent_id(0).unwrap();
-        repo.reference("refs/heads/topic-old", topic, true, "kept")
-            .unwrap();
+        let parent = git_in(root, &["rev-parse", &format!("{topic}^")]);
+        git_in(root, &["update-ref", "refs/heads/topic-old", &topic]);
         let old = topic;
-        repo.reference("refs/heads/topic", parent, true, "rewound")
-            .unwrap();
+        git_in(root, &["update-ref", "refs/heads/topic", &parent]);
         let sync = ws.sync_status_of("topic").unwrap();
         assert_eq!(sync.replaces, Some((old.to_string(), 1)), "{sync:?}");
     }
@@ -3138,14 +3173,18 @@ mod tests {
     #[test]
     fn a_branch_made_from_main_does_not_push_into_main() {
         let (dir, ws, main, _) = cloned_with_topic();
-        let repo = Repository::open(dir.path()).unwrap();
-        let mut config = repo.config().unwrap();
-        config.set_str("branch.topic.remote", "origin").unwrap();
-        config
-            .set_str("branch.topic.merge", &format!("refs/heads/{main}"))
-            .unwrap();
+        let root = dir.path();
+        git_in(root, &["config", "branch.topic.remote", "origin"]);
+        git_in(
+            root,
+            &[
+                "config",
+                "branch.topic.merge",
+                &format!("refs/heads/{main}"),
+            ],
+        );
         assert_eq!(ws.push_target("topic").branch, "topic");
-        config.set_str("push.default", "upstream").unwrap();
+        git_in(root, &["config", "push.default", "upstream"]);
         assert_eq!(ws.push_target("topic").branch, main);
     }
 
@@ -3220,18 +3259,22 @@ mod tests {
 
         // With an upstream on a differently-named remote and branch, both
         // are honoured.
-        {
-            let repo = Repository::open(dir.path()).unwrap();
-            repo.remote("hub", "https://example.invalid/repo.git")
-                .unwrap();
-            let mut config = repo.config().unwrap();
-            config
-                .set_str(&format!("branch.{branch}.remote"), "hub")
-                .unwrap();
-            config
-                .set_str(&format!("branch.{branch}.merge"), "refs/heads/trunk")
-                .unwrap();
-        }
+        git_in(
+            dir.path(),
+            &["remote", "add", "hub", "https://example.invalid/repo.git"],
+        );
+        git_in(
+            dir.path(),
+            &["config", &format!("branch.{branch}.remote"), "hub"],
+        );
+        git_in(
+            dir.path(),
+            &[
+                "config",
+                &format!("branch.{branch}.merge"),
+                "refs/heads/trunk",
+            ],
+        );
         let ws = GitWorkspace::discover(dir.path()).unwrap();
         let (_, args) = ws.push_command_with(&["refs/tags/v1:refs/tags/v1"]);
         // On the upstream's host, a submodule is pushed to in its scheme.
@@ -4008,25 +4051,36 @@ mod tests {
     #[test]
     fn the_tracking_config_is_the_remotes_and_upstreams_and_no_secret() {
         let (dir, ws) = temp_repo();
-        let repo = Repository::open(dir.path()).unwrap();
-        repo.remote("origin", "https://someone:ghp_secret@github.com/o/r.git")
-            .unwrap();
-        let mut config = repo.config().unwrap();
-        config.set_str("branch.topic.remote", "origin").unwrap();
-        config
-            .set_str("branch.topic.merge", "refs/heads/topic")
-            .unwrap();
-        config
-            .set_str("remote.origin.pushurl", "https://x:y@github.com/o/r.git")
-            .unwrap();
-        config.set_str("user.name", "Someone").unwrap();
+        let root = dir.path();
+        git_in(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://someone:ghp_secret@github.com/o/r.git",
+            ],
+        );
+        git_in(root, &["config", "branch.topic.remote", "origin"]);
+        git_in(root, &["config", "branch.topic.merge", "refs/heads/topic"]);
+        git_in(
+            root,
+            &[
+                "config",
+                "remote.origin.pushurl",
+                "https://x:y@github.com/o/r.git",
+            ],
+        );
+        git_in(root, &["config", "user.name", "Someone"]);
         // A branch whose push remote is a URL, as `gh pr checkout` writes.
-        config
-            .set_str(
+        git_in(
+            root,
+            &[
+                "config",
                 "branch.pr.pushremote",
                 "https://tok:ghp_secret@github.com/f/r.git",
-            )
-            .unwrap();
+            ],
+        );
         let got = ws.tracking_config();
         assert!(got.contains(&(
             "branch.pr.pushremote".into(),

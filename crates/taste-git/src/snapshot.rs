@@ -1415,8 +1415,8 @@ mod tests {
     /// dirty working copy, both produce the same tree, and the restore
     /// script puts it back. The script needs `git`, which the
     /// devcontainer has. `synced` adds the files an attribute sets to sync
-    /// though ignored, which the library finds through code that reads
-    /// SHA-1 repositories only until it moves to git too.
+    /// though ignored, which the library finds through the sync rules'
+    /// own reading of the repository.
     fn script_and_library_agree(format: &str, synced: bool) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1625,10 +1625,12 @@ mod tests {
     }
 
     /// With the synced files too, which are found through the sync rules'
-    /// own reading of the repository (SHA-1 only until that moves).
+    /// own reading of the repository.
     #[test]
     fn the_script_and_the_library_agree_on_synced_files_too() {
-        script_and_library_agree("sha1", true);
+        for format in FORMATS {
+            script_and_library_agree(format, true);
+        }
     }
 
     /// The definition is `git status`: modifications and new files in,

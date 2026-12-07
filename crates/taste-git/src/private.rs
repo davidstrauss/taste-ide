@@ -65,83 +65,71 @@ pub fn private_dir(folder: &Path) -> Option<PathBuf> {
 }
 
 /// The private repository that tracks `path` or a folder above it, if one
-/// does — never for a folder inside a repository of its own the IDE cannot
-/// read ([`unreadable_repository`]), whose history is the user's and not a
-/// stand-in's.
+/// does — never for a folder inside a repository of its own that git
+/// refuses ([`unreadable_repository`]), whose history is the user's and
+/// not a stand-in's. The disk is asked first, so a folder no private
+/// repository tracks — nearly every one — costs no git command.
 pub fn find_private(path: &Path) -> Option<PathBuf> {
+    let found = path
+        .ancestors()
+        .filter_map(private_dir)
+        .find(|dir| dir.join("HEAD").exists())?;
     if unreadable_repository(path).is_some() {
         return None;
     }
-    path.ancestors()
-        .filter_map(private_dir)
-        .find(|dir| dir.join("HEAD").exists())
+    Some(found)
 }
 
-/// Why `path`'s repository cannot be read by the IDE's git library, when
-/// it is in one that `git` itself reads and libgit2 does not: SHA-256
-/// object IDs, refs kept in reftable, or whatever else libgit2 said. `None`
-/// when there is no `.git` at or above `path`, or libgit2 opens it.
+/// Why the repository `path` is in cannot be read, in git's own words:
+/// the host's `git` refuses it — an extension this git does not know, a
+/// config it cannot parse, a `.git` file naming a directory that is gone,
+/// or a git too old for the repository's object format. `None` when there
+/// is no `.git` at or above `path`, or git reads the repository there, in
+/// whatever object format and ref storage it has: a SHA-256 or reftable
+/// repository is a repository like any other.
 ///
-/// This is what tells such a folder apart from one without git, which is
-/// all libgit2's failure says on its own. A folder without git is given a
-/// private repository ([`ensure_repository`]); this one must never be, or
-/// the IDE works on a one-commit history of its own making beside the
-/// user's real one — which is what a SHA-256 clone got (2026-12-06).
+/// This is what tells such a folder apart from one without git. A folder
+/// without git is given a private repository ([`ensure_repository`]); one
+/// whose own git refuses must never be, or the IDE works on a one-commit
+/// history of its own making beside the user's real one — which is what a
+/// SHA-256 clone got while libgit2 was the judge (2026-12-06).
 pub fn unreadable_repository(path: &Path) -> Option<String> {
-    let dot_git = path
-        .ancestors()
-        .map(|dir| dir.join(".git"))
-        .find(|git| git.exists())?;
-    let refused = match git2::Repository::discover(path) {
-        Ok(_) => return None,
-        Err(e) => e,
+    // Git finds the nearest `.git` upward, as this does, so asking from
+    // the directory that holds it asks about the same repository — and
+    // `path` need not be a directory, or exist.
+    let top = path.ancestors().find(|dir| dir.join(".git").exists())?;
+    let out = match crate::cli::Git::exactly(top, None).output(&["rev-parse", "--git-dir"], None) {
+        Ok(out) => out,
+        Err(e) => return Some(format!("git could not be run: {e:#}")),
     };
-    let config = repository_config(&dot_git);
-    let setting = |key: &str| {
-        config
-            .as_ref()
-            .and_then(|config| config.get_string(key).ok())
-            .map(|value| value.to_ascii_lowercase())
-    };
-    Some(
-        if setting("extensions.objectformat").as_deref() == Some("sha256") {
-            "uses SHA-256 object IDs".to_string()
-        } else if setting("extensions.refstorage").as_deref() == Some("reftable") {
-            "keeps its refs in reftable".to_string()
-        } else {
-            format!(
-                "will not open in the IDE's git library ({})",
-                refused.message()
-            )
-        },
-    )
+    if out.status.success() {
+        return None;
+    }
+    Some(git_said(&out.stderr))
 }
 
-/// The config of the repository a `.git` names: its own directory's, or,
-/// for a `.git` file (a linked worktree, a submodule), the directory it
-/// points at and the common directory that one shares.
-fn repository_config(dot_git: &Path) -> Option<git2::Config> {
-    let dir = if dot_git.is_dir() {
-        dot_git.to_path_buf()
-    } else {
-        let text = std::fs::read_to_string(dot_git).ok()?;
-        let named = text
-            .lines()
-            .find_map(|line| line.strip_prefix("gitdir:"))?
+/// What git printed on failing, as one line: each line's `fatal:` or
+/// `error:` taken off, and the lines joined — an unknown extension's name
+/// comes on a line of its own, under the sentence that introduces it.
+fn git_said(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let mut said = String::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let line = line
+            .strip_prefix("fatal:")
+            .or_else(|| line.strip_prefix("error:"))
+            .unwrap_or(line)
             .trim();
-        let named = Path::new(named);
-        let base = dot_git.parent().unwrap_or(Path::new("."));
-        if named.is_absolute() {
-            named.to_path_buf()
-        } else {
-            base.join(named)
+        if !said.is_empty() {
+            said.push_str(if said.ends_with(':') { " " } else { "; " });
         }
-    };
-    let common = std::fs::read_to_string(dir.join("commondir"))
-        .ok()
-        .map(|common| dir.join(common.trim()))
-        .unwrap_or(dir);
-    git2::Config::open(&common.join("config")).ok()
+        said.push_str(line);
+    }
+    if said.is_empty() {
+        "git refused it and said nothing".to_string()
+    } else {
+        said
+    }
 }
 
 /// Whether `folder` is in a repository of its own — at it or above it, a
@@ -175,8 +163,8 @@ pub fn cli_prefix(folder: &Path) -> Vec<String> {
 pub fn ensure_repository(folder: &Path) -> Result<bool> {
     if let Some(why) = unreadable_repository(folder) {
         bail!(
-            "{} is in a git repository that {why}, which the IDE cannot read yet; it is not \
-             given a repository of the IDE's own",
+            "git refuses the repository {} is in ({why}); it is not given a repository of \
+             the IDE's own",
             folder.display()
         );
     }
@@ -388,56 +376,84 @@ mod tests {
         std::env::remove_var("XDG_STATE_HOME");
     }
 
-    /// A clone in SHA-256 is the user's repository, not a folder without
-    /// git: it is never given a private one, a stand-in made before is not
-    /// found, and a `git` command line names the folder itself. Made by
-    /// `git` itself, since the format is the point.
+    /// A repository of the user's own in each format and ref storage the
+    /// host's git reads — SHA-1, SHA-256, and reftable — is simply a
+    /// repository: nothing about it is unreadable, it is never given a
+    /// private one, and it is found as itself. Made by `git` itself, since
+    /// the format is the point.
     #[test]
-    fn a_repository_libgit2_cannot_read_is_never_given_a_private_one() {
+    fn a_repository_in_any_format_git_reads_is_the_users_own() {
+        let _turn = STATE.lock().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_STATE_HOME", state.path());
+        let shapes: [&[&str]; 3] = [
+            &["--object-format=sha1"],
+            &["--object-format=sha256"],
+            &["--ref-format=reftable"],
+        ];
+        for shape in shapes {
+            let folder = tempfile::tempdir().unwrap();
+            std::fs::write(folder.path().join("README.md"), "zanjero\n").unwrap();
+            let git =
+                crate::cli::Git::exactly(folder.path(), None).author("t", "t@example.invalid");
+            let mut init = vec!["init", "-q"];
+            init.extend_from_slice(shape);
+            git.run(&init).unwrap();
+            git.run(&["add", "README.md"]).unwrap();
+            git.run(&["commit", "-q", "-m", "Initial commit"]).unwrap();
+
+            let nested = folder.path().join("docs");
+            std::fs::create_dir_all(&nested).unwrap();
+            for path in [folder.path(), nested.as_path()] {
+                assert_eq!(unreadable_repository(path), None, "{shape:?}");
+            }
+            assert!(!ensure_repository(folder.path()).unwrap(), "{shape:?}");
+            assert!(!private_dir(folder.path()).unwrap().exists());
+            let ws = crate::GitWorkspace::discover(folder.path()).expect("found by git");
+            assert_eq!(
+                ws.git_dir(),
+                folder.path().canonicalize().unwrap().join(".git"),
+                "{shape:?}"
+            );
+            assert_eq!(cli_prefix(folder.path())[0], "-C");
+        }
+
+        // And a folder in no repository at all is not one git refuses.
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(unreadable_repository(plain.path()), None);
+        std::env::remove_var("XDG_STATE_HOME");
+    }
+
+    /// A repository the host's git refuses — here an extension it does not
+    /// know — is still the user's, not a folder without git: it is never
+    /// given a private one, a stand-in made before is not found, and the
+    /// reason is git's own.
+    #[test]
+    fn a_repository_git_refuses_is_never_given_a_private_one() {
         let _turn = STATE.lock().unwrap();
         let state = tempfile::tempdir().unwrap();
         std::env::set_var("XDG_STATE_HOME", state.path());
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("README.md"), "zanjero\n").unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(folder.path())
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        git(&["init", "-q", "--object-format=sha256"]);
-        git(&["add", "README.md"]);
-        git(&["commit", "-q", "-m", "Initial commit"]);
+        let git = crate::cli::Git::exactly(folder.path(), None).author("t", "t@example.invalid");
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["add", "README.md"]).unwrap();
+        git.run(&["commit", "-q", "-m", "Initial commit"]).unwrap();
+        git.run(&["config", "core.repositoryformatversion", "1"])
+            .unwrap();
+        git.run(&["config", "extensions.frobnicate", "true"])
+            .unwrap();
 
         let nested = folder.path().join("docs");
         std::fs::create_dir_all(&nested).unwrap();
         for path in [folder.path(), nested.as_path()] {
-            assert_eq!(
-                unreadable_repository(path).as_deref(),
-                Some("uses SHA-256 object IDs"),
-                "{}",
-                path.display()
-            );
+            let why = unreadable_repository(path).expect("git refuses it");
+            assert!(why.contains("frobnicate"), "{why}");
+            assert!(!why.contains("fatal:"), "{why}");
         }
         let refused = ensure_repository(folder.path()).unwrap_err();
-        assert!(format!("{refused:#}").contains("SHA-256"), "{refused:#}");
+        assert!(format!("{refused:#}").contains("frobnicate"), "{refused:#}");
         assert!(!private_dir(folder.path()).unwrap().exists());
-        // Found as the user's own repository, through `git`, never as a
-        // stand-in of the IDE's.
-        let ws = crate::GitWorkspace::discover(folder.path()).expect("found by git");
-        assert_eq!(
-            ws.git_dir(),
-            folder.path().canonicalize().unwrap().join(".git")
-        );
-        assert_eq!(cli_prefix(folder.path())[0], "-C");
 
         // A stand-in left from before this check is not taken for the
         // folder's repository, and the sweep collects it.
@@ -453,15 +469,25 @@ mod tests {
             ])
             .unwrap();
         assert!(find_private(folder.path()).is_none());
+        assert_eq!(cli_prefix(folder.path())[0], "-C");
         assert_eq!(sweep(), vec![stand_in]);
-
-        // And the folders this is not about: none at all, and SHA-1.
-        let plain = tempfile::tempdir().unwrap();
-        assert_eq!(unreadable_repository(plain.path()), None);
-        crate::cli::Git::exactly(plain.path(), None)
-            .run(&["init", "-q"])
-            .unwrap();
-        assert_eq!(unreadable_repository(plain.path()), None);
         std::env::remove_var("XDG_STATE_HOME");
+    }
+
+    #[test]
+    fn what_git_said_is_one_line_without_its_labels() {
+        assert_eq!(
+            git_said(b"fatal: unknown repository extension found:\n\tfrobnicate\n"),
+            "unknown repository extension found: frobnicate"
+        );
+        assert_eq!(
+            git_said(
+                b"error: invalid value for 'extensions.objectformat': 'sha512'\n\
+                  fatal: bad config line 7 in file .git/config\n"
+            ),
+            "invalid value for 'extensions.objectformat': 'sha512'; bad config line 7 in file \
+             .git/config"
+        );
+        assert_eq!(git_said(b""), "git refused it and said nothing");
     }
 }

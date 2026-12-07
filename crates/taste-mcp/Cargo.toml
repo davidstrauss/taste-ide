@@ -24,5 +24,3 @@ tracing.workspace = true
 tempfile = "3"
 # The guidance revision's test holds it to a digest of the text.
 sha2.workspace = true
-# The routing tests need real environments, and an environment is a clone.
-git2.workspace = true

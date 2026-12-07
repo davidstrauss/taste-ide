@@ -1977,15 +1977,15 @@ impl EnvironmentRegistry {
     pub fn place_primary(&self, vm: &Vm) -> Result<Option<crate::peer::PeerSync>> {
         let primary = self.primary();
         let peer = self.workspace_root.clone();
-        // A repository libgit2 cannot read — a SHA-256 clone — is the
-        // user's history, and the IDE has no way yet to carry it into the
-        // VM; placing a stand-in in its place put a one-commit history of
-        // the IDE's own under the user's work (2026-12-06). So it is not
-        // placed, and the reason is the refusal.
+        // A repository the host's git refuses is still the user's history,
+        // and nothing can carry it into the VM; placing a stand-in in its
+        // place put a one-commit history of the IDE's own under the user's
+        // work (2026-12-06, a SHA-256 clone while libgit2 was the judge).
+        // So it is not placed, and the reason is git's.
         if let Some(why) = taste_git::private::unreadable_repository(&peer) {
             bail!(
-                "{} is a git repository that {why}, which the IDE cannot read yet, so its \
-                 history cannot be carried into the VM",
+                "git refuses the repository at {} ({why}), so its history cannot be carried \
+                 into the VM",
                 peer.display()
             );
         }
@@ -2114,20 +2114,13 @@ impl EnvironmentRegistry {
             // Built beside its place and moved in whole (`staging_path`).
             let staging = staging_path(&path);
             clear_staging(&files, &staging)?;
-            let target = staging.display().to_string();
-            run(
-                &workspace_dir,
-                &["git", "init", "-q", "--initial-branch", &branch, &target],
-            )?;
-            run(
-                &staging,
-                &[
-                    "git",
-                    "config",
-                    "receive.denyCurrentBranch",
-                    "updateInstead",
-                ],
-            )?;
+            let format = host
+                .git()
+                .object_format()
+                .context("reading the folder's object format")?;
+            let [init, accept] = fresh_checkout_commands(&staging, &branch, &format);
+            run(&workspace_dir, &as_strs(&init))?;
+            run(&staging, &as_strs(&accept))?;
             // The project's own author, when it has one, and nothing
             // otherwise: the container's global config carries the host's
             // identity already, and a copy of it here — which `git config
@@ -2914,9 +2907,13 @@ impl EnvironmentRegistry {
         let keeper = self.keeper_for(vm)?;
         let files = Files::Remote(keeper);
         let path = crate::provision::guest_checkout_path(&self.workspace_root, id);
-        let branch = taste_git::GitWorkspace::discover(peer)
-            .and_then(|git| git.branch_name())
-            .unwrap_or_else(|| "main".to_string());
+        let peer_git = taste_git::GitWorkspace::discover(peer)
+            .with_context(|| format!("{} is not a git repository", peer.display()))?;
+        let branch = peer_git.branch_name().unwrap_or_else(|| "main".to_string());
+        let format = peer_git
+            .git()
+            .object_format()
+            .with_context(|| format!("reading {}'s object format", peer.display()))?;
         let workspace_dir = crate::provision::guest_workspace_dir(&self.workspace_root);
         let run = |cwd: &Path, argv: &[&str]| -> Result<()> {
             let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
@@ -2941,26 +2938,9 @@ impl EnvironmentRegistry {
             );
         }
         files.mkdir_all(&workspace_dir)?;
-        run(
-            &workspace_dir,
-            &[
-                "git",
-                "init",
-                "-q",
-                "--initial-branch",
-                &branch,
-                &path.display().to_string(),
-            ],
-        )?;
-        run(
-            &path,
-            &[
-                "git",
-                "config",
-                "receive.denyCurrentBranch",
-                "updateInstead",
-            ],
-        )?;
+        let [init, accept] = fresh_checkout_commands(&path, &branch, &format);
+        run(&workspace_dir, &as_strs(&init))?;
+        run(&path, &as_strs(&accept))?;
         let keys = crate::keys::Keys::for_workspace(&self.workspace_root);
         // The whole repository crosses here: git's progress is the stage's
         // detail while it does.
@@ -3015,8 +2995,9 @@ impl EnvironmentRegistry {
     /// Create a new environment: clone the main checkout, then supervise
     /// that clone.
     ///
-    /// The clone is made with libgit2, which runs no hooks — cloning an
-    /// untrusted repository must not execute any of its code. The container
+    /// The clone is made by the host's git through `taste_git::clone`,
+    /// which runs no hooks — cloning an untrusted repository must not
+    /// execute any of its code. The container
     /// is *not* built here: environments are lazy by policy (clone on
     /// create, build on first need, agent on first prompt).
     /// The branch Personal's checkout is on, and its tip as the folder
@@ -6335,6 +6316,41 @@ fn rename_in_guest(files: &Files, from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What makes the repository a checkout in a VM is seeded into, at `at`:
+/// its `git init`, run beside it, and the config that lets the seed's push
+/// land on the branch it has checked out, run in it. Personal's checkout
+/// is built this way from the folder, and an agent environment's from its
+/// peer.
+///
+/// On `branch`, and in `format`, the object format of the repository it is
+/// seeded from: git refuses a push between repositories of two formats,
+/// and a SHA-256 repository's history is SHA-256 in the VM as it is here.
+fn fresh_checkout_commands(at: &Path, branch: &str, format: &str) -> [Vec<String>; 2] {
+    let words = |argv: &[&str]| argv.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    [
+        words(&[
+            "git",
+            "init",
+            "-q",
+            "--initial-branch",
+            branch,
+            &format!("--object-format={format}"),
+            &at.display().to_string(),
+        ]),
+        words(&[
+            "git",
+            "config",
+            "receive.denyCurrentBranch",
+            "updateInstead",
+        ]),
+    ]
+}
+
+/// A command's words as the runners above take them.
+fn as_strs(command: &[String]) -> Vec<&str> {
+    command.iter().map(String::as_str).collect()
+}
+
 /// The built checkout, renamed into its place.
 fn put_in_place(files: &Files, staging: &Path, path: &Path) -> Result<()> {
     rename_in_guest(files, staging, path)
@@ -7188,7 +7204,7 @@ mod tests {
         assert!(!staging.exists());
 
         // An unfinished placement in the old way: `git init`, nothing more.
-        git2::Repository::init(&path).unwrap();
+        run_git(dir.path(), &["init", "-q", &path.display().to_string()]);
         assert!(set_aside_partial(&files, &path).unwrap());
         assert!(!path.exists());
         let aside: Vec<String> = std::fs::read_dir(dir.path())
@@ -7201,21 +7217,62 @@ mod tests {
         );
 
         // Built in staging, with a commit, and put in place.
-        let repo = git2::Repository::init(&staging).unwrap();
-        let sig = git2::Signature::now("t", "t@t").unwrap();
-        let tree = repo.treebuilder(None).unwrap().write().unwrap();
-        let tree = repo.find_tree(tree).unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "first", &tree, &[])
-            .unwrap();
+        run_git(dir.path(), &["init", "-q", &staging.display().to_string()]);
+        run_git(&staging, &["commit", "-q", "--allow-empty", "-m", "first"]);
         harden_checkout(&files, &staging);
         put_in_place(&files, &staging, &path).unwrap();
         assert!(path.join(".git").exists() && !staging.exists());
-        let config = git2::Repository::open(&path).unwrap().config().unwrap();
-        assert_eq!(config.get_string("core.fsync").unwrap(), "committed");
-        assert_eq!(config.get_string("core.fsyncMethod").unwrap(), "batch");
+        assert_eq!(run_git(&path, &["config", "core.fsync"]), "committed");
+        assert_eq!(run_git(&path, &["config", "core.fsyncMethod"]), "batch");
         // A checkout with refs is the checkout: left where it is.
         assert!(!set_aside_partial(&files, &path).unwrap());
         assert!(path.join(".git").exists());
+    }
+
+    /// A checkout is made in the object format of the repository it is
+    /// seeded from, so a SHA-256 folder's history crosses whole and stays
+    /// SHA-256: the commands `place_primary` and `place_in_vm` run in the
+    /// VM, run here by the local files service, which is the keeper's shape
+    /// with the VM taken out, and the seed pushed over a path rather than
+    /// the VM's ssh.
+    #[test]
+    fn a_checkout_is_made_in_the_object_format_of_its_folder() {
+        for format in ["sha1", "sha256"] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("folder");
+            std::fs::create_dir_all(&folder).unwrap();
+            run_git(
+                &folder,
+                &["init", "-q", &format!("--object-format={format}")],
+            );
+            commit(&folder, "base");
+            let host = taste_git::GitWorkspace::discover(&folder).unwrap();
+            let branch = host.branch_name().unwrap();
+            let read = host.git().object_format().unwrap();
+            assert_eq!(read, format);
+
+            let files = Files::Local;
+            let staging = staging_path(&dir.path().join("primary"));
+            let [init, accept] = fresh_checkout_commands(&staging, &branch, &read);
+            let ran = files.exec(dir.path(), &init).unwrap();
+            assert!(ran.success(), "{}", ran.stderr_utf8());
+            let ran = files.exec(&staging, &accept).unwrap();
+            assert!(ran.success(), "{}", ran.stderr_utf8());
+            let mut push = vec!["push", "-q", staging.to_str().unwrap()];
+            push.extend(crate::peer::PRIMARY_SEED_REFSPECS);
+            run_git(&folder, &push);
+
+            assert_eq!(
+                run_git(&staging, &["rev-parse", "--show-object-format"]),
+                format
+            );
+            assert_eq!(
+                run_git(&staging, &["rev-parse", "HEAD"]),
+                run_git(&folder, &["rev-parse", "HEAD"]),
+                "{format}"
+            );
+            assert!(staging.join("base").exists(), "the branch checked out");
+        }
     }
     use std::os::unix::fs::PermissionsExt;
 
@@ -7570,8 +7627,8 @@ mod tests {
         /// main checkout an environment clones from.
         fn new() -> Self {
             let workspace = tempfile::tempdir().unwrap();
-            let repo = git2::Repository::init(workspace.path()).unwrap();
-            commit(&repo, "base");
+            run_git(workspace.path(), &["init", "-q"]);
+            commit(workspace.path(), "base");
             Self {
                 workspace,
                 state: tempfile::tempdir().unwrap(),
@@ -7588,23 +7645,21 @@ mod tests {
         }
     }
 
-    fn commit(repo: &git2::Repository, name: &str) -> git2::Oid {
-        let root = repo.workdir().unwrap().to_path_buf();
-        std::fs::write(root.join(name), name).unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(Path::new(name)).unwrap();
-        index.write().unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let sig = git2::Signature::now("Test", "test@example.invalid").unwrap();
-        let parents: Vec<git2::Commit> = repo
-            .head()
-            .ok()
-            .and_then(|h| h.peel_to_commit().ok())
-            .into_iter()
-            .collect();
-        let refs: Vec<&git2::Commit> = parents.iter().collect();
-        repo.commit(Some("HEAD"), &sig, &sig, name, &tree, &refs)
+    /// `git` in `dir`, as the IDE runs it, what it printed trimmed; a
+    /// commit made here is by `Test`.
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        taste_git::cli::Git::exactly(dir, None)
+            .author("Test", "test@example.invalid")
+            .text(args)
             .unwrap()
+    }
+
+    /// A file named `name`, holding its name, committed on what the
+    /// working tree at `root` has checked out.
+    fn commit(root: &Path, name: &str) {
+        std::fs::write(root.join(name), name).unwrap();
+        run_git(root, &["add", name]);
+        run_git(root, &["commit", "-q", "-m", name]);
     }
 
     fn env(slug: &str) -> EnvironmentId {
@@ -7930,8 +7985,7 @@ mod tests {
         let registry = fixture.registry();
         let review = registry.create(env("review")).unwrap();
 
-        let clone = git2::Repository::open(review.peer()).unwrap();
-        commit(&clone, "unreviewed-work");
+        commit(review.peer(), "unreviewed-work");
         std::fs::write(review.checkout().path().join("scratch.txt"), "wip").unwrap();
 
         let report = registry.destroy(&env("review")).await.unwrap();

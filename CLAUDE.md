@@ -306,8 +306,9 @@ changes the email from it, `=above` chooses the nearest folder above on
 the save menu, and `=menu` opens that menu, shot as `window.author-menu`);
 `TASTE_PROBE_AWAITING=1` poses the file tree as Personal's checkout leaves
 it before it is in the VM — no git, one line saying what comes first
-(`FileTree::apply_awaiting`) — and `=sha256` as a repository the IDE cannot
-read leaves it, since a probe otherwise reads its folder's status here;
+(`FileTree::apply_awaiting`) — and `=refused` as a repository the host's
+git refuses leaves it (an extension it does not know, its reason the
+tooltip), since a probe otherwise reads its folder's status here;
 `TASTE_PROBE_ALIGN=1` prints where the file tree header's folder, branch,
 and All rows start their icon and text, which stand in one column;
 `TASTE_PROBE_TREE_END=1` scrolls the file tree to the end of its listing,
@@ -768,7 +769,9 @@ to.
   (`placeholders.json`, 0600, no credential in it) so the next IDE and the
   keeper honour it. On by default (`TASTE_AUTH_PROXY=0` opts out); a
   relocated agent reaches it through its environment channel.
-- `crates/taste-git` — status/stage/commit/push (libgit2).
+- `crates/taste-git` — status/stage/commit/push, through the host's
+  `git` run one constrained way (`cli.rs`: no hooks, no drivers, no
+  machine config), in either object format (docs/spikes/git-cli.md).
 - `crates/taste-devcontainer` — config discovery/hashing, podman lifecycle,
   and the substrate: which podman (a VM of the workspace's pool, or a
   remote connection) those containers actually run on — never the host's.

@@ -125,6 +125,14 @@ fn host(argv: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// `git` in `dir` on this host, as the IDE runs it, what it printed
+/// trimmed; a failure is the test's.
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    taste_git::cli::Git::exactly(dir, None)
+        .text(args)
+        .unwrap_or_else(|e| panic!("git {args:?} in {}: {e:#}", dir.display()))
+}
+
 async fn podman_in(vm: &Vm, args: &[&str]) -> Result<String, String> {
     let mut argv = vec!["-c", vm.connection()];
     argv.extend_from_slice(args);
@@ -209,24 +217,18 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
     // places an environment of it in the VM.
     let workspace = tempfile::tempdir().unwrap();
     let root: &Path = workspace.path();
-    {
-        let repo = git2::Repository::init(root).unwrap();
-        // The author is the repository's own, as for any project: nothing
-        // takes one from the machine (CLAUDE.md → House rules), so a commit
-        // made in the VM below has nobody to sign as without it.
-        let mut config = repo.config().unwrap();
-        config.set_str("user.name", "t").unwrap();
-        config.set_str("user.email", "t@t").unwrap();
-        std::fs::write(root.join("base.txt"), "base\n").unwrap();
-        let mut index = repo.index().unwrap();
-        index
-            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
-            .unwrap();
-        index.write().unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let sig = git2::Signature::now("t", "t@t").unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
-            .unwrap();
+    // The author is the repository's own, as for any project: nothing
+    // takes one from the machine (CLAUDE.md → House rules), so a commit
+    // made in the VM below has nobody to sign as without it.
+    std::fs::write(root.join("base.txt"), "base\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "t"],
+        &["config", "user.email", "t@t"],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "base"],
+    ] {
+        git_in(root, args);
     }
     assert!(session.list(root).await.unwrap().is_empty());
 
@@ -750,17 +752,23 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
     .await
     .unwrap();
     assert!(snapshot.wrote);
-    let peer = git2::Repository::open(placed.peer()).unwrap();
-    let snapshot_ref = peer
-        .find_reference(&taste_git::snapshot_ref(env_id.as_str()))
-        .expect("the snapshot ref was fetched into the peer");
-    let commit = git2::Oid::from_str(snapshot.commit.as_str()).unwrap();
-    assert_eq!(snapshot_ref.target().unwrap(), commit);
-    let tree = peer.find_commit(commit).unwrap().tree().unwrap();
-    assert!(tree.get_path(Path::new("work.txt")).is_ok());
-    assert!(tree
-        .get_path(Path::new(".devcontainer/devcontainer.json"))
-        .is_ok());
+    let peer = placed.peer();
+    let snapshot_ref = taste_git::snapshot_ref(env_id.as_str());
+    assert_eq!(
+        git_in(peer, &["rev-parse", "--verify", &snapshot_ref]),
+        snapshot.commit.as_str(),
+        "the snapshot ref was fetched into the peer"
+    );
+    let commit = snapshot.commit.as_str();
+    git_in(peer, &["cat-file", "-e", &format!("{commit}:work.txt")]);
+    git_in(
+        peer,
+        &[
+            "cat-file",
+            "-e",
+            &format!("{commit}:.devcontainer/devcontainer.json"),
+        ],
+    );
 
     // Its container runs in the VM, with the checkout bound at its own
     // path there — the bind that could never have worked from the host.
@@ -1195,19 +1203,17 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
     );
     assert_eq!(came.len(), 1, "the one environment up: {came:?}");
     assert_eq!(came[0].1, Ok(()), "{came:?}");
-    let peer = git2::Repository::open(placed.peer()).unwrap();
-    let head = git2::Oid::from_str(&committed).unwrap();
-    assert!(peer.find_commit(head).is_ok(), "the commit is in the peer");
-    let snapshot = peer
-        .find_reference(&taste_git::snapshot_ref(env_id.as_str()))
-        .unwrap()
-        .peel_to_commit()
-        .unwrap();
-    assert!(snapshot
-        .tree()
-        .unwrap()
-        .get_path(Path::new("unsaved.txt"))
-        .is_ok());
+    let peer = placed.peer();
+    // The commit is in the peer.
+    git_in(
+        peer,
+        &["cat-file", "-e", &format!("{committed}^{{commit}}")],
+    );
+    let snapshot_ref = taste_git::snapshot_ref(env_id.as_str());
+    git_in(
+        peer,
+        &["cat-file", "-e", &format!("{snapshot_ref}:unsaved.txt")],
+    );
     assert!(
         matches!(placed.state(), SupervisorState::Running { .. }),
         "the close stopped nothing: {:?}",
@@ -1480,10 +1486,9 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
     })
     .await
     .unwrap();
-    let folder = git2::Repository::open(root).unwrap();
     assert_eq!(
-        folder.head().unwrap().target().unwrap().to_string(),
-        committed,
+        git_in(root, &["rev-parse", "HEAD"]),
+        committed.to_string(),
         "the folder fast-forwarded to the commit made in the VM"
     );
     assert_eq!(

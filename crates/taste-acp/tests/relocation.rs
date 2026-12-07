@@ -491,15 +491,32 @@ impl Relocated {
 /// A one-commit git repo, so `EnvironmentRegistry::create` has something to
 /// clone.
 fn init_repo(root: &Path) {
-    let repo = git2::Repository::init(root).unwrap();
     std::fs::write(root.join("README.md"), "fixture\n").unwrap();
-    let mut index = repo.index().unwrap();
-    index.add_path(Path::new("README.md")).unwrap();
-    index.write().unwrap();
-    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-    let who = git2::Signature::now("taste-ide tests", "tests@taste-ide.invalid").unwrap();
-    repo.commit(Some("HEAD"), &who, &who, "fixture", &tree, &[])
-        .unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "README.md"],
+        &["commit", "-q", "--no-gpg-sign", "-m", "fixture"],
+    ] {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=taste-ide tests",
+                "-c",
+                "user.email=tests@taste-ide.invalid",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 /// The topology, as the agent itself can see it — against the ORDINARY

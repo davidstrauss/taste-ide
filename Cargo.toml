@@ -62,11 +62,6 @@ tracing-mutex = { version = "0.3.3", features = ["experimental"] }
 sha2 = "0.11"
 notify = "8"
 json_comments = "0.2"
-# libgit2 for local repositories only: every fetch and clone it makes is
-# from a path, and fetch and push to a real remote go through the git CLI
-# with the user's keys. Its ssh and https transports, on by default, would
-# link libssh2 and OpenSSL into the IDE's process for nothing it calls.
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 ignore = "0.4"
 ec4rs = "1"
 pulldown-cmark = { version = "0.13", default-features = false }

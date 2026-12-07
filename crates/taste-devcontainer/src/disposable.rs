@@ -1170,21 +1170,26 @@ mod tests {
         assert_eq!(parse_report("NONE\nEND\n").unwrap(), Report::default());
     }
 
+    /// `git` in `dir`, as the IDE runs it, what it printed trimmed; a
+    /// commit made here is by `t`.
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        taste_git::cli::Git::exactly(dir, None)
+            .author("t", "t@example.com")
+            .text(args)
+            .unwrap()
+    }
+
     /// The judgement against a real repository: what is in it is not
     /// unique, and a commit or a working tree that is not is.
     #[test]
     fn only_what_the_folder_lacks_is_unique() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
+        run_git(dir.path(), &["init", "-q"]);
         std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(Path::new("a.txt")).unwrap();
-        let tree_id = index.write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let sig = git2::Signature::now("t", "t@example.com").unwrap();
-        let commit = repo
-            .commit(Some("HEAD"), &sig, &sig, "first", &tree, &[])
-            .unwrap();
+        run_git(dir.path(), &["add", "a.txt"]);
+        run_git(dir.path(), &["commit", "-q", "-m", "first"]);
+        let commit = run_git(dir.path(), &["rev-parse", "HEAD"]);
+        let tree_id = run_git(dir.path(), &["rev-parse", "HEAD^{tree}"]);
 
         let here = Report {
             checkouts: vec![Checkout {
@@ -1222,15 +1227,15 @@ mod tests {
     #[test]
     fn an_agent_environment_is_held_to_its_peer_too() {
         let folder = tempfile::tempdir().unwrap();
-        git2::Repository::init(folder.path()).unwrap();
+        run_git(folder.path(), &["init", "-q"]);
         let peer = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(peer.path()).unwrap();
-        let tree_id = repo.index().unwrap().write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let sig = git2::Signature::now("t", "t@example.com").unwrap();
-        let commit = repo
-            .commit(Some("HEAD"), &sig, &sig, "agent's", &tree, &[])
-            .unwrap();
+        run_git(peer.path(), &["init", "-q"]);
+        run_git(
+            peer.path(),
+            &["commit", "-q", "--allow-empty", "-m", "agent's"],
+        );
+        let commit = run_git(peer.path(), &["rev-parse", "HEAD"]);
+        let tree_id = run_git(peer.path(), &["rev-parse", "HEAD^{tree}"]);
         let report = |commit: String| Report {
             checkouts: vec![Checkout {
                 place: "i-0001".into(),
@@ -1251,7 +1256,7 @@ mod tests {
     #[test]
     fn a_submodule_is_held_to_its_own_clone() {
         let dir = tempfile::tempdir().unwrap();
-        git2::Repository::init(dir.path()).unwrap();
+        run_git(dir.path(), &["init", "-q"]);
         std::fs::create_dir_all(dir.path().join("lib")).unwrap();
         let report = Report {
             checkouts: vec![Checkout {

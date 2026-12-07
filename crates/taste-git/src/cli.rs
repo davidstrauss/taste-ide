@@ -4,8 +4,9 @@
 //! which is Personal's peer, and on its private repositories — is made
 //! here, so what it may do is decided in one place
 //! (docs/spikes/git-cli.md). The command is the user's own `git`, which
-//! reads every repository their terminal does, SHA-256 included; libgit2
-//! reads SHA-1 only, which is why this exists (2026-12-06).
+//! reads every repository their terminal does, SHA-256 included; libgit2,
+//! which the IDE ran until 2026-12-06, reads SHA-1 only, which is why this
+//! exists.
 //!
 //! **Constrained the same way every time.** Nothing the repository names
 //! runs: no hooks, no fsmonitor, no external diff or textconv, no pager,
