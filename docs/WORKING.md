@@ -292,6 +292,20 @@ took `workspaceFolder` raw, so a Compose config's
 directory after an IDE restart, exit 127; it now goes through
 `expand_workspace_vars`, as a start does. `ide_mounts` still reads it raw,
 and is hashed, so changing it would make every such container stale.
+A third, 2026-12-07: a submodule added in the folder (`git submodule add`)
+and not committed never reached Personal. `SUBMODULE_SCRIPT` waited (exit
+6) for Personal's index to record it, and the mirror carries files, never
+the folder's index, so it waited for a commit nobody had made. Now
+`share_submodule` passes the folder's staged pointer (`staged_pointer`:
+the index has one at the path, and HEAD does not). The script puts it in
+Personal's index and clones, once the mirror has brought the folder's
+`.gitmodules` (exit 7 until then). A pointer HEAD already records still
+waits for its commit, as before; test
+`a_submodule_staged_in_the_folder_goes_across_before_its_commit`. Not
+done: a pointer unstaged in the folder afterwards stays in Personal's
+index. Two tests flaked once under a full parallel run and pass alone:
+`guest::tests::a_base_under_the_builder_or_held_is_kept` and
+`supervisor::tests::a_relayed_connection_is_activated_then_joined_to_the_tunnel`.
 
 **For the others:** what the IDE reads from an agent is still v1, and stays
 so: under v2 the host's bridge makes it. A v2 message the bridge has no

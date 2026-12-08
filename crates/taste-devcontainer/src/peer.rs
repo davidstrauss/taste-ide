@@ -738,13 +738,23 @@ const SUBMODULE_STAGING: &str = ".git/taste/submodules";
 /// `check` as the mode, it only asks: 0 when the submodule is there, 1 when
 /// it is not — which is how a sync that changes nothing pushes nothing.
 pub const SUBMODULE_SCRIPT: &str = r#"set -e
-name="$1"; path="$2"; staging="$3"; mode="$4"; head="$5"
+name="$1"; path="$2"; staging="$3"; mode="$4"; head="$5"; staged="$6"
 # Not yet: Personal's own commit does not record the submodule — the
 # parent's commit that adds it has not arrived — so nothing is made
 # here, and a later pass, once it has, does the work. Cloning first left a
 # repository git did not know as a submodule, which no absorb could take
-# and every snapshot after failed on (2026-10-09).
-git ls-files --stage -- "$path" | grep -q '^160000 ' || exit 6
+# and every snapshot after failed on (2026-10-09). Unless the folder has
+# it staged and uncommitted (`staged`, its commit): then no commit is on
+# its way, the folder's index is the only place the pointer is, and
+# Personal's index takes the same one before the clone — once the mirror
+# has brought the folder's .gitmodules, without which git cannot name the
+# submodule to absorb it (exit 7: a later pass).
+if ! git ls-files --stage -- "$path" | grep -q '^160000 '; then
+  [ -n "$staged" ] || exit 6
+  [ "$(git config -f .gitmodules --get "submodule.$name.path" 2>/dev/null)" = "$path" ] || exit 7
+  [ "$mode" = check ] && exit 1
+  git update-index --add --cacheinfo "160000,$staged,$path"
+fi
 if [ -e "$path/.git" ]; then
   if git -C "$path" rev-parse -q --verify HEAD >/dev/null; then
     [ "$mode" = meet ] || exit 0
@@ -836,6 +846,42 @@ fn submodule_head_arg(git: Option<&taste_git::GitWorkspace>) -> String {
     }
 }
 
+/// The commit the folder's index points the submodule at `sub` to, when
+/// its HEAD does not: a submodule added with `git submodule add` and not
+/// yet committed (David, 2026-12-07: seven added in the folder, and none
+/// of them reached Personal, which waited for a commit nobody had made).
+/// The mirror carries files, and a submodule's pointer is no file — it is
+/// an index entry, and until a commit takes it, only the folder's index
+/// has it. `None` when the index has no pointer there, or HEAD records
+/// one already: a commit that records it is then on its way to Personal,
+/// and the share waits for it as before.
+fn staged_pointer(peer: &Path, sub: &Path) -> Option<String> {
+    let git = taste_git::cli::Git::exactly(peer, None);
+    let spec = format!(":(literal){}", sub.display());
+    let want = sub.to_str()?;
+    // The entry at `sub` itself, never one beneath it, which a pathspec
+    // naming a folder matches too.
+    let pointer = |out: Vec<u8>| -> Option<String> {
+        let out = String::from_utf8(out).ok()?;
+        out.split('\0').find_map(|record| {
+            let (meta, path) = record.split_once('\t')?;
+            let mut words = meta.split(' ');
+            (path == want && words.next()? == "160000").then_some(())?;
+            // `ls-files --stage` prints "mode oid stage", `ls-tree`
+            // "mode commit oid": the object name is whichever word is hex.
+            words
+                .find(|w| w.len() >= 40 && w.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_string)
+        })
+    };
+    let staged = pointer(git.run(&["ls-files", "--stage", "-z", "--", &spec]).ok()?)?;
+    let committed = git
+        .run(&["ls-tree", "-z", "HEAD", "--", &spec])
+        .ok()
+        .and_then(pointer);
+    committed.is_none().then_some(staged)
+}
+
 /// [`share_submodules`] for one: `name` and `sub` as `.gitmodules` gives
 /// them, the path already checked to lie inside the folder.
 #[allow(clippy::too_many_arguments)]
@@ -859,6 +905,7 @@ fn share_submodule(
         .join(format!("{}.git", staging_name(name)));
     let folder_git = taste_git::GitWorkspace::discover(&clone);
     let head = submodule_head_arg(folder_git.as_ref());
+    let staged = staged_pointer(peer, sub).unwrap_or_default();
     let script = |mode: &str| {
         files.exec(
             path,
@@ -872,6 +919,7 @@ fn share_submodule(
                 staging.display().to_string(),
                 mode.into(),
                 head.clone(),
+                staged.clone(),
             ],
         )
     };
@@ -882,6 +930,15 @@ fn share_submodule(
     // commit, detached, and the mirror would otherwise follow THAT
     // and take the folder's clone off its branch.
     let checked = script("check")?.status;
+    if checked == 7 {
+        // Staged in the folder, and its .gitmodules entry not yet in
+        // Personal's: the mirror, later in this pass, brings it.
+        say(&format!(
+            "the submodule {} waits for Personal to have the folder's .gitmodules",
+            sub.display()
+        ));
+        return Ok(());
+    }
     if checked == 6 {
         // Not recorded in Personal's commit yet: the next pass, once the
         // parent's commit has arrived.
@@ -3786,6 +3843,124 @@ mod tests {
         assert!(
             !pair.dir.join("checkout/tpl/.git").exists(),
             "nothing was cloned"
+        );
+    }
+
+    /// A submodule added in the folder and not committed has no commit on
+    /// its way to Personal: its pointer is in the folder's index alone. It
+    /// goes across anyway — the same pointer into Personal's index, then
+    /// the clone — rather than waiting for a commit nobody has made; and
+    /// once the folder commits it, the share waits for that commit as ever.
+    #[test]
+    fn a_submodule_staged_in_the_folder_goes_across_before_its_commit() {
+        let pair = Pair::new("submodule-staged");
+        pair.git(".", &["init", "-q", "-b", "main", "sub"]);
+        pair.write("sub", "lib.txt", "template\n");
+        pair.git("sub", &["add", "-A"]);
+        pair.commit("sub", "the template");
+        let sub = pair.dir.join("sub").display().to_string();
+        pair.git(
+            "folder",
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &sub,
+                "ext/tpl",
+            ],
+        );
+        let folder = pair.dir.join("folder");
+        let commit = pair.git("folder/ext/tpl", &["rev-parse", "HEAD"]);
+        assert_eq!(
+            staged_pointer(&folder, Path::new("ext/tpl")).as_deref(),
+            Some(commit.as_str()),
+            "staged, not committed"
+        );
+        assert_eq!(
+            staged_pointer(&folder, Path::new("ext")),
+            None,
+            "no pointer there"
+        );
+        let staging = pair
+            .dir
+            .join("checkout/.git/taste/submodules")
+            .join(format!("{}.git", staging_name("ext/tpl")));
+        pair.git(".", &["init", "-q", "--bare", staging.to_str().unwrap()]);
+        pair.git(
+            "folder/ext/tpl",
+            &[
+                "push",
+                "-q",
+                "--force",
+                staging.to_str().unwrap(),
+                "+refs/heads/*:refs/heads/*",
+            ],
+        );
+        let run = |mode: &str, staged: &str| {
+            std::process::Command::new("sh")
+                .current_dir(pair.dir.join("checkout"))
+                .args([
+                    "-c",
+                    SUBMODULE_SCRIPT,
+                    "taste-submodule",
+                    "ext/tpl",
+                    "ext/tpl",
+                    staging.to_str().unwrap(),
+                    mode,
+                    "branch:main",
+                    staged,
+                ])
+                .output()
+                .unwrap()
+        };
+        assert_eq!(
+            run("check", "").status.code(),
+            Some(6),
+            "no pointer, no staged one"
+        );
+        assert_eq!(
+            run("check", &commit).status.code(),
+            Some(7),
+            "staged, and Personal has no .gitmodules entry for it yet"
+        );
+        // What the mirror carries: the folder's .gitmodules.
+        std::fs::copy(
+            pair.dir.join("folder/.gitmodules"),
+            pair.dir.join("checkout/.gitmodules"),
+        )
+        .unwrap();
+        assert_eq!(
+            run("check", &commit).status.code(),
+            Some(1),
+            "staged: to be placed"
+        );
+        let out = run("update", &commit);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(pair.dir.join("checkout/ext/tpl/lib.txt")).unwrap(),
+            "template\n"
+        );
+        assert!(
+            pair.git("checkout", &["ls-files", "--stage", "--", "ext/tpl"])
+                .starts_with(&format!("160000 {commit} ")),
+            "Personal's index points where the folder's does"
+        );
+        assert_eq!(
+            run("check", &commit).status.code(),
+            Some(0),
+            "now nothing to do"
+        );
+        pair.commit("folder", "add the template");
+        assert_eq!(
+            staged_pointer(&folder, Path::new("ext/tpl")),
+            None,
+            "committed: the commit carries it"
         );
     }
 
