@@ -2109,32 +2109,37 @@ impl FileTree {
         // swept off the list at once, and how many it will take on its
         // face (David, 2026-12-07: "a broom button in tasks that I can use
         // to clear any completed temporary tasks. It should have the
-        // number it will clear on it"). Hidden while there are none.
+        // number it will clear on it"). Always there, and insensitive while
+        // there are none (David, 2026-12-08: "present but disabled if
+        // there's nothing to clear"), its count gone with them. The
+        // button is the Environments header's (`backlog.rs`): a glyph in a
+        // flat 20px circle, `backlog-new`, which has no room for a number,
+        // so the count stands just before it, dim, and goes with it.
         let tasks_broom_count = gtk::Label::builder()
-            .css_classes(["caption", "numeric"])
+            .css_classes(["caption", "numeric", "dim-label"])
+            .valign(gtk::Align::Center)
             .build();
-        let tasks_broom = {
-            let face = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            face.append(
-                &gtk::Image::builder()
-                    .icon_name("taste-broom-symbolic")
-                    .pixel_size(16)
-                    .build(),
-            );
-            face.append(&tasks_broom_count);
-            gtk::Button::builder()
-                .child(&face)
-                .css_classes(["flat"])
-                .valign(gtk::Align::Center)
-                .visible(false)
-                .build()
-        };
+        let tasks_broom = gtk::Button::builder()
+            .icon_name("taste-broom-symbolic")
+            .css_classes(["flat", "circular", "backlog-new"])
+            .valign(gtk::Align::Center)
+            .build();
+        let tasks_broom_cluster = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(2)
+            .valign(gtk::Align::Center)
+            .build();
+        tasks_broom.set_sensitive(false);
+        tasks_broom_count.set_visible(false);
+        tasks_broom.set_tooltip_text(Some("No finished runs to clear"));
+        tasks_broom_cluster.append(&tasks_broom_count);
+        tasks_broom_cluster.append(&tasks_broom);
         if let Some(header) = tasks_section
             .first_child()
             .and_then(|separator| separator.next_sibling())
             .and_downcast::<gtk::Box>()
         {
-            header.append(&tasks_broom);
+            header.append(&tasks_broom_cluster);
         }
         tasks_list.set_widget_name("tasks-list");
         // Five rows' worth before it scrolls: the flank is shared, and a
@@ -4066,9 +4071,12 @@ impl FileTree {
             .iter()
             .filter(|run| run.state != crate::tasks::RunState::Running)
             .count();
-        self.tasks_broom.set_visible(ended > 0);
+        self.tasks_broom.set_sensitive(ended > 0);
+        self.tasks_broom_count.set_visible(ended > 0);
         self.tasks_broom_count.set_label(&ended.to_string());
-        self.tasks_broom.set_tooltip_text(Some(&if ended == 1 {
+        self.tasks_broom.set_tooltip_text(Some(&if ended == 0 {
+            "No finished runs to clear".to_string()
+        } else if ended == 1 {
             "Clear the 1 finished run from the list".to_string()
         } else {
             format!("Clear the {ended} finished runs from the list")

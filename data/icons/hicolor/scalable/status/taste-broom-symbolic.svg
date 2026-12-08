@@ -2,10 +2,13 @@
 <!-- A broom, for the Tasks header's clear of finished ad hoc runs: a
      handle, the band that binds the bristles to it, and the bristles
      fanning out below with two slits between them (even-odd), drawn
-     upright and turned so the handle leans to the upper right. Scaled to
-     keep every corner inside the 16px square once turned. -->
+     upright and turned so the handle leans to the upper right. Scaled so
+     the turned broom spans 14px, as Adwaita's header glyphs about do, and
+     moved so that span is centred in the square: turned about the
+     square's centre it fell 1.7px left and low, which put its right edge
+     short of the Environments header's glyphs above it. -->
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
-  <g fill="#241f31" transform="translate(8 8) rotate(45) scale(0.82) translate(-8 -8)">
+  <g fill="#241f31" transform="translate(9.72 6.28) rotate(45) scale(0.94) translate(-8 -8)">
     <path d="M7.25 1.25 A0.75 0.75 0 0 1 8.75 1.25 V7.5 H7.25 Z"/>
     <path d="M5 7.9 H11 V9.3 H5 Z"/>
     <path fill-rule="evenodd" d="M5 9.8 H11 L13 16 H3 Z M7.05 11.3 H7.85 L7.35 16 H6.45 Z M8.15 11.3 H8.95 L9.55 16 H8.65 Z"/>
