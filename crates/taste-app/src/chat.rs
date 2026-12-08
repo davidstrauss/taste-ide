@@ -10688,6 +10688,34 @@ impl ChatPane {
                     self.accept_queued(index);
                 }
             }
+            // The agent lost the session and it was asked back
+            // (`taste_acp::session`'s `session_lost`). A turn it went under
+            // ends as one its container's stop ends: delivered, never
+            // handed back or marked refused. A prompt it lost before gets
+            // sent again by the session, which then goes as any turn does.
+            SessionEvent::SessionLost {
+                why,
+                cut_turn,
+                resumed,
+            } => {
+                tracing::warn!(
+                    "chat {}: the agent lost its session ({why}); asked back: {resumed:?}",
+                    self.environment
+                );
+                if cut_turn {
+                    self.end_nudge();
+                    self.finalize_stream();
+                    self.stop_button.set_visible(false);
+                    self.set_busy(false);
+                    if let Some((_, on_done)) = self.capture.borrow_mut().take() {
+                        on_done(String::new());
+                    }
+                    self.turn_delivered();
+                    self.settle_running_steps();
+                    self.set_status("");
+                }
+                self.note(&lost_note(cut_turn, &resumed));
+            }
             SessionEvent::PromptFailed { message } => {
                 if taste_core::imageless::refuses_images(&message) {
                     self.images_refused_later(message.clone(), self.turn_prompt());
@@ -18567,6 +18595,27 @@ fn task_notification(block: &str) -> TaskNotification {
 
 /// A session event as the stall log names it (`crate::stall`): its kind,
 /// and for an update, the start of what it is.
+/// The line a session the agent lost leaves in the transcript: what went,
+/// and whether the conversation came back.
+fn lost_note(cut_turn: bool, resumed: &Result<(), String>) -> String {
+    match (cut_turn, resumed) {
+        (true, Ok(())) => "the agent's process ended under this turn; the conversation was \
+                           resumed, and it waits for the next message"
+            .into(),
+        (false, Ok(())) => {
+            "the agent had lost this conversation; it was resumed, and the message sent again"
+                .into()
+        }
+        (true, Err(why)) => format!(
+            "the agent's process ended under this turn, and the conversation did not come \
+             back: {why}"
+        ),
+        (false, Err(why)) => {
+            format!("the agent had lost this conversation, and it did not come back: {why}")
+        }
+    }
+}
+
 fn session_event_label(event: &SessionEvent) -> String {
     match event {
         SessionEvent::Update(update, _) => {
@@ -18589,6 +18638,7 @@ fn session_event_label(event: &SessionEvent) -> String {
         SessionEvent::Withdrawn => "a question taken back".into(),
         SessionEvent::TurnCancelled => "the turn cancelled".into(),
         SessionEvent::PromptFailed { .. } => "a failed prompt".into(),
+        SessionEvent::SessionLost { .. } => "a session the agent lost".into(),
         SessionEvent::Closed(_) => "the session closing".into(),
         _ => "a session event".into(),
     }

@@ -53,6 +53,7 @@ async fn full_session_roundtrip() {
             }
             SessionEvent::CommandFailed { message } => format!("CommandFailed({message})"),
             SessionEvent::PromptFailed { message } => format!("PromptFailed({message})"),
+            SessionEvent::SessionLost { why, .. } => format!("SessionLost({why})"),
         };
         panic!("expected Ready first, got {what}");
     };
@@ -90,6 +91,74 @@ async fn full_session_roundtrip() {
             _ => {}
         }
     }
+}
+
+/// A session the agent loses is asked back rather than every prompt after
+/// it refused: the turn the agent's process died under ends, delivered,
+/// and the next prompt reaches the resumed session; a prompt that met the
+/// loss before reaching anything is sent again once the session is back
+/// (2026-12-08: thirteen prompts to zanjero's agent refused one after
+/// another, "Resource not found", its Claude process killed mid-turn).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_the_agent_lost_is_resumed_and_the_prompt_sent_again() {
+    let workspace = tempfile::tempdir().unwrap();
+    let client =
+        AgentClient::spawn_unconfined_for_tests(fake_agent_spec(), workspace.path().to_path_buf());
+    assert!(matches!(
+        next_event(&client).await,
+        SessionEvent::Ready { .. }
+    ));
+
+    // Everything up to the turn's end, or the first event that is not one
+    // of its updates.
+    async fn turn(client: &AgentClient) -> (Vec<String>, SessionEvent) {
+        let mut said = Vec::new();
+        loop {
+            match next_event(client).await {
+                SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) => {
+                    if let ContentBlock::Text(text) = chunk.content {
+                        said.push(text.text);
+                    }
+                }
+                SessionEvent::Update(..) => {}
+                other => return (said, other),
+            }
+        }
+    }
+
+    // Under the turn: it ends, delivered, and the session comes back.
+    client.prompt("/die").unwrap();
+    let (_, event) = turn(&client).await;
+    let SessionEvent::SessionLost {
+        cut_turn, resumed, ..
+    } = event
+    else {
+        panic!("expected SessionLost for the turn the agent died under");
+    };
+    assert!(cut_turn);
+    assert_eq!(resumed, Ok(()));
+    client.prompt("/echo after").unwrap();
+    let (said, event) = turn(&client).await;
+    assert!(matches!(event, SessionEvent::TurnEnded { .. }));
+    assert_eq!(said, ["echo /echo after"]);
+
+    // Before the prompt: asked back, and the prompt goes again.
+    client.prompt("/forget").unwrap();
+    let (_, event) = turn(&client).await;
+    assert!(matches!(event, SessionEvent::TurnEnded { .. }));
+    client.prompt("/echo again").unwrap();
+    let (_, event) = turn(&client).await;
+    let SessionEvent::SessionLost {
+        cut_turn, resumed, ..
+    } = event
+    else {
+        panic!("expected SessionLost for the prompt that met the loss");
+    };
+    assert!(!cut_turn);
+    assert_eq!(resumed, Ok(()));
+    let (said, event) = turn(&client).await;
+    assert!(matches!(event, SessionEvent::TurnEnded { .. }));
+    assert_eq!(said, ["echo /echo again"]);
 }
 
 /// The agent asks the CLIENT for file contents (fs/read_text_file), and the

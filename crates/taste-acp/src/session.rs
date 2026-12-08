@@ -100,6 +100,19 @@ pub enum SessionEvent {
     /// connection stays up; when it looks auth-related an AuthRequired
     /// precedes this.
     PromptFailed { message: String },
+    /// The agent lost this session — the process behind it died under a
+    /// turn, or it was gone before a prompt reached it — and the session
+    /// asked for it back with `session/resume` on the same connection,
+    /// where it runs and with the IDE's MCP server as before. `cut_turn`:
+    /// the turn under way when it died is over, its prompt delivered and
+    /// not sent again. Otherwise the prompt that met the loss goes again
+    /// after this, once, when `resumed` is `Ok`, and fails with
+    /// [`Self::PromptFailed`] when it is not.
+    SessionLost {
+        why: String,
+        cut_turn: bool,
+        resumed: Result<(), String>,
+    },
     /// The session is live. Carries the session id (persist it to restore
     /// the conversation later via `session/load`) and the agent's control
     /// surface: permission modes and config options (model choice included).
@@ -1346,6 +1359,7 @@ async fn run_session(
                     resume_session,
                     command_rx,
                     event_tx,
+                    (cwd, mcp_bridge),
                 )
                 .await;
             }
@@ -1443,6 +1457,11 @@ async fn run_session(
         .session_capabilities
         .resume
         .is_some();
+    let revive = Revive {
+        cwd: cwd.clone(),
+        mcp_bridge: mcp_bridge.clone(),
+        can_resume,
+    };
     // Commands that arrive before the session exists (the user's first
     // prompt racing the sign-in round-trip) are deferred, never dropped.
     let mut deferred: std::collections::VecDeque<Command> = std::collections::VecDeque::new();
@@ -1476,6 +1495,7 @@ async fn run_session(
                         event_tx,
                         auth_methods,
                         false,
+                        &revive,
                     )
                     .await;
                 }
@@ -1515,6 +1535,7 @@ async fn run_session(
                     event_tx,
                     auth_methods,
                     false,
+                    &revive,
                 )
                 .await;
             }
@@ -1583,6 +1604,7 @@ async fn run_session(
         event_tx,
         auth_methods,
         false,
+        &revive,
     )
     .await
 }
@@ -1601,6 +1623,7 @@ async fn attach_session(
     resume_session: Option<Restore>,
     command_rx: async_channel::Receiver<Command>,
     event_tx: async_channel::Sender<SessionEvent>,
+    (cwd, mcp_bridge): (PathBuf, Option<(String, Vec<String>)>),
 ) -> Result<(), agent_client_protocol::Error> {
     let wanted = resume_session.map(|restore| restore.session);
     let Some(session) = answer
@@ -1615,12 +1638,23 @@ async fn attach_session(
             "the agent host attached to an agent with no session",
         ));
     };
-    let auth_methods = answer
+    let init = answer
         .initialize
         .clone()
-        .and_then(|init| serde_json::from_value::<InitializeResponse>(init).ok())
-        .map(|init| init.auth_methods)
-        .unwrap_or_default();
+        .and_then(|init| serde_json::from_value::<InitializeResponse>(init).ok());
+    // Resumed as the window that started it would have: the agent's own
+    // `initialize` says whether it can.
+    let revive = Revive {
+        cwd,
+        mcp_bridge,
+        can_resume: init.as_ref().is_some_and(|init| {
+            init.agent_capabilities
+                .session_capabilities
+                .resume
+                .is_some()
+        }),
+    };
+    let auth_methods = init.map(|init| init.auth_methods).unwrap_or_default();
     let modes = session
         .modes
         .clone()
@@ -1671,6 +1705,7 @@ async fn attach_session(
         event_tx,
         auth_methods,
         running,
+        &revive,
     )
     .await
 }
@@ -1800,6 +1835,7 @@ fn hand_over(
 /// during a turn runs right after it, after a note that it waited
 /// (`taste_core::queued`). `running` is a turn the session attached to in
 /// the middle of, followed to its end first.
+#[allow(clippy::too_many_arguments)]
 async fn serve_commands(
     connection: &ConnectionTo<Agent>,
     session_id: agent_client_protocol::schema::v1::SessionId,
@@ -1808,6 +1844,7 @@ async fn serve_commands(
     event_tx: async_channel::Sender<SessionEvent>,
     auth_methods: Vec<AuthMethod>,
     running: bool,
+    revive: &Revive,
 ) -> Result<(), agent_client_protocol::Error> {
     if running
         && !follow_host_turn(
@@ -1817,6 +1854,7 @@ async fn serve_commands(
             &command_rx,
             &event_tx,
             &auth_methods,
+            revive,
         )
         .await?
     {
@@ -1845,29 +1883,61 @@ async fn serve_commands(
                         let _ = event_tx.send(SessionEvent::QueuedJoined { count }).await;
                     }
                 }
-                let request =
-                    connection.send_request(PromptRequest::new(session_id.clone(), blocks));
-                match drive_turn(
-                    connection,
-                    &session_id,
-                    Box::pin(request.block_task()),
-                    &mut queued,
-                    &command_rx,
-                    &event_tx,
-                    &auth_methods,
-                )
-                .await?
-                {
-                    Turned::Ended(response) => {
-                        let _ = event_tx
-                            .send(SessionEvent::TurnEnded {
-                                reason: response.stop_reason,
-                                usage: response.usage,
-                            })
-                            .await;
+                // Sent a second time only when the agent had lost the
+                // session before this prompt reached it and gave it back.
+                let mut sent_again = false;
+                loop {
+                    let request = connection
+                        .send_request(PromptRequest::new(session_id.clone(), blocks.clone()));
+                    match drive_turn(
+                        connection,
+                        &session_id,
+                        Box::pin(request.block_task()),
+                        &mut queued,
+                        &command_rx,
+                        &event_tx,
+                        &auth_methods,
+                    )
+                    .await?
+                    {
+                        Turned::Ended(response) => {
+                            let _ = event_tx
+                                .send(SessionEvent::TurnEnded {
+                                    reason: response.stop_reason,
+                                    usage: response.usage,
+                                })
+                                .await;
+                        }
+                        Turned::Failed => {}
+                        Turned::Over => return Ok(()),
+                        Turned::Lost { why, cut_turn } => {
+                            let resumed = revive_session(connection, &session_id, revive).await;
+                            let again = !cut_turn && resumed.is_ok() && !sent_again;
+                            let failed = match (&resumed, cut_turn) {
+                                (_, true) => None,
+                                (Err(error), false) => Some(format!(
+                                    "{why} — and the conversation did not come back: {error}"
+                                )),
+                                (Ok(()), false) if sent_again => Some(why.clone()),
+                                (Ok(()), false) => None,
+                            };
+                            let _ = event_tx
+                                .send(SessionEvent::SessionLost {
+                                    why,
+                                    cut_turn,
+                                    resumed,
+                                })
+                                .await;
+                            if again {
+                                sent_again = true;
+                                continue;
+                            }
+                            if let Some(message) = failed {
+                                let _ = event_tx.send(SessionEvent::PromptFailed { message }).await;
+                            }
+                        }
                     }
-                    Turned::Failed => {}
-                    Turned::Over => return Ok(()),
+                    break;
                 }
             }
             // Nothing in flight, so nothing waits behind it either.
@@ -1945,6 +2015,7 @@ async fn serve_commands(
                     &command_rx,
                     &event_tx,
                     &auth_methods,
+                    revive,
                 )
                 .await?
                 {
@@ -2007,6 +2078,7 @@ async fn follow_host_turn(
     command_rx: &async_channel::Receiver<Command>,
     event_tx: &async_channel::Sender<SessionEvent>,
     auth_methods: &[AuthMethod],
+    revive: &Revive,
 ) -> Result<bool, agent_client_protocol::Error> {
     let wait = connection.send_request(agent_client_protocol::UntypedMessage::new(
         taste_core::agent_host::AWAIT_TURN,
@@ -2039,6 +2111,84 @@ async fn follow_host_turn(
         }
         Turned::Failed => Ok(true),
         Turned::Over => Ok(false),
+        // Whoever sent it, the turn was delivered: it ends, and the
+        // session is asked back for the next.
+        Turned::Lost { why, .. } => {
+            let resumed = revive_session(connection, session_id, revive).await;
+            let _ = event_tx
+                .send(SessionEvent::SessionLost {
+                    why,
+                    cut_turn: true,
+                    resumed,
+                })
+                .await;
+            Ok(true)
+        }
+    }
+}
+
+/// What a session needs to be asked back on its own connection: where
+/// it runs, the IDE's MCP server, and whether the agent resumes one at all
+/// (without replaying it, which would draw the conversation twice).
+struct Revive {
+    cwd: PathBuf,
+    mcp_bridge: Option<(String, Vec<String>)>,
+    can_resume: bool,
+}
+
+/// Whether `error`, answering a prompt, says the agent no longer holds
+/// `session`, and if so whether it went under the turn (`true`: the prompt
+/// was delivered and worked on) or before it (`false`: nothing received
+/// it). The pinned Claude Code adapter evicts a session whose Claude
+/// process died — an OOM kill in the container, say — failing the turn
+/// with "exited unexpectedly" and every later prompt with ACP's resource
+/// not found, naming the session; another end leaves a husk that answers
+/// "session has ended". Its own advice is to start a new session; the
+/// conversation is on disk, so it is resumed instead (2026-12-08: thirteen
+/// prompts to zanjero's agent refused one after another, its process
+/// killed under a conformance run).
+fn session_lost(
+    error: &agent_client_protocol::Error,
+    session: &agent_client_protocol::schema::v1::SessionId,
+) -> Option<bool> {
+    if error.message.contains("process exited unexpectedly") {
+        return Some(true);
+    }
+    if error.message.contains("session has ended") {
+        return Some(false);
+    }
+    let named = error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("sessionId"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|named| named == session.to_string());
+    (error.code == agent_client_protocol::ErrorCode::ResourceNotFound && named).then_some(false)
+}
+
+/// Ask the agent for `session` back, as the window that started it would
+/// resume it: its cwd and the IDE's MCP server, bounded so a wedged agent
+/// cannot hold the chat. `Err` with why when it will not.
+async fn revive_session(
+    connection: &ConnectionTo<Agent>,
+    session: &agent_client_protocol::schema::v1::SessionId,
+    revive: &Revive,
+) -> Result<(), String> {
+    if !revive.can_resume {
+        return Err("the agent does not resume a conversation".into());
+    }
+    let mut request = ResumeSessionRequest::new(session.clone(), revive.cwd.clone());
+    if let Some((command, args)) = &revive.mcp_bridge {
+        request.mcp_servers.push(mcp_server_entry(command, args));
+    }
+    let asked = connection.send_request(request).block_task();
+    match tokio::time::timeout(std::time::Duration::from_secs(120), asked).await {
+        Ok(Ok(_)) => {
+            tracing::info!("session {session}: lost by the agent, and resumed");
+            Ok(())
+        }
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("the agent did not answer within two minutes".into()),
     }
 }
 
@@ -2047,6 +2197,12 @@ enum Turned {
     Ended(Box<agent_client_protocol::schema::v1::PromptResponse>),
     /// Refused or failed; the connection goes on.
     Failed,
+    /// The agent lost the session ([`session_lost`]): under the turn
+    /// (`cut_turn`), or before the prompt reached it.
+    Lost {
+        why: String,
+        cut_turn: bool,
+    },
     /// The session is over: the UI dropped its client, or the adapter
     /// stopped answering after an authentication failure.
     Over,
@@ -2082,6 +2238,12 @@ async fn drive_turn(
             result = &mut turn => match result {
                 Ok(response) => return Ok(Turned::Ended(Box::new(response))),
                 Err(error) => {
+                    if let Some(cut_turn) = session_lost(&error, session_id) {
+                        return Ok(Turned::Lost {
+                            why: error.message.clone(),
+                            cut_turn,
+                        });
+                    }
                     // A rejected prompt (auth expiry, agent hiccup) must not
                     // kill the connection.
                     let message = error.to_string();

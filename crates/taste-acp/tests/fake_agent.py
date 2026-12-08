@@ -11,6 +11,12 @@ the id "expired-session" fails instead, for the fallback. session/resume
 answers with no history, as the capability promises, and fails for
 "expired-session" too.
 
+"/die" loses the session as the Claude Code adapter does when its Claude
+process dies under a turn: the turn fails with "exited unexpectedly", and
+every prompt after it meets ACP's resource not found, naming the session,
+until a session/resume asks for it back. "/forget" answers, then loses the
+session the same way, so the NEXT prompt is the one that meets the loss.
+
 A prompt of the form "/read <path>" makes the agent do what a real agent
 does with a file: ask the CLIENT for it (fs/read_text_file) and stream back
 what came, so the client's side of that exchange is covered end to end.
@@ -167,6 +173,9 @@ def take_back(method, params):
             return reply.get("result", reply.get("error"))
 
 
+# Sessions the agent has lost ("/die", "/forget") until a resume.
+lost = set()
+
 while True:
     line = sys.stdin.readline()
     if not line:
@@ -223,6 +232,22 @@ while True:
             respond(_req, {"stopReason": "end_turn"})
 
         texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
+        if session_id in lost:
+            send({"jsonrpc": "2.0", "id": req_id,
+                  "error": {"code": -32002, "message": "Resource not found",
+                            "data": {"sessionId": session_id}}})
+            continue
+        if prompt == "/die":
+            lost.add(session_id)
+            send({"jsonrpc": "2.0", "id": req_id,
+                  "error": {"code": -32603,
+                            "message": "Internal error: The Claude Agent process exited "
+                                       "unexpectedly. Please start a new session."}})
+            continue
+        if prompt == "/forget":
+            lost.add(session_id)
+            reply("forgotten")
+            continue
         # A prompt that waited behind a turn: the client's note first, the
         # message after it (taste_core::queued) -- and, when several waited,
         # each of the others after its own note, all in one prompt.
@@ -448,6 +473,7 @@ while True:
             },
         })
     elif method == "session/resume":
+        lost.discard(msg["params"]["sessionId"])
         if msg["params"]["sessionId"] == "expired-session":
             send({"jsonrpc": "2.0", "id": req_id,
                   "error": {"code": -32602, "message": "no such session"}})

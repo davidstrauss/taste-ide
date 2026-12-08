@@ -105,6 +105,7 @@ fn describe(event: &SessionEvent) -> String {
         SessionEvent::ModeChangeFailed { message, .. } => format!("ModeChangeFailed({message})"),
         SessionEvent::CommandFailed { message } => format!("CommandFailed({message})"),
         SessionEvent::PromptFailed { message } => format!("PromptFailed({message})"),
+        SessionEvent::SessionLost { why, .. } => format!("SessionLost({why})"),
     }
 }
 

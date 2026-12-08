@@ -153,6 +153,16 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   with the activity graphs, and "succeeded @ 3 min" — the words kept, the
   run's length after them (`taste_core::tasks::{RunTimes, run_words}`;
   the board stamps a run's start and end where the IDE saw them).
+- A session the agent lost is asked back, not refused prompt after
+  prompt (`taste_acp::session`'s `session_lost` and `revive_session`,
+  `SessionEvent::SessionLost`). The pinned adapter evicts a session whose
+  Claude process died — zanjero's, OOM-killed in its 4 GiB container under
+  a conformance run (2026-12-08) — failing the turn with "exited
+  unexpectedly" and every later prompt with resource not found, and the
+  chat marked thirteen of them refused. Now the session is resumed on the
+  same connection (its cwd and the IDE's MCP server, as the window that
+  started it gave), the turn it died under ends as delivered, and a prompt
+  that met the loss before reaching anything is sent again once.
 
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time
