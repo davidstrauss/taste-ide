@@ -328,6 +328,61 @@ In order, each building on the one before.
    proves the design rather than the code; the simulation ties the code to
    it.
 
+## A submodule's presence
+
+The mirror carries files, and a submodule is no file: its pointer is an
+index entry, and its contents a pair of their own, pushed across and
+placed by `peer::share_submodules`. Neither said whether a submodule
+should be there at all, so a removal never crossed. One taken out with
+`git rm` in the folder stayed in Personal, its pointer in the index and
+its clone on disk; one the agent took out stayed in the folder; and a
+commit that took one out reached the other side with the clone left
+behind as a stray repository (David, 2026-12-07: "How do we handle
+removal better?").
+
+So presence is decided as a file is, with an archive of its own:
+`refs/taste/mirror/submodules`, every submodule both sides last agreed on,
+by path, with the commit its pointer named and its name in `.gitmodules`
+(`taste_git::submodule_presence`). Like the mirror's archive it is a
+commit, on the empty tree, its record in the message, and it is never
+sent to the checkout.
+
+- **What a side holds** is git's own reading: a repository standing at the
+  path, or a directory standing where the side's commit records a pointer
+  (one not cloned, which git leaves as an empty directory). That is what
+  `git add -A` over HEAD records, which is Personal's snapshot, and the
+  folder is read from its disk by the same rule. A `.gitmodules` entry
+  alone is not a submodule, as it is not to git: seed 1019 deleted a clone
+  by hand and committed with `-a`, which left `.gitmodules` naming a
+  submodule that neither side's commit held and only the folder's disk
+  still did, and the sync waited for a pointer nobody would make.
+- **The decision** is `plan`'s, over each submodule's pointer: a side that
+  took one out while the other left it as agreed has it taken out on the
+  other side too; a side that took one out while the other moved it (a
+  commit inside it) is a conflict, said, and nothing is removed until the
+  user takes it out on that side too or puts it back on the first. A
+  submodule added, and a pointer moved, are not this decision's: an
+  addition is the share's (nothing in the VM can fetch one), and a pointer
+  the submodule's pair's. With no archive yet nothing is decided, and what
+  the two agree on is recorded.
+- **Taking one out loses nothing.** The clone's history goes where git
+  keeps a removed submodule's, `.git/modules/<name>` (a gitfile's is there
+  already), and only then does its directory go; its pointer leaves the
+  index only where HEAD does not record it, so a removal committed on one
+  side arrives on the other as the same deletion, for the user to commit.
+  A clone with edits of its own, or at another commit than the pass
+  observed, is left where it is and said. In Personal, the staging
+  repository the share pushes into and the `submodule.<name>` config go
+  with it once `.gitmodules` no longer names it.
+- **Putting one back** finds that kept history: the share places a
+  submodule whose history `.git/modules` holds by fetching into it, rather
+  than cloning beside it, which `git submodule add` refused.
+- **When.** Removals are applied, and agreement recorded, only after a pass
+  whose mirror came back done, so the decision is made over the files both
+  sides ended that pass with. Before the share, a submodule Personal took
+  out, or one in conflict, is held back, so a removal is never undone by
+  the share placing the clone again.
+
 ## The simulation, as built
 
 `crates/taste-devcontainer/src/sync_sim.rs` runs the real sync, both ways,
@@ -335,7 +390,8 @@ between two repositories on one machine — the VM's end stood in for by an
 ssh that runs git's far end locally — under a seeded schedule. The actors
 write, remove, and rename files; rename a directory whole; make a file a
 directory and back; make and replace symbolic links; flip the executable
-bit; write and commit inside a submodule (a pair of its own); change the
+bit; write and commit inside a submodule (a pair of its own), take it out
+with `git rm` on either side, and put it back in the folder; change the
 rules — `.gitignore` taking a path in and out, and `taste-sync` bringing an
 ignored directory back — on either side, so the two disagree for a while;
 switch among three branches on either side, so each can move somewhere the
@@ -368,7 +424,8 @@ actors did:
   at `d2/x`), into versions no actor wrote whole or at that path. The mode
   is held by P4.
 - **Nothing the actors did not write** is in either working copy.
-- **P4**: on one branch at one commit, the submodule at one commit, the same
+- **P4**: on one branch at one commit, the submodule at one commit (or on
+  neither side, where the folder's `.gitmodules` no longer declares it), the same
   files, modes, and links at every path in scope under the rules both sides
   end with, and a further pass that writes nothing.
 - **P7**: an always-ignored file on each side is that side's own.
@@ -377,8 +434,10 @@ actors did:
 `cargo test -p taste-devcontainer sim_ -- --ignored` runs
 `TASTE_SYNC_SIM_SEEDS` (default 50) from `TASTE_SYNC_SIM_FROM` (default
 1000) and prints how often each case came up; `TASTE_SYNC_SIM_SEED=<n>`
-replays one, printing its schedule on failure, and `TASTE_SYNC_SIM_KEEP=1`
-leaves its repositories behind to be looked at.
+replays one, printing its schedule on failure; `TASTE_SYNC_SIM_KEEP=1`
+leaves its repositories behind to be looked at, and
+`TASTE_SYNC_SIM_WATCH=<path>` follows one path through the schedule, what
+each side holds there and how many stashes each has, after every line.
 
 What it found, and what was fixed (each with a test of its own):
 
@@ -421,6 +480,33 @@ What it found, and what was fixed (each with a test of its own):
   up, so its working copy waited for something else to start one (P4).
   It is reported now, and the IDE runs that pass at once, as it does for a
   write that missed.
+
+- A submodule taken out on either side stayed on the other, and one the
+  folder put back failed to clone beside the history git kept for it
+  (above, "A submodule's presence"). The simulation's user, told a
+  submodule was taken out on one side and kept on the other, takes it out
+  there as well.
+- A note a share's failure left was cleared by the mirror's settling, so a
+  share that failed on every pass said nothing (P4). And a pass carries one
+  note, the first said: a submodule kept on one side, which waits on the
+  user, was hidden behind a note that stands on every pass (a branch the
+  folder is not on, left ahead). Presence's notes now come first, the
+  other kept after them.
+- A submodule taken out in Personal with `git rm`, the removal carried to
+  the folder, and then put back in the folder never reached Personal again:
+  the share waited for a commit that adds it, and Personal's commit had it
+  all along; only Personal's index did not (P4). Where Personal's commit
+  records it, the folder's pointer goes into Personal's index now.
+- And one put back in the folder while Personal's commit that had taken it
+  out came in lost its pointer: moving the folder's branch sets its index
+  to the tip's tree, which drops what was staged — nothing, for a file,
+  whose bytes stay in the working tree, but a submodule's pointer is
+  nowhere else. The clone stood as a repository nothing recorded, and the
+  share had no pointer to give (P4). A pointer the index held, whose clone
+  still stands, is put back over the tip's index now
+  (`mirror::restage_submodules`); one the tip's commit took out while the
+  folder left it alone is then taken out by the presence decision, as
+  before.
 
 Not in its schedule: a detached HEAD, a link where a directory is (an
 actor's later write would travel through it, which is the actor's doing,

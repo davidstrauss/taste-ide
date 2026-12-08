@@ -963,6 +963,7 @@ impl GitWorkspace {
         // With no tip there is nowhere to move to: the folder is on the
         // branch already ([`Self::mirror_unborn_within`]), with no commit.
         if let (Some(tip), Some(tip_commit), false) = (tip, &tip_commit, on_branch && at_tip) {
+            let index_links = self.index_submodules()?;
             match (local, branch.as_deref()) {
                 (Some(local), Some(branch)) => {
                     self.set_ref(local, tip)?;
@@ -994,6 +995,7 @@ impl GitWorkspace {
             self.git()
                 .run(&["read-tree", "--reset", tip_commit.tree.as_str()])
                 .context("setting this folder's index to the tip")?;
+            self.restage_submodules(&index_links, tip_commit.tree)?;
         }
 
         let next = crate::plan::archived(
@@ -1069,6 +1071,72 @@ impl GitWorkspace {
     }
 
     /// Where the folder's HEAD stands now ([`HeadNow`]).
+    /// The submodule pointers this folder's index holds. A file's place in
+    /// the index is a copy of bytes the working tree keeps whatever the
+    /// index becomes; a submodule's is its pointer, which is nowhere else —
+    /// a `git submodule add` not yet committed has it only here.
+    fn index_submodules(&self) -> Result<Vec<(Oid, String)>> {
+        let listed = self.git().run(&["ls-files", "--stage", "-z"])?;
+        let mut links = Vec::new();
+        for record in listed.split(|b| *b == 0) {
+            let record = String::from_utf8_lossy(record);
+            let Some((meta, path)) = record.split_once('\t') else {
+                continue;
+            };
+            let words: Vec<&str> = meta.split(' ').collect();
+            // Stage 0 only: a conflict's stages are dropped, as before.
+            if words.len() == 3 && words[0] == "160000" && words[2] == "0" {
+                links.push((Oid::parse(words[1])?, path.to_string()));
+            }
+        }
+        Ok(links)
+    }
+
+    /// The pointer `treeish` records for a submodule at exactly `path`.
+    fn recorded_link(&self, treeish: Oid, path: &str) -> Result<Option<Oid>> {
+        let spec = format!(":(literal){path}");
+        let out = self
+            .git()
+            .run(&["ls-tree", "-z", treeish.as_str(), "--", &spec])?;
+        for record in out.split(|b| *b == 0) {
+            let record = String::from_utf8_lossy(record);
+            let Some((meta, at)) = record.split_once('\t') else {
+                continue;
+            };
+            let words: Vec<&str> = meta.split(' ').collect();
+            if at == path && words.first() == Some(&"160000") {
+                return Ok(words.get(2).and_then(|w| Oid::parse(w).ok()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Self::index_submodules`] put back over the tip's index: each whose
+    /// clone still stands, where the tip records it nowhere or elsewhere.
+    /// Dropped with the rest of the index, a submodule the user had put
+    /// back while Personal's commit that took it out came in stood in the
+    /// folder as a repository nothing recorded, and the share, finding no
+    /// pointer, never placed it in Personal again (the sync's simulation,
+    /// seed 1182). One the tip's commit took out while the folder left it
+    /// alone is put back here too, and taken out right after, with its
+    /// pointer, by the presence decision (`taste_git::submodule_presence`),
+    /// which is the decision that is that commit's to make.
+    fn restage_submodules(&self, links: &[(Oid, String)], tip: Oid) -> Result<()> {
+        for (staged, path) in links {
+            if !self.workdir.join(path).join(".git").exists() {
+                continue;
+            }
+            if self.recorded_link(tip, path)? == Some(*staged) {
+                continue;
+            }
+            let info = format!("160000,{staged},{path}");
+            self.git()
+                .run(&["update-index", "--add", "--cacheinfo", &info])
+                .with_context(|| format!("keeping the submodule {path} staged"))?;
+        }
+        Ok(())
+    }
+
     fn head_now(&self) -> Result<HeadNow> {
         let symbolic = self.git().output(&["symbolic-ref", "-q", "HEAD"], None)?;
         let branch = match symbolic.status.code() {

@@ -738,19 +738,27 @@ const SUBMODULE_STAGING: &str = ".git/taste/submodules";
 /// `check` as the mode, it only asks: 0 when the submodule is there, 1 when
 /// it is not — which is how a sync that changes nothing pushes nothing.
 pub const SUBMODULE_SCRIPT: &str = r#"set -e
-name="$1"; path="$2"; staging="$3"; mode="$4"; head="$5"; staged="$6"
+name="$1"; path="$2"; staging="$3"; mode="$4"; head="$5"; staged="$6"; committed="$7"
 # Not yet: Personal's own commit does not record the submodule — the
 # parent's commit that adds it has not arrived — so nothing is made
 # here, and a later pass, once it has, does the work. Cloning first left a
 # repository git did not know as a submodule, which no absorb could take
-# and every snapshot after failed on (2026-10-09). Unless the folder has
-# it staged and uncommitted (`staged`, its commit): then no commit is on
-# its way, the folder's index is the only place the pointer is, and
-# Personal's index takes the same one before the clone — once the mirror
-# has brought the folder's .gitmodules, without which git cannot name the
-# submodule to absorb it (exit 7: a later pass).
+# and every snapshot after failed on (2026-10-09). `staged` is where the
+# folder's index points it, and `committed` whether the folder's commit
+# records it. Staged and uncommitted, no commit is on its way: the
+# folder's index is the only place the pointer is. And where Personal's
+# own commit records it already, none is either: Personal's index lost it
+# to a removal of Personal's own, which the folder has since undone by
+# putting the submodule back (the sync's simulation, seed 1099; a removal
+# the folder has NOT undone is held from the share, `held_from_share`).
+# Either way Personal's index takes the folder's pointer before the clone
+# — once the mirror has brought the folder's .gitmodules, without which
+# git cannot name the submodule to absorb it (exit 7: a later pass).
 if ! git ls-files --stage -- "$path" | grep -q '^160000 '; then
   [ -n "$staged" ] || exit 6
+  if [ -n "$committed" ] && ! git ls-tree HEAD -- "$path" | grep -q '^160000 '; then
+    exit 6
+  fi
   [ "$(git config -f .gitmodules --get "submodule.$name.path" 2>/dev/null)" = "$path" ] || exit 7
   [ "$mode" = check ] && exit 1
   git update-index --add --cacheinfo "160000,$staged,$path"
@@ -769,9 +777,21 @@ if [ -e "$path/.git" ]; then
 else
   [ "$mode" = check ] && exit 1
   rmdir "$path" 2>/dev/null || true
-  git clone -q --no-checkout "$staging" "$path"
   git config "submodule.$name.url" "$staging"
-  git submodule --quiet absorbgitdirs -- "$path"
+  kept="$(git rev-parse --git-dir)/modules/$name"
+  if [ -d "$kept" ]; then
+    # Taken out before, its history kept where git keeps a removed
+    # submodule's (taste_git::submodule_presence): placed again on that,
+    # which a clone absorbed over it would refuse. Its directory first:
+    # the kept history still names it as its working tree, and git will
+    # not run there without it.
+    mkdir -p "$path"
+    git --git-dir="$kept" fetch -q "$staging" "+refs/heads/*:refs/remotes/origin/*"
+    git submodule --quiet update --init --no-fetch -- "$path"
+  else
+    git clone -q --no-checkout "$staging" "$path"
+    git submodule --quiet absorbgitdirs -- "$path"
+  fi
 fi
 case "$head" in
   branch:*) b="${head#branch:}"; git -C "$path" checkout -q -B "$b" "origin/$b" ;;
@@ -808,6 +828,7 @@ fn staging_name(name: &str) -> String {
 /// own `git submodule update` run against it — which writes the relative
 /// paths git uses, so the container and the files service read one
 /// submodule. A submodule not checked out in the folder is left alone.
+#[allow(clippy::too_many_arguments)]
 fn share_submodules(
     git: &taste_git::GitWorkspace,
     peer: &Path,
@@ -816,11 +837,15 @@ fn share_submodules(
     files: &Files,
     path: &Path,
     say: Say,
+    held: &std::collections::BTreeSet<PathBuf>,
 ) -> Result<()> {
     let mut failed = Vec::new();
     let submodules = git.submodules();
     let count = submodules.len();
     for (index, (name, sub)) in submodules.into_iter().enumerate() {
+        if held.contains(&sub) {
+            continue;
+        }
         let of = (index + 1, count);
         // One submodule's failure is its own: the rest still go.
         if let Err(e) = share_submodule(&name, &sub, of, peer, vm, keys, files, path, say) {
@@ -831,6 +856,176 @@ fn share_submodules(
         bail!("{}", failed.join("; "));
     }
     Ok(())
+}
+
+/// Which submodules each side holds, and what that decides
+/// (`taste_git::submodule_presence`): the folder's from its disk,
+/// Personal's from the snapshot this pass fetched. `None` before Personal
+/// has a snapshot.
+struct Presence {
+    archive: Option<taste_git::submodule_presence::Archive>,
+    folder: taste_git::submodule_presence::Seen,
+    names: std::collections::BTreeMap<PathBuf, String>,
+    checkout: taste_git::submodule_presence::Seen,
+    decision: taste_git::submodule_presence::Decision,
+}
+
+fn submodule_presence(git: &taste_git::GitWorkspace) -> Result<Option<Presence>> {
+    let Some(snapshot) = git.read_ref(&taste_git::snapshot_ref("primary"))? else {
+        return Ok(None);
+    };
+    let tree = taste_git::Oid::parse(
+        &git.git()
+            .text(&["rev-parse", &format!("{snapshot}^{{tree}}")])
+            .context("reading Personal's snapshot")?,
+    )?;
+    let archive = git.submodule_archive()?;
+    let (folder, names) = git.submodules_seen(archive.as_ref())?;
+    let checkout = git.submodules_in_snapshot(tree, archive.as_ref())?;
+    let decision = taste_git::submodule_presence::decide(archive.as_ref(), &folder, &checkout);
+    Ok(Some(Presence {
+        archive,
+        folder,
+        names,
+        checkout,
+        decision,
+    }))
+}
+
+/// Take each submodule one side took out out of the other, where the other
+/// left it as the two agreed, and record what the two now agree on; say
+/// what was left, and why (David, 2026-12-07: "How do we handle removal
+/// better?"). A submodule taken out keeps its history where git keeps a
+/// removed one's, and one with edits of its own, or at another commit than
+/// this pass observed, stays.
+fn settle_presence(
+    git: &taste_git::GitWorkspace,
+    files: &Files,
+    path: &Path,
+    say: Say,
+    sync: &mut PeerSync,
+) {
+    use taste_git::submodule_presence::{next_archive, Removed, REMOVE_SCRIPT};
+    let presence = match submodule_presence(git) {
+        Ok(Some(presence)) => presence,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("reading which submodules each side holds: {e:#}");
+            return;
+        }
+    };
+    let name_of = |sub: &Path| -> String {
+        presence
+            .archive
+            .as_ref()
+            .and_then(|a| a.get(sub))
+            .map(|a| a.name.clone())
+            .or_else(|| presence.names.get(sub).cloned())
+            .unwrap_or_else(|| sub.display().to_string())
+    };
+    let mut removed = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+    for (sub, expect) in &presence.decision.remove_in_folder {
+        say(&format!(
+            "taking the submodule {} out of this folder, as Personal did",
+            sub.display()
+        ));
+        let why = match git.remove_submodule(sub, &name_of(sub), *expect) {
+            Ok(Removed::Done) => {
+                removed.push(sub.clone());
+                continue;
+            }
+            Ok(Removed::Edited) => "has edits of its own here".to_string(),
+            Ok(Removed::Moved) => "is at another commit here than it was".to_string(),
+            Ok(Removed::Kept(why)) => why,
+            Err(e) => format!("could not be taken out here: {e:#}"),
+        };
+        left.push(format!(
+            "the submodule {} was taken out in Personal and {why}; it stays here",
+            sub.display()
+        ));
+    }
+    for (sub, expect) in &presence.decision.remove_in_checkout {
+        say(&format!(
+            "taking the submodule {} out of Personal, as this folder did",
+            sub.display()
+        ));
+        let name = name_of(sub);
+        let staging = path
+            .join(SUBMODULE_STAGING)
+            .join(format!("{}.git", staging_name(&name)));
+        let out = files.exec(
+            path,
+            &[
+                "sh".into(),
+                "-c".into(),
+                REMOVE_SCRIPT.into(),
+                "taste-submodule-remove".into(),
+                name,
+                sub.display().to_string(),
+                expect.map(|e| e.to_string()).unwrap_or_default(),
+                staging.display().to_string(),
+            ],
+        );
+        let why = match out {
+            Ok(out) if out.status == 0 => {
+                removed.push(sub.clone());
+                continue;
+            }
+            Ok(out) if out.status == 4 => "has edits of its own there".to_string(),
+            Ok(out) if out.status == 5 => "is at another commit there than it was".to_string(),
+            Ok(out) if out.status == 3 => {
+                "keeps its repository inside it, and the place to keep that is taken".to_string()
+            }
+            Ok(out) => format!("could not be taken out there: {}", out.stderr_utf8().trim()),
+            Err(e) => format!("could not be taken out there: {e}"),
+        };
+        left.push(format!(
+            "the submodule {} was taken out in this folder and {why}; it stays in Personal",
+            sub.display()
+        ));
+    }
+    for (sub, taken_out) in &presence.decision.conflicts {
+        left.push(match taken_out {
+            Side::Folder => format!(
+                "the submodule {} was taken out here and changed in Personal since the two last \
+                 agreed; it stays in Personal until it is taken out there too, or put back here",
+                sub.display()
+            ),
+            Side::Checkout => format!(
+                "the submodule {} was taken out in Personal and changed here since the two last \
+                 agreed; it stays here until it is taken out here too (git rm {}), or put back \
+                 in Personal",
+                sub.display(),
+                sub.display()
+            ),
+        });
+    }
+    let next = next_archive(
+        presence.archive.as_ref(),
+        &presence.folder,
+        &presence.checkout,
+        &presence.names,
+        &removed,
+    );
+    if let Err(e) = git.record_submodule_archive(&next) {
+        tracing::warn!("recording the submodules both sides hold: {e:#}");
+    }
+    if !left.is_empty() {
+        for line in &left {
+            tracing::info!("{line}");
+        }
+        // First, and beside whatever the pass said already rather than
+        // under it: these wait on the user, and a note that stands on every
+        // pass — a branch the folder is not on, left ahead — took the one
+        // slot and hid them (seed 1043, a submodule kept in Personal for its
+        // edits and never said).
+        let said = left.join("; ");
+        sync.note = Some(match sync.note.take() {
+            Some(other) => format!("{said}; {other}"),
+            None => said,
+        });
+    }
 }
 
 /// Where the folder's clone of a submodule is, as [`SUBMODULE_SCRIPT`]
@@ -846,16 +1041,17 @@ fn submodule_head_arg(git: Option<&taste_git::GitWorkspace>) -> String {
     }
 }
 
-/// The commit the folder's index points the submodule at `sub` to, when
-/// its HEAD does not: a submodule added with `git submodule add` and not
-/// yet committed (David, 2026-12-07: seven added in the folder, and none
-/// of them reached Personal, which waited for a commit nobody had made).
-/// The mirror carries files, and a submodule's pointer is no file — it is
-/// an index entry, and until a commit takes it, only the folder's index
-/// has it. `None` when the index has no pointer there, or HEAD records
-/// one already: a commit that records it is then on its way to Personal,
-/// and the share waits for it as before.
-fn staged_pointer(peer: &Path, sub: &Path) -> Option<String> {
+/// Where the folder's index points the submodule at `sub`, and whether
+/// its HEAD records a pointer there too. A submodule added with `git
+/// submodule add` and not yet committed has its pointer only in the
+/// folder's index (David, 2026-12-07: seven added in the folder, and none
+/// of them reached Personal, which waited for a commit nobody had made):
+/// the mirror carries files, and a pointer is no file. One HEAD records is
+/// on its way to Personal in that commit, and the share waits for it as
+/// before — unless Personal's commit records it already, which only
+/// [`SUBMODULE_SCRIPT`] can see. `None` when the index has no pointer
+/// there.
+fn index_pointer(peer: &Path, sub: &Path) -> Option<(String, bool)> {
     let git = taste_git::cli::Git::exactly(peer, None);
     let spec = format!(":(literal){}", sub.display());
     let want = sub.to_str()?;
@@ -878,8 +1074,9 @@ fn staged_pointer(peer: &Path, sub: &Path) -> Option<String> {
     let committed = git
         .run(&["ls-tree", "-z", "HEAD", "--", &spec])
         .ok()
-        .and_then(pointer);
-    committed.is_none().then_some(staged)
+        .and_then(pointer)
+        .is_some();
+    Some((staged, committed))
 }
 
 /// [`share_submodules`] for one: `name` and `sub` as `.gitmodules` gives
@@ -905,7 +1102,9 @@ fn share_submodule(
         .join(format!("{}.git", staging_name(name)));
     let folder_git = taste_git::GitWorkspace::discover(&clone);
     let head = submodule_head_arg(folder_git.as_ref());
-    let staged = staged_pointer(peer, sub).unwrap_or_default();
+    let (staged, committed) = index_pointer(peer, sub)
+        .map(|(oid, committed)| (oid, if committed { "1" } else { "" }.to_string()))
+        .unwrap_or_default();
     let script = |mode: &str| {
         files.exec(
             path,
@@ -920,6 +1119,7 @@ fn share_submodule(
                 mode.into(),
                 head.clone(),
                 staged.clone(),
+                committed.clone(),
             ],
         )
     };
@@ -1656,7 +1856,19 @@ fn sync_primary_peer_pass(
     adopt_snapshot(&git)?;
     // Submodules the user checked out in the folder reach Personal's
     // checkout as repositories; a failure is said, and the sync goes on.
-    if let Err(e) = share_submodules(&git, peer, vm, keys, files, path, say) {
+    // Not one Personal took out, or one taken out on one side and changed
+    // on the other: the folder's clone would put it back
+    // (`taste_git::submodule_presence`).
+    let held = match submodule_presence(&git) {
+        Ok(presence) => presence
+            .map(|p| p.decision.held_from_share())
+            .unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!("reading which submodules each side holds: {e:#}");
+            Default::default()
+        }
+    };
+    if let Err(e) = share_submodules(&git, peer, vm, keys, files, path, say, &held) {
         tracing::warn!("submodules not given to Personal: {e:#}");
         sync.note
             .get_or_insert_with(|| format!("submodules not given to Personal: {e:#}"));
@@ -1678,6 +1890,12 @@ fn sync_primary_peer_pass(
             mirror_into_folder(
                 &git, &head, files, path, resolve, on_send, transfers, &mut sync,
             )?;
+            // A submodule taken out on one side, out of the other: only
+            // after a pass that mirrored, so both sides stand on one
+            // commit and Personal's snapshot is the current one.
+            if sync.mirrored {
+                settle_presence(&git, files, path, say, &mut sync);
+            }
         }
     }
     // Then each submodule, as a pair of its own, after the parent — in
@@ -2055,13 +2273,17 @@ fn settle_mirror(outcome: taste_git::mirror::Mirror, branch: Option<&str>, sync:
             sync.switched = pass.switched;
             sync.mirrored = true;
             sync.branch = branch.map(str::to_string).or(sync.branch.take());
-            sync.note = (!pass.conflicts.is_empty()).then(|| {
-                format!(
+            // A note made earlier in the pass — a submodule that could not
+            // be given to Personal, a switch Personal could not follow —
+            // stands: a mirror that went well says nothing over it. A
+            // failed share once vanished this way, said to nobody.
+            if !pass.conflicts.is_empty() {
+                sync.note = Some(format!(
                     "{} path(s) changed both here and in the checkout in the VM since they last \
                      agreed; neither side's was written",
                     pass.conflicts.len()
-                )
-            });
+                ));
+            }
             sync.conflicts = pass.conflicts;
         }
         Mirror::Stale => {}
@@ -3874,12 +4096,12 @@ mod tests {
         let folder = pair.dir.join("folder");
         let commit = pair.git("folder/ext/tpl", &["rev-parse", "HEAD"]);
         assert_eq!(
-            staged_pointer(&folder, Path::new("ext/tpl")).as_deref(),
-            Some(commit.as_str()),
+            index_pointer(&folder, Path::new("ext/tpl")),
+            Some((commit.clone(), false)),
             "staged, not committed"
         );
         assert_eq!(
-            staged_pointer(&folder, Path::new("ext")),
+            index_pointer(&folder, Path::new("ext")),
             None,
             "no pointer there"
         );
@@ -3958,8 +4180,8 @@ mod tests {
         );
         pair.commit("folder", "add the template");
         assert_eq!(
-            staged_pointer(&folder, Path::new("ext/tpl")),
-            None,
+            index_pointer(&folder, Path::new("ext/tpl")),
+            Some((commit.clone(), true)),
             "committed: the commit carries it"
         );
     }
@@ -4238,6 +4460,254 @@ mod tests {
     /// Personal's copy reaches the folder's clone, one made in the folder's
     /// clone reaches Personal's, and so does a commit — the whole sync, run
     /// against a stand-in ssh that runs git's far end on this machine.
+    /// A submodule taken out on one side is taken out of the other where
+    /// the other left it as the two agreed, its history kept where git
+    /// keeps a removed submodule's; one taken out on one side and changed
+    /// on the other stays, and is said; and one with edits of its own on
+    /// the side it would be taken out of stays too
+    /// (`taste_git::submodule_presence`).
+    #[test]
+    fn a_submodule_taken_out_on_one_side_is_taken_out_of_the_other() {
+        let pair = Pair::new("subremove");
+        for name in ["tpl", "ext", "lib"] {
+            pair.git(".", &["init", "-q", "-b", "main", name]);
+            pair.write(name, "lib.txt", &format!("{name}\n"));
+            pair.git(name, &["add", "-A"]);
+            pair.commit(name, "its first");
+            let upstream = pair.dir.join(name).display().to_string();
+            pair.git(
+                "folder",
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    &upstream,
+                    name,
+                ],
+            );
+        }
+        pair.commit("folder", "add three submodules");
+        pair.git("checkout", &["pull", "-q"]);
+        pair.git(
+            "checkout",
+            &["config", "receive.denyCurrentBranch", "updateInstead"],
+        );
+        let ssh = pair.dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let keys = Keys::at(pair.dir.join("keys")).with_ssh_for_tests(&ssh);
+        let vm = Vm {
+            domain: "test".into(),
+            ssh: crate::provision::SshAddr::Loopback(22),
+            workspace_root: pair.dir.join("folder"),
+            state: crate::provision::VmState::Running,
+            cloud: None,
+        };
+        let files = Files::Local;
+        let folder = pair.dir.join("folder");
+        let checkout = pair.dir.join("checkout");
+        let said = std::cell::RefCell::new(Vec::<String>::new());
+        let sync = |step: &str| {
+            said.borrow_mut().clear();
+            snapshot_in_checkout(&files, &checkout).unwrap();
+            sync_primary_peer_with(
+                &folder,
+                &vm,
+                &keys,
+                &files,
+                &checkout,
+                None,
+                &|_, _, _| {},
+                &|line| said.borrow_mut().push(line.to_string()),
+            )
+            .unwrap_or_else(|e| panic!("{step}: {e:#}"))
+        };
+        let there = |p: &str| pair.dir.join(p).exists();
+        for step in ["pass 1", "pass 2"] {
+            sync(step);
+        }
+        for name in ["tpl", "ext", "lib"] {
+            assert!(there(&format!("checkout/{name}/lib.txt")), "{name} shared");
+        }
+        let folder_git = taste_git::GitWorkspace::discover(&folder).unwrap();
+        let agreed = folder_git.submodule_archive().unwrap().expect("recorded");
+        assert_eq!(agreed.len(), 3, "{agreed:?}");
+
+        // The folder takes tpl out, and has not committed: Personal's goes,
+        // its history kept, and its pointer stays in Personal's index as a
+        // deletion, since Personal's commit records it.
+        pair.git("folder", &["rm", "-q", "tpl"]);
+        let pass = sync("pass 3");
+        assert!(!there("checkout/tpl/lib.txt"), "{pass:?}");
+        assert!(there("checkout/.git/modules/tpl/HEAD"), "its history kept");
+        assert!(there("checkout/ext/lib.txt") && there("checkout/lib/lib.txt"));
+        sync("pass 4");
+        let agreed = folder_git.submodule_archive().unwrap().unwrap();
+        assert!(!agreed.contains_key(Path::new("tpl")), "{agreed:?}");
+        pair.commit("folder", "take tpl out");
+        let pass = sync("pass 5");
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "HEAD"]),
+            pair.git("folder", &["rev-parse", "HEAD"]),
+            "{pass:?}"
+        );
+        assert!(!there("checkout/tpl/lib.txt"));
+
+        // Personal takes ext out and commits: the folder's goes too, its
+        // history kept.
+        pair.git("checkout", &["rm", "-q", "ext"]);
+        pair.commit("checkout", "take ext out");
+        sync("pass 6");
+        let pass = sync("pass 7");
+        assert!(!there("folder/ext/lib.txt"), "{pass:?}");
+        assert!(there("folder/.git/modules/ext/HEAD"), "its history kept");
+        assert!(there("folder/lib/lib.txt"));
+
+        // Personal takes lib out while the folder's has an edit: it stays,
+        // and the pass says why.
+        pair.write("folder/lib", "lib.txt", "an edit of the folder's own\n");
+        pair.git("checkout", &["rm", "-q", "-f", "lib"]);
+        let pass = sync("pass 8");
+        assert_eq!(
+            std::fs::read_to_string(pair.dir.join("folder/lib/lib.txt")).unwrap(),
+            "an edit of the folder's own\n",
+            "{pass:?}"
+        );
+        assert!(
+            pass.note
+                .as_deref()
+                .is_some_and(|n| n.contains("lib") && n.contains("edits of its own")),
+            "{pass:?}"
+        );
+        assert!(
+            folder_git
+                .submodule_archive()
+                .unwrap()
+                .unwrap()
+                .contains_key(Path::new("lib")),
+            "still agreed, to be decided again"
+        );
+
+        // The folder puts tpl back, on the history git kept: Personal's
+        // comes back on the history it kept too.
+        let upstream = pair.dir.join("tpl").display().to_string();
+        pair.git(
+            "folder",
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                "--force",
+                &upstream,
+                "tpl",
+            ],
+        );
+        sync("pass 9");
+        let pass = sync("pass 10");
+        assert_eq!(
+            std::fs::read_to_string(pair.dir.join("checkout/tpl/lib.txt")).unwrap_or_default(),
+            "tpl\n",
+            "{pass:?} {:#?}",
+            said.borrow()
+        );
+        assert_eq!(
+            pair.git("checkout/tpl", &["rev-parse", "HEAD"]),
+            pair.git("folder/tpl", &["rev-parse", "HEAD"])
+        );
+    }
+
+    /// The folder takes a submodule out while Personal has committed in it:
+    /// neither side's is removed, and the pass says so.
+    #[test]
+    fn a_submodule_taken_out_here_and_changed_there_stays() {
+        let pair = Pair::new("subremove-conflict");
+        pair.git(".", &["init", "-q", "-b", "main", "tpl"]);
+        pair.write("tpl", "lib.txt", "template\n");
+        pair.git("tpl", &["add", "-A"]);
+        pair.commit("tpl", "the template");
+        let upstream = pair.dir.join("tpl").display().to_string();
+        pair.git(
+            "folder",
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &upstream,
+                "tpl",
+            ],
+        );
+        pair.commit("folder", "add the template");
+        pair.git("checkout", &["pull", "-q"]);
+        pair.git(
+            "checkout",
+            &["config", "receive.denyCurrentBranch", "updateInstead"],
+        );
+        let ssh = pair.dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let keys = Keys::at(pair.dir.join("keys")).with_ssh_for_tests(&ssh);
+        let vm = Vm {
+            domain: "test".into(),
+            ssh: crate::provision::SshAddr::Loopback(22),
+            workspace_root: pair.dir.join("folder"),
+            state: crate::provision::VmState::Running,
+            cloud: None,
+        };
+        let files = Files::Local;
+        let folder = pair.dir.join("folder");
+        let checkout = pair.dir.join("checkout");
+        let sync = |step: &str| {
+            snapshot_in_checkout(&files, &checkout).unwrap();
+            sync_primary_peer_with(
+                &folder,
+                &vm,
+                &keys,
+                &files,
+                &checkout,
+                None,
+                &|_, _, _| {},
+                &|_| {},
+            )
+            .unwrap_or_else(|e| panic!("{step}: {e:#}"))
+        };
+        sync("pass 1");
+        sync("pass 2");
+        assert!(pair.dir.join("checkout/tpl/lib.txt").exists());
+        pair.write("checkout/tpl", "lib.txt", "Personal's\n");
+        pair.git("checkout/tpl", &["commit", "-q", "-am", "Personal's"]);
+        pair.git("folder", &["rm", "-q", "tpl"]);
+        let pass = sync("pass 3");
+        assert_eq!(
+            std::fs::read_to_string(pair.dir.join("checkout/tpl/lib.txt")).unwrap(),
+            "Personal's\n",
+            "{pass:?}"
+        );
+        assert!(
+            pass.note
+                .as_deref()
+                .is_some_and(|n| n.contains("taken out here and changed in Personal")),
+            "{pass:?}"
+        );
+        let pass = sync("pass 4");
+        assert!(pair.dir.join("checkout/tpl/lib.txt").exists(), "{pass:?}");
+    }
+
     #[test]
     fn a_submodule_syncs_both_ways_as_the_parent_does() {
         let pair = Pair::new("subsync");

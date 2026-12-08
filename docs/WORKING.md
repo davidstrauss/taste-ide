@@ -274,7 +274,9 @@ David's call; what v2 still loses is in docs/spikes/acp-v2.md, "What is
 lost under v2, for now".
 
 **For the others (git and sync), 2026-12-06:** a fix in your ground, made
-here because it was live. A branch an agent moved BACK in Personal (`git
+here because it was live. The sections below carry the 2026-12-06 date,
+but entries were added through 2026-12-07.
+A branch an agent moved BACK in Personal (`git
 reset`) left the folder "ahead", and `sync_primary_peer_with`'s `(ahead, 0)`
 arm sent the dropped commits back to Personal as the folder's own,
 undoing the reset; refused there (Hetchy: the dropped commit's file stayed
@@ -296,16 +298,30 @@ A third, 2026-12-07: a submodule added in the folder (`git submodule add`)
 and not committed never reached Personal. `SUBMODULE_SCRIPT` waited (exit
 6) for Personal's index to record it, and the mirror carries files, never
 the folder's index, so it waited for a commit nobody had made. Now
-`share_submodule` passes the folder's staged pointer (`staged_pointer`:
-the index has one at the path, and HEAD does not). The script puts it in
-Personal's index and clones, once the mirror has brought the folder's
-`.gitmodules` (exit 7 until then). A pointer HEAD already records still
-waits for its commit, as before; test
+`share_submodule` passes the folder's index pointer, and whether its HEAD
+records one (`index_pointer`). The script puts it in Personal's index and
+clones, once the mirror has brought the folder's `.gitmodules` (exit 7
+until then). A pointer the folder's HEAD records still waits for its
+commit, unless Personal's HEAD records it already; test
 `a_submodule_staged_in_the_folder_goes_across_before_its_commit`. Not
 done: a pointer unstaged in the folder afterwards stays in Personal's
 index. Two tests flaked once under a full parallel run and pass alone:
 `guest::tests::a_base_under_the_builder_or_held_is_kept` and
 `supervisor::tests::a_relayed_connection_is_activated_then_joined_to_the_tunnel`.
+A fourth, the same day: a submodule taken out on either side now leaves
+the other side too (`taste_git::submodule_presence`, docs/SYNC.md → "A
+submodule's presence"). A new archive, `refs/taste/mirror/submodules`, is
+settled after a mirror pass that came back done (`peer::settle_presence`).
+Before it shares, `share_submodules` holds back the paths Personal took
+out. Changes you might trip on:
+- `settle_mirror` no longer clears an earlier pass note. It cleared a
+  failed share's error, which hid that the share failed on every pass.
+- The share's script places a submodule on history already in
+  `.git/modules/<name>`.
+- The simulation takes `tpl` out and puts it back.
+- P4 checks the submodule only while the folder declares it.
+
+Seeds 1000 to 1199 of the simulation pass (`sim_many_seeded_schedules_hold_the_specification`).
 
 **For the others:** what the IDE reads from an agent is still v1, and stays
 so: under v2 the host's bridge makes it. A v2 message the bridge has no

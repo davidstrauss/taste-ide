@@ -34,6 +34,7 @@ pub use relation::{
 };
 pub mod review;
 pub mod snapshot;
+pub mod submodule_presence;
 pub mod submodule_setup;
 pub mod transport;
 

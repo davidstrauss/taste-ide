@@ -231,13 +231,36 @@ impl World {
     }
 
     fn say(&self, line: impl Into<String>) {
-        self.log.borrow_mut().push(line.into());
+        let mut line = line.into();
+        // `TASTE_SYNC_SIM_WATCH=<path>` follows one path through a
+        // schedule: what each side holds there, after every line.
+        if let Some(watch) = std::env::var_os("TASTE_SYNC_SIM_WATCH") {
+            let path = Path::new(&watch);
+            let show = |side| match self.held(side, path) {
+                Some((text, exec)) => {
+                    format!("{:?}{}", text.trim_end(), if exec { " +x" } else { "" })
+                }
+                None => "-".to_string(),
+            };
+            let stashes = |side| {
+                self.try_git(side, &["stash", "list"])
+                    .map_or(0, |s| s.lines().count())
+            };
+            line = format!(
+                "{line}    [{}: folder {}, checkout {}; stashes {}, {}]",
+                path.display(),
+                show(Where::Folder),
+                show(Where::Checkout),
+                stashes(Where::Folder),
+                stashes(Where::Checkout)
+            );
+        }
+        self.log.borrow_mut().push(line);
     }
 
     /// git in `dir`; `None` when it fails, which an actor's git may.
     fn try_git_at(&self, dir: &Path, args: &[&str]) -> Option<String> {
-        let out = std::process::Command::new("git")
-            .current_dir(dir)
+        let out = git_in(dir)
             .args(args)
             .env("GIT_AUTHOR_NAME", "sim")
             .env("GIT_AUTHOR_EMAIL", "sim@sim")
@@ -245,7 +268,9 @@ impl World {
             .env("GIT_COMMITTER_EMAIL", "sim@sim")
             .env("GIT_MERGE_AUTOEDIT", "no")
             .output()
-            .unwrap();
+            // A directory that is not there — a submodule taken out — is
+            // git failing there.
+            .ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -462,10 +487,20 @@ impl World {
         self.try_git(side, &["commit", "-q", "-m", why]).is_some()
     }
 
+    /// Whether `side` has the submodule cloned.
+    fn sub_here(&self, side: Where) -> bool {
+        self.side(side).join(SUB).join(".git").exists()
+    }
+
     /// One thing an actor does on `side`, chosen by the seed.
     fn act(&self, side: Where) {
         let path = *self.rng.pick(&PATHS);
-        match self.rng.below(16) {
+        // Inside the submodule only while it is there: a file written where
+        // it was taken out would be the parent's, at a submodule's path.
+        if Path::new(path).starts_with(SUB) && !self.sub_here(side) {
+            return;
+        }
+        match self.rng.below(18) {
             0..=4 => {
                 self.say(format!("{}: write {path}", side.dir()));
                 self.write(side, path);
@@ -489,6 +524,9 @@ impl World {
             }
             7 => {
                 let to = *self.rng.pick(&PATHS);
+                if Path::new(to).starts_with(SUB) && !self.sub_here(side) {
+                    return;
+                }
                 let (from, to) = (Path::new(path), Path::new(to));
                 if from == to || from.starts_with(to) || to.starts_with(from) {
                     return;
@@ -583,6 +621,10 @@ impl World {
                         &["rev-parse", "-q", "--verify", &format!("refs/heads/{to}")],
                     )
                     .is_some();
+                // What the switch does to the working copy is the actor's
+                // act, as a merge is the user's: git replaces an ignored
+                // file with the branch's tracked one without a word.
+                let before = self.copy(side);
                 let switched = if exists {
                     self.try_git(side, &["switch", "-q", to]).is_some()
                 } else {
@@ -590,6 +632,68 @@ impl World {
                 };
                 if switched {
                     self.say(format!("{}: switch to {to}", side.dir()));
+                    let after = self.copy(side);
+                    for path in before.keys().chain(after.keys()) {
+                        let (was, now) = (
+                            before.get(path).cloned().flatten(),
+                            after.get(path).cloned().flatten(),
+                        );
+                        self.record_over(path, now, bytes_of(was));
+                    }
+                }
+            }
+            14 => {
+                // The submodule taken out, as `git rm` takes one out: its
+                // files gone from the working copy, its history kept in
+                // `.git/modules`. git refuses one with edits of its own.
+                if !self.sub_here(side) {
+                    return;
+                }
+                let files = self.files_under(side, Path::new(SUB));
+                let versions: Vec<(PathBuf, Version)> = files
+                    .iter()
+                    .map(|f| (f.clone(), self.held(side, f)))
+                    .collect();
+                let modules = Path::new(".gitmodules");
+                let declared = self.held(side, modules);
+                if self.try_git(side, &["rm", "-q", SUB]).is_none() {
+                    return;
+                }
+                self.say(format!("{}: take {SUB} out", side.dir()));
+                for (file, version) in versions {
+                    self.record_over(&file, None, bytes_of(version));
+                }
+                // git rewrites `.gitmodules` without the submodule.
+                self.record_over(modules, self.held(side, modules), bytes_of(declared));
+            }
+            15 => {
+                // Put back, in the folder: only the folder can fetch one.
+                if side != Where::Folder || self.sub_here(side) {
+                    return;
+                }
+                let before = self.copy(side);
+                let upstream = self.root.path().join("upstream").display().to_string();
+                let added = self.try_git(
+                    side,
+                    &[
+                        "-c",
+                        "protocol.file.allow=always",
+                        "submodule",
+                        "add",
+                        "-q",
+                        "--force",
+                        &upstream,
+                        SUB,
+                    ],
+                );
+                if added.is_none() {
+                    return;
+                }
+                self.say(format!("{}: put {SUB} back", side.dir()));
+                let after = self.copy(side);
+                for (path, now) in &after {
+                    let was = before.get(path).cloned().flatten();
+                    self.record_over(path, now.clone(), bytes_of(was));
                 }
             }
             _ => {
@@ -714,7 +818,12 @@ impl World {
         if std::env::var_os("TASTE_SYNC_SIM_KEEP").is_some() {
             let kept = self.root.path().to_path_buf();
             std::mem::forget(tempfile::TempDir::new());
-            eprintln!("kept {}", kept.display());
+            eprintln!(
+                "seed {}: {what}\n{}\nkept {}",
+                self.seed,
+                self.log.borrow().join("\n"),
+                kept.display()
+            );
             std::process::exit(101);
         }
         panic!(
@@ -792,6 +901,30 @@ impl World {
                     .is_none()
             {
                 self.try_git_at(&here, &["add", "-A"]);
+                // What `-X ours` does not settle — one side took a
+                // submodule out while the other committed in it — the user
+                // settles the same way, keeping their own side: taken out
+                // where they took it out, kept where they kept it.
+                // Ours is stage 2 of an unmerged entry: none, and the user's
+                // side took it out.
+                let unmerged = self
+                    .try_git_at(&here, &["ls-files", "-u"])
+                    .unwrap_or_default();
+                let mut ours: BTreeMap<String, bool> = BTreeMap::new();
+                for line in unmerged.lines() {
+                    let Some((meta, path)) = line.split_once('\t') else {
+                        continue;
+                    };
+                    let stage = meta.split_whitespace().nth(2);
+                    *ours.entry(path.to_string()).or_default() |= stage == Some("2");
+                }
+                for (path, kept) in ours {
+                    if kept {
+                        self.try_git_at(&here, &["add", "--", &path]);
+                    } else {
+                        self.try_git_at(&here, &["rm", "-q", "--cached", "--", &path]);
+                    }
+                }
                 self.try_git_at(&here, &["commit", "-q", "--no-edit"]);
             }
         }
@@ -835,15 +968,105 @@ impl World {
         }
     }
 
-    /// Where each side's submodule stands.
-    fn sub_positions(&self) -> (Option<String>, Option<String>) {
-        (
-            self.try_git_at(&self.side(Where::Folder).join(SUB), &["rev-parse", "HEAD"]),
-            self.try_git_at(
-                &self.side(Where::Checkout).join(SUB),
-                &["rev-parse", "HEAD"],
-            ),
+    /// The submodule taken out on one side and left on the other — changed
+    /// there since the two agreed, or with edits of its own — which the
+    /// sync says and leaves: the user takes it out where it is left too,
+    /// edits and all, which is their choice and recorded as such.
+    fn user_takes_out(&self, note: &str) -> bool {
+        if !note.contains(&format!("the submodule {SUB} was taken out")) {
+            return false;
+        }
+        let side = match (self.sub_here(Where::Folder), self.sub_here(Where::Checkout)) {
+            (true, false) => Where::Folder,
+            (false, true) => Where::Checkout,
+            _ => return false,
+        };
+        self.say(format!(
+            "the user takes {SUB} out of the {} too",
+            side.dir()
+        ));
+        for file in self.files_under(side, Path::new(SUB)) {
+            self.record(side, &file, None);
+        }
+        let modules = Path::new(".gitmodules");
+        let declared = self.held(side, modules);
+        // One git no longer tracks — a stray a commit taking it out left
+        // behind — is a directory to delete; its history is where git
+        // keeps a removed submodule's.
+        if self.try_git(side, &["rm", "-q", "-f", SUB]).is_none() {
+            let _ = std::fs::remove_dir_all(self.side(side).join(SUB));
+        }
+        self.record_over(modules, self.held(side, modules), bytes_of(declared));
+        true
+    }
+
+    /// A submodule the folder's commit records and `.gitmodules` declares,
+    /// with no clone — a merge or a switch brings one back as an empty
+    /// directory, and git clones nothing — is what the file tree's
+    /// submodule banner offers to clone (`taste_git::submodule_setup`),
+    /// and the user does: on history git kept, where it was taken out.
+    fn user_clones(&self) -> bool {
+        let recorded = self
+            .try_git(Where::Folder, &["ls-tree", "HEAD", "--", SUB])
+            .is_some_and(|out| out.starts_with("160000 "));
+        if self.sub_here(Where::Folder) || !recorded || !self.sub_declared() {
+            return false;
+        }
+        self.say(format!("the user clones {SUB} in the folder"));
+        self.try_git(
+            Where::Folder,
+            &["submodule", "--quiet", "update", "--init", "--", SUB],
         )
+        .is_some()
+    }
+
+    /// Where each side's submodule stands: its clone's HEAD, `None` with
+    /// no clone — never what git finds above an empty directory, which is
+    /// the parent's.
+    fn sub_positions(&self) -> (Option<String>, Option<String>) {
+        let at = |side: Where| {
+            self.sub_here(side)
+                .then(|| self.try_git_at(&self.side(side).join(SUB), &["rev-parse", "HEAD"]))
+                .flatten()
+        };
+        (at(Where::Folder), at(Where::Checkout))
+    }
+
+    /// Whether the folder's presence archive holds the submodule.
+    fn sub_archived(&self) -> bool {
+        self.try_git(
+            Where::Folder,
+            &[
+                "log",
+                "-1",
+                "--format=%B",
+                taste_git::submodule_presence::SUBMODULES_REF,
+            ],
+        )
+        .is_some_and(|record| {
+            record
+                .lines()
+                .any(|line| line.split('\t').nth(2) == Some(SUB))
+        })
+    }
+
+    /// Whether the folder's `.gitmodules` declares the submodule. A merge
+    /// can keep a submodule's pointer and drop its entry — git merges the
+    /// two apart — and git's own submodule commands cannot place one with
+    /// no entry, so neither can the sync; such a pointer is outside what
+    /// it promises (P4).
+    fn sub_declared(&self) -> bool {
+        self.try_git(
+            Where::Folder,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "--get",
+                &format!("submodule.{SUB}.path"),
+            ],
+        )
+        .is_some()
     }
 
     /// Every file and link on `side` and its version, but the always-
@@ -861,10 +1084,21 @@ impl World {
 
     /// Whether `path` is in the sync's scope by the folder's rules: not
     /// ignored, or synced anyway. The submodule's files are its own pair's,
-    /// which ignores nothing.
+    /// which ignores nothing — while there is a submodule: the folder
+    /// declares it, or it is a stray the presence archive holds (a
+    /// repository where the folder's commit records nothing), whose
+    /// staying the sync decides. A clone neither names is the user's own
+    /// repository, untracked, which the sync carries no more than git
+    /// does: what a switch to a branch without the submodule leaves behind,
+    /// git saying it could not remove the directory (seed 1047). And a
+    /// pointer recorded with no entry is outside the promise, as
+    /// [`Self::sub_declared`] says, archived or not (seed 1060).
     fn in_scope(&self, path: &Path) -> bool {
         if path.starts_with(SUB) {
-            return true;
+            let recorded = self
+                .try_git(Where::Folder, &["ls-tree", "HEAD", "--", SUB])
+                .is_some_and(|out| out.starts_with("160000 "));
+            return self.sub_declared() || (!recorded && self.sub_archived());
         }
         let at = self.side(Where::Folder);
         let p = path.display().to_string();
@@ -928,9 +1162,21 @@ impl World {
                 sync = self.settle(Some(&resolve));
                 continue;
             }
+            // A submodule the sync left on one side, saying so, is the
+            // user's to settle before anything is judged.
+            if let Some(note) = sync.note.clone() {
+                if self.user_takes_out(&note) {
+                    sync = self.settle(None);
+                    continue;
+                }
+            }
+            if self.user_clones() {
+                sync = self.settle(None);
+                continue;
+            }
             let (here, there) = self.positions();
             let (sub_here, sub_there) = self.sub_positions();
-            if here == there && sub_here == sub_there {
+            if here == there && (sub_here == sub_there || !self.sub_declared()) {
                 break;
             }
             if let Some(note) = &sync.note {
@@ -968,8 +1214,7 @@ impl World {
                 let text = blobs
                     .entry(id.clone())
                     .or_insert_with(|| {
-                        let out = std::process::Command::new("git")
-                            .current_dir(dir)
+                        let out = git_in(dir)
                             .args(["cat-file", "blob", &id])
                             .output()
                             .unwrap();
@@ -1005,14 +1250,24 @@ impl World {
                     };
                     let exec = meta.starts_with("100755");
                     let link = meta.starts_with("120000");
-                    let Some(text) = self.try_git_at(dir, &["show", &format!("{commit}:{path}")])
+                    // The blob's bytes as they are: trimmed and given a
+                    // newline back, an empty file — what `git rm` leaves of
+                    // `.gitmodules` once its last submodule is out — read
+                    // as one holding a newline, and so as lost (seed 1026).
+                    let Ok(shown) = git_in(dir)
+                        .args(["show", &format!("{commit}:{path}")])
+                        .output()
                     else {
                         continue;
                     };
+                    if !shown.status.success() {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&shown.stdout).to_string();
                     let text = if link {
                         format!("link -> {text}")
                     } else {
-                        format!("{text}\n")
+                        text
                     };
                     out.push((prefix.join(path), Some((text, exec))));
                 }
@@ -1035,7 +1290,7 @@ impl World {
             ));
         }
         let sub_heads = self.sub_positions();
-        if sub_heads.0 != sub_heads.1 {
+        if sub_heads.0 != sub_heads.1 && self.sub_declared() {
             self.fail(&format!("the submodule stands apart: {sub_heads:?} (P4)"));
         }
         let folder = self.copy(Where::Folder);
@@ -1081,6 +1336,13 @@ impl World {
             kept.extend(self.committed(&root.join(SUB), Path::new(SUB)));
             kept.extend(self.stashed(&root, Path::new("")));
             kept.extend(self.stashed(&root.join(SUB), Path::new(SUB)));
+            // A submodule taken out keeps its history where git keeps a
+            // removed one's, which is where the user finds it again.
+            let modules = root.join(".git/modules").join(SUB);
+            if modules.is_dir() {
+                kept.extend(self.committed(&modules, Path::new(SUB)));
+                kept.extend(self.stashed(&modules, Path::new(SUB)));
+            }
         }
         kept.extend(folder.iter().map(|(p, v)| (p.clone(), v.clone())));
         kept.extend(checkout.iter().map(|(p, v)| (p.clone(), v.clone())));
@@ -1122,6 +1384,29 @@ impl World {
         for set in live.values() {
             live_bytes.extend(set.iter().flatten().map(|(text, _)| text.clone()));
         }
+        // A version held by its bytes elsewhere is held at its own path as
+        // well, and so is what it replaced there: git carries an edit along
+        // a rename — a stash of `b`'s edit popped over a commit that renamed
+        // `b` to `d/e/z` lands at `d/e/z` — and the version the edit
+        // replaced at `b` was counted lost for want of a chain from `b`
+        // (seed 1055). Until nothing more comes alive.
+        loop {
+            let mut grew = false;
+            for (path, version) in self.written.borrow().iter() {
+                let Some((text, _)) = version else { continue };
+                let held = held_bytes.contains(text) || live_bytes.contains(text);
+                if !held || live.get(path).is_some_and(|l| l.contains(version)) {
+                    continue;
+                }
+                let more = reach(path, version);
+                live_bytes.extend(more.iter().flatten().map(|(text, _)| text.clone()));
+                live.entry(path.clone()).or_default().extend(more);
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
         for (path, version) in self.written.borrow().iter() {
             let anywhere = version
                 .as_ref()
@@ -1155,7 +1440,22 @@ impl World {
 
 /// What a run exercised, by the lines its schedule logged: so a long run
 /// can say that the cases it claims to cover came up, and how often.
-const COVERAGE: [(&str, &str); 13] = [
+/// A git command run in `dir` — a working copy, or a git directory alone:
+/// the history git keeps for a submodule taken out (`.git/modules/<name>`),
+/// whose `core.worktree` names the directory that went with it, so git
+/// refuses to run there at all ("cannot chdir") unless told where its work
+/// tree is. Read there as nothing, a version only that history held — a
+/// submodule's own stash — was counted lost (seed 1052).
+fn git_in(dir: &Path) -> std::process::Command {
+    let mut git = std::process::Command::new("git");
+    git.current_dir(dir);
+    if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+        git.env("GIT_DIR", dir).env("GIT_WORK_TREE", dir);
+    }
+    git
+}
+
+const COVERAGE: [(&str, &str); 18] = [
     ("links made", ": link "),
     ("rules changed", ": rules:"),
     ("branches switched", ": switch to "),
@@ -1169,6 +1469,11 @@ const COVERAGE: [(&str, &str); 13] = [
     ("conflicts in the submodule", "conflicts [\"tpl/"),
     ("user merges", "the user brings "),
     ("files moved aside", "aside"),
+    ("submodule taken out", ": take tpl out"),
+    ("submodule put back", ": put tpl back"),
+    ("removal crossed", "taking the submodule tpl out of"),
+    ("the user took one out too", "the user takes tpl out"),
+    ("the user cloned it back", "the user clones tpl"),
 ];
 
 static TALLY: tracing_mutex::stdsync::Mutex<[usize; COVERAGE.len()]> =
