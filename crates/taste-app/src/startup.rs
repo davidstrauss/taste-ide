@@ -1463,8 +1463,39 @@ impl StartupPage {
                     "STEP 2/9: RUN dnf install -y gcc git",
                     "STEP 3/9: RUN useradd -m dev",
                     "STEP 4/9: COPY . /workspaces/taste-ide",
+                    "STEP 5/9: RUN audio-separator --download_model_only -m model.ckpt",
                 ] {
                     self.on_build_line(line);
+                }
+                // A RUN's progress bars as tqdm writes them — `\r` before
+                // each, a newline once one is done — through the reader's
+                // own splitter: one download finished, its bar on one line,
+                // and the next one partway, drawing over itself
+                // (`taste_core::redraw`).
+                let bar = |done: usize, of: usize| {
+                    let filled = done * 20 / of;
+                    format!(
+                        "\r{:>3}%|{}{}| {done}M/{of}M [00:{:02}<00:{:02}, 34.2MiB/s]",
+                        done * 100 / of,
+                        "█".repeat(filled),
+                        " ".repeat(20 - filled),
+                        done / 34,
+                        (of - done) / 34,
+                    )
+                };
+                let mut stream = String::from("Downloading vocals_mel_band_roformer.ckpt\n");
+                for done in (0..=913).step_by(83).chain([913]) {
+                    stream.push_str(&bar(done, 913));
+                }
+                stream.push_str("\nModel downloaded\nDownloading model_data.yaml\n");
+                // The last bar has no line end yet: the one before it is
+                // what is drawn, open.
+                for done in [420, 480] {
+                    stream.push_str(&bar(done, 944));
+                }
+                let mut splitter = taste_core::redraw::Splitter::new();
+                for line in splitter.push(stream.as_bytes()) {
+                    self.on_build_line(&line);
                 }
             }
             // A Compose project's start: its services' containers coming

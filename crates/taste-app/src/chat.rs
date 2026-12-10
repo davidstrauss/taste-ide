@@ -436,12 +436,40 @@ impl Loading {
         }
     }
 
+    /// Whether the agent itself is being started: the container is up
+    /// and the IDE is at work on the agent — asking whether it can be
+    /// hosted, spawning it, opening its session, or reattaching. Only then
+    /// does anything spin. Before it, the chat waits on its environment,
+    /// which is the environment's work rather than the agent's, and the
+    /// page says why the agent is not there yet instead (David,
+    /// 2026-12-10: "Only spin for starting the agent when that's actually
+    /// what's happening. Otherwise, just explain there why it's not yet
+    /// available").
+    fn starting(&self) -> bool {
+        match self {
+            Loading::Hosting
+            | Loading::Channel
+            | Loading::Agent { .. }
+            | Loading::Conversation
+            | Loading::Again
+            | Loading::Reattaching => true,
+            Loading::Preparing(_)
+            | Loading::Moving(_)
+            | Loading::Building
+            | Loading::StartingContainer
+            | Loading::Container
+            | Loading::Paused => false,
+        }
+    }
+
     /// What the page's title says: the agent is being started, or — an
-    /// agent that kept running — reattached to.
+    /// agent that kept running — reattached to, or not yet running, its
+    /// environment not being up.
     fn title(&self, agent: &str) -> String {
         match self {
             Loading::Reattaching => format!("Reattaching to {agent}"),
-            _ => format!("Starting {agent}"),
+            _ if self.starting() => format!("Starting {agent}"),
+            _ => format!("{agent} is not running yet"),
         }
     }
 
@@ -1167,6 +1195,11 @@ pub struct ChatPane {
     /// What the turn is doing, when the agent has said: the tool call in
     /// flight, or `BUSY_IDLE` between them.
     busy_label: gtk::Label,
+    /// The working line's spinner, which turns while something is under
+    /// way — a turn, or the agent starting — and stands still over a wait
+    /// for the environment, which is not this chat's work
+    /// ([`Loading::starting`]).
+    busy_spinner: crate::spinner::Spinner,
     /// The options shade: full-height session controls over the chat.
     options_panel: gtk::ScrolledWindow,
     options_toggle: gtk::ToggleButton,
@@ -1418,7 +1451,9 @@ pub struct ChatPane {
     /// The empty-transcript page, whose title names the selected agent.
     placeholder: adw::StatusPage,
     /// The page an empty transcript shows instead while the agent is on
-    /// its way: a spinner, "Starting <agent>", and what it waits on.
+    /// its way: "Starting <agent>" over a spinner while the agent itself
+    /// starts, "<agent> is not running yet" over none while its
+    /// environment comes up, and what it waits on.
     loading_page: adw::StatusPage,
     /// What this chat is loading on, as [`loading`] last said it, so the
     /// transcript's page and the working line can be chosen per row
@@ -3704,7 +3739,7 @@ impl ChatPane {
         // spinner pretending to be information — and it goes away entirely
         // while a permission card is up, because nothing is working then:
         // the turn is stopped, waiting on the person reading it.
-        let busy_spinner = crate::spinner::image(16);
+        let busy_spinner = crate::spinner::Spinner::new(16);
         let busy_label = gtk::Label::builder()
             .label(BUSY_IDLE)
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -3719,7 +3754,7 @@ impl ChatPane {
         busy_row.set_margin_end(PANE_BAR_INSET);
         busy_row.set_margin_top(6);
         busy_row.set_margin_bottom(4);
-        busy_row.append(&busy_spinner);
+        busy_row.append(&*busy_spinner);
         // The label takes the row's slack, so Stop sits at the row's right
         // edge whatever the line says, and not at the end of the sentence
         // (David, 2026-09-16: "This stop button should be right-aligned").
@@ -4173,6 +4208,7 @@ impl ChatPane {
             status_spinner: status_spinner.clone(),
             busy_row: busy_row.clone(),
             busy_label,
+            busy_spinner,
             permission_detail,
             on_open_document: RefCell::new(None),
             on_focus_composer: RefCell::new(None),
@@ -9295,6 +9331,13 @@ impl ChatPane {
             self.loading_page
                 .set_title(&phase.title(&self.agent_name()));
             self.loading_page.set_description(Some(&phase.sentence()));
+            match (phase.starting(), self.loading_page.paintable().is_some()) {
+                (true, false) => self
+                    .loading_page
+                    .set_paintable(Some(&adw::SpinnerPaintable::new(Some(&self.loading_page)))),
+                (false, true) => self.loading_page.set_paintable(gtk::gdk::Paintable::NONE),
+                _ => {}
+            }
         }
         self.sync_placeholder();
         self.sync_revive_bar();
@@ -9871,6 +9914,20 @@ impl ChatPane {
         } else {
             self.loading_line()
         };
+        // A wait on the environment stands still; a turn or the agent
+        // starting turns ([`Loading::starting`]).
+        let turning = working
+            || (line.is_some()
+                && self
+                    .loading
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(Loading::starting));
+        if turning {
+            self.busy_spinner.start();
+        } else {
+            self.busy_spinner.stop();
+        }
         match &line {
             Some(text) => {
                 if self.busy_label.label() != text.as_str() {
@@ -19894,6 +19951,33 @@ mod tests {
                 ..owed
             }),
             None
+        );
+    }
+
+    #[test]
+    fn only_the_agent_starting_is_called_starting() {
+        // A wait on the environment is said as one, with nothing turning.
+        for wait in [
+            Loading::Preparing("bringing up the workspace's VM".into()),
+            Loading::Building,
+            Loading::StartingContainer,
+            Loading::Container,
+            Loading::Paused,
+        ] {
+            assert!(!wait.starting(), "{wait:?}");
+            assert_eq!(wait.title("Claude Code"), "Claude Code is not running yet");
+        }
+        for start in [
+            Loading::Hosting,
+            Loading::Agent { in_container: true },
+            Loading::Conversation,
+        ] {
+            assert!(start.starting(), "{start:?}");
+            assert_eq!(start.title("Claude Code"), "Starting Claude Code");
+        }
+        assert_eq!(
+            Loading::Reattaching.title("Claude Code"),
+            "Reattaching to Claude Code"
         );
     }
 

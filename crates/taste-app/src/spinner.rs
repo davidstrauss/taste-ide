@@ -43,12 +43,19 @@ impl Spinner {
         Self { image, turning }
     }
 
+    /// Turn it; a spinner already turning is left as it is, so a caller
+    /// may say so on every refresh without the image being reset.
     pub fn start(&self) {
-        self.image.set_paintable(Some(&self.turning));
+        use gtk::prelude::Cast;
+        if self.image.paintable().as_ref() != Some(self.turning.upcast_ref()) {
+            self.image.set_paintable(Some(&self.turning));
+        }
     }
 
     pub fn stop(&self) {
-        self.image.set_paintable(gtk::gdk::Paintable::NONE);
+        if self.image.paintable().is_some() {
+            self.image.set_paintable(gtk::gdk::Paintable::NONE);
+        }
     }
 }
 

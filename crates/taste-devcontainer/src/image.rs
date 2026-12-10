@@ -295,7 +295,7 @@ fn keep(substrate: &Substrate, tag: &str, kept: &Path) -> Result<()> {
 /// Both streams: podman's build steps go to stdout and its complaints to
 /// stderr, and a reader wants them in one story.
 fn run_streaming(substrate: &Substrate, args: Vec<String>, on_line: &dyn Fn(String)) -> Result<()> {
-    use std::io::{BufRead, BufReader};
+    use std::io::Read;
     let mut child = substrate
         .std_command(&args)
         .stdin(std::process::Stdio::null())
@@ -320,18 +320,33 @@ fn run_streaming(substrate: &Substrate, args: Vec<String>, on_line: &dyn Fn(Stri
     {
         let tx = tx.clone();
         readers.push(std::thread::spawn(move || {
-            for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
+            // Cut at a lone `\r` too, so a progress bar comes as redraws
+            // of its line (`taste_core::redraw`).
+            let mut stream = stream;
+            let mut splitter = taste_core::redraw::Splitter::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let lines = match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => splitter.push(&chunk[..read]),
+                };
+                for line in lines {
+                    if tx.send(line).is_err() {
+                        return;
+                    }
                 }
+            }
+            for line in splitter.finish() {
+                let _ = tx.send(line);
             }
         }));
     }
     drop(tx);
     let mut last = String::new();
     for line in rx {
-        if !line.trim().is_empty() {
-            last = line.clone();
+        let text = taste_core::redraw::read(&line).text;
+        if !text.trim().is_empty() {
+            last = text.to_string();
         }
         on_line(line);
     }

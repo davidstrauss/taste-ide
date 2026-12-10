@@ -128,8 +128,10 @@ and `TASTE_PROBE_CHAT` the transcript's
 (`empty`, `top`, `busy`, `quiet` — `busy` silent for over a minute, the
 working line saying for how long and naming Stop —, `background` — a command the agent moved to the background, its step finished and printing on, wearing Stop because the agent says it can stop it (the ACP v2 bridge's `tasteTerminalCancel`, `taste_core::agent_host`) —, `queued` — `busy` with a message sent during the turn waiting behind it, its fast-forward (a click asks for a turn, `taste_core::nudge`; a two-second hold stops the turn and sends it alone) and its trash can at the badge's end —, `refused` — `busy` with a message the agent refused, kept where it was sent and marked so —, `starting` — the line above the composer while the environment comes up,
 a message waiting on it —, `loading` — a chat whose agent is not up yet:
-a spinner in the middle of the empty transcript over "Starting Claude
-Code" and the phase it waits on, `TASTE_PROBE_LOADING` naming which
+in the middle of the empty transcript, "Claude Code is not running yet"
+and why while its environment comes up, or a spinner over "Starting
+Claude Code" once the agent itself is starting (`Loading::starting`),
+`TASTE_PROBE_LOADING` naming which
 (`container`, the default — its container starting —, `vm`, `hosting` —
 the container being asked whether it can run the agent, the wait a
 spawn is now held for —, `paused` — its VM paused by the disk guard

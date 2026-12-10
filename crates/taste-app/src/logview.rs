@@ -114,6 +114,25 @@ impl LogKind {
     }
 }
 
+/// One line onto the end of the buffer: over the last one when it is open
+/// and this one redraws it, so a progress bar stays on its line as it does
+/// in a terminal (`taste_core::redraw`), and below it otherwise.
+fn put_line(buffer: &gtk::TextBuffer, open: &Cell<bool>, line: &str) {
+    let read = taste_core::redraw::read(line);
+    // Each line ends in a `\n`, so the buffer's last line is the empty one
+    // after it, and the open line the one before.
+    let lines = buffer.line_count();
+    if read.redraw && open.get() && lines >= 2 {
+        if let Some(mut from) = buffer.iter_at_line(lines - 2) {
+            let mut to = buffer.end_iter();
+            buffer.delete(&mut from, &mut to);
+        }
+    }
+    let mut end = buffer.end_iter();
+    insert_line(buffer, &mut end, read.text);
+    open.set(read.open);
+}
+
 /// One line into the buffer, in colour: its ANSI escapes read as styled
 /// spans (`crate::ansi`), and a tracing line's level word tinted when the
 /// line carries no colour of its own (David, 2026-09-21: "Logs should be
@@ -306,6 +325,9 @@ pub struct LogPage {
     /// scrolls up, set again by the jump button, the mode menu, or
     /// scrolling back to the end by hand.
     follow: Rc<Cell<bool>>,
+    /// The last line is open: a progress bar's, which the next redraw
+    /// takes the place of (`taste_core::redraw`).
+    open: Rc<Cell<bool>>,
     /// "New lines below — jump to end", shown while not following and
     /// something has arrived.
     jump: gtk::Revealer,
@@ -370,11 +392,11 @@ impl LogPage {
             .top_margin(6)
             .bottom_margin(6)
             .build();
+        let open = Rc::new(Cell::new(false));
         if !seed.is_empty() {
             let buffer = view.buffer();
-            let mut end = buffer.end_iter();
             for line in seed {
-                insert_line(&buffer, &mut end, line);
+                put_line(&buffer, &open, line);
             }
         }
         let scroller = gtk::ScrolledWindow::builder()
@@ -411,6 +433,7 @@ impl LogPage {
             view,
             scroller,
             follow: Rc::new(Cell::new(true)),
+            open,
             jump,
             scrolling: Rc::new(Cell::new(false)),
             min_lines: Rc::new(Cell::new(None)),
@@ -506,9 +529,8 @@ impl LogPage {
             return;
         }
         let buffer = self.view.buffer();
-        let mut end = buffer.end_iter();
         for line in lines {
-            insert_line(&buffer, &mut end, line);
+            put_line(&buffer, &self.open, line);
         }
         let extra = buffer.line_count() - MAX_LINES;
         if extra > 0 {
@@ -634,6 +656,19 @@ mod tests {
             while context.iteration(false) {}
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_progress_bar_draws_over_its_own_line() {
+        crate::gtk_test::on_gtk_thread("log redraw: no display — skipped", || {
+            let seed = ["STEP 1/2".to_string(), " 10%\r".to_string()];
+            let page = LogPage::new(LogKind::ALL[0], "primary", &seed);
+            // Seeded open, the bar is redrawn by what follows; closed, it
+            // stays; and a note between two bars sends the next below it.
+            let lines = ["\r 50%\r", "\r100%", "STEP 2/2", "x\r", "note", "\ry"];
+            page.append(&lines.map(String::from));
+            assert_eq!(page.text(), "STEP 1/2\n100%\nSTEP 2/2\nx\nnote\ny\n");
+        });
     }
 
     #[test]

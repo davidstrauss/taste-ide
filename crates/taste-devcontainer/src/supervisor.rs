@@ -33,13 +33,29 @@ use taste_core::environment::{
 };
 use taste_core::event::DevcontainerStateEvent;
 use taste_core::{ConfigAuthority, Event, EventBus, ExecContext};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncBufReadExt;
 
 use crate::channel::{ChannelPaths, ChannelServices, EnvChannel};
 use crate::hash::build_hash;
 use crate::{config::lifecycle_commands, config_hash, DevcontainerConfig};
 
 const LOG_RING_CAPACITY: usize = 2000;
+
+/// `line` onto a log's ring, the oldest falling off past its capacity. The
+/// ring is what a log opened later is seeded with, so a redraw takes the
+/// open line's place there, as it does on screen (`taste_core::redraw`).
+fn ring_push(ring: &mut VecDeque<String>, line: String) {
+    let over_open = taste_core::redraw::read(&line).redraw
+        && ring
+            .back()
+            .is_some_and(|last| taste_core::redraw::read(last).open);
+    if over_open {
+        ring.pop_back();
+    } else if ring.len() >= LOG_RING_CAPACITY {
+        ring.pop_front();
+    }
+    ring.push_back(line);
+}
 
 /// One podman resource associated with this workspace's devcontainer, for
 /// the environment view (and the read-only MCP mirror).
@@ -3895,13 +3911,7 @@ impl Supervisor {
             let stdout = child.stdout();
             let stderr = child.stderr();
             let push = move |line: String| {
-                {
-                    let mut ring = ring.lock().unwrap();
-                    if ring.len() >= LOG_RING_CAPACITY {
-                        ring.pop_front();
-                    }
-                    ring.push_back(line.clone());
-                }
+                ring_push(&mut ring.lock().unwrap(), line.clone());
                 events.publish(Event::ContainerOutput {
                     env: env.clone(),
                     line,
@@ -3911,7 +3921,7 @@ impl Supervisor {
             let read = |stream: Option<tokio::process::ChildStdout>,
                         push: Arc<dyn Fn(String) + Send + Sync>| async move {
                 let Some(stream) = stream else { return };
-                let mut lines = tokio::io::BufReader::new(stream).lines();
+                let mut lines = crate::redraw_lines::Lines::new(stream);
                 while let Ok(Some(line)) = lines.next_line().await {
                     push(line);
                 }
@@ -3919,7 +3929,7 @@ impl Supervisor {
             let read_err = |stream: Option<tokio::process::ChildStderr>,
                             push: Arc<dyn Fn(String) + Send + Sync>| async move {
                 let Some(stream) = stream else { return };
-                let mut lines = tokio::io::BufReader::new(stream).lines();
+                let mut lines = crate::redraw_lines::Lines::new(stream);
                 while let Ok(Some(line)) = lines.next_line().await {
                     push(line);
                 }
@@ -4019,15 +4029,15 @@ impl Supervisor {
     /// subscriber showing one environment's build can drop the rest.
     pub(crate) fn log(&self, line: impl Into<String>) {
         let line = line.into();
-        if let Some(file) = self.log_file.lock().unwrap().as_ref() {
-            file.line(&line);
+        let read = taste_core::redraw::read(&line);
+        // The file has each line once, as it ends: a progress bar's last
+        // state, and none of its passing ones (`taste_core::redraw`).
+        if !read.open {
+            if let Some(file) = self.log_file.lock().unwrap().as_ref() {
+                file.line(read.text);
+            }
         }
-        let mut logs = self.logs.lock().unwrap();
-        if logs.len() >= LOG_RING_CAPACITY {
-            logs.pop_front();
-        }
-        logs.push_back(line.clone());
-        drop(logs);
+        ring_push(&mut self.logs.lock().unwrap(), line.clone());
         self.events.publish(Event::DevcontainerLog {
             env: self.env.id.clone(),
             line,
@@ -4556,8 +4566,10 @@ impl Supervisor {
             .context("spawning podman")?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
-        let mut out_lines = BufReader::new(stdout).lines();
-        let mut err_lines = BufReader::new(stderr).lines();
+        // Cut at a lone `\r` too: a RUN's progress bar comes as redraws
+        // of its line (`taste_core::redraw`).
+        let mut out_lines = crate::redraw_lines::Lines::new(stdout);
+        let mut err_lines = crate::redraw_lines::Lines::new(stderr);
         let mut progress = BuildProgress::default();
         // Branch guards keep a closed stream from spinning the select loop.
         let (mut out_done, mut err_done) = (false, false);
@@ -5708,8 +5720,10 @@ impl Supervisor {
         }
         let stdout = child.stdout.take().context("ssh took no stdout")?;
         let stderr = child.stderr.take().context("ssh took no stderr")?;
-        let mut out_lines = BufReader::new(stdout).lines();
-        let mut err_lines = BufReader::new(stderr).lines();
+        // Cut at a lone `\r` too: a RUN's progress bar comes as redraws
+        // of its line (`taste_core::redraw`).
+        let mut out_lines = crate::redraw_lines::Lines::new(stdout);
+        let mut err_lines = crate::redraw_lines::Lines::new(stderr);
         let mut out = String::new();
         let (mut last_out, mut last_err) = (String::new(), String::new());
         let (mut out_done, mut err_done) = (false, false);
@@ -5723,8 +5737,13 @@ impl Supervisor {
                         if logged {
                             self.log(line);
                         } else {
-                            out.push_str(&line);
-                            out.push('\n');
+                            // What a caller parses: each line once, as it
+                            // ends, never a bar's passing states.
+                            let read = taste_core::redraw::read(&line);
+                            if !read.open {
+                                out.push_str(read.text);
+                                out.push('\n');
+                            }
                         }
                     }
                     None => out_done = true,

@@ -34,6 +34,7 @@ pub mod pool;
 pub mod ports;
 pub mod provision;
 pub mod reconcile;
+mod redraw_lines;
 pub mod registry;
 pub mod repair;
 pub mod resources;

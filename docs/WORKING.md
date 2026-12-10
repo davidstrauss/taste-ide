@@ -293,6 +293,18 @@ startup page's room list in `crates/taste-app/src/startup.rs`.
   the value the agent chose is adopted (`ChatPane::build_model_controls`):
   claude-agent-acp maps "opus[1m]" itself, and stopped listing it once
   Opus's only window was 1M. A match on `SessionEvent` needs the variant.
+- A line in an environment's build or container log can carry
+  `taste_core::redraw`'s marks: a leading `\r` for a progress bar's
+  redraw of the line before it, a trailing `\r` for a line the next
+  redraw replaces. The build, Compose, and container readers cut output
+  with `redraw_lines::Lines` (at a lone `\r` as well as `\n`), and
+  `Supervisor::log`, the rings, `LogPage`, and the console's lifecycle
+  shell draw a redraw over its line. A new consumer of
+  `Event::DevcontainerLog` or `ContainerOutput` that shows the text reads
+  it through `redraw::read`, which strips the marks.
+- A chat's loading page spins only while the agent itself starts
+  (`Loading::starting`); while its environment comes up it says "Claude
+  Code is not running yet" and why, with nothing turning.
 
 ## Agents' background work, and ACP v2
 

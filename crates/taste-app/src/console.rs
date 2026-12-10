@@ -3675,8 +3675,10 @@ impl Console {
     /// the roster entry — an environment building itself is something it is
     /// running, and the roster is where the fleet says what is running.
     pub fn append_env_log(&self, env: &EnvironmentId, line: &str) {
+        // A progress bar's redraws as a terminal is given them, each over
+        // the last (`taste_core::redraw`).
         self.lifecycle_sink(env)
-            .push(format!("{line}\n").as_bytes());
+            .push(taste_core::redraw::for_terminal(line).as_bytes());
     }
 
     /// Append a Flatpak build/install log line, creating the pinned

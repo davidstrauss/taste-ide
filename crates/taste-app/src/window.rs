@@ -4855,7 +4855,10 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                             page.on_build_line(&line);
                         }
                         console.append_env_log(&env, &line);
-                        log_activity.record(&env, crate::logview::LogKind::Environment, 1);
+                        // A redraw is the same line again, not another.
+                        if !taste_core::redraw::read(&line).redraw {
+                            log_activity.record(&env, crate::logview::LogKind::Environment, 1);
+                        }
                         editor.append_log(
                             &env,
                             crate::logview::LogKind::Environment,

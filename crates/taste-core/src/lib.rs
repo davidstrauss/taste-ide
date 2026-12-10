@@ -41,6 +41,7 @@ pub mod presenting;
 pub mod program;
 pub mod queued;
 pub mod quota;
+pub mod redraw;
 pub mod search;
 pub mod shells;
 pub mod standing;
