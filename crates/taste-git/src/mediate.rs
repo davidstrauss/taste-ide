@@ -457,7 +457,15 @@ impl GitWorkspace {
     /// is a fetch that meets its key unprepared — a branch with no
     /// upstream once sent the whole Fetch to the desktop's agent, which
     /// could not ask for a security key's touch (2026-11-14).
+    ///
+    /// Each as the fetch reaches it: on the parent's host, in the parent's
+    /// scheme ([`crate::transport`]), since that is what
+    /// [`Self::fetch_all_command`] and the submodules' fetches rewrite it
+    /// to. A submodule `.gitmodules` names over SSH, under a parent cloned
+    /// over HTTPS, is fetched over HTTPS — listing its SSH URL here asked
+    /// for a key's passphrase that nothing then used (2026-12-10).
     pub fn fetch_urls(&self) -> Vec<String> {
+        let base = self.base_url();
         let mut urls = self.remote_urls();
         for (_, sub) in self.submodules() {
             if let Some(sub) = GitWorkspace::discover(&self.workdir().join(&sub)) {
@@ -465,8 +473,10 @@ impl GitWorkspace {
             }
         }
         let mut seen = std::collections::HashSet::new();
-        urls.retain(|url| seen.insert(url.clone()));
-        urls
+        urls.into_iter()
+            .map(|url| crate::transport::aligned(base.as_deref(), &url))
+            .filter(|url| seen.insert(url.clone()))
+            .collect()
     }
 
     /// Configured remote names, sorted as `git remote` lists them
@@ -642,6 +652,54 @@ mod tests {
                     "ssh://git@example.org/me/app.git",
                     "git@github.com:example/app.git",
                     "git@github.com:example/lib.git",
+                ],
+                "{format}"
+            );
+        }
+    }
+
+    /// A parent cloned over HTTPS, as `gh repo clone` leaves it, whose
+    /// submodule `.gitmodules` names over SSH on the same host: the fetch
+    /// reaches the submodule over HTTPS, so no SSH URL is listed for keys
+    /// to be loaded for. A remote on another host stays as it is.
+    #[test]
+    fn a_submodule_on_the_parents_host_is_listed_in_the_parents_scheme() {
+        for format in FORMATS {
+            let repo = crate::cli::fixtures::repository(format);
+            let git = git_in(repo.path());
+            git.run(&[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/app.git",
+            ])
+            .unwrap();
+            fs::write(
+                repo.path().join(".gitmodules"),
+                "[submodule \"lib\"]\n\tpath = lib\n\turl = git@github.com:example/lib.git\n",
+            )
+            .unwrap();
+            let lib = repo.path().join("lib");
+            fs::create_dir(&lib).unwrap();
+            let sub = git_in(&lib);
+            sub.run(&["init", "-q", &format!("--object-format={format}")])
+                .unwrap();
+            sub.run(&["remote", "add", "origin", "git@github.com:example/lib.git"])
+                .unwrap();
+            sub.run(&[
+                "remote",
+                "add",
+                "elsewhere",
+                "git@gitlab.com:example/lib.git",
+            ])
+            .unwrap();
+            let ws = GitWorkspace::discover(repo.path()).unwrap();
+            assert_eq!(
+                ws.fetch_urls(),
+                [
+                    "https://github.com/example/app.git",
+                    "git@gitlab.com:example/lib.git",
+                    "https://github.com/example/lib.git",
                 ],
                 "{format}"
             );

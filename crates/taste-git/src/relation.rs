@@ -1943,6 +1943,9 @@ impl GitWorkspace {
         let Some(tip) = ref_oid(git, &format!("refs/heads/{branch}")) else {
             return Ok(Vec::new());
         };
+        // The parent's URL, whose scheme every push below is rewritten to
+        // on its host: asked once, since each asks the user's git.
+        let base = self.base_url();
         let paths: Vec<String> = git
             .output(
                 &[
@@ -2032,7 +2035,7 @@ impl GitWorkspace {
             };
             let target = within.push_target(&name);
             // On the parent's host, in the parent's scheme, as its fetch.
-            let mut args = self.align_args();
+            let mut args = crate::transport::align_args(base.as_deref());
             args.push("push".to_string());
             if within
                 .config_string(&format!("branch.{name}.merge"))
@@ -2056,7 +2059,12 @@ impl GitWorkspace {
                 .and_then(|count| count.trim().parse().ok())
                 .unwrap_or(0);
             pushes.push(SubmodulePush {
-                url: within.push_url_of(&name),
+                // Where `args` sends it: the rewrite above applies to a
+                // push as to a fetch, so the keys asked for are the
+                // parent's scheme's, not `.gitmodules`'s.
+                url: within
+                    .push_url_of(&name)
+                    .map(|url| crate::transport::aligned(base.as_deref(), &url)),
                 path: PathBuf::from(path),
                 branch: name,
                 commits,
