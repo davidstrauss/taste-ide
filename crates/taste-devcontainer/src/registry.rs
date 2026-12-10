@@ -2214,6 +2214,14 @@ impl EnvironmentRegistry {
         self.environments.lock().unwrap().get(id).cloned()
     }
 
+    /// Let go of every environment's ports on this host, leaving their
+    /// tunnels ([`Supervisor::release_ports`]).
+    pub fn release_ports(&self) {
+        for supervisor in self.list() {
+            supervisor.release_ports();
+        }
+    }
+
     /// Every environment, primary first, then the rest by slug.
     pub fn list(&self) -> Vec<Arc<Supervisor>> {
         let environments = self.environments.lock().unwrap();

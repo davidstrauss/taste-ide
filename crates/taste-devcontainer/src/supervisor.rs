@@ -1853,10 +1853,20 @@ impl Supervisor {
         }
     }
 
-    fn stop_tunnel(&self) {
+    /// Let go of the ports this process listens on for the tunnel, and
+    /// leave the tunnel: a keeper asked to stop does this before it
+    /// drains, so the window that asked can take them at once, rather than
+    /// when the drain ends (`taste_serve::keeper`). The tunnel's sockets
+    /// are where the returning window's own tunnel binds, so they are not
+    /// this process's to remove.
+    pub fn release_ports(&self) {
         for relay in self.relays.lock().unwrap().drain(..) {
             relay.abort();
         }
+    }
+
+    fn stop_tunnel(&self) {
+        self.release_ports();
         if let Some(mut child) = self.tunnel.lock().unwrap().take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -7327,16 +7337,38 @@ async fn relay_port(
     port: u16,
     socket: PathBuf,
 ) {
-    // The tunnel this replaces lets go of the port as its listener's task
-    // ends, which is a moment after it is aborted: a bind that loses that
-    // race is tried again.
-    let mut tries = 0;
+    // A port another process holds is waited for, however long it holds
+    // it. The tunnel this replaces lets go a moment after it is aborted,
+    // but a keeper draining, the window this one replaced still closing,
+    // or a program of the user's may hold it a minute or more, and a relay
+    // that stopped trying after three seconds left the port refused until
+    // the IDE was started again (2026-12-10: bandit's 8080, while the
+    // keeper the returning window had asked to stop drained). Quickly at
+    // first, for the tunnel's race, then once a second, said once each
+    // way. Any other refusal is not a holder that will go, and is given
+    // up on.
+    let started = std::time::Instant::now();
+    let quick = std::time::Duration::from_secs(3);
+    let mut waited = false;
     let listener = loop {
         match tokio::net::TcpListener::bind((address, host)).await {
-            Ok(listener) => break listener,
-            Err(_) if tries < 30 => {
-                tries += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Ok(listener) => {
+                if waited {
+                    tracing::info!("{env}: localhost:{host} on {address} is open here now");
+                }
+                break listener;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                let early = started.elapsed() < quick;
+                if !early && !waited {
+                    tracing::warn!(
+                        "{env}: localhost:{host} on {address} is held by another process; \
+                         waiting for it to let go"
+                    );
+                    waited = true;
+                }
+                let pause = if early { 100 } else { 1000 };
+                tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
             }
             Err(e) => {
                 tracing::warn!(
@@ -9050,6 +9082,57 @@ mod tests {
             .lock()
             .unwrap()
             .contains(&("i-relay".to_string(), 3000)));
+    }
+
+    /// A port another process holds is waited for past the first quick
+    /// tries, and taken when it is let go: a relay that gave up after three
+    /// seconds left bandit's 8080 refused for good while the keeper the
+    /// returning window had asked to stop drained (2026-12-10).
+    #[tokio::test]
+    async fn a_held_port_is_relayed_once_its_holder_lets_go() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("port.sock");
+        let tunnel = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = tunnel.accept().await {
+                tokio::spawn(async move {
+                    let (mut read, mut write) = stream.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = holder.local_addr().unwrap().port();
+        let relay = tokio::spawn(relay_port(
+            EnvironmentId::parse("i-held").unwrap(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            host,
+            3000,
+            socket,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
+        assert!(!relay.is_finished(), "the relay gave up on a held port");
+        drop(holder);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut client = loop {
+            if let Ok(mut client) = tokio::net::TcpStream::connect(("127.0.0.1", host)).await {
+                // A connection the relay took is echoed; one that reached
+                // nothing is refused at the connect above.
+                if client.write_all(b"ping").await.is_ok() {
+                    break client;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the port was never taken"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        relay.abort();
     }
 
     /// A start of an environment that is running leaves it running: no

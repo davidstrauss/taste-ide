@@ -174,6 +174,17 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   snapshot's. The proxy logs the plan headers as they came whenever what
   they say moves (`the plan windows moved`), so a reading that looks wrong
   can be read back.
+- A keeper asked to stop lets go of its environments' ports on this host
+  before it drains (`Supervisor::release_ports`, the relays only: the
+  tunnel's sockets are where the returning window's own tunnel binds), and
+  a relay waits out a port another process holds rather than giving up
+  after three seconds (`relay_port`). The keeper held bandit's 8080, 8333,
+  and 8888 through a 53-second drain, and the returning window's relays
+  had stopped trying ten seconds in, so its port tabs were refused until
+  the next restart (2026-12-10). Not fixed: a window that hands over to
+  its keeper leaves its ssh tunnel running, parented by systemd; it is
+  harmless, since the next tunnel takes the sockets over, but it is a
+  process per hand-over.
 
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time

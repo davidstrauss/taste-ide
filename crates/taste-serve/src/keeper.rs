@@ -354,6 +354,10 @@ pub async fn run(root: PathBuf, timing: Timing) -> Exit {
         (started_ms, term),
         Arc::new(VmMarks(core.environments.clone())),
         Some(retarget),
+        Some(Box::new({
+            let environments = core.environments.clone();
+            move || environments.release_ports()
+        })),
     )
     .await
 }
@@ -397,6 +401,7 @@ pub async fn run_marked(
         (started_ms, term),
         marks,
         None,
+        None,
     )
     .await
 }
@@ -405,7 +410,11 @@ pub async fn run_marked(
 /// request, or a SIGTERM — lets it go at once and drains. `stop` is when
 /// this keeper started and its SIGTERM, if it watches one; `marks` is told
 /// once it has attached, before the stop is watched — so the lock outlives
-/// the write — and again as it exits.
+/// the write — and again as it exits. `release` lets go of what the
+/// returning window takes over at once, the ports on this host, before
+/// the drain: the drain waits on model requests and tool calls, and a
+/// keeper that held the ports through it left a window that came back
+/// with them refused (2026-12-10).
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     root: PathBuf,
@@ -417,6 +426,7 @@ async fn serve(
     stop: (u64, Option<tokio::signal::unix::Signal>),
     marks: Arc<dyn GuestMarks>,
     retarget: Option<crate::keep::Retarget>,
+    release: Option<Box<dyn FnOnce() + Send>>,
 ) -> Exit {
     let keep = Keep::new(
         crate::queue::Queue::for_workspace(&root),
@@ -443,7 +453,10 @@ async fn serve(
         let (started_ms, mut term) = stop;
         let why = stop_asked(&root_for_term, started_ms, &mut term).await;
         drop(lock);
-        tracing::info!("keeper: asked to stop ({why}); the lock is free, draining");
+        if let Some(release) = release {
+            release();
+        }
+        tracing::info!("keeper: asked to stop ({why}); the lock and the ports are free, draining");
         say_hello(&root_for_term, DRAINING, draining.attached());
         draining.drain();
     });
