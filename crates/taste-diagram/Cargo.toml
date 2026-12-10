@@ -28,9 +28,9 @@ merman = { version = "=0.9.3", default-features = false, features = ["all-diagra
 # pictures — each wrapped as the one image of an SVG, so they are decoded
 # here, confined, and never by libpng, libjpeg, or a sniffed loader in the
 # IDE (taste-app's mermaid.rs, `figure`).
-resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
-harfrust = "0.12"
-skrifa = { version = "0.44", features = ["std"] }
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+harfrust = "0.16"
+skrifa = { version = "0.50", features = ["std"] }
 
 [dev-dependencies]
 taste-confine.workspace = true

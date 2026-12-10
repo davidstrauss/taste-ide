@@ -62,7 +62,6 @@ pub struct Raster {
 /// page at `scale`. No GTK: this is what runs off the main thread.
 pub fn render(source: &str, dark: bool, family: &str, scale: f32) -> Result<Raster, String> {
     let measure = measure_for(family)?;
-    let (regular_id, bold_id) = (measure.regular.id, measure.bold.id);
     let identity = TextMeasurementProfileIdentity::new(
         MeasurementProfileId::new("taste-ide.interface-font").map_err(|e| e.to_string())?,
         family,
@@ -98,8 +97,8 @@ pub fn render(source: &str, dark: bool, family: &str, scale: f32) -> Result<Rast
         RenderOutput::Svg(Some(svg)) => svg.svg().to_string(),
         _ => return Err("this is not a Mermaid diagram".to_string()),
     };
-    let options = svg_options(family, regular_id, bold_id);
-    let tree = usvg::Tree::from_str(&svg, &options).map_err(|e| e.to_string())?;
+    let tree = usvg::Tree::from_str(&svg, &svg_options(family), &resolvers(&measure))
+        .map_err(|e| e.to_string())?;
     raster(&tree, scale, "the diagram is too large to draw")
 }
 
@@ -109,8 +108,8 @@ pub fn render(source: &str, dark: bool, family: &str, scale: f32) -> Result<Rast
 /// figure is drawn as its author made it, light or dark.
 pub fn render_svg(svg: &str, family: &str, scale: f32) -> Result<Raster, String> {
     let measure = measure_for(family)?;
-    let options = svg_options(family, measure.regular.id, measure.bold.id);
-    let tree = usvg::Tree::from_str(svg, &options).map_err(|e| e.to_string())?;
+    let tree = usvg::Tree::from_str(svg, &svg_options(family), &resolvers(&measure))
+        .map_err(|e| e.to_string())?;
     raster(&tree, scale, "the picture is too large to draw")
 }
 
@@ -145,8 +144,17 @@ fn raster(tree: &usvg::Tree, scale: f32, too_large: &str) -> Result<Raster, Stri
     })
 }
 
-/// How the SVG is read: in the face the layout measured with, and with
-/// no way to reach a file.
+/// How the SVG is read: in `family` where it names no font.
+fn svg_options(family: &str) -> usvg::Options {
+    usvg::Options {
+        font_family: family.to_string(),
+        resources_dir: None,
+        ..usvg::Options::default()
+    }
+}
+
+/// What the SVG may reach while it is read: the face the layout measured
+/// with, and no file.
 ///
 /// usvg's own default resolves an `<image href>` by READING THAT PATH, and
 /// this runs in the IDE's process, on the host, over Markdown a repository
@@ -156,19 +164,63 @@ fn raster(tree: &usvg::Tree, scale: f32, too_large: &str) -> Result<Raster, Stri
 /// resvg-safe pipeline drops image references today; this refuses them
 /// again here, so a change upstream cannot reopen the door. Inline data
 /// URLs stay: they carry nothing the document did not.
-fn svg_options(family: &str, regular: fontdb::ID, bold: fontdb::ID) -> usvg::Options<'static> {
-    let mut options = usvg::Options {
-        fontdb: fonts(),
-        font_family: family.to_string(),
-        resources_dir: None,
-        ..usvg::Options::default()
+fn resolvers(measure: &Measure) -> usvg::Resolvers<'_> {
+    let mut resolvers = usvg::Resolvers {
+        font: &measure.fonts,
+        ..usvg::Resolvers::default()
     };
-    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    // The face the layout measured with, for every run of text: whatever
-    // family the SVG names, it was sized for this one.
-    options.font_resolver.select_font =
-        Box::new(move |font, _| Some(if font.weight() >= 600 { bold } else { regular }));
-    options
+    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    resolvers
+}
+
+/// The faces text is drawn in: the one the layout measured with, for
+/// every run, since whatever family the SVG names it was sized for this
+/// one; and for a character that face lacks, fontdb's own fallback over
+/// the system's fonts, as usvg's resolver chooses it.
+struct Fonts {
+    system: usvg::FontdbResolver,
+    regular: usvg::FontKey,
+    bold: usvg::FontKey,
+}
+
+impl Fonts {
+    fn new(db: Arc<fontdb::Database>, regular: fontdb::ID, bold: fontdb::ID) -> Option<Self> {
+        // `FontdbResolver`'s keys are the faces' places in the database.
+        let key = |id| {
+            db.faces()
+                .position(|face| face.id == id)
+                .map(|at| usvg::FontKey(at as u64))
+        };
+        let (regular, bold) = (key(regular)?, key(bold)?);
+        Some(Self {
+            system: usvg::FontdbResolver::new(move || db),
+            regular,
+            bold,
+        })
+    }
+}
+
+impl usvg::FontResolver for Fonts {
+    fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+        Some(if font.weight() >= 600 {
+            self.bold
+        } else {
+            self.regular
+        })
+    }
+
+    fn select_fallback(
+        &self,
+        c: char,
+        font: &usvg::Font,
+        used: &[usvg::FontKey],
+    ) -> Option<usvg::FontKey> {
+        self.system.select_fallback(c, font, used)
+    }
+
+    fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+        self.system.load(key)
+    }
 }
 
 /// The system's fonts, read once: the scan is the slow part of a first
@@ -192,11 +244,15 @@ fn measure_for(family: &str) -> Result<Arc<Measure>, String> {
         return Ok(measure.clone());
     }
     let db = fonts();
+    let regular =
+        Face::find(&db, family, fontdb::Weight::NORMAL).ok_or("no font to set the diagram in")?;
+    let bold =
+        Face::find(&db, family, fontdb::Weight::BOLD).ok_or("no font to set the diagram in")?;
+    let fonts = Fonts::new(db, regular.id, bold.id).ok_or("no font to set the diagram in")?;
     let measure = Arc::new(Measure {
-        regular: Face::find(&db, family, fontdb::Weight::NORMAL)
-            .ok_or("no font to set the diagram in")?,
-        bold: Face::find(&db, family, fontdb::Weight::BOLD)
-            .ok_or("no font to set the diagram in")?,
+        regular,
+        bold,
+        fonts,
     });
     map.lock()
         .unwrap()
@@ -208,8 +264,7 @@ fn measure_for(family: &str) -> Result<Arc<Measure>, String> {
 /// font database.
 struct Face {
     id: fontdb::ID,
-    data: Vec<u8>,
-    index: u32,
+    font: harfrust::Font,
     units_per_em: f64,
     ascender: f64,
     descender: f64,
@@ -253,8 +308,7 @@ impl Face {
         );
         Some(Self {
             id,
-            data,
-            index,
+            font: harfrust::Font::new(data, index)?,
             units_per_em,
             ascender,
             descender,
@@ -264,16 +318,14 @@ impl Face {
     /// The advance of `text` set at `size` pixels, shaped as resvg will
     /// shape it.
     fn advance(&self, text: &str, size: f64) -> f64 {
-        let Ok(font) = harfrust::FontRef::from_index(&self.data, self.index) else {
-            return 0.0;
-        };
-        let data = harfrust::ShaperData::new(&font);
-        let shaper = data.shaper(&font).build();
-        let mut buffer = harfrust::UnicodeBuffer::new();
+        let shaper = harfrust::ShaperFont::new(&self.font);
+        let mut buffer = harfrust::Buffer::new();
         buffer.push_str(text);
         buffer.guess_segment_properties();
-        let glyphs = shaper.shape(buffer, harfrust::ShapeOptions::new());
-        let units: i64 = glyphs
+        if harfrust::shape(&shaper, &mut buffer, harfrust::ShapeOptions::new()).is_err() {
+            return 0.0;
+        }
+        let units: i64 = buffer
             .glyph_positions()
             .iter()
             .map(|position| i64::from(position.x_advance))
@@ -291,6 +343,7 @@ impl Face {
 struct Measure {
     regular: Face,
     bold: Face,
+    fonts: Fonts,
 }
 
 impl Measure {
@@ -606,12 +659,14 @@ mod tests {
                 .sum()
         }
         // usvg's default reads it: the fixture is a file it would open.
-        let open = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let open =
+            usvg::Tree::from_str(&svg, &usvg::Options::default(), &usvg::Resolvers::default())
+                .unwrap();
         assert_eq!(images(open.root()), 1, "the fixture must be readable");
         // Ours does not.
         let measure = measure_for("Adwaita Sans").expect("a face");
-        let options = svg_options("Adwaita Sans", measure.regular.id, measure.bold.id);
-        let guarded = usvg::Tree::from_str(&svg, &options).unwrap();
+        let guarded =
+            usvg::Tree::from_str(&svg, &svg_options("Adwaita Sans"), &resolvers(&measure)).unwrap();
         assert_eq!(images(guarded.root()), 0);
         let _ = std::fs::remove_file(&picture);
     }
