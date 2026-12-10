@@ -22,7 +22,9 @@ libc.workspace = true
 # will be drawn.
 # All of it runs here and never in the IDE: it parses text a repository
 # or an agent wrote, and this process is confined (taste-confine).
-merman = { version = "=0.9.3", default-features = false, features = ["all-diagrams", "svg"] }
+# `layout-dagre` is named because `svg` stopped bringing it in 0.12; its
+# `math` stays out, as it was out before.
+merman = { version = "=0.12.3", default-features = false, features = ["all-diagrams", "svg", "layout-dagre"] }
 # `raster-images`: resvg's own decoders (PNG through tiny-skia, JPEG
 # through zune-jpeg, GIF, WebP), all memory-safe Rust, for a notebook's
 # pictures — each wrapped as the one image of an SVG, so they are decoded

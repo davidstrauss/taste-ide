@@ -12,7 +12,7 @@
 //! and every label fits.
 //!
 //! **Themed by the window, in its palette.** Light or dark is the
-//! caller's to say, and the roles merman colours by — surface, border,
+//! caller's to say, and Mermaid's own theme variables — surface, border,
 //! line, notes, the series a pie is coloured in — take libadwaita's
 //! palette, so a diagram is not Mermaid's purple on a GNOME page. The
 //! background is left transparent: the page is the diagram's canvas.
@@ -23,12 +23,11 @@ use tracing_mutex::stdsync::Mutex;
 
 use merman::svg::{
     CssOverridePolicy, HostMeasurementResult, HostTextMeasurement, HostTextMeasurementRequest,
-    HostTextMeasurer, HostTheme, HostThemeAppearance, MeasurementProfileId, Presentation,
-    SvgEnvironment, SvgOutputPolicy, SvgPipelinePreset, TextMeasurementOperation as Op,
-    TextMeasurementPhase, TextMeasurementPolicy, TextMeasurementProfileIdentity, TextMetrics,
-    ThemeRole,
+    HostTextMeasurer, MeasurementProfileId, SvgEnvironment, SvgOutputPolicy, SvgPipelinePreset,
+    TextMeasurementOperation as Op, TextMeasurementPhase, TextMeasurementPolicy,
+    TextMeasurementProfileIdentity, TextMetrics,
 };
-use merman::{OperationControl, RenderOutput, RenderRequest, Renderer, SvgRequest};
+use merman::{MermaidEngine, OperationControl, RenderOutput, RenderRequest, Renderer, SvgRequest};
 use resvg::usvg::{self, fontdb};
 
 /// How long one diagram may take before it is given up on. A preview is
@@ -62,6 +61,19 @@ pub struct Raster {
 /// page at `scale`. No GTK: this is what runs off the main thread.
 pub fn render(source: &str, dark: bool, family: &str, scale: f32) -> Result<Raster, String> {
     let measure = measure_for(family)?;
+    let svg = layout(source, dark, family, &measure)?;
+    let tree = usvg::Tree::from_str(&svg, &svg_options(family), &resolvers(&measure))
+        .map_err(|e| e.to_string())?;
+    raster(&tree, scale, "the diagram is too large to draw")
+}
+
+/// The diagram laid out and written as SVG, measured in `measure`'s faces.
+fn layout(
+    source: &str,
+    dark: bool,
+    family: &str,
+    measure: &Arc<Measure>,
+) -> Result<String, String> {
     let identity = TextMeasurementProfileIdentity::new(
         MeasurementProfileId::new("taste-ide.interface-font").map_err(|e| e.to_string())?,
         family,
@@ -70,15 +82,13 @@ pub fn render(source: &str, dark: bool, family: &str, scale: f32) -> Result<Rast
     let policy =
         TextMeasurementPolicy::host_display(identity, measure.clone(), TextMeasurementPhase::ALL);
     let palette = if dark { &DARK } else { &LIGHT };
-    let resolved = Presentation::new()
-        .with_theme(theme(palette, dark, family))
-        .resolve();
-    let engine = merman::Engine::new().with_site_config(layout_config());
-    let renderer = Renderer::new().with_engine(resolved.materialize_engine(engine));
+    let renderer = Renderer::new().with_presentation_engine(
+        MermaidEngine::new().with_site_config(site_config(palette, dark, family)),
+    );
     let output = SvgOutputPolicy {
         preset: SvgPipelinePreset::ResvgSafe,
         css_override_policy: CssOverridePolicy::StripExistingImportant,
-        // Mermaid paints its root white; the page is the canvas here.
+        // Mermaid paints its root; the page is the canvas here.
         root_background_color: Some("transparent".to_string()),
         scoped_css: Some(label_halo(palette.canvas)),
         ..SvgOutputPolicy::default()
@@ -86,20 +96,16 @@ pub fn render(source: &str, dark: bool, family: &str, scale: f32) -> Result<Rast
     let request = SvgRequest {
         environment: SvgEnvironment::deterministic().with_text_measurement_policy(policy),
         pipeline: Some(output.pipeline()),
-        presentation: resolved.render_policy(),
         ..Default::default()
     };
     let control = OperationControl::new().with_deadline(DEADLINE);
-    let svg = match renderer
+    match renderer
         .render(RenderRequest::svg(source, control, request))
         .map_err(|e| e.to_string())?
     {
-        RenderOutput::Svg(Some(svg)) => svg.svg().to_string(),
-        _ => return Err("this is not a Mermaid diagram".to_string()),
-    };
-    let tree = usvg::Tree::from_str(&svg, &svg_options(family), &resolvers(&measure))
-        .map_err(|e| e.to_string())?;
-    raster(&tree, scale, "the diagram is too large to draw")
+        RenderOutput::Svg(Some(svg)) => Ok(svg.svg().to_string()),
+        _ => Err("this is not a Mermaid diagram".to_string()),
+    }
 }
 
 /// An SVG document — a notebook's figure — drawn at `scale`, read with the
@@ -478,52 +484,199 @@ const DARK: Palette = Palette {
     ],
 };
 
-fn theme(palette: &Palette, dark: bool, family: &str) -> HostTheme {
-    let mut theme = HostTheme::new().with_appearance(if dark {
-        HostThemeAppearance::Dark
-    } else {
-        HostThemeAppearance::Light
-    });
-    // Each setter validates its value and hands the theme back only when
-    // it took; a value it refuses leaves the theme as it was.
-    if let Ok(next) = theme
-        .clone()
-        .try_with_font_family(format!("{family}, sans-serif"))
-    {
-        theme = next;
-    }
-    for (role, colour) in [
-        (ThemeRole::Canvas, palette.canvas),
-        (ThemeRole::Surface, palette.surface),
-        (ThemeRole::SurfaceAlt, palette.surface_alt),
-        (ThemeRole::SurfaceMuted, palette.surface_alt),
-        (ThemeRole::Text, palette.text),
-        (ThemeRole::SubtleText, palette.subtle),
-        (ThemeRole::Border, palette.border),
-        (ThemeRole::Line, palette.line),
-        (ThemeRole::EdgeLabelBackground, palette.canvas),
-        (ThemeRole::ClusterBackground, palette.surface_alt),
-        (ThemeRole::ClusterBorder, palette.border),
-        (ThemeRole::NoteBackground, palette.note),
-        (ThemeRole::NoteBorder, palette.note_border),
-        (ThemeRole::NoteText, palette.text),
-        (ThemeRole::ActorBackground, palette.surface),
-        (ThemeRole::ActorBorder, palette.border),
-        (ThemeRole::ActorText, palette.text),
-        (ThemeRole::ActivationBackground, palette.surface_alt),
-        (ThemeRole::ActivationBorder, palette.border),
+/// The palette in Mermaid's own terms: the "base" theme and its
+/// `themeVariables`, each from the role merman 0.9's host theme gave it
+/// (its `presentation::compiler`, which 0.10 took out in favour of a
+/// native theme of its own), so a diagram keeps Mermaid's drawing in the
+/// window's colours. Anything a diagram sets for itself in its own
+/// front matter or `%%{init}%%` still wins.
+fn theme_variables(palette: &Palette, dark: bool, family: &str) -> serde_json::Value {
+    let p = palette;
+    let mut vars = serde_json::Map::new();
+    for (names, colour) in [
+        (
+            &[
+                "background",
+                "compositeBackground",
+                "altSectionBkgColor",
+                "quadrant3Fill",
+            ][..],
+            p.canvas,
+        ),
+        (
+            &[
+                "edgeLabelBackground",
+                "relationLabelBackground",
+                "requirementEdgeLabelBackground",
+            ],
+            p.canvas,
+        ),
+        (
+            &[
+                "primaryColor",
+                "mainBkg",
+                "stateBkg",
+                "attributeBackgroundColorOdd",
+                "rowOdd",
+                "requirementBackground",
+                "tagLabelBackground",
+                "quadrant1Fill",
+                "taskBkgColor",
+                "faceColor",
+                "commitLabelBackground",
+                "actorBkg",
+                "labelBoxBkgColor",
+            ],
+            p.surface,
+        ),
+        (
+            &[
+                "secondaryColor",
+                "tertiaryColor",
+                "attributeBackgroundColorEven",
+                "rowEven",
+                "quadrant2Fill",
+                "quadrant4Fill",
+                "clusterBkg",
+                "activationBkgColor",
+                "activeTaskBkgColor",
+                "doneTaskBkgColor",
+                "critBkgColor",
+                "excludeBkgColor",
+                "sectionBkgColor",
+                "sectionBkgColor2",
+                "emSwimlaneBackgroundOdd",
+            ],
+            p.surface_alt,
+        ),
+        (
+            &[
+                "primaryTextColor",
+                "nodeTextColor",
+                "textColor",
+                "titleColor",
+                "classText",
+                "labelColor",
+                "transitionLabelColor",
+                "stateLabelColor",
+                "requirementTextColor",
+                "relationLabelColor",
+                "pieTitleTextColor",
+                "pieSectionTextColor",
+                "commitLabelColor",
+                "tagLabelColor",
+                "quadrant1TextFill",
+                "quadrant2TextFill",
+                "quadrant3TextFill",
+                "quadrant4TextFill",
+                "quadrantPointTextFill",
+                "quadrantTitleFill",
+                "taskTextDarkColor",
+                "taskTextColor",
+                "errorTextColor",
+                "noteTextColor",
+                "actorTextColor",
+                "signalTextColor",
+                "labelTextColor",
+                "loopTextColor",
+            ],
+            p.text,
+        ),
+        (
+            &[
+                "secondaryTextColor",
+                "tertiaryTextColor",
+                "pieLegendTextColor",
+                "quadrantXAxisTextFill",
+                "quadrantYAxisTextFill",
+                "taskTextOutsideColor",
+            ],
+            p.subtle,
+        ),
+        (
+            &[
+                "primaryBorderColor",
+                "nodeBorder",
+                "stateBorder",
+                "requirementBorderColor",
+                "pieStrokeColor",
+                "pieOuterStrokeColor",
+                "tagLabelBorder",
+                "quadrantExternalBorderStrokeFill",
+                "quadrantInternalBorderStrokeFill",
+                "emUiStroke",
+                "taskBorderColor",
+                "doneTaskBorderColor",
+                "critBorderColor",
+                "gridColor",
+                "clusterBorder",
+                "archGroupBorderColor",
+                "emSwimlaneBackgroundStroke",
+                "border2",
+                "actorBorder",
+                "actorLineColor",
+                "labelBoxBorderColor",
+                "activationBorderColor",
+            ],
+            p.border,
+        ),
+        (
+            &[
+                "lineColor",
+                "arrowheadColor",
+                "transitionColor",
+                "specialStateColor",
+                "relationColor",
+                "commitLineColor",
+                "quadrantPointFill",
+                "archEdgeColor",
+                "archEdgeArrowColor",
+                "emRelationStroke",
+                "emArrowhead",
+                "taskTextClickableColor",
+                "activeTaskBorderColor",
+                "todayLineColor",
+                "vertLineColor",
+                "signalColor",
+            ],
+            p.line,
+        ),
+        (&["noteBkgColor"], p.note),
+        (&["noteBorderColor"], p.note_border),
     ] {
-        if let Ok(next) = theme.clone().try_with_role(role, colour) {
-            theme = next;
+        for name in names {
+            vars.insert((*name).to_string(), colour.into());
         }
     }
-    if let Ok(next) = theme.clone().try_with_series_palette(palette.series) {
-        theme = next;
+    vars.insert("emUiFill".into(), p.surface.into());
+    // The series, for pies, Venns, git branches, scales, and charts. A
+    // label on one is dark ink in either appearance: every series colour
+    // is a mid or light tone, in light mode and dark alike.
+    for (index, colour) in p.series.iter().enumerate() {
+        for name in ["cScale", "cScalePeer", "git", "fillType", "actor"] {
+            vars.insert(format!("{name}{index}"), (*colour).into());
+        }
+        for name in ["cScaleLabel", "cScaleInv", "gitBranchLabel"] {
+            vars.insert(format!("{name}{index}"), LIGHT.text.into());
+        }
+        for name in ["pie", "venn"] {
+            vars.insert(format!("{name}{}", index + 1), (*colour).into());
+        }
     }
-    theme
+    vars.insert(
+        "xyChart".into(),
+        serde_json::json!({
+            "plotColorPalette": p.series.join(","),
+            "accentColor": p.series[0],
+        }),
+    );
+    vars.insert("darkMode".into(), dark.into());
+    vars.insert("fontFamily".into(), format!("{family}, sans-serif").into());
+    serde_json::Value::Object(vars)
 }
 
-/// Mermaid's own settings, chosen for text that stays where it belongs
+/// Mermaid's own settings: the theme ([`theme_variables`]), and the rest
+/// chosen for text that stays where it belongs
 /// (David, 2026-10-09: "Also hoping this layout can improve to have less
 /// text crossing boundaries"). Every one is a setting a diagram's author
 /// could write in the diagram itself, which still takes precedence:
@@ -535,11 +688,26 @@ fn theme(palette: &Palette, dark: bool, family: &str) -> HostTheme {
 ///   folded to, so those come out three lines rather than five.
 /// - State diagrams and flowcharts get more room between nodes and
 ///   between ranks, where their edge labels sit.
-fn layout_config() -> merman::MermaidConfig {
-    merman::MermaidConfig::from_value(serde_json::json!({
+fn site_config(palette: &Palette, dark: bool, family: &str) -> merman::SourcePresentationConfig {
+    let p = palette;
+    merman::SourcePresentationConfig::from_value(serde_json::json!({
+        "theme": "base",
+        "darkMode": dark,
+        "fontFamily": format!("{family}, sans-serif"),
+        "themeVariables": theme_variables(palette, dark, family),
         "sequence": { "wrap": true, "width": 200 },
         "state": { "nodeSpacing": 80, "rankSpacing": 70 },
-        "flowchart": { "nodeSpacing": 60, "rankSpacing": 60 }
+        "flowchart": { "nodeSpacing": 60, "rankSpacing": 60 },
+        "packet": {
+            "startByteColor": p.line, "endByteColor": p.border, "labelColor": p.text,
+            "titleColor": p.text, "blockStrokeColor": p.border, "blockFillColor": p.surface,
+        },
+        "treemap": {
+            "titleColor": p.text, "labelColor": p.text, "valueColor": p.subtle,
+            "sectionStrokeColor": p.border, "sectionFillColor": p.surface_alt,
+            "leafStrokeColor": p.border, "leafFillColor": p.surface,
+        },
+        "radar": { "axisColor": p.line, "graticuleColor": p.border },
     }))
 }
 
