@@ -134,6 +134,24 @@ const RELOAD_WAIT_MAX_SECS: u64 = 120;
 /// up to 600 against the watchdog's 150, so a coordinator's `wait` of 180
 /// came back as the watchdog's error instead of its answer (2026-10-25).
 const WAIT_MAX_SECS: u64 = 120;
+
+/// How long `wait` waits: `asked`, bounded by [`WAIT_MAX_SECS`] in a call
+/// that holds the agent. In the background (an MCP task) a wait that
+/// watches something waits for it to end, whatever `seconds` said: the
+/// time running out there ends nothing the agent is held in, and its
+/// result arrives as a task notification, a turn of its own, to say only
+/// that the work is still going (zanjero, 2026-12-10: "An old timer went
+/// off; the conformance run is still going", after every 120-second wait
+/// the description had taught it to ask for). A timer, which watches
+/// nothing, keeps its time: the time is what it was asked for.
+fn wait_seconds(asked: Option<u64>, watching: bool) -> u64 {
+    let asked = if tasks::as_task() && watching {
+        None
+    } else {
+        asked
+    };
+    tasks::wait_secs(asked, WAIT_MAX_SECS, WAIT_MAX_SECS).max(1)
+}
 /// The long-lived, per-environment state behind the environment-facing
 /// tools. Created on first use for an environment and dropped when that
 /// environment is destroyed.
@@ -1810,8 +1828,7 @@ impl McpServer {
             .map(|items| items.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default();
         let asked = args["seconds"].as_u64();
-        // As a task, to the end of what it waits on (`tasks::wait_secs`).
-        let seconds = tasks::wait_secs(asked, WAIT_MAX_SECS, WAIT_MAX_SECS).max(1);
+        let seconds = wait_seconds(asked, !(tasks.is_empty() && commands.is_empty()));
         let board = &self.workspace.tasks;
         for name in &tasks {
             if board.state(env, name) == RunState::Idle {
@@ -2576,7 +2593,7 @@ impl McpServer {
                 "properties": {
                     "tasks": { "type": "array", "items": { "type": "string" }, "description": "tasks to wait for, as task_list names them" },
                     "commands": { "type": "array", "items": { "type": "integer" }, "description": "ide_exec handles to wait for" },
-                    "seconds": { "type": "integer", "description": "the longest to wait (default and most 120)" }
+                    "seconds": { "type": "integer", "description": "the longest to wait (default and most 120); a wait on tasks or commands that moves to the background waits for them to end instead" }
                 }
             }),
         ));
@@ -8269,6 +8286,30 @@ mod tests {
             BackgroundWait::start(&server.background_waits, key).is_some(),
             "and the set is free once the first ends"
         );
+    }
+
+    /// A wait in the background on work waits for the work, whatever
+    /// seconds it asked for; held, or as a plain timer, it keeps them.
+    #[tokio::test]
+    async fn a_background_wait_on_work_waits_for_the_work() {
+        let background =
+            |asked, watching| crate::tasks::scope(async move { wait_seconds(asked, watching) });
+        assert_eq!(
+            background(Some(120), true).await,
+            crate::tasks::TASK_WAIT_SECS
+        );
+        assert_eq!(background(None, true).await, crate::tasks::TASK_WAIT_SECS);
+        assert_eq!(
+            background(Some(300), false).await,
+            300,
+            "a timer keeps its time"
+        );
+        assert_eq!(
+            wait_seconds(Some(600), true),
+            WAIT_MAX_SECS,
+            "held, it is bounded"
+        );
+        assert_eq!(wait_seconds(Some(30), true), 30);
     }
 
     /// A tool's whole result, for the tools whose content is not JSON.

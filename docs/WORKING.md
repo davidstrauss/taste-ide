@@ -174,6 +174,12 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   snapshot's. The proxy logs the plan headers as they came whenever what
   they say moves (`the plan windows moved`), so a reading that looks wrong
   can be read back.
+- A `wait` on tasks or commands that Claude Code moved to the background
+  waits for them to end, whatever `seconds` it asked for
+  (`taste_mcp::server::wait_seconds`): the 120 the description taught ran
+  out with the work still going, and the result came as a task
+  notification, a turn of its own to say so (zanjero, 2026-12-10). A timer
+  keeps its time.
 - A keeper asked to stop lets go of its environments' ports on this host
   before it drains (`Supervisor::release_ports`, the relays only: the
   tunnel's sockets are where the returning window's own tunnel binds), and
