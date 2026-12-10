@@ -1087,15 +1087,30 @@ fn main() -> glib::ExitCode {
 .vm-paused-badge {
     margin-top: 3px;
 }
-/* The Resources tree's disclosure (console.rs): the glyph's own sixteen
-   pixels, so one level of depth is a disclosure and a gap (24) and a
-   child's disclosure stands under its parent's glyph. A button's padding
-   made it 33, and the VM row's last button went past the pane's edge at
-   the narrow rung. */
+/* The Resources tree's disclosure (console.rs): it takes the glyph's own
+   sixteen pixels of the row, so one level of depth is a disclosure and a
+   gap and a child's disclosure stands under its parent's glyph — a
+   button's padding made it 33, and the VM row's last button went past
+   the pane's edge at the narrow rung. What a click finds is larger than
+   what the row lays out: the button reaches six pixels into the gap on
+   either side and the row's whole height, since sixteen pixels square
+   was too small a thing to hit (David, 2026-12-10: This arrow is too
+   tiny for clicking). A hover lights the arrow rather than a circle,
+   which at that size would be an oval reaching past it. */
 button.resource-disclosure {
-    min-width: 16px;
+    min-width: 28px;
     min-height: 16px;
+    margin: 0 -6px;
     padding: 0;
+    background: none;
+    box-shadow: none;
+}
+button.resource-disclosure image {
+    opacity: 0.7;
+}
+button.resource-disclosure:hover image,
+button.resource-disclosure:focus-visible image {
+    opacity: 1;
 }
 .sync-badge { min-width: 6px; min-height: 6px; \
                    border-radius: 999px; \

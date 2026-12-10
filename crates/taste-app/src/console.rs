@@ -3021,10 +3021,8 @@ impl Console {
                     } else {
                         "pan-end-symbolic"
                     })
-                    .css_classes(["flat", "circular", "resource-disclosure"])
-                    .valign(gtk::Align::Center)
-                    .width_request(16)
-                    .height_request(16)
+                    .css_classes(["flat", "resource-disclosure"])
+                    .valign(gtk::Align::Fill)
                     .tooltip_text(if starts_open { "Fold" } else { "Unfold" })
                     .build();
                 let weak = Rc::downgrade(self);
