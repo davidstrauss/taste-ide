@@ -742,7 +742,33 @@ impl ProxyState {
             return;
         }
         if let Ok(mut quota) = self.quota.lock() {
+            let numbers = |quota: &QuotaSnapshot| {
+                [&quota.session, &quota.weekly].map(|plan| taste_core::quota::PlanWindow {
+                    read_at: None,
+                    ..plan.clone()
+                })
+            };
+            let before = numbers(&quota);
             quota.observe(fresh, served);
+            // The plan windows' headers as they came, in the log, when what
+            // they say moved: a window is assembled from several families
+            // no document describes, and a reading that looks wrong was
+            // otherwise unrecoverable once the next one replaced it
+            // (2026-12-10, a session window at 1% resetting in 2 minutes).
+            // Once per change, not per response.
+            if numbers(&quota) != before {
+                let said: Vec<String> = headers
+                    .iter()
+                    .filter(|(name, _)| name.as_str().starts_with("anthropic-ratelimit-unified"))
+                    .map(|(name, value)| {
+                        format!("{name}: {}", value.to_str().unwrap_or("(not text)"))
+                    })
+                    .collect();
+                tracing::info!(
+                    "the plan windows moved ({env}, HTTP {status}): {}",
+                    said.join("; ")
+                );
+            }
         }
     }
 

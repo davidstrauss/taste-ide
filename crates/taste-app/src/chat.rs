@@ -19066,13 +19066,25 @@ fn quota_tooltip(
         }
     }
 
+    // A window not spoken of since the snapshot's own reading says how old
+    // its numbers are, since the closing line's age is the snapshot's.
+    let read = snapshot.age(now).map(describe_age);
     for (name, plan) in [("Session", &snapshot.session), ("Weekly", &snapshot.weekly)] {
         let Some(used) = plan.used() else { continue };
         let resets = plan
             .resets_in(now)
             .map(|left| format!(", resets {}", describe_countdown(left)))
             .unwrap_or_default();
-        lines.push(format!("{name} window {:.0}% used{resets}", used * 100.0));
+        let older = plan
+            .age(now)
+            .map(describe_age)
+            .filter(|age| Some(age) != read.as_ref())
+            .map(|age| format!(" (as read {age})"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{name} window {:.0}% used{resets}{older}",
+            used * 100.0
+        ));
     }
     if lines.is_empty() {
         if let Some(headline) = snapshot.headline(now) {

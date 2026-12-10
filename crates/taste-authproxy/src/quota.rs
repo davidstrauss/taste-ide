@@ -328,6 +328,7 @@ fn plan_field(
         .copied()
         .filter(|part| !matches!(*part, "unified" | "plan" | "subscription"))
         .collect();
+    let named = !qualifiers.is_empty();
     let weekly = match qualifiers.as_slice() {
         [] => match unnamed {
             Represented::Session => false,
@@ -345,6 +346,24 @@ fn plan_field(
     };
     if plan.label.is_none() {
         plan.label = Some(family.to_string());
+    }
+    // A window's own family speaks for it over the unnamed one, in
+    // whichever order the headers come: a response can carry both, and
+    // each field went to whichever the map yielded last, so a window could
+    // come out with one family's utilization and the other's reset — "1%
+    // used, resets in 2 min" just after the five-hour window had reopened
+    // (2026-12-10). The unnamed family fills only what the named one left.
+    if !named {
+        let taken = match field {
+            Field::Limit => plan.window.limit.is_some(),
+            Field::Remaining => plan.window.remaining.is_some(),
+            Field::Reset => plan.window.reset.is_some(),
+            Field::Status => plan.status.is_some(),
+            Field::Utilization => plan.utilization.is_some(),
+        };
+        if taken {
+            return true;
+        }
     }
     match field {
         Field::Limit => {
@@ -591,6 +610,49 @@ mod tests {
         // rather than dressing them up as a plan window.
         let headline = snapshot.headline(now).unwrap();
         assert_eq!(headline.meter, taste_core::quota::Meter::Tokens);
+    }
+
+    /// The five-hour window's own headers and the unnamed family both
+    /// describe the session window; the window's own win, field by field,
+    /// in either order, so one window never pairs one family's
+    /// utilization with the other's reset.
+    #[test]
+    fn a_windows_own_family_wins_over_the_unnamed_one() {
+        let now = epoch(1_796_000_000);
+        let own = [
+            ("anthropic-ratelimit-unified-5h-utilization", "0.01"),
+            ("anthropic-ratelimit-unified-5h-reset", "1796018000"),
+        ];
+        let unnamed = [
+            ("anthropic-ratelimit-unified-utilization", "0.97"),
+            ("anthropic-ratelimit-unified-reset", "1796000120"),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "five_hour",
+            ),
+        ];
+        for pairs in [
+            own.iter()
+                .chain(unnamed.iter())
+                .copied()
+                .collect::<Vec<_>>(),
+            unnamed
+                .iter()
+                .chain(own.iter())
+                .copied()
+                .collect::<Vec<_>>(),
+        ] {
+            let snapshot = harvest(StatusCode::OK, &headers(&pairs), now, "primary").unwrap();
+            assert_eq!(snapshot.session.used(), Some(0.01), "{pairs:?}");
+            assert_eq!(
+                snapshot.session.resets_in(now),
+                Some(Duration::from_secs(18_000)),
+                "{pairs:?}"
+            );
+        }
+        // Alone, the unnamed family still speaks for the window it claims.
+        let snapshot = harvest(StatusCode::OK, &headers(&unnamed), now, "primary").unwrap();
+        assert_eq!(snapshot.session.used(), Some(0.97));
     }
 
     #[test]

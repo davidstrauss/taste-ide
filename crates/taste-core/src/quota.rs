@@ -96,6 +96,13 @@ pub struct PlanWindow {
     /// an unknown value is shown as it arrived rather than mapped onto a
     /// meaning we invented.
     pub status: Option<String>,
+    /// When a response last said something about this window, which is
+    /// not when the snapshot was last read: a response that speaks only of
+    /// the other window moves the snapshot's time and not this one's, and
+    /// "read just now" over a window's hours-old numbers is a claim the
+    /// numbers do not make. Set by [`QuotaSnapshot::observe`].
+    #[serde(default)]
+    pub read_at: Option<SystemTime>,
 }
 
 impl PlanWindow {
@@ -106,6 +113,11 @@ impl PlanWindow {
 
     pub fn resets_in(&self, now: SystemTime) -> Option<Duration> {
         self.window.resets_in(now)
+    }
+
+    /// How long ago a response last said something about this window.
+    pub fn age(&self, now: SystemTime) -> Option<Duration> {
+        now.duration_since(self.read_at?).ok()
     }
 
     fn is_silent(&self) -> bool {
@@ -314,9 +326,11 @@ impl QuotaSnapshot {
         self.observed_for = fresh.observed_for;
         if !fresh.session.is_silent() {
             self.session = fresh.session;
+            self.session.read_at = fresh.observed_at;
         }
         if !fresh.weekly.is_silent() {
             self.weekly = fresh.weekly;
+            self.weekly.read_at = fresh.observed_at;
         }
         for (mine, theirs) in [
             (&mut self.requests, fresh.requests),
@@ -508,6 +522,10 @@ mod tests {
         assert_eq!(standing.session.used(), Some(0.5), "the plan window stood");
         assert_eq!(standing.requests.remaining, Some(4));
         assert_eq!(standing.observed_at, Some(at(160)), "freshly observed");
+        // ...but the plan window's numbers are as old as the response that
+        // spoke of it, which is what its hover says.
+        assert_eq!(standing.session.read_at, Some(at(100)));
+        assert_eq!(standing.session.age(at(160)), Some(Duration::from_secs(60)));
     }
 
     #[test]

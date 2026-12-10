@@ -165,6 +165,15 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   same connection (its cwd and the IDE's MCP server, as the window that
   started it gave), the turn it died under ends as delivered, and a prompt
   that met the loss before reaching anything is sent again once.
+- A plan window is read from its own headers before the unnamed
+  `unified-*` family (`taste_authproxy::quota::plan_field`): a response
+  carrying both filed each field under whichever the map yielded last, and
+  the gauge's hover paired a new window's 1% with the old one's "resets in
+  2 min" (2026-12-10). Each window keeps when it was last spoken of
+  (`PlanWindow::read_at`), and the hover says that age where it is not the
+  snapshot's. The proxy logs the plan headers as they came whenever what
+  they say moves (`the plan windows moved`), so a reading that looks wrong
+  can be read back.
 
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time

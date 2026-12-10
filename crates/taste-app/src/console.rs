@@ -4497,6 +4497,7 @@ impl Console {
                     ..Default::default()
                 },
                 status: Some("allowed".into()),
+                read_at: Some(now - std::time::Duration::from_secs(4 * 60)),
             },
             weekly: PlanWindow {
                 label: Some("unified-7d".into()),
@@ -4506,6 +4507,7 @@ impl Console {
                     ..Default::default()
                 },
                 status: None,
+                read_at: Some(now - std::time::Duration::from_secs(4 * 60)),
             },
             requests: Window {
                 limit: Some(1_000),
