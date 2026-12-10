@@ -181,10 +181,11 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   after three seconds (`relay_port`). The keeper held bandit's 8080, 8333,
   and 8888 through a 53-second drain, and the returning window's relays
   had stopped trying ten seconds in, so its port tabs were refused until
-  the next restart (2026-12-10). Not fixed: a window that hands over to
-  its keeper leaves its ssh tunnel running, parented by systemd; it is
-  harmless, since the next tunnel takes the sockets over, but it is a
-  process per hand-over.
+  the next restart (2026-12-10). A VM's port tunnel now ends with the
+  process that started it (`PR_SET_PDEATHSIG`, spawned through
+  `cloud::spawn_for_life`): a window that handed over to its keeper left
+  its ssh running under systemd, one per restart, since a window that
+  exits drops no supervisor and `Drop` was all that ended it.
 
 **For the others (ACP v2):** two `channel.rs` tests fail under a full
 `cargo test --workspace` and pass alone every time, so they wait on time

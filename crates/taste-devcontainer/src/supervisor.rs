@@ -1782,13 +1782,28 @@ impl Supervisor {
         } else {
             keys.ssh_tunnel_argv(vm.ssh, &forwards)
         };
-        match std::process::Command::new(program)
+        let mut command = std::process::Command::new(program);
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        // Ended with this process, however it ends. Drop kills the tunnel,
+        // but a window that exits drops no supervisor, so each hand-over to
+        // the keeper left its window's tunnel running under systemd, one
+        // ssh per restart (2026-12-10). Spawned from the thread that lives
+        // as long as the process, since Linux counts the spawning thread
+        // as the parent whose death is signalled.
+        // SAFETY: prctl is async-signal-safe, and the closure allocates
+        // nothing between fork and exec.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        match crate::cloud::spawn_for_life(command) {
             Ok(child) => {
                 *self.tunnel.lock().unwrap() = Some(child);
                 *self.tunnel_shape.lock().unwrap() = Some(shape);

@@ -93,12 +93,15 @@ type Spawn = (
 );
 
 /// Spawn `command` from a thread that lives as long as the process. A
-/// tunnel dies with its parent (`Gcloud::tunnel`), and Linux counts the
+/// tunnel dies with its parent (`Gcloud::tunnel`, and a VM's port tunnel,
+/// `Supervisor::sync_tunnel`), and Linux counts the
 /// thread that spawned it as that parent, so a tunnel spawned from one of
 /// the runtime's pool threads would die when the pool retired the thread —
 /// and one that outlived the IDE held a gcloud open with nobody to close
 /// it, which is how they used to accumulate.
-fn spawn_for_life(command: std::process::Command) -> std::io::Result<std::process::Child> {
+pub(crate) fn spawn_for_life(
+    command: std::process::Command,
+) -> std::io::Result<std::process::Child> {
     static SPAWNER: OnceLock<std::sync::mpsc::Sender<Spawn>> = OnceLock::new();
     let spawner = SPAWNER.get_or_init(|| {
         let (asks, asked) = std::sync::mpsc::channel::<Spawn>();
