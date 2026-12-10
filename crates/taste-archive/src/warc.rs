@@ -252,6 +252,36 @@ mod tests {
         assert_eq!(page.body, b"<p>hello</p>");
     }
 
+    /// Made by the reference encoder (`brotli` 1.2.1, `-q 11`), so the
+    /// decoder is held to the format rather than to an encoder of its own
+    /// crate's family.
+    const BR_BODY: &[u8] = &[
+        0x1f, 0x47, 0x00, 0xf0, 0x1d, 0xa7, 0xc3, 0x9a, 0x9b, 0x3f, 0x2f, 0x79, 0xc4, 0xe0, 0x4a,
+        0xe1, 0x25, 0x7d, 0xc8, 0xe4, 0x52, 0x91, 0x4e, 0xfc, 0xc9, 0x13, 0x4b, 0x02, 0x65, 0x69,
+        0xfe, 0xb2, 0x1d, 0x00,
+    ];
+
+    #[test]
+    fn a_brotli_response_comes_back_as_its_page() {
+        let page = "<p>archived over br</p>\n".repeat(3);
+        assert_eq!(decode(BR_BODY, "br").as_deref(), Some(page.as_bytes()));
+        let mut http =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: br\r\n\r\n".to_vec();
+        http.extend_from_slice(BR_BODY);
+        let warc = record(
+            "response",
+            "https://example.com/",
+            "application/http; msgtype=response",
+            &http,
+        );
+        assert_eq!(read(&warc).unwrap().captures[0].body, page.as_bytes());
+        assert_eq!(
+            decode(&BR_BODY[..20], "br"),
+            None,
+            "a stream cut short does not decode"
+        );
+    }
+
     #[test]
     fn a_revisit_serves_what_it_refers_to() {
         let http = b"HTTP/1.1 200 OK\r\nContent-Type: text/css\r\n\r\np{}";
