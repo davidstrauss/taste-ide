@@ -5324,6 +5324,36 @@ impl Supervisor {
         };
         self.log(format!("container started: {container_id}"));
 
+        // The working folder before anything runs in it: every exec, every
+        // terminal, and every lifecycle command starts there, and one the
+        // container does not have fails each of them with crun's "chdir …:
+        // No such file or directory", which podman reports as exit 127, a
+        // command not found (bandit, 2026-12-09: a Compose mount of
+        // `/workspaces/${localWorkspaceFolderBasename}`, blank in Compose,
+        // under a workspaceFolder that was not). A config's fault, said
+        // once with both paths, and the baseline follows, as for a build.
+        if let Some(why) = self.workdir_missing(&config, &name, &workdir).await {
+            let e = anyhow::anyhow!(why);
+            if authority == ConfigAuthority::Project {
+                self.remember_build_failure(&config, &e);
+            }
+            self.log(e.to_string());
+            self.set_state(SupervisorState::Failed {
+                message: e.to_string(),
+            });
+            let _ = self
+                .run_captured(vec![
+                    "rm".into(),
+                    "-f".into(),
+                    "-t".into(),
+                    "2".into(),
+                    name.clone(),
+                ])
+                .await;
+            self.remove_services().await;
+            return Err(e);
+        }
+
         // Git identity: the project's own, settled BEFORE the lifecycle
         // hooks (which may themselves commit) — never the host's.
         self.settle_git_identity(&name, config.effective_user())
@@ -5488,6 +5518,47 @@ impl Supervisor {
             gaps.extend(gap);
         }
         *self.capability_gaps.lock().unwrap() = gaps;
+    }
+
+    /// Why `workdir` is not a folder in the container `name`, when it is
+    /// not: where the checkout is mounted instead, and, for a Compose
+    /// config, why the two parted. `None` when it is there, or when the
+    /// container cannot say: only `test`'s own no (exit 1) counts, and an
+    /// image without `test` is not this check's to judge.
+    async fn workdir_missing(
+        &self,
+        config: &DevcontainerConfig,
+        name: &str,
+        workdir: &str,
+    ) -> Option<String> {
+        let asked: Vec<String> = ["exec", name, "test", "-d", workdir]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let out = self.podman(&asked).output().await.ok()?;
+        if out.status.code() != Some(1) {
+            return None;
+        }
+        let mounts = self
+            .run_captured(vec![
+                "inspect".into(),
+                "--format".into(),
+                "{{range .Mounts}}{{.Source}}\t{{.Destination}}\n{{end}}".into(),
+                name.to_string(),
+            ])
+            .await
+            .unwrap_or_default();
+        let checkout = self.checkout().path().to_path_buf();
+        let mounted = mounts
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(source, _)| Path::new(source) == checkout)
+            .map(|(_, target)| target.to_string());
+        Some(workdir_missing_reason(
+            workdir,
+            mounted.as_deref(),
+            config.is_compose(),
+        ))
     }
 
     /// `folder` with the spec's workspace variables in it said:
@@ -7118,6 +7189,30 @@ fn git_part(rel: &str) -> Option<(bool, &str)> {
 /// `remotes`, a remote-tracking ref. Under `.git/modules/` the rest starts
 /// with the submodule's name, which may hold slashes, so these are matched
 /// at the end. Its logs, objects, index, and the IDE's own refs are not.
+/// What [`Supervisor::workdir_missing`] says: devcontainer.json's
+/// workspaceFolder, where the checkout is mounted instead, and what to
+/// write. In a Compose file a `${...}` variable is Compose's to read from
+/// the environment, which neither VS Code nor this IDE fills in with the
+/// spec's, so it comes out blank: that is how the two part.
+fn workdir_missing_reason(workdir: &str, mounted: Option<&str>, compose: bool) -> String {
+    let mut said =
+        format!("devcontainer.json's workspaceFolder, {workdir}, is not a folder in the container");
+    match mounted {
+        Some(at) => said.push_str(&format!("; the checkout is mounted at {at}")),
+        None => said.push_str("; the checkout is not mounted in it"),
+    }
+    if compose {
+        said.push_str(
+            ". Write one path, in full, as both the target of the `..` mount in the Compose \
+             file and workspaceFolder: a ${...} variable in a Compose file is blank, since \
+             Compose reads it from the environment and neither VS Code nor this IDE sets it",
+        );
+    } else {
+        said.push_str(". workspaceMount's target and workspaceFolder must name the same folder");
+    }
+    said
+}
+
 fn moves_a_ref(inside: &str, remotes: bool) -> bool {
     if inside.starts_with("logs/") || inside.contains("/logs/") {
         return false;
@@ -7521,6 +7616,22 @@ fn podman_event_line(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A workspaceFolder the container lacks is said with where the
+    /// checkout went, and, for Compose, why a variable put it there.
+    #[test]
+    fn a_missing_workspace_folder_is_said_with_where_the_checkout_went() {
+        let compose =
+            super::workdir_missing_reason("/workspaces/bandit", Some("/workspaces"), true);
+        assert!(compose.starts_with(
+            "devcontainer.json's workspaceFolder, /workspaces/bandit, is not a folder in the \
+             container; the checkout is mounted at /workspaces."
+        ));
+        assert!(compose.contains("a ${...} variable in a Compose file is blank"));
+        let single = super::workdir_missing_reason("/src", None, false);
+        assert!(single.contains("the checkout is not mounted in it"));
+        assert!(single.contains("workspaceMount's target"));
+    }
+
     /// Podman failing to run a hosting check is told from the check's own
     /// answer: the attach that reset under an exec (2026-12-06) is asked
     /// again, and a script's exit 1, 127, or a crash is the container's no.

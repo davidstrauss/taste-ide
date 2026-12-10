@@ -58,6 +58,23 @@ struct Job {
     shell: Option<ShellSink>,
 }
 
+/// What a command that never started because its working folder is not
+/// in the container comes to, from crun's words for it: podman reports
+/// the failed `chdir` as exit 127, which reads as a command not found
+/// (bandit, 2026-12-09: an agent's `ls` came back 127, and it went looking
+/// for a missing `ls`).
+fn missing_workdir(stderr: &str) -> Option<String> {
+    let (_, rest) = stderr.split_once("chdir to `")?;
+    let (folder, rest) = rest.split_once('`')?;
+    rest.starts_with(": No such file or directory").then(|| {
+        format!(
+            "the command did not run: its working folder, {folder}, is not in the container. \
+             workspaceFolder in .devcontainer/devcontainer.json must be where the checkout is \
+             mounted; fix that, then call devcontainer_reload"
+        )
+    })
+}
+
 /// A point-in-time view of a job, which is all a tool call can honestly
 /// report.
 #[derive(Debug)]
@@ -265,12 +282,13 @@ impl Jobs {
         }
         let snapshot = {
             let state = state.lock().unwrap();
+            let stderr = state.stderr.render();
             Snapshot {
                 command,
+                failure: state.failure.clone().or_else(|| missing_workdir(&stderr)),
                 stdout: state.stdout.render(),
-                stderr: state.stderr.render(),
+                stderr,
                 exit_code: state.exit_code,
-                failure: state.failure.clone(),
                 truncated: state.stdout.truncated() || state.stderr.truncated(),
             }
         };
@@ -366,6 +384,20 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// crun's words for a working folder the container lacks become what
+    /// they mean, never left as exit 127's "not found"; anything else is
+    /// left alone.
+    #[test]
+    fn a_missing_working_folder_is_said_as_one() {
+        let crun = "Error: crun: chdir to `/workspaces/bandit`: No such file or directory: \
+                    OCI runtime attempted to invoke a command that was not found\n";
+        let said = super::missing_workdir(crun).unwrap();
+        assert!(said.contains("its working folder, /workspaces/bandit, is not in the container"));
+        assert!(said.contains("devcontainer_reload"));
+        assert_eq!(super::missing_workdir("sh: 1: lss: not found\n"), None);
+        assert_eq!(super::missing_workdir(""), None);
+    }
+
     use super::*;
 
     fn jobs() -> Jobs {

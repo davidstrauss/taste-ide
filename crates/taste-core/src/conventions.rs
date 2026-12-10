@@ -70,10 +70,14 @@ pub const VS_CODE: &str = "The config must also come up in VS Code and Codespace
      named `localhost/<project>-<service>` (for example `image: localhost/shop-app`): VS Code \
      on podman looks for the built image there and fails to start without it. Write no \
      top-level `version:` key. So that VS Code on rootless podman can read and write the \
-     checkout, the service you work in binds the repository alone, with `:z`: \
-     `- ..:/workspaces/${localWorkspaceFolderBasename}:z`, never `../..`; and \
-     .devcontainer/devcontainer.json sets `\"remoteUser\": \"root\"`, whatever user the \
-     image names. Write no podman-only setting (`userns_mode`, `x-podman`).\n\
+     checkout, the service you work in binds the repository alone, with `:z`, at a path \
+     written out in full: `- ..:/workspaces/<project>:z` (for example \
+     `- ..:/workspaces/shop:z`), never `../..`; and .devcontainer/devcontainer.json sets \
+     \"workspaceFolder\" to that same path (`\"/workspaces/shop\"`) and \
+     `\"remoteUser\": \"root\"`, whatever user the image names. Put no `${...}` variable in \
+     a Compose file: Compose reads one from the environment, which neither VS Code nor this \
+     IDE sets, so it comes out blank and the checkout is mounted where workspaceFolder is \
+     not. Write no podman-only setting (`userns_mode`, `x-podman`).\n\
      - Lifecycle commands (postCreateCommand and the rest) run again in every new container \
      while named volumes keep their data, so each must succeed when run a second time: \
      create a database, user, or file only when it is missing. They may use only what the \

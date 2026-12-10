@@ -814,11 +814,12 @@ pub(crate) fn author_prompt() -> String {
      Docker Compose: write .devcontainer/compose.yaml with one service per part, each from \
      its official image, and a service you work in, from the official image of the \
      project's language (ruby, node, python, golang, and so on) or built FROM it when it \
-     needs more. In that service, mount the repository with \
-     `- ..:/workspaces/${localWorkspaceFolderBasename}:z` under volumes, and keep it running \
-     with `command: sleep infinity`. Write .devcontainer/devcontainer.json with \
-     \"dockerComposeFile\": \"compose.yaml\", \"service\": the service you work in, and \
-     \"workspaceFolder\": \"/workspaces/${localWorkspaceFolderBasename}\". Services reach \
+     needs more. In that service, mount the repository at a path written out in full, \
+     `- ..:/workspaces/<project>:z` under volumes (for example `- ..:/workspaces/shop:z`), \
+     and keep it running with `command: sleep infinity`. Write \
+     .devcontainer/devcontainer.json with \"dockerComposeFile\": \"compose.yaml\", \
+     \"service\": the service you work in, and \"workspaceFolder\": that same path \
+     (\"/workspaces/shop\"). Services reach \
      each other by service name (host `db`, for example). Do not publish ports with \
      `ports:`; list the ports to reach from the user's machine in devcontainer.json's \
      \"forwardPorts\". The IDE refuses host networking, devices, added capabilities, \
@@ -1027,9 +1028,11 @@ mod tests {
         assert!(prompt.contains("add no other customizations.vscode entry"));
         assert!(prompt.contains("`image:` under localhost/"));
         assert!(prompt.contains("must succeed when run a second time"));
-        assert!(
-            prompt.contains("- ..:/workspaces/${localWorkspaceFolderBasename}:z`, never `../..`")
-        );
+        assert!(prompt.contains("`- ..:/workspaces/shop:z`), never `../..`"));
+        // Compose is never given the spec's variables, by VS Code or by
+        // this IDE: one in a Compose file is blank (bandit, 2026-12-09).
+        assert!(prompt.contains("Put no `${...}` variable in a Compose file"));
+        assert!(!prompt.contains("${localWorkspaceFolderBasename}"));
         assert!(prompt.contains("`\"remoteUser\": \"root\"`"));
         assert!(!prompt.contains("DEVCONTAINER_USERNS"));
     }

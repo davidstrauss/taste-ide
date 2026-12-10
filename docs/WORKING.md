@@ -335,6 +335,22 @@ out. Changes you might trip on:
 
 Seeds 1000 to 1199 of the simulation pass (`sim_many_seeded_schedules_hold_the_specification`).
 
+A fifth, 2026-12-10, in ground the environments stream shares. Our own
+conventions (`taste_core::conventions::VS_CODE`, and the setup prompt in
+`devcontainer_ui.rs`) told agents to mount a Compose service's checkout at
+`/workspaces/${localWorkspaceFolderBasename}`. Compose never receives that
+variable, from VS Code's devcontainer CLI or from us, so it was blank: the
+checkout landed at `/workspaces/` while workspaceFolder said
+`/workspaces/bandit`. Every exec, terminal, and lifecycle command then
+failed on crun's `chdir`, which podman reports as exit 127, "command not
+found". Three changes:
+- The conventions now say to write one literal path in both files. That
+  raised `GUIDANCE_REVISION` to 35.
+- A start now checks that the working folder exists before anything runs
+  in it (`Supervisor::workdir_missing`). If it doesn't, the start fails like
+  a build, with both paths named, and the baseline follows.
+- `ide_exec` says what crun's `chdir` error means (`exec::missing_workdir`).
+
 **For the others:** what the IDE reads from an agent is still v1, and stays
 so: under v2 the host's bridge makes it. A v2 message the bridge has no
 mapping for is dropped there. If you add a match on a new v1 update in the
