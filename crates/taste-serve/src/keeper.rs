@@ -91,6 +91,22 @@ pub fn hello(root: &Path) -> Option<Hello> {
         .then_some(hello)
 }
 
+/// The keepers as the registry asks after them
+/// ([`taste_devcontainer::KeeperDoor`]): whether one serves a folder, by
+/// its hello, and its stand-down, for a VM another project needs the room
+/// of.
+pub struct Door;
+
+impl taste_devcontainer::KeeperDoor for Door {
+    fn serving(&self, root: &Path) -> bool {
+        hello(root).is_some_and(|hello| hello.phase != WAITING)
+    }
+
+    fn stand_down(&self, root: &Path) {
+        stand_down(root, Duration::from_secs(20));
+    }
+}
+
 fn say_hello(root: &Path, phase: &str, attached: usize) {
     let path = hello_path(root);
     let hello = Hello {

@@ -3150,6 +3150,32 @@ is shouted, but nothing runs either. The rows say what is missing, and
   startup step which it left at work and why; one it stops has its
   re-check run first.
 
+  **A VM whose window has closed is a spot instance** (David,
+  2026-12-10: "After the IDE closes and some minutes elapse, consider
+  them like 'spot' instances"). It runs on for its work while the host has
+  room. When a launch finds no room for its own VM, the reconcile waits
+  rather than refusing (`EnvironmentRegistry::wait_for_room`), and each
+  other project's VM whose window, or whose keeper's window, has been
+  closed for ten minutes (`provision::SPOT_AFTER`) is stopped for the
+  room, working or not; a keeper serving one is stood down first
+  (`KeeperDoor`, implemented by `taste_serve::keeper::Door`). While it
+  waits, the startup page says so and lists every VM holding the room,
+  with what it commits, what is at work in it, and when it is stopped
+  (`Event::RoomWait`), and a Stop Now on each does not wait (David: "if we
+  have to wait, let the IDE do that and keep me informed. Let me override
+  it, too"). A VM open in another window is listed and waited on, and
+  never stopped from here: its window closing starts its clock. How long a
+  window has been closed is the longer of what its guest says and how long
+  this IDE has seen the VM with no window, because a guest that takes a
+  stray client for the IDE never says. Those strays were real: until
+  2026-12-10 the IDE's followers of a container's logs and events
+  (`podman logs --follow`, `podman events --stream`) outlived a window
+  that quit, reparented to systemd, and held their guests "IDE here" for
+  hours. They are spawned to die with the IDE now (`crate::lifelong`:
+  `PR_SET_PDEATHSIG` from a thread that lives as long as the process, and
+  `flatpak-spawn --watch-bus` from the sandbox), and each reconcile ends
+  any an older build left (`lifelong::reap_orphan_followers`).
+
   **What survives the IDE, measured** on a throwaway VM (the live
   provisioning test): a command started as `ide_exec` starts one — an
   attached `podman exec` through the forwarded socket, its output piped

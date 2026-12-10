@@ -144,6 +144,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         supervising && !probe_mode,
     );
     let environments = core.environments.clone();
+    environments.set_keeper_door(std::sync::Arc::new(taste_serve::keeper::Door));
     let supervisor = environments.primary();
     let primary_env = supervisor.id().clone();
     let server = core.server.clone();
@@ -1660,6 +1661,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         dyn Fn(&taste_core::environment::EnvironmentId) -> Rc<crate::startup::StartupPage>,
     > = {
         let startups = startups.clone();
+        let environments = environments.clone();
         Rc::new(move |env| {
             startups
                 .borrow_mut()
@@ -1667,6 +1669,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 .or_insert_with(|| {
                     let page = crate::startup::StartupPage::new();
                     page.set_subject(env.as_str());
+                    page.set_registry(environments.clone());
                     page
                 })
                 .clone()
@@ -4892,6 +4895,13 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                     }
                     Event::StartupConcluded { stage, summary } => {
                         startup.on_concluded(stage, &summary);
+                    }
+                    // This workspace's VM waiting for room on the host: the
+                    // primary's page draws what it waits on.
+                    Event::RoomWait { vms } => {
+                        if !probe_mode {
+                            startup.on_room_wait(vms);
+                        }
                     }
                     // A move to a VM on the current guest release: the
                     // environment's own agent told as a prompt — only when

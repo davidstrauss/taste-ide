@@ -255,6 +255,29 @@ held. `crates/taste-mcp/src/readfilter.rs` is the filter; the task board
 keeps each run's exit code (`TaskBoard::exit_code`), which `task_output`
 and `wait` report; `GUIDANCE_REVISION` is 34.)*
 
+## Room for VMs: spot instances and the wait
+
+**Touching:** `crates/taste-devcontainer/src/registry.rs` (`room_vms`,
+`wait_for_room`, `stop_for_room`, and the `KeeperDoor` trait), the new
+`crates/taste-devcontainer/src/lifelong.rs`, the container followers in
+`supervisor.rs` (`sync_log_follower`, `spawn_events_follower`),
+`Event::RoomWait` with `RoomVm` and `RoomHolder` in
+`crates/taste-core/src/event.rs`, `taste_serve::keeper::Door`, and the
+startup page's room list in `crates/taste-app/src/startup.rs`.
+
+**For the others:**
+- A long-lived child the IDE spawns, one that runs until the IDE ends,
+  goes through `lifelong::Lifelong` (or `cloud::spawn_for_life` with
+  `PR_SET_PDEATHSIG`), never tokio's `kill_on_drop` alone. `kill_on_drop`
+  does nothing when the process quits or crashes, and a podman client left
+  running keeps its guest from ever powering off.
+- A reconcile can now wait, holding `reconciling`, for as long as other
+  projects' VMs hold the host's memory. A VM open in another window is
+  waited on, never stopped. Code that awaits a reconcile can wait that
+  long.
+- `TASTE_PROBE_STARTUP=full` poses the wait, and `=full-failed` the
+  refusal that is left when no other project's VM is running at all.
+
 ## Agents' background work, and ACP v2
 
 **Touching:** the agent host's JS in `crates/taste-devcontainer/src/channel.rs`

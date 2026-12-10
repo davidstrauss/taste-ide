@@ -151,6 +151,12 @@ pub struct Substrate {
 /// podman connection.
 pub const CONNECTION_OVERRIDE_ENV: &str = "TASTE_PODMAN_CONNECTION";
 
+/// How a refusal for want of the host's memory begins
+/// ([`Descent::ProvisionerAtCapacity`]): the startup page reads it to say
+/// that nothing starts, safe mode included, and to offer to stop the
+/// other projects' VMs that hold the room.
+pub const AT_CAPACITY: &str = "this machine is at capacity";
+
 /// How the ladder ended where it did — the sole input to the notice
 /// decision, kept apart from the plumbing so the decision can be tested as
 /// a pure function.
@@ -211,7 +217,7 @@ impl Descent {
                 committed_mib,
                 host_mib,
             } => Some(format!(
-                "this machine is at capacity: {running} VM{} already committing \
+                "{AT_CAPACITY}: {running} VM{} already committing \
                  {:.1} of {:.1} GiB; this workspace's environments cannot start until \
                  one is stopped",
                 if *running == 1 { "" } else { "s" },
@@ -608,6 +614,21 @@ impl Substrate {
     pub fn command(&self, args: &[String]) -> tokio::process::Command {
         let (program, args) = self.target.argv(args.iter().cloned());
         let mut command = tokio::process::Command::new(program);
+        command.args(args);
+        command
+    }
+
+    /// The form for a podman that runs as long as the IDE does and no
+    /// longer — a follower of a container's logs or events — for
+    /// [`crate::lifelong::Lifelong::spawn`]. From the Flatpak's sandbox it
+    /// is `flatpak-spawn --watch-bus`, so the host's podman ends when the
+    /// sandbox does rather than going on holding the VM's socket.
+    pub(crate) fn lifelong_command(&self, args: &[String]) -> std::process::Command {
+        let (program, mut args) = self.target.argv(args.iter().cloned());
+        if self.target.sandboxed() {
+            args.insert(0, "--watch-bus".into());
+        }
+        let mut command = std::process::Command::new(program);
         command.args(args);
         command
     }

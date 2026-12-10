@@ -3871,26 +3871,27 @@ impl Supervisor {
             "500".into(),
             self.container_name(),
         ];
-        let mut command = self.podman(&args);
+        // For as long as the IDE runs and no longer: a follower that
+        // outlived its window held the guest's idle power-off off for
+        // hours (`crate::lifelong`).
+        let mut command = self.substrate().lifelong_command(&args);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         let ring = self.container_logs.clone();
         let events = self.events.clone();
         let env = self.env.id.clone();
         let task = runtime.spawn(async move {
-            let mut child = match command
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-            {
+            let mut child = match crate::lifelong::Lifelong::spawn(command) {
                 Ok(child) => child,
                 Err(e) => {
                     tracing::debug!("{env}: podman logs --follow did not start: {e}");
                     return;
                 }
             };
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
+            let stdout = child.stdout();
+            let stderr = child.stderr();
             let push = move |line: String| {
                 {
                     let mut ring = ring.lock().unwrap();
@@ -3924,7 +3925,7 @@ impl Supervisor {
             let out: Arc<dyn Fn(String) + Send + Sync> = push.clone();
             let err: Arc<dyn Fn(String) + Send + Sync> = push;
             tokio::join!(read(stdout, out), read_err(stderr, err));
-            let _ = child.wait().await;
+            child.wait().await;
         });
         slot.push(task.abort_handle());
     }
@@ -3960,25 +3961,24 @@ impl Supervisor {
             "--format".into(),
             "json".into(),
         ];
-        let mut command = self.podman(&args);
+        // As long as the IDE runs and no longer, as the log's follower.
+        let mut command = self.substrate().lifelong_command(&args);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
         let ring = self.container_logs.clone();
         let events = self.events.clone();
         let env = self.env.id.clone();
         let task = runtime.spawn(async move {
-            let mut child = match command
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-            {
+            let mut child = match crate::lifelong::Lifelong::spawn(command) {
                 Ok(child) => child,
                 Err(e) => {
                     tracing::debug!("{env}: podman events --stream did not start: {e}");
                     return;
                 }
             };
-            let Some(stdout) = child.stdout.take() else {
+            let Some(stdout) = child.stdout() else {
                 return;
             };
             let mut lines = tokio::io::BufReader::new(stdout).lines();
@@ -3998,7 +3998,7 @@ impl Supervisor {
                     line,
                 });
             }
-            let _ = child.wait().await;
+            child.wait().await;
         });
         task.abort_handle()
     }

@@ -27,6 +27,7 @@ pub mod host;
 pub mod image;
 pub mod keeper;
 pub mod keys;
+mod lifelong;
 pub mod migration;
 pub mod peer;
 pub mod pool;
@@ -56,7 +57,9 @@ pub use ports::PortTraffic;
 pub use provision::{Vm, VmFacts, VmSession, VmState};
 pub use reconcile::SweepReport;
 pub use registry::VmUsage;
-pub use registry::{DestroyReport, DiskBudget, EnvironmentRegistry, FreeDisk, ReconcileReport};
+pub use registry::{
+    DestroyReport, DiskBudget, EnvironmentRegistry, FreeDisk, KeeperDoor, ReconcileReport,
+};
 pub use substrate::{Provider, Substrate};
 pub use supervisor::{
     AgentHosting, CheckoutWalk, DiskSample, DiskUsage, EnvironmentIdentity, ResolvedConfig,

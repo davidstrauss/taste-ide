@@ -293,6 +293,19 @@ fn story_domain(
         .or_else(|| (told.len() == 1).then(|| told[0].to_string()))
 }
 
+/// What the registry asks of the keepers (`taste_serve::keeper`), which
+/// sit a layer above it: whether one serves a folder, and to stand it
+/// down. Set by whoever assembles the IDE ([`EnvironmentRegistry::
+/// set_keeper_door`]); without one, a folder whose lock is held is taken
+/// for a window's, and its VM is never stopped from here.
+pub trait KeeperDoor: Send + Sync {
+    /// Whether a keeper, rather than a window, holds `root`.
+    fn serving(&self, root: &Path) -> bool;
+    /// Ask the keeper serving `root` to let it go, and wait a while for
+    /// it to. Blocking.
+    fn stand_down(&self, root: &Path);
+}
+
 /// What one VM has been doing over the last five minutes, in the
 /// sparkline's own buckets (`taste_core::activity`: sixty of five seconds),
 /// with the latest reading beside each series for the tooltip. CPU is a
@@ -495,6 +508,17 @@ pub struct EnvironmentRegistry {
     placing_primary: Mutex<()>,
     /// Held for the length of a `reconcile`.
     reconciling: tokio::sync::Mutex<()>,
+    /// The keepers, for whether one holds a folder ([`KeeperDoor`]).
+    keeper_door: Mutex<Option<Arc<dyn KeeperDoor>>>,
+    /// Whether a reconcile is waiting for room ([`Self::wait_for_room`]).
+    waiting_for_room: AtomicBool,
+    /// VMs the user said to stop for room now (Stop Now), by domain.
+    stop_now: Mutex<BTreeSet<String>>,
+    /// Wakes the wait for room when one is added there.
+    room_wake: tokio::sync::Notify,
+    /// When this IDE first saw each other project's VM with no window,
+    /// by domain ([`Self::room_vms`]).
+    room_seen: Mutex<BTreeMap<String, std::time::Instant>>,
     /// Whether the environments on disk have been read back yet
     /// ([`Self::restored`]).
     restored: AtomicBool,
@@ -663,6 +687,11 @@ impl EnvironmentRegistry {
             substrates: Mutex::new(BTreeMap::new()),
             placing_primary: Mutex::new(()),
             reconciling: tokio::sync::Mutex::new(()),
+            keeper_door: Mutex::new(None),
+            waiting_for_room: AtomicBool::new(false),
+            stop_now: Mutex::new(BTreeSet::new()),
+            room_wake: tokio::sync::Notify::new(),
+            room_seen: Mutex::new(BTreeMap::new()),
             restored: AtomicBool::new(false),
             vm_meters: Mutex::new(BTreeMap::new()),
             host_meter: Mutex::new(crate::host::HostMeter::default()),
@@ -1377,6 +1406,300 @@ impl EnvironmentRegistry {
             }
         }
         (names, kept)
+    }
+
+    /// The keepers' door ([`KeeperDoor`]).
+    pub fn set_keeper_door(&self, door: Arc<dyn KeeperDoor>) {
+        *self.keeper_door.lock().unwrap() = Some(door);
+    }
+
+    /// Who holds `root`: nobody, a keeper, or a window. Blocking.
+    fn room_holder(&self, root: &Path) -> taste_core::RoomHolder {
+        use taste_core::RoomHolder;
+        if root.as_os_str().is_empty() || !taste_core::instance::held_elsewhere(root) {
+            return RoomHolder::Nobody;
+        }
+        let door = self.keeper_door.lock().unwrap().clone();
+        match door {
+            Some(door) if door.serving(root) => RoomHolder::Keeper,
+            _ => RoomHolder::Window,
+        }
+    }
+
+    /// Every other project's VM running on this machine, as the wait for
+    /// room draws it ([`Self::wait_for_room`]) and the startup page offers
+    /// it when there is none: its folder, what it commits, who holds it,
+    /// what is at work in it, and when it is stopped for the room.
+    ///
+    /// **A VM whose window has closed is a spot instance**: it runs on for
+    /// its work while the host has room, and once its window has been
+    /// closed for [`crate::provision::SPOT_AFTER`] it is stopped for a
+    /// project that needs the room (David, 2026-12-10: "After the IDE
+    /// closes and some minutes elapse, consider them like 'spot'
+    /// instances"). How long it has been closed is the longer of what its
+    /// guest says and how long this IDE has seen it with no window — the
+    /// second because a guest still counting a stray client as the IDE
+    /// never says.
+    pub async fn room_vms(&self) -> Vec<taste_core::RoomVm> {
+        let pool = self.pool();
+        let mine = crate::provision::vm_prefix(&self.workspace_root);
+        let Ok(vms) = pool.session().list_all().await else {
+            return Vec::new();
+        };
+        let memory: std::collections::HashMap<String, Option<u64>> = pool
+            .session()
+            .running_memory()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut room = Vec::new();
+        for vm in vms
+            .into_iter()
+            .filter(|vm| vm.state.is_up() && !vm.domain.starts_with(&mine))
+        {
+            let root = vm.workspace_root.clone();
+            let holder = {
+                let registry = self.me.get().and_then(std::sync::Weak::upgrade);
+                match registry {
+                    Some(registry) => {
+                        tokio::task::spawn_blocking(move || registry.room_holder(&root))
+                            .await
+                            .unwrap_or(taste_core::RoomHolder::Window)
+                    }
+                    None => self.room_holder(&root),
+                }
+            };
+            let status = pool.session().detached_status(&vm).await;
+            let working = status
+                .as_ref()
+                .filter(|status| status.working())
+                .map(crate::provision::DetachedStatus::working_words);
+            let unwatched = {
+                let mut seen = self.room_seen.lock().unwrap();
+                if holder == taste_core::RoomHolder::Window {
+                    seen.remove(&vm.domain);
+                    None
+                } else {
+                    Some(
+                        seen.entry(vm.domain.clone())
+                            .or_insert_with(std::time::Instant::now)
+                            .elapsed()
+                            .as_secs(),
+                    )
+                }
+            };
+            let closed_secs = match (status.as_ref().and_then(|s| s.left), unwatched) {
+                (Some(left), Some(seen)) => Some(left.max(seen)),
+                (left, seen) => left.or(seen),
+            };
+            let spot = crate::provision::SPOT_AFTER.as_secs();
+            let stops_in_secs = match holder {
+                taste_core::RoomHolder::Window => None,
+                _ if self.stop_now.lock().unwrap().contains(&vm.domain) => Some(0),
+                // One that does not say whether anything in it is working
+                // is stopped, as the launch's sweep stops it.
+                _ if status.is_none() => Some(0),
+                _ => Some(spot.saturating_sub(closed_secs.unwrap_or(0))),
+            };
+            room.push(taste_core::RoomVm {
+                project: project_names(std::slice::from_ref(&vm)).remove(0),
+                memory_mib: memory.get(&vm.domain).copied().flatten(),
+                folder: vm.workspace_root.clone(),
+                domain: vm.domain,
+                holder,
+                working,
+                closed_secs,
+                stops_in_secs,
+            });
+        }
+        room
+    }
+
+    /// Wait for the host to have room for this workspace's VM, stopping
+    /// the spot VMs that hold it as each comes due ([`Self::room_vms`]),
+    /// and saying what it waits on as it waits (`Event::RoomWait`), with
+    /// a Stop Now on the startup page that brings one forward
+    /// ([`Self::stop_for_room`]) — David, 2026-12-10: "if we have to wait,
+    /// let the IDE do that and keep me informed. Let me override it, too".
+    /// A VM open in another window is waited on as well, never stopped:
+    /// its window closing starts its clock. Gives up, leaving the ladder to
+    /// refuse, only when no other project's VM is running at all.
+    async fn wait_for_room(&self, pool: &crate::pool::Pool) {
+        let mut waited = false;
+        let mut stopped: Vec<String> = Vec::new();
+        self.waiting_for_room.store(true, Ordering::SeqCst);
+        loop {
+            if !matches!(
+                pool.room_for_one().await,
+                Err(crate::pool::PoolError::AtCapacity { .. })
+            ) {
+                break;
+            }
+            let room = self.room_vms().await;
+            let due: Vec<&taste_core::RoomVm> = room
+                .iter()
+                .filter(|vm| vm.stops_in_secs == Some(0))
+                .collect();
+            if !due.is_empty() {
+                for vm in due {
+                    match self.stop_room_vm(pool, vm).await {
+                        Ok(()) => stopped.push(vm.project.clone()),
+                        Err(e) => {
+                            tracing::warn!("{}: not stopped for room: {e:#}", vm.domain);
+                            self.stop_now.lock().unwrap().remove(&vm.domain);
+                            self.room_seen.lock().unwrap().remove(&vm.domain);
+                        }
+                    }
+                }
+                continue;
+            }
+            // Nothing but this workspace's own VMs holds the room: no wait
+            // brings it, and the ladder says so. One a window holds is
+            // waited on too, since its window closing starts its clock.
+            if room.is_empty() {
+                break;
+            }
+            let next = room
+                .iter()
+                .filter_map(|vm| vm.stops_in_secs)
+                .min()
+                .unwrap_or(15);
+            if !waited {
+                taste_core::app_log::push(
+                    "info",
+                    "substrate",
+                    "This machine has no room for this workspace's VM: waiting for other \
+                     projects' VMs whose windows have closed",
+                );
+                self.primary().announce_preparing(
+                    "waiting for room held by other projects' VMs that no window owns",
+                );
+            }
+            waited = true;
+            self.events.publish(Event::RoomWait { vms: room });
+            let nap = std::time::Duration::from_secs(next.clamp(1, 15));
+            tokio::select! {
+                () = tokio::time::sleep(nap) => {}
+                () = self.room_wake.notified() => {}
+            }
+        }
+        self.waiting_for_room.store(false, Ordering::SeqCst);
+        self.stop_now.lock().unwrap().clear();
+        if waited {
+            self.events.publish(Event::RoomWait { vms: Vec::new() });
+        }
+        if !stopped.is_empty() {
+            let room = match pool.memory_room().await {
+                Ok(room) => format!(" {}", room_words(&room)),
+                Err(_) => String::new(),
+            };
+            self.conclude(
+                taste_core::StartupStage::Sweep,
+                format!(
+                    "Stopped {} of other projects to make room ({}).{room}",
+                    vms_words(stopped.len()),
+                    stopped.join(", ")
+                ),
+            );
+        }
+    }
+
+    /// Stop another project's VM for the room this workspace needs: its
+    /// keeper stood down first, refused while a window holds it, its
+    /// marked re-check run as the sweep's is (`disposable::run_recheck`),
+    /// and waited for, up to a minute, so what follows finds the memory
+    /// free.
+    async fn stop_room_vm(
+        &self,
+        pool: &crate::pool::Pool,
+        room: &taste_core::RoomVm,
+    ) -> Result<()> {
+        let vm = pool
+            .session()
+            .list_all()
+            .await?
+            .into_iter()
+            .find(|vm| vm.domain == room.domain)
+            .with_context(|| format!("no VM {} on this machine", room.domain))?;
+        if vm
+            .domain
+            .starts_with(&crate::provision::vm_prefix(&self.workspace_root))
+        {
+            bail!("{} is this workspace's own VM", vm.domain);
+        }
+        let root = vm.workspace_root.clone();
+        let door = self.keeper_door.lock().unwrap().clone();
+        let held = tokio::task::spawn_blocking(move || {
+            if root.as_os_str().is_empty() {
+                return false;
+            }
+            if let Some(door) = door.filter(|door| door.serving(&root)) {
+                door.stand_down(&root);
+            }
+            taste_core::instance::held_elsewhere(&root)
+        })
+        .await
+        .unwrap_or(true);
+        if held {
+            bail!(
+                "{} is open in an IDE, which stops its VM itself",
+                room.project
+            );
+        }
+        if !vm.state.is_up() {
+            return Ok(());
+        }
+        crate::disposable::run_recheck(&vm.domain).await;
+        pool.session().stop(&vm).await?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline
+            && pool
+                .session()
+                .state(&vm)
+                .await
+                .is_ok_and(|state| state.is_up())
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        self.room_seen.lock().unwrap().remove(&vm.domain);
+        taste_core::app_log::push(
+            "info",
+            "substrate",
+            &format!(
+                "Stopped {}'s VM to make room for this workspace's{}",
+                room.project,
+                if self.stop_now.lock().unwrap().remove(&vm.domain) {
+                    ", as asked"
+                } else {
+                    ": its window had been closed long enough"
+                }
+            ),
+        );
+        Ok(())
+    }
+
+    /// The startup page's Stop Now: `domain` stopped for the room without
+    /// waiting out its time. While this workspace waits for room, the wait
+    /// does it at once; otherwise — the start already refused — it is
+    /// stopped here, and the start tried again.
+    pub async fn stop_for_room(self: &Arc<Self>, domain: &str) -> Result<()> {
+        self.stop_now.lock().unwrap().insert(domain.to_string());
+        if self.waiting_for_room.load(Ordering::SeqCst) {
+            self.room_wake.notify_one();
+            return Ok(());
+        }
+        let room = self
+            .room_vms()
+            .await
+            .into_iter()
+            .find(|vm| vm.domain == domain)
+            .with_context(|| format!("{domain} is not running"))?;
+        let stopped = self.stop_room_vm(&self.pool(), &room).await;
+        self.stop_now.lock().unwrap().remove(domain);
+        stopped?;
+        self.reconcile().await;
+        Ok(())
     }
 
     /// What a startup step came to, for the startup page's row: said once
@@ -3850,6 +4173,24 @@ impl EnvironmentRegistry {
         // announcement — the banner read "stopping other projects' VMs"
         // over a guest already booting when the order was the other way
         // (David, 2026-09-22).
+        // What closed IDEs left following their containers first: each is
+        // a client of a guest's podman socket, which the guest takes for
+        // the IDE being there, so the VM it follows never powers off and
+        // never comes due (`crate::lifelong`).
+        let reaped = tokio::task::spawn_blocking(crate::lifelong::reap_orphan_followers)
+            .await
+            .unwrap_or(0);
+        if reaped > 0 {
+            taste_core::app_log::push(
+                "info",
+                "substrate",
+                &format!(
+                    "Ended {reaped} container follower{} closed IDEs had left running, which \
+                     kept their VMs from powering off",
+                    if reaped == 1 { "" } else { "s" }
+                ),
+            );
+        }
         let (stopped, kept) = self.stop_unowned_vms(&pool).await;
         // And the images no VM is built on any more, at every launch: an
         // old release's base outlived its last VM, a gigabyte and a half,
@@ -3866,6 +4207,11 @@ impl EnvironmentRegistry {
             );
         }
         self.conclude_sweep(&pool, &stopped, &kept).await;
+        // A host with no room for this workspace's VM waits for the spot
+        // VMs that hold it, rather than refusing at once.
+        if crate::pool::Pool::provisioning_allowed() {
+            self.wait_for_room(&pool).await;
+        }
         // The guest image is this machine's already: its step is done now,
         // before the VM boots on it.
         if !fetching {

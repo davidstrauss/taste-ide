@@ -348,6 +348,13 @@ pub struct StartupPage {
     /// Personal's, the environment's own name for another's.
     subject: RefCell<String>,
     note: gtk::Label,
+    /// Other projects' VMs, offered to be stopped when the host has no
+    /// room for this workspace's ([`Self::offer_room`]).
+    room: gtk::Box,
+    room_list: gtk::ListBox,
+    /// The fleet, for the room's list and its Stop: set by the window
+    /// ([`Self::set_registry`]); a probe's page has none.
+    registry: RefCell<Option<std::sync::Arc<taste_devcontainer::EnvironmentRegistry>>>,
     rows: Vec<StepRow>,
     /// The checked steps folded into one line, and the later ones into
     /// another, on a page too short for every row ([`Self::fit`]).
@@ -412,6 +419,27 @@ impl StartupPage {
             .wrap(true)
             .visible(false)
             .build();
+        // The VMs holding the host's memory, each with what it is doing
+        // and, where no window holds it, a Stop (David, 2026-12-10: "This
+        // needs to be able to shut down other VMs left lingering by other
+        // closed Taste IDEs").
+        let room_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .css_classes(["boxed-list"])
+            .build();
+        let room = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .visible(false)
+            .build();
+        room.append(
+            &gtk::Label::builder()
+                .label("Other projects' VMs")
+                .xalign(0.0)
+                .css_classes(["heading"])
+                .build(),
+        );
+        room.append(&room_list);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let folded_done = StepRow::titled("");
         folded_done.set(Status::Done, None);
@@ -435,6 +463,7 @@ impl StartupPage {
             .build();
         card.append(&heading);
         card.append(&note);
+        card.append(&room);
         card.append(&list);
         // As wide as the log beneath it, on the same margins: two surfaces
         // of one page, not a centred card over a wider panel (David,
@@ -496,6 +525,9 @@ impl StartupPage {
             heading,
             subject: RefCell::new("Environment".to_string()),
             note,
+            room,
+            room_list,
+            registry: RefCell::new(None),
             rows,
             folded_done,
             folded_later,
@@ -588,6 +620,7 @@ impl StartupPage {
             self.row(step).row.set_visible(false);
         }
         self.note.set_visible(false);
+        self.room.set_visible(false);
         self.since.set(None);
         self.build_steps.set((0, 0));
         for row in &self.rows {
@@ -934,7 +967,17 @@ impl StartupPage {
                     .or(self.current.get())
                     .unwrap_or(Step::Build);
                 self.row(failed).set(Status::Failed, Some(&first));
-                if baseline {
+                if first.contains(taste_devcontainer::substrate::AT_CAPACITY) {
+                    // The machine's memory, not the project: safe mode runs
+                    // in a VM too, so nothing is coming up instead, and
+                    // what frees the room is another project's VM stopping.
+                    self.heading.set_label("No room for this workspace's VM");
+                    self.set_note(&format!(
+                        "{}. Safe mode runs in a VM too, so nothing comes up in its place.",
+                        sentence_case(&first)
+                    ));
+                    self.look_for_room();
+                } else if baseline {
                     // Not the project's doing: the safe-mode environment is
                     // the IDE's own, so this is the machine, the VM
                     // provider, or a bug in the IDE. No agent to hand it to.
@@ -1008,6 +1051,134 @@ impl StartupPage {
     fn set_note(&self, text: &str) {
         self.note.set_label(text);
         self.note.set_visible(true);
+    }
+
+    /// The fleet, for the room's list and its Stop.
+    pub fn set_registry(&self, registry: std::sync::Arc<taste_devcontainer::EnvironmentRegistry>) {
+        self.registry.replace(Some(registry));
+    }
+
+    /// The host had no room for this workspace's VM: the other projects'
+    /// VMs that hold it, asked for off the main thread and offered
+    /// ([`Self::offer_room`]).
+    fn look_for_room(self: &Rc<Self>) {
+        let Some(registry) = self.registry.borrow().clone() else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let found = crate::runtime::runtime()
+                .spawn(async move { registry.room_vms().await })
+                .await
+                .unwrap_or_default();
+            if let Some(this) = weak.upgrade() {
+                this.offer_room(found);
+            }
+        });
+    }
+
+    /// The wait for room, as the registry tells it (`Event::RoomWait`):
+    /// the VMs it waits on and when each is stopped, or, empty, the wait
+    /// over and the start going on.
+    pub fn on_room_wait(self: &Rc<Self>, vms: Vec<taste_core::RoomVm>) {
+        if vms.is_empty() {
+            if self.room.is_visible() && !self.moving.get() {
+                self.room.set_visible(false);
+                self.note.set_visible(false);
+                self.heading
+                    .set_label(&format!("{} starting", self.subject.borrow()));
+            }
+            return;
+        }
+        if !self.underway.get() {
+            self.begin();
+        }
+        self.activate(Step::Sweep, None);
+        let next = vms
+            .iter()
+            .filter_map(|vm| Some((vm.stops_in_secs?, vm)))
+            .min_by_key(|(secs, _)| *secs);
+        if let Some((secs, vm)) = next {
+            self.row(Step::Sweep).set(
+                Status::Active,
+                Some(&format!(
+                    "Waiting for room: {}'s VM is stopped {}",
+                    vm.project,
+                    in_words(secs)
+                )),
+            );
+        }
+        self.heading.set_label("Waiting for room on this machine");
+        self.set_note(&format!(
+            "This machine's memory is committed to other projects' VMs. A VM whose \
+             window has closed runs on for its work until that window has been closed for \
+             {} minutes, then is stopped to make room here; Stop Now does not wait.",
+            taste_devcontainer::provision::SPOT_AFTER.as_secs() / 60
+        ));
+        self.offer_room(vms);
+    }
+
+    /// The other projects' VMs, each with what it commits, who holds it,
+    /// what is at work in it, and when it is stopped, and a Stop Now on
+    /// each that no window holds: one a window holds is that window's to
+    /// stop, and is listed so the memory it holds is accounted for.
+    pub(crate) fn offer_room(self: &Rc<Self>, vms: Vec<taste_core::RoomVm>) {
+        self.room_list.remove_all();
+        self.room.set_visible(!vms.is_empty());
+        for vm in vms {
+            let row = adw::ActionRow::builder()
+                .title(&vm.project)
+                .subtitle(room_words(&vm))
+                .use_markup(false)
+                .build();
+            if vm.holder != taste_core::RoomHolder::Window {
+                let button = gtk::Button::builder()
+                    .label("Stop Now")
+                    .valign(gtk::Align::Center)
+                    .build();
+                let weak = Rc::downgrade(self);
+                let row_for_stop = row.downgrade();
+                let domain = vm.domain.clone();
+                button.connect_clicked(move |button| {
+                    if let (Some(this), Some(row)) = (weak.upgrade(), row_for_stop.upgrade()) {
+                        this.stop_for_room(&domain, button, &row);
+                    }
+                });
+                row.add_suffix(&button);
+            }
+            self.room_list.append(&row);
+        }
+        self.queue_fit();
+    }
+
+    /// Stop Now: the VM stopped for the room without waiting out its time
+    /// (`EnvironmentRegistry::stop_for_room`). The wait's next picture, or
+    /// the start that follows, redraws the page; a stop that was refused
+    /// says why on its row.
+    fn stop_for_room(&self, domain: &str, button: &gtk::Button, row: &adw::ActionRow) {
+        let Some(registry) = self.registry.borrow().clone() else {
+            return;
+        };
+        button.set_sensitive(false);
+        button.set_label("Stopping…");
+        let domain = domain.to_string();
+        let button = button.downgrade();
+        let row = row.downgrade();
+        glib::spawn_future_local(async move {
+            let stopped = crate::runtime::runtime()
+                .spawn(async move { registry.stop_for_room(&domain).await })
+                .await;
+            let error = match stopped {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => format!("{e:#}"),
+                Err(e) => e.to_string(),
+            };
+            if let (Some(button), Some(row)) = (button.upgrade(), row.upgrade()) {
+                button.set_sensitive(true);
+                button.set_label("Stop Now");
+                row.set_subtitle(&format!("Not stopped: {error}"));
+            }
+        });
     }
 
     /// The guest image's fetch, unpack, or check: the first step, once per
@@ -1195,7 +1366,7 @@ impl StartupPage {
     }
 
     /// TASTE_PROBE_CHECK only: pose the page at a stage —
-    /// `TASTE_PROBE_STARTUP=vm|image|novm|service|place|build|failed|noconfig|ready` — with a few
+    /// `TASTE_PROBE_STARTUP=vm|image|novm|service|place|build|failed|full|full-failed|noconfig|ready` — with a few
     /// lines in its log, since a start is a minute of a machine's life and
     /// a shot has none of it.
     #[doc(hidden)]
@@ -1303,6 +1474,51 @@ impl StartupPage {
                 self.activate(Step::Place, None);
                 self.activate(Step::Build, None);
                 self.activate(Step::Start, None);
+            }
+            // `full`: waiting for room on the host, the other projects'
+            // VMs that hold it listed — one whose window closed a while
+            // ago, one a keeper serves, and one a window holds — and
+            // `full-failed` the same with nothing left to wait for.
+            "full" | "full-failed" => {
+                // Fixtures only: a posed page asks the machine nothing,
+                // and its Stop Now stops nothing real.
+                self.registry.replace(None);
+                let vm =
+                    |project: &str, memory_mib, holder, closed: Option<u64>| taste_core::RoomVm {
+                        domain: format!("taste-0000000000000000-{project}"),
+                        folder: std::path::PathBuf::from(format!("/home/me/Projects/{project}")),
+                        project: project.to_string(),
+                        memory_mib: Some(memory_mib),
+                        holder,
+                        working: None,
+                        closed_secs: closed,
+                        stops_in_secs: closed.map(|closed| {
+                            taste_devcontainer::provision::SPOT_AFTER
+                                .as_secs()
+                                .saturating_sub(closed)
+                        }),
+                    };
+                let mut zanjero = vm("zanjero", 10_650, taste_core::RoomHolder::Nobody, Some(250));
+                zanjero.working = Some("its containers were busy in the last few minutes".into());
+                let mut remise = vm("remise", 10_650, taste_core::RoomHolder::Keeper, Some(70));
+                remise.working = Some("an agent's turn".into());
+                let good_job = vm("good_job", 5_325, taste_core::RoomHolder::Window, None);
+                if kind == "full" {
+                    self.on_room_wait(vec![zanjero, remise, good_job]);
+                } else {
+                    self.activate(Step::Vm, None);
+                    self.on_state(
+                        &DevcontainerStateEvent::Failed {
+                            message: format!(
+                                "{}: 2 VMs already committing 26.0 of 31.2 GiB; this \
+                                 workspace's environments cannot start until one is stopped",
+                                taste_devcontainer::substrate::AT_CAPACITY
+                            ),
+                        },
+                        false,
+                    );
+                    self.offer_room(vec![good_job]);
+                }
             }
             "failed" => {
                 self.activate(Step::Vm, None);
@@ -1519,6 +1735,50 @@ const LOWERCASE_NAMES: &[&str] = &[
 /// goes through this — substeps, a failure's reason, and the IDE's own
 /// words alike — because they arrive as log lines and error chains, which
 /// begin in lowercase.
+/// When a VM is stopped for the room, as a row says it.
+fn in_words(secs: u64) -> String {
+    match secs {
+        0 => "now".to_string(),
+        1..=59 => "in under a minute".to_string(),
+        _ => {
+            let minutes = secs.div_ceil(60);
+            format!("in {minutes} minute{}", if minutes == 1 { "" } else { "s" })
+        }
+    }
+}
+
+/// A room row's line: what the VM commits, who holds it, what is at work
+/// in it, and when it is stopped for the room.
+fn room_words(vm: &taste_core::RoomVm) -> String {
+    use taste_core::RoomHolder;
+    let mut words = Vec::new();
+    if let Some(mib) = vm.memory_mib {
+        words.push(format!("{:.1} GiB", mib as f64 / 1024.0));
+    }
+    let closed = vm.closed_secs.map(|secs| match secs / 60 {
+        0 => "window closed just now".to_string(),
+        1 => "window closed a minute ago".to_string(),
+        minutes => format!("window closed {minutes} minutes ago"),
+    });
+    match vm.holder {
+        RoomHolder::Window => words.push("open in another window".to_string()),
+        RoomHolder::Keeper => {
+            words.extend(closed);
+            words.push("a keeper serving its agents".to_string());
+        }
+        RoomHolder::Nobody => words.push(closed.unwrap_or_else(|| "no window open".to_string())),
+    }
+    words.push(
+        vm.working
+            .clone()
+            .unwrap_or_else(|| "nothing at work in it".to_string()),
+    );
+    if let Some(secs) = vm.stops_in_secs {
+        words.push(format!("stopped {}", in_words(secs)));
+    }
+    sentence_case(&words.join(" · "))
+}
+
 fn sentence_case(text: &str) -> String {
     let first_word = text
         .split(|c: char| c.is_whitespace() || c == ':' || c == ';' || c == ',')

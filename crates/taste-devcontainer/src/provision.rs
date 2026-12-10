@@ -1139,6 +1139,13 @@ impl DetachedStatus {
 /// does not count.
 pub const SWEEP_QUIET_AFTER: Duration = Duration::from_secs(150);
 
+/// How long a VM's window has to have been closed before the VM is a spot
+/// instance: stopped, working or not, for another project that needs the
+/// host's room (`EnvironmentRegistry::room_vms`). Until then it runs on
+/// for its work, and a project that needs the room waits for it, with a
+/// Stop Now that does not.
+pub const SPOT_AFTER: Duration = Duration::from_secs(10 * 60);
+
 /// What a launch's sweep of other projects' VMs does with one that no
 /// window owns (`EnvironmentRegistry::stop_unowned_vms`).
 #[derive(Debug, Clone, PartialEq, Eq)]

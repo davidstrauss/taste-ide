@@ -89,6 +89,43 @@ pub enum StartupStage {
     Place,
 }
 
+/// Who holds another project's VM, which decides whether this workspace
+/// may stop it for the room it needs (`taste_devcontainer`'s wait for
+/// room).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomHolder {
+    /// A window is open on its folder: the VM is that window's, and is
+    /// never stopped from here.
+    Window,
+    /// A keeper serves its agents with no window open: stood down before
+    /// the VM is stopped.
+    Keeper,
+    /// Nobody: its window has closed.
+    Nobody,
+}
+
+/// Another project's VM, as the wait for room draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomVm {
+    pub domain: String,
+    /// Its project's folder; empty when its record names none.
+    pub folder: std::path::PathBuf,
+    /// The folder's name, or the VM's when it names none.
+    pub project: String,
+    /// What it commits of the host's memory, when its record says.
+    pub memory_mib: Option<u64>,
+    pub holder: RoomHolder,
+    /// What is at work in it, in words, as its guest says; `None` when
+    /// nothing is, or it did not say.
+    pub working: Option<String>,
+    /// How long ago its IDE left, as its guest says; `None` while one is
+    /// there, or it did not say.
+    pub closed_secs: Option<u64>,
+    /// When it is stopped for the room, in seconds from now; `None` for
+    /// one a window holds, which is not.
+    pub stops_in_secs: Option<u64>,
+}
+
 /// Who a migration notice is for (`taste_devcontainer::migration`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationAudience {
@@ -208,6 +245,11 @@ pub enum Event {
         stage: StartupStage,
         summary: String,
     },
+    /// This workspace's VM is waiting for room on the host: the other
+    /// projects' VMs that hold it, with when each is stopped for it.
+    /// Published as the wait's picture changes, and once more, empty, when
+    /// the wait is over.
+    RoomWait { vms: Vec<RoomVm> },
     /// Words for an agent about an environment's move to a VM on the
     /// current guest release: its own agent told the move is pending, or
     /// that it is done; the coordinator told one waits on its approval.
@@ -492,6 +534,7 @@ impl Event {
             | Event::VmLog { .. }
             | Event::VmProgress { .. }
             | Event::StartupConcluded { .. }
+            | Event::RoomWait { .. }
             | Event::MigrationNotice { .. }
             | Event::TaskOutput { .. }
             | Event::TaskState { .. }

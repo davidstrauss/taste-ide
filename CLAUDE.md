@@ -457,7 +457,7 @@ own, since the tool reads ports from a resolved config a probe never has
 (`PortPage::check`; serve something on the port first);
 `TASTE_PROBE_BANNER=ready` (or `failed`, `passed`, `none`) poses the
 safe-mode banner's running-baseline face;
-`TASTE_PROBE_STARTUP=vm` (or `image` — the guest image fetching inside
+`TASTE_PROBE_STARTUP=vm` (or `full` — the host with no room for the workspace's VM, the reconcile waiting on other projects' VMs, each with when it is stopped and its Stop Now (`Event::RoomWait`) —, `full-failed` — the refusal left when nothing else holds the room —, `image` — the guest image fetching inside
 the VM's bring-up —, `verify` — the unpacked image's digest check partway,
 read and hashed as its row's detail —, `novm` — that bring-up failing once the image is in,
 as a host with VT-x off does —, `service` — the files service's image building
