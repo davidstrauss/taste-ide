@@ -303,7 +303,7 @@ async fn a_workspace_with_a_usable_config_still_gets_container_mode() {
     std::fs::write(
         dc.join("Containerfile"),
         "FROM registry.fedoraproject.org/fedora-minimal@sha256:\
-         09d4798fbd2608a1e2ec1076c67990139be9f9984ed17ab708171d05be8f0250\n\
+         686eae1775f7f6af54c6a6de838fe512957759ef42fc02f144c4877cdcda5605\n\
          RUN microdnf install -y --setopt=install_weak_deps=0 --nodocs coreutils \
          && microdnf clean all\n",
     )

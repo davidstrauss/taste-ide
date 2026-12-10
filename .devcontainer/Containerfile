@@ -1,7 +1,7 @@
 # Pinned by digest (the multi-arch index), like the baseline environment's
 # base image: a tag moves under you, a digest does not. Refresh with
 # `skopeo inspect --format '{{.Digest}}' docker://registry.fedoraproject.org/fedora:45`.
-FROM registry.fedoraproject.org/fedora:45@sha256:fbe1575f6e7554c556c99aa0e5c3e6d587944b7d99e6d1cb82f4ad939f312e9f
+FROM registry.fedoraproject.org/fedora:45@sha256:781a22526f6639ccf964f54f4974e45f61354ac2d3840381fc00619984f620ce
 
 RUN dnf install -y \
     gcc gcc-c++ make cmake perl pkgconf-pkg-config \

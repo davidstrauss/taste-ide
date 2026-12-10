@@ -2277,7 +2277,7 @@ Whether Claude Code makes tasks of our calls is its decision, and its
 documentation names what it needs: Claude Code 2.1.304 or later, a
 session that fetches feature flags, and, for an Agent SDK session (which
 is what the ACP adapter runs), `CLAUDE_AUTO_BACKGROUND_TASKS=1`. The pinned
-adapter (`taste_core::orchestration::CLAUDE_CODE_ADAPTER`, 0.115.0) carries
+adapter (`taste_core::orchestration::CLAUDE_CODE_ADAPTER`, 0.116.0) carries
 Claude Code 2.1.333, and the relocated agent is started with the variable
 (`taste_acp::relocate`), which also moves a subagent running past about two
 minutes to the background. Nothing the IDE sets turns flag fetching off:

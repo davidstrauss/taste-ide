@@ -42,7 +42,7 @@
 # refresh, a build without the cache, is when that happens
 # (taste_devcontainer::migration).
 
-FROM registry.fedoraproject.org/fedora-minimal@sha256:09d4798fbd2608a1e2ec1076c67990139be9f9984ed17ab708171d05be8f0250
+FROM registry.fedoraproject.org/fedora-minimal@sha256:686eae1775f7f6af54c6a6de838fe512957759ef42fc02f144c4877cdcda5605
 
 RUN microdnf upgrade -y --setopt=install_weak_deps=0 --nodocs \
     && microdnf install -y --setopt=install_weak_deps=0 --nodocs \

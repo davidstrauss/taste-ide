@@ -9,7 +9,7 @@ off (`TASTE_ACP_V2=1`); "As built" says how.
 ## Where v2 stands
 
 - **The adapter calls it Preview.** The pinned Claude Code adapter
-  (`@agentclientprotocol/claude-agent-acp` 0.115.0) speaks both, chosen by
+  (`@agentclientprotocol/claude-agent-acp` 0.116.0) speaks both, chosen by
   `CLAUDE_AGENT_ACP_PROTOCOL=v1|v2|auto`; its README marks v2 as Preview,
   not frozen.
 - **The Rust schema calls it an unstable draft.** It is behind the

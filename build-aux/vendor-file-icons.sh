@@ -22,8 +22,8 @@
 # unpacked. Needs curl, openssl, base64, and tar; no node.
 set -euo pipefail
 
-VERSION=5.40.0
-INTEGRITY="sha512-IrvgusbwtqxhUtVgUy0nToJcfN7CYVRdbBxKMfbo0vab9flVBHA5INZ9UiE5SgRj+PM6opCl5nn5TZdpm2UaxA=="
+VERSION=5.41.0
+INTEGRITY="sha512-IRjOqhhqX0ELmXCVMvNcnLmvE/ARlSTfTF7OtiFQWQSMcD9F0uZSZY/5og+CphDZaIbifITHpNIOldiev7/NYw=="
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 URL="https://registry.npmjs.org/material-icon-theme/-/material-icon-theme-${VERSION}.tgz"

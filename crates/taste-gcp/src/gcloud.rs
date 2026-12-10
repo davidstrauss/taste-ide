@@ -39,15 +39,15 @@ pub struct Sdk {
     pub bytes: u64,
 }
 
-/// Measured 2026-12-01, as 593.0.0 was on 2026-11-14: the archive runs in
-/// place with its bundled Python 3.14.9, offers `compute start-iap-tunnel`
+/// Measured 2026-12-10, as 594.0.1 was on 2026-12-01: the archive runs in
+/// place with its bundled Python 3.14.10, offers `compute start-iap-tunnel`
 /// and impersonation through the environment, and with `CLOUDSDK_CONFIG`
 /// set writes nothing to the home directory. Extracted, it is about 520 MB.
 pub const SDK: Sdk = Sdk {
-    version: "594.0.1",
-    url: "https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-594.0.1-linux-x86_64.tar.gz",
-    sha256: "8fc798fd0638428551f80277a568112d08afcf9cafd967d1cf39ae0918df2a1d",
-    bytes: 94_829_784,
+    version: "595.0.0",
+    url: "https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-595.0.0-linux-x86_64.tar.gz",
+    sha256: "74261a128caf8741c2b6aefff463cc452d2d39c0ece612b8d105a50526853134",
+    bytes: 95_783_979,
 };
 
 /// `$XDG_DATA_HOME/taste-ide/gcloud`, or `~/.local/share/taste-ide/gcloud`.
