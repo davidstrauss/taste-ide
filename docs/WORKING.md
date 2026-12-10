@@ -152,9 +152,10 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   ad hoc runs that have ended on a click; each click removes them at once,
   so the next lands on what is left (David, 2026-12-07). Ad hoc runs list
   running first. A row's caption says how long: "running 12 min", ticking
-  with the activity graphs, and "succeeded @ 3 min" — the words kept, the
-  run's length after them (`taste_core::tasks::{RunTimes, run_words}`;
-  the board stamps a run's start and end where the IDE saw them).
+  with the activity graphs, and "success @ 3 min" or "failure @ 3 min",
+  the outcome as a noun before the run's length (David, 2026-12-10;
+  `taste_core::tasks::{RunTimes, run_words}`; the board stamps a run's
+  start and end where the IDE saw them).
 - A session the agent lost is asked back, not refused prompt after
   prompt (`taste_acp::session`'s `session_lost` and `revive_session`,
   `SessionEvent::SessionLost`). The pinned adapter evicts a session whose

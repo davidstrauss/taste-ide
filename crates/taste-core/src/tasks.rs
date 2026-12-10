@@ -181,9 +181,11 @@ pub struct RunTimes {
 }
 
 /// A run's state as its row says it, with how long it has gone: "running
-/// 12 min" while it runs, and "failed @ 3 min" once it has ended, the
-/// time it took (David, 2026-12-07: "running [duration]"; "success/failure
-/// @ [duration]"). The state alone where the IDE did not see the run start.
+/// 12 min" while it runs, and "failure @ 3 min" once it has ended, the
+/// time it took, its outcome a noun before the @ (David, 2026-12-07:
+/// "running [duration]"; "success/failure @ [duration]"; 2026-12-10: "use
+/// success @ instead of successful @"). The state alone where the IDE did
+/// not see the run start.
 pub fn run_words(state: RunState, times: Option<RunTimes>, now: std::time::SystemTime) -> String {
     let took = |from: std::time::SystemTime, to: std::time::SystemTime| {
         short_duration(to.duration_since(from).unwrap_or_default())
@@ -197,7 +199,12 @@ pub fn run_words(state: RunState, times: Option<RunTimes>, now: std::time::Syste
                 ended: Some(ended),
             }),
         ) => {
-            format!("{} @ {}", state.words(), took(started, ended))
+            let outcome = if state == RunState::Succeeded {
+                "success"
+            } else {
+                "failure"
+            };
+            format!("{outcome} @ {}", took(started, ended))
         }
         _ => state.words().to_string(),
     }
@@ -776,7 +783,7 @@ struct Run {
     /// When it started and ended, as far as this IDE saw: `started` is
     /// `None` for a run it heard of only once it had ended, from the
     /// wrapper's journal, and `ended` is `None` while it runs. What a
-    /// row's "running 12 min" and "failed @ 3 min" are read from.
+    /// row's "running 12 min" and "failure @ 3 min" are read from.
     started: Option<std::time::SystemTime>,
     ended: Option<std::time::SystemTime>,
 }
@@ -1496,11 +1503,11 @@ mod tests {
         );
         assert_eq!(
             run_words(RunState::Failed, times(Some(3 * 60 + 59)), now),
-            "failed @ 3 min"
+            "failure @ 3 min"
         );
         assert_eq!(
             run_words(RunState::Succeeded, times(Some(3900)), now),
-            "succeeded @ 1 hr 5 min"
+            "success @ 1 hr 5 min"
         );
         assert_eq!(run_words(RunState::Succeeded, None, now), "succeeded");
         assert_eq!(run_words(RunState::Idle, None, now), "");
