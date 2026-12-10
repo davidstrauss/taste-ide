@@ -73,7 +73,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tracing_mutex::stdsync::Mutex;
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     CreateTerminalRequest, TerminalExitStatus, TerminalId, TerminalOutputResponse,
 };
 use anyhow::{Context, Result};
@@ -580,7 +580,7 @@ impl AgentOwnedTerminals {
     }
 
     /// [`Self::observe_in`] for an update whose session does not matter.
-    pub fn observe(&self, update: &agent_client_protocol::schema::v1::SessionUpdate) {
+    pub fn observe(&self, update: &agent_client_protocol::v1::schema::SessionUpdate) {
         self.observe_in("", update);
     }
 
@@ -591,9 +591,9 @@ impl AgentOwnedTerminals {
     pub fn observe_in(
         &self,
         session: &str,
-        update: &agent_client_protocol::schema::v1::SessionUpdate,
+        update: &agent_client_protocol::v1::schema::SessionUpdate,
     ) {
-        use agent_client_protocol::schema::v1::SessionUpdate;
+        use agent_client_protocol::v1::schema::SessionUpdate;
         let (terminals, title, meta) = match update {
             SessionUpdate::ToolCall(call) => (
                 terminal_ids(&call.content),
@@ -700,8 +700,8 @@ impl AgentOwnedTerminals {
     }
 }
 
-fn terminal_ids(content: &[agent_client_protocol::schema::v1::ToolCallContent]) -> Vec<String> {
-    use agent_client_protocol::schema::v1::ToolCallContent;
+fn terminal_ids(content: &[agent_client_protocol::v1::schema::ToolCallContent]) -> Vec<String> {
+    use agent_client_protocol::v1::schema::ToolCallContent;
     content
         .iter()
         .filter_map(|item| match item {
@@ -987,7 +987,7 @@ mod tests {
 
         let mut request = request("sh", &["-c", "ls marker; echo $TASTE_PROBE"]);
         request.cwd = Some(dir.path().to_path_buf());
-        request.env = vec![agent_client_protocol::schema::v1::EnvVariable::new(
+        request.env = vec![agent_client_protocol::v1::schema::EnvVariable::new(
             "TASTE_PROBE",
             "seen",
         )];
@@ -1008,7 +1008,7 @@ mod tests {
     /// default agent's commands are visible at all.
     #[test]
     fn the_adapters_own_terminals_become_roster_rows() {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             SessionUpdate, ToolCall, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
             ToolKind,
         };
@@ -1021,7 +1021,7 @@ mod tests {
         let call = ToolCall::new("toolu_01", "cargo test --workspace")
             .kind(ToolKind::Execute)
             .content(vec![ToolCallContent::Terminal(
-                agent_client_protocol::schema::v1::Terminal::new("toolu_01"),
+                agent_client_protocol::v1::schema::Terminal::new("toolu_01"),
             )]);
         observed.observe(&SessionUpdate::ToolCall(call));
 
@@ -1035,7 +1035,7 @@ mod tests {
         );
 
         // 2. Result: output and exit arrive together in `_meta`.
-        let mut meta = agent_client_protocol::schema::v1::Meta::new();
+        let mut meta = agent_client_protocol::v1::schema::Meta::new();
         meta.insert(
             "terminal_output".into(),
             serde_json::json!({"terminal_id": "toolu_01", "data": "test result: ok. 315 passed\n"}),
@@ -1074,7 +1074,7 @@ mod tests {
     /// the terminal's id, and once it has ended it is not killable again.
     #[test]
     fn a_command_the_agent_can_stop_is_stopped_through_it() {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             SessionUpdate, ToolCall, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
             ToolKind,
         };
@@ -1091,7 +1091,7 @@ mod tests {
         let call = ToolCall::new("toolu_02", "Terminal")
             .kind(ToolKind::Execute)
             .content(vec![ToolCallContent::Terminal(
-                agent_client_protocol::schema::v1::Terminal::new("toolu_02"),
+                agent_client_protocol::v1::schema::Terminal::new("toolu_02"),
             )]);
         observed.observe_in("s1", &SessionUpdate::ToolCall(call));
         let row = roster.list(None)[0].clone();
@@ -1129,7 +1129,7 @@ mod tests {
     /// that mention no terminal are ignored rather than inventing rows.
     #[test]
     fn only_terminal_bearing_updates_make_rows() {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             SessionUpdate, ToolCall, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
         };
 
@@ -1142,7 +1142,7 @@ mod tests {
         ));
         assert!(roster.list(None).is_empty());
 
-        let mut meta = agent_client_protocol::schema::v1::Meta::new();
+        let mut meta = agent_client_protocol::v1::schema::Meta::new();
         meta.insert(
             "terminal_info".into(),
             serde_json::json!({"terminal_id": "toolu_02"}),
@@ -1166,7 +1166,7 @@ mod tests {
 
         // An empty terminal id is no id at all — the adapter says so, and
         // a row labelled "" would be worse than none.
-        let mut empty = agent_client_protocol::schema::v1::Meta::new();
+        let mut empty = agent_client_protocol::v1::schema::Meta::new();
         empty.insert(
             "terminal_info".into(),
             serde_json::json!({"terminal_id": ""}),

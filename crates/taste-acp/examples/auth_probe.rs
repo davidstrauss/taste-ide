@@ -1,5 +1,11 @@
-//! Live probe: does the typed client see the adapter's terminal auth
-//! methods, and does the connection survive a signed-out prompt?
+//! Live probe, signed out: does the typed client see the adapter's auth
+//! methods, does a request in the session (a mode switch) come back, and
+//! is a signed-out prompt refused as auth? The session ends after that
+//! refusal on purpose (`drive_turn`: the adapter stops answering), so the
+//! mode switch goes first. Its success is silent (the IDE reports only a
+//! failed switch, within ten seconds), and commands are served in order,
+//! so a PROMPT-FAILED with no MODE-FAILED before it means the switch came
+//! back.
 
 use std::time::Duration;
 
@@ -19,6 +25,11 @@ async fn main() {
         match event {
             SessionEvent::Ready { restored, .. } => {
                 println!("READY restored={restored}");
+                client
+                    .set_mode(agent_client_protocol::v1::schema::SessionModeId::new(
+                        "plan",
+                    ))
+                    .unwrap();
                 client.prompt("hi").unwrap();
             }
             SessionEvent::AuthRequired { methods } => {
@@ -29,23 +40,10 @@ async fn main() {
             }
             SessionEvent::PromptFailed { message } => {
                 println!("PROMPT-FAILED: {message}");
-                // Prove the connection is still alive with a mode switch.
-                client
-                    .set_mode(agent_client_protocol::schema::v1::SessionModeId::new(
-                        "plan",
-                    ))
-                    .unwrap();
-            }
-            SessionEvent::ModeChangeFailed { message, .. } => {
-                println!("MODE-FAILED (connection alive): {message}");
                 break;
             }
-            SessionEvent::Update(update, _) => {
-                let text = format!("{update:?}");
-                if text.contains("CurrentModeUpdate") {
-                    println!("MODE-OK (connection alive)");
-                    break;
-                }
+            SessionEvent::ModeChangeFailed { message, .. } => {
+                println!("MODE-FAILED: {message}");
             }
             SessionEvent::TurnEnded { .. } => println!("TURN-ENDED"),
             SessionEvent::Closed(e) => {

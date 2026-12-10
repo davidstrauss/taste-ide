@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ContentBlock, Plan, PlanEntryStatus, SessionUpdate, ToolCallContent, ToolCallStatus, ToolKind,
 };
 
@@ -2298,7 +2298,7 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         ContentChunk, PlanEntry, PlanEntryPriority, TextContent, ToolCall, ToolCallUpdate,
         ToolCallUpdateFields,
     };
@@ -2726,7 +2726,7 @@ mod tests {
 
     fn said(prompt: &str, words: &str) -> Record {
         Record::update(SessionUpdate::UserMessageChunk(
-            text(words).message_id(agent_client_protocol::schema::v1::MessageId::new(prompt)),
+            text(words).message_id(agent_client_protocol::v1::schema::MessageId::new(prompt)),
         ))
     }
 

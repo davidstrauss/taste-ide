@@ -40,7 +40,7 @@ use taste_serve::permission::{
 };
 
 use crate::hover::FullTextOnHover;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     AuthMethod, ContentBlock, Diff, EmbeddedResourceResource, PermissionOptionKind,
     RequestPermissionOutcome, RequestPermissionRequest, SessionConfigId, SessionConfigKind,
     SessionConfigOption, SessionConfigSelectOptions, SessionModeId, SessionModeState,
@@ -728,7 +728,7 @@ type PendingPermission = (RequestPermissionRequest, taste_acp::PermissionReply);
 
 /// Questions waiting their turn behind a card already up.
 type QueuedQuestions = (
-    agent_client_protocol::schema::v1::CreateElicitationRequest,
+    agent_client_protocol::v1::schema::CreateElicitationRequest,
     taste_acp::ElicitationReply,
 );
 
@@ -1056,8 +1056,8 @@ fn prompt_records(prompt: &str, blocks: &[ContentBlock]) -> Vec<serde_json::Valu
         .iter()
         .map(|block| {
             serde_json::to_value(SessionUpdate::UserMessageChunk(
-                agent_client_protocol::schema::v1::ContentChunk::new(block.clone())
-                    .message_id(agent_client_protocol::schema::v1::MessageId::new(prompt)),
+                agent_client_protocol::v1::schema::ContentChunk::new(block.clone())
+                    .message_id(agent_client_protocol::v1::schema::MessageId::new(prompt)),
             ))
             .unwrap_or_default()
         })
@@ -2937,8 +2937,8 @@ impl CredentialForm {
 
 /// Claude Code's own permission modes, its own default selected, for the
 /// probes that pose the settings shade without a session behind it.
-fn probe_modes() -> agent_client_protocol::schema::v1::SessionModeState {
-    use agent_client_protocol::schema::v1::{SessionMode, SessionModeId, SessionModeState};
+fn probe_modes() -> agent_client_protocol::v1::schema::SessionModeState {
+    use agent_client_protocol::v1::schema::{SessionMode, SessionModeId, SessionModeState};
     let mode = |id: &str, name: &str, description: &str| {
         SessionMode::new(SessionModeId::from(id.to_string()), name).description(description)
     };
@@ -5083,7 +5083,7 @@ impl ChatPane {
             return;
         }
         let request = serde_json::from_value::<
-            agent_client_protocol::schema::v1::CreateElicitationRequest,
+            agent_client_protocol::v1::schema::CreateElicitationRequest,
         >(card.asked.clone());
         let Ok(request) = request else {
             self.set_status("the question's form was not kept: answer it in a message");
@@ -10769,7 +10769,7 @@ impl ChatPane {
                 self.record_line("note", &format!("prompt failed: {message}"));
             }
             SessionEvent::TurnEnded { reason, usage } => {
-                use agent_client_protocol::schema::v1::StopReason;
+                use agent_client_protocol::v1::schema::StopReason;
                 let said = std::mem::take(&mut *self.turn_text.borrow_mut());
                 // What a fast-forward dropped was reported before its turn
                 // ended, if there was anything to drop.
@@ -13101,7 +13101,7 @@ impl ChatPane {
     /// adapter advertises (`taste-acp/tests/orchestrator.rs`), in the
     /// ADAPTER's order, so the shot shows what the shade does with it.
     fn seed_controls_for_probe(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::{SessionConfigOption, SessionConfigSelectOption};
+        use agent_client_protocol::v1::schema::{SessionConfigOption, SessionConfigSelectOption};
         self.stop_button.set_visible(false);
         self.set_busy(false);
         self.show_options(true);
@@ -13149,7 +13149,7 @@ impl ChatPane {
     /// — with the arguments and answers the real tools carry, so the
     /// headlines are written by the same code that writes them live.
     fn seed_reseat_for_probe(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::{ContentChunk, ToolCall, ToolCallStatus, ToolKind};
+        use agent_client_protocol::v1::schema::{ContentChunk, ToolCall, ToolCallStatus, ToolKind};
         let say = |text: &str| {
             self.render_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
                 ContentBlock::Text(TextContent::new(text)),
@@ -13198,7 +13198,7 @@ impl ChatPane {
     }
 
     fn seed_noted_for_probe(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::ContentChunk;
+        use agent_client_protocol::v1::schema::ContentChunk;
         let user = |text: &str| {
             self.render_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
                 ContentBlock::Text(TextContent::new(text)),
@@ -13234,7 +13234,7 @@ impl ChatPane {
     }
 
     fn seed_acts_for_probe(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::{ContentChunk, ToolCall};
+        use agent_client_protocol::v1::schema::{ContentChunk, ToolCall};
         use serde_json::json;
         let say = |text: &str| {
             self.render_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
@@ -13343,7 +13343,7 @@ impl ChatPane {
     /// directly would photograph a state the code cannot actually reach.
     #[doc(hidden)]
     fn seed_stash_for_probe(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::ContentChunk;
+        use agent_client_protocol::v1::schema::ContentChunk;
         let archive = self.chat_archive();
         let said = |text: &str, user: bool| {
             let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
@@ -13401,7 +13401,7 @@ impl ChatPane {
     /// first chunk, and replayed as a restore replays it.
     #[doc(hidden)]
     fn seed_trimmed_for_probe(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::ContentChunk;
+        use agent_client_protocol::v1::schema::ContentChunk;
         let archive = self.chat_archive();
         let said = |text: &str, user: bool| {
             let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
@@ -13464,7 +13464,7 @@ impl ChatPane {
     /// TASTE_PROBE_CHECK only: `TASTE_PROBE_CHAT=task`.
     #[doc(hidden)]
     fn seed_task_notifications_for_probe(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::ContentChunk;
+        use agent_client_protocol::v1::schema::ContentChunk;
         let user = |text: &str| {
             SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
                 TextContent::new(text),
@@ -13521,7 +13521,7 @@ impl ChatPane {
     /// as the running app draws it from that phase (`sync_loading`).
     #[doc(hidden)]
     fn seed_loading_for_probe(self: &Rc<Self>, variant: &str) {
-        use agent_client_protocol::schema::v1::ContentChunk;
+        use agent_client_protocol::v1::schema::ContentChunk;
         let phase = match std::env::var("TASTE_PROBE_LOADING").as_deref() {
             Ok("vm") => Loading::Preparing("bringing up the workspace's VM".into()),
             Ok("hosting") => Loading::Hosting,
@@ -13580,7 +13580,7 @@ impl ChatPane {
     /// still runs is followed as `SessionEvent::TurnRunning` follows it.
     #[doc(hidden)]
     fn seed_returned_for_probe(self: &Rc<Self>, variant: &str) {
-        use agent_client_protocol::schema::v1::{ContentChunk, ToolCall, ToolCallStatus, ToolKind};
+        use agent_client_protocol::v1::schema::{ContentChunk, ToolCall, ToolCallStatus, ToolKind};
         self.send_for_probe("Run the whole suite and fix what fails, then tidy the build.");
         let mut call = ToolCall::new("probe-suite", "cargo test --workspace");
         call.kind = ToolKind::Execute;
@@ -13630,7 +13630,7 @@ impl ChatPane {
     /// probe's environment has no supervisor to be stopped.
     #[doc(hidden)]
     fn seed_parked_for_probe(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::ContentChunk;
+        use agent_client_protocol::v1::schema::ContentChunk;
         self.render_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
             ContentBlock::Text(TextContent::new("That covers it. Publish it.")),
         )));
@@ -13763,7 +13763,7 @@ impl ChatPane {
             self.seed_scroll_bench_for_probe();
             return;
         }
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             Content, ContentChunk, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, ToolCall,
             ToolCallUpdate, ToolCallUpdateFields, ToolKind,
         };
@@ -14371,7 +14371,7 @@ impl ChatPane {
     /// the longest the main thread was held while it ran. `TASTE_PROBE_HISTORY_AT=middle`
     /// jumps to the middle and stays, for the shot.
     fn probe_history(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::{ContentChunk, ToolCall};
+        use agent_client_protocol::v1::schema::{ContentChunk, ToolCall};
         let turns: usize = std::env::var("TASTE_PROBE_TURNS")
             .ok()
             .and_then(|n| n.parse().ok())
@@ -14768,7 +14768,7 @@ impl ChatPane {
     /// show and with what classes. Then the live turn goes on, and it is
     /// checked that it went on where it was.
     fn probe_roundtrip(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             ContentChunk, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, ToolCall,
             ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
         };
@@ -15245,7 +15245,7 @@ impl ChatPane {
     /// and the row at the top of the view is measured before and after
     /// each, in the view's own terms.
     fn probe_anchor(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::ContentChunk;
+        use agent_client_protocol::v1::schema::ContentChunk;
         type Step = (&'static str, Box<dyn Fn(&Rc<ChatPane>)>);
         /// The first row reaching into the view, and where it starts.
         fn place(pane: &ChatPane) -> Option<(String, f64)> {
@@ -15532,7 +15532,7 @@ impl ChatPane {
             ));
         }
         self.render_update(SessionUpdate::AgentMessageChunk(
-            agent_client_protocol::schema::v1::ContentChunk::new(ContentBlock::Text(
+            agent_client_protocol::v1::schema::ContentChunk::new(ContentBlock::Text(
                 TextContent::new(text),
             )),
         ));
@@ -15546,7 +15546,7 @@ impl ChatPane {
     #[doc(hidden)]
     fn seed_questions_for_probe(self: &Rc<Self>) {
         let mut ask =
-            agent_client_protocol::schema::v1::ToolCall::new("probe-ask", "Asking for your input");
+            agent_client_protocol::v1::schema::ToolCall::new("probe-ask", "Asking for your input");
         ask.kind = ToolKind::Other;
         ask.status = ToolCallStatus::InProgress;
         self.render_update(SessionUpdate::ToolCall(ask));
@@ -15623,7 +15623,7 @@ impl ChatPane {
     /// move), a command, and a file edit carrying its diff.
     #[doc(hidden)]
     fn seed_permission_for_probe(self: &Rc<Self>, variant: &str) {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             Content, Diff, PermissionOption, PermissionOptionKind, RequestPermissionRequest,
             ToolCallUpdate, ToolCallUpdateFields, ToolKind,
         };
@@ -15661,7 +15661,7 @@ impl ChatPane {
                 fields.kind = Some(ToolKind::Edit);
                 fields.title = Some("Edit crates/taste-app/src/filetree.rs".into());
                 fields.locations = Some(vec![
-                    agent_client_protocol::schema::v1::ToolCallLocation::new(
+                    agent_client_protocol::v1::schema::ToolCallLocation::new(
                         "crates/taste-app/src/filetree.rs",
                     ),
                 ]);
@@ -15744,7 +15744,7 @@ impl ChatPane {
     /// the build that is run (pair with `TASTE_PROBE_DELAY_MS=60000`, so
     /// the shot waits for it).
     fn seed_scroll_bench_for_probe(self: &Rc<Self>) {
-        use agent_client_protocol::schema::v1::{ContentChunk, ToolCall, ToolKind};
+        use agent_client_protocol::v1::schema::{ContentChunk, ToolCall, ToolKind};
         let prose = "Reproduced it. `refresh_status` rebuilds the row model, and the \
                      `ListView` drops its adjustment when the factory is reset.\n\n\
                      So the offset has to be **read before** the rebuild and restored \
@@ -15788,7 +15788,7 @@ impl ChatPane {
             shell.kind = ToolKind::Execute;
             shell.status = ToolCallStatus::Completed;
             shell.content = vec![ToolCallContent::Content(
-                agent_client_protocol::schema::v1::Content::new(ContentBlock::Text(
+                agent_client_protocol::v1::schema::Content::new(ContentBlock::Text(
                     TextContent::new(PROBE_SHELL_OUTPUT),
                 )),
             )];
@@ -16165,7 +16165,7 @@ impl ChatPane {
             {
                 request.tool_call.fields.content = Some(content);
                 request.tool_call.fields.locations = Some(vec![
-                    agent_client_protocol::schema::v1::ToolCallLocation::new(path),
+                    agent_client_protocol::v1::schema::ToolCallLocation::new(path),
                 ]);
             }
         }
@@ -16453,7 +16453,7 @@ impl ChatPane {
     /// already up.
     fn on_questions(
         self: &Rc<Self>,
-        request: agent_client_protocol::schema::v1::CreateElicitationRequest,
+        request: agent_client_protocol::v1::schema::CreateElicitationRequest,
         reply: taste_acp::ElicitationReply,
     ) {
         self.finalize_stream();
@@ -16461,8 +16461,8 @@ impl ChatPane {
             // A page to open (URL mode) is not offered, so an agent sending
             // one is told no rather than left waiting.
             let _ = reply.send(
-                agent_client_protocol::schema::v1::CreateElicitationResponse::new(
-                    agent_client_protocol::schema::v1::ElicitationAction::Decline,
+                agent_client_protocol::v1::schema::CreateElicitationResponse::new(
+                    agent_client_protocol::v1::schema::ElicitationAction::Decline,
                 ),
             );
             self.meta_row(&format!(
@@ -18882,7 +18882,7 @@ fn probe_kept_entries() -> Vec<taste_serve::queue::Queued> {
     ]
 }
 
-fn probe_questions(call: &str) -> agent_client_protocol::schema::v1::CreateElicitationRequest {
+fn probe_questions(call: &str) -> agent_client_protocol::v1::schema::CreateElicitationRequest {
     let other = |question: &str| {
         serde_json::json!({
             "type": "string",
@@ -19281,7 +19281,7 @@ mod tests {
     /// update it is, and an update without one comes through as it was.
     #[test]
     fn a_nul_from_the_agent_is_shown_not_passed_to_gtk() {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             ContentChunk, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
         };
         let mut fields = ToolCallUpdateFields::new();
@@ -20069,7 +20069,7 @@ mod tests {
     /// grain is the command line, which is the agent's to hold.
     #[test]
     fn the_card_says_what_a_standing_answer_would_bind() {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             PermissionOption, RequestPermissionRequest, ToolCallUpdate, ToolCallUpdateFields,
         };
         let offering = |title: &str, standing: &[PermissionOptionKind]| {
@@ -20667,7 +20667,7 @@ mod tests {
         }
         let mut model = model::Model::default();
         let mut call =
-            agent_client_protocol::schema::v1::ToolCall::new("old", "mcp__taste-ide__issue_create");
+            agent_client_protocol::v1::schema::ToolCall::new("old", "mcp__taste-ide__issue_create");
         call.raw_input = Some(serde_json::json!({"title": "Keep the place"}));
         call.status = ToolCallStatus::Completed;
         model.apply(SessionUpdate::ToolCall(call), false);
@@ -21060,7 +21060,7 @@ mod tests {
     /// and nothing for options without one.
     #[test]
     fn the_running_model_is_read_from_the_options() {
-        use agent_client_protocol::schema::v1::{SessionConfigOption, SessionConfigSelectOption};
+        use agent_client_protocol::v1::schema::{SessionConfigOption, SessionConfigSelectOption};
         let choice =
             |value: &str, name: &str| SessionConfigSelectOption::new(value.to_string(), name);
         let options = vec![
@@ -21186,7 +21186,7 @@ mod tests {
         for kib in [16, 64, 256] {
             let log = line.repeat(kib * 1024 / line.len());
             let content = [ToolCallContent::Content(
-                agent_client_protocol::schema::v1::Content::new(ContentBlock::Text(
+                agent_client_protocol::v1::schema::Content::new(ContentBlock::Text(
                     TextContent::new(log.clone()),
                 )),
             )];

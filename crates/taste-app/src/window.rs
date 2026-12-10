@@ -1777,7 +1777,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         let chats = chats.clone();
         let compose = compose.clone();
         Rc::new(move |env, prompt, attachment| {
-            use agent_client_protocol::schema::v1::{ContentBlock, TextContent};
+            use agent_client_protocol::v1::schema::{ContentBlock, TextContent};
             chats.show(env);
             if let Some((name, text)) = attachment {
                 compose.add_attachment(name, ContentBlock::Text(TextContent::new(text)));
@@ -2899,8 +2899,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             for label in ["filetree.rs:4136–4152", "ENVIRONMENTS.md"] {
                 compose.add_attachment(
                     label.into(),
-                    agent_client_protocol::schema::v1::ContentBlock::Text(
-                        agent_client_protocol::schema::v1::TextContent::new("…"),
+                    agent_client_protocol::v1::schema::ContentBlock::Text(
+                        agent_client_protocol::v1::schema::TextContent::new("…"),
                     ),
                 );
             }
@@ -2909,8 +2909,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             // name — and a fixture with no picture in it cannot show that.
             compose.add_attachment(
                 "hillside.png".into(),
-                agent_client_protocol::schema::v1::ContentBlock::Image(
-                    agent_client_protocol::schema::v1::ImageContent::new(
+                agent_client_protocol::v1::schema::ContentBlock::Image(
+                    agent_client_protocol::v1::schema::ImageContent::new(
                         PROBE_IMAGE.to_string(),
                         "image/png".to_string(),
                     ),

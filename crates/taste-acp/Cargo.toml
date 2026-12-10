@@ -10,7 +10,7 @@ taste-authproxy.workspace = true
 taste-core.workspace = true
 # unstable_end_turn_token_usage: the utilization display needs per-turn
 # Usage; re-evaluate when it stabilizes.
-agent-client-protocol = { version = "3.6", features = ["unstable_end_turn_token_usage", "process"] }
+agent-client-protocol = { version = "5.7", features = ["unstable_end_turn_token_usage", "process"] }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

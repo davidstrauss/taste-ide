@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate, StopReason};
+use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate, StopReason};
 use taste_acp::{AgentClient, AgentSpec, SessionEvent};
 
 fn fake_agent_spec() -> AgentSpec {
@@ -460,7 +460,7 @@ async fn an_unresolvable_session_falls_back_and_admits_it() {
 /// returns what the reply carries — `cancel` when nobody answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_agents_questions_come_to_the_chat_and_the_answer_goes_back() {
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
     };
     let workspace = tempfile::tempdir().unwrap();
@@ -599,7 +599,7 @@ async fn a_prompt_sent_during_a_turn_goes_after_it_with_a_note() {
     };
     let text = |t: &str| {
         vec![ContentBlock::Text(
-            agent_client_protocol::schema::v1::TextContent::new(t.to_string()),
+            agent_client_protocol::v1::schema::TextContent::new(t.to_string()),
         )]
     };
 
@@ -662,7 +662,7 @@ async fn a_waiting_prompt_is_withdrawn_or_sent_next_alone() {
     );
     let text = |t: &str| {
         vec![ContentBlock::Text(
-            agent_client_protocol::schema::v1::TextContent::new(t.to_string()),
+            agent_client_protocol::v1::schema::TextContent::new(t.to_string()),
         )]
     };
     client.prompt("/slow 1.2").unwrap();
@@ -740,7 +740,7 @@ async fn a_cancelled_turn_says_so() {
                 client
                     .prompt_blocks_queued(
                         vec![ContentBlock::Text(
-                            agent_client_protocol::schema::v1::TextContent::new("next"),
+                            agent_client_protocol::v1::schema::TextContent::new("next"),
                         )],
                         written,
                         Some("n".into()),

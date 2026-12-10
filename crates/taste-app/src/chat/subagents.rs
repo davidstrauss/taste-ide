@@ -62,7 +62,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use agent_client_protocol::schema::v1::{ToolCallContent, ToolCallStatus};
+use agent_client_protocol::v1::schema::{ToolCallContent, ToolCallStatus};
 use serde_json::Value;
 
 use super::content_text;

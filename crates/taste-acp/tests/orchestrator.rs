@@ -436,10 +436,10 @@ async fn an_orchestrator_delegates_and_a_second_agent_starts_working() {
                         option.id.to_string(),
                         option.name
                     );
-                    if let agent_client_protocol::schema::v1::SessionConfigKind::Select(select) =
+                    if let agent_client_protocol::v1::schema::SessionConfigKind::Select(select) =
                         &option.kind
                     {
-                        if let agent_client_protocol::schema::v1::SessionConfigSelectOptions::Ungrouped(
+                        if let agent_client_protocol::v1::schema::SessionConfigSelectOptions::Ungrouped(
                             values,
                         ) = &select.options
                         {
@@ -487,14 +487,14 @@ async fn an_orchestrator_delegates_and_a_second_agent_starts_working() {
                     .find(|o| {
                         matches!(
                             o.kind,
-                            agent_client_protocol::schema::v1::PermissionOptionKind::AllowOnce
-                                | agent_client_protocol::schema::v1::PermissionOptionKind::AllowAlways
+                            agent_client_protocol::v1::schema::PermissionOptionKind::AllowOnce
+                                | agent_client_protocol::v1::schema::PermissionOptionKind::AllowAlways
                         )
                     })
                     .expect("a permission request with nothing to allow");
                 let _ = reply.send(
-                    agent_client_protocol::schema::v1::RequestPermissionOutcome::Selected(
-                        agent_client_protocol::schema::v1::SelectedPermissionOutcome::new(
+                    agent_client_protocol::v1::schema::RequestPermissionOutcome::Selected(
+                        agent_client_protocol::v1::schema::SelectedPermissionOutcome::new(
                             allow.option_id.clone(),
                         ),
                     ),

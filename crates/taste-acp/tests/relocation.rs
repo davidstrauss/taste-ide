@@ -55,7 +55,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate};
+use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
 use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::{BodyExt, Full};
@@ -1278,7 +1278,7 @@ async fn a_turn_the_host_begins_is_followed_by_the_attached_chat() {
     first
         .prompt_blocks_queued(
             vec![ContentBlock::Text(
-                agent_client_protocol::schema::v1::TextContent::new("handed over"),
+                agent_client_protocol::v1::schema::TextContent::new("handed over"),
             )],
             taste_core::queued::Queued::new(
                 taste_core::queued::Reference::TurnStart,

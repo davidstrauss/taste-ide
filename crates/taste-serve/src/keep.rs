@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     CreateElicitationResponse, ElicitationAction, RequestPermissionOutcome, SessionUpdate,
 };
 use taste_acp::{AgentClient, AgentHome, AgentSpec, Relocation, Restore, SessionEvent};

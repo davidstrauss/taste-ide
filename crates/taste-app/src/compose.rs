@@ -580,7 +580,7 @@ impl Compose {
     pub fn add_attachment(
         &self,
         label: String,
-        block: agent_client_protocol::schema::v1::ContentBlock,
+        block: agent_client_protocol::v1::schema::ContentBlock,
     ) {
         self.composer.add_attachment(label, block);
     }

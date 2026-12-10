@@ -5,7 +5,7 @@
 //! reading, so a request the window would have answered by itself is
 //! answered the same way while no window is open.
 
-use agent_client_protocol::schema::v1::{PermissionOption, RequestPermissionRequest, ToolKind};
+use agent_client_protocol::v1::schema::{PermissionOption, RequestPermissionRequest, ToolKind};
 use taste_core::{StandingAnswer, StandingAnswers};
 
 /// Why a request was answered without asking anyone.
@@ -203,7 +203,7 @@ pub fn is_ide_edit_title(title: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         PermissionOptionKind, ToolCallUpdate, ToolCallUpdateFields,
     };
 

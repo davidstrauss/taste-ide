@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use crate::hover::FullTextOnHover;
 use adw::prelude::*;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ContentBlock, EmbeddedResource, EmbeddedResourceResource, ImageContent, TextResourceContents,
 };
 use gtk::glib;

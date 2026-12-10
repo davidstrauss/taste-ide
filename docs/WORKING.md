@@ -180,6 +180,13 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
   out with the work still going, and the result came as a task
   notification, a turn of its own to say so (zanjero, 2026-12-10). A timer
   keeps its time.
+- The ACP crate is `agent-client-protocol` 5.7 (schema 1.23) since
+  2026-12-10. Code on another branch that names its types moves with it:
+  `agent_client_protocol::schema::v1::X` is `agent_client_protocol::v1::schema::X`,
+  the client is `Client.v1()` and its callbacks take `v1::ConnectionTo`, and
+  `ErrorCode`'s codes are constants (`ErrorCode::RESOURCE_NOT_FOUND`). A
+  responder dropped unanswered now answers −32603; every handler here
+  answers.
 - A keeper asked to stop lets go of its environments' ports on this host
   before it drains (`Supervisor::release_ports`, the relays only: the
   tunnel's sockets are where the returning window's own tunnel binds), and

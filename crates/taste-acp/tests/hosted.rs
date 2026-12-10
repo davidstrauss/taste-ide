@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate};
+use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
 use taste_acp::{AgentClient, AgentHome, AgentSpec, HostAgent, Relocation, Restore, SessionEvent};
 use taste_core::agent_host::{HostLink, HostService, Opening};
 use taste_core::chatarchive::{ChatArchive, Entry, Numbered};

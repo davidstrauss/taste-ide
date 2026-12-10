@@ -10,7 +10,7 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ContentBlock, ImageContent, PlanEntryStatus, ToolCallContent,
 };
 

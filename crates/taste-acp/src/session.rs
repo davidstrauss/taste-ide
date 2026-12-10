@@ -13,7 +13,8 @@
 
 use std::path::PathBuf;
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
     AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification, ContentBlock,
     CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
     CreateTerminalResponse, ElicitationAction, ElicitationCapabilities,
@@ -28,8 +29,8 @@ use agent_client_protocol::schema::v1::{
     TextContent, Usage, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
     WriteTextFileRequest, WriteTextFileResponse,
 };
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ConnectionTo};
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent};
 use anyhow::Result;
 
 use crate::AgentSpec;
@@ -836,7 +837,7 @@ impl AgentClient {
 
         tokio::spawn(async move {
             let result = agent_client_protocol::Client
-                .builder()
+                .v1()
                 .name("taste-ide")
                 .on_receive_request(
                     async move |request: ReadTextFileRequest,
@@ -1838,7 +1839,7 @@ fn hand_over(
 #[allow(clippy::too_many_arguments)]
 async fn serve_commands(
     connection: &ConnectionTo<Agent>,
-    session_id: agent_client_protocol::schema::v1::SessionId,
+    session_id: agent_client_protocol::v1::schema::SessionId,
     mut queued: std::collections::VecDeque<Command>,
     command_rx: async_channel::Receiver<Command>,
     event_tx: async_channel::Sender<SessionEvent>,
@@ -1987,7 +1988,7 @@ async fn serve_commands(
                 }
             }
             Command::SetConfigBool(config, value) => {
-                use agent_client_protocol::schema::v1::SessionConfigOptionValue;
+                use agent_client_protocol::v1::schema::SessionConfigOptionValue;
                 if let Err(e) = connection
                     .send_request(SetSessionConfigOptionRequest::new(
                         session_id.clone(),
@@ -2073,7 +2074,7 @@ fn cancel_terminal(connection: ConnectionTo<Agent>) -> crate::terminal::CancelTe
 /// session is over.
 async fn follow_host_turn(
     connection: &ConnectionTo<Agent>,
-    session_id: &agent_client_protocol::schema::v1::SessionId,
+    session_id: &agent_client_protocol::v1::schema::SessionId,
     queued: &mut std::collections::VecDeque<Command>,
     command_rx: &async_channel::Receiver<Command>,
     event_tx: &async_channel::Sender<SessionEvent>,
@@ -2086,7 +2087,7 @@ async fn follow_host_turn(
     )?);
     let turn = Box::pin(async move {
         let value = wait.block_task().await?;
-        serde_json::from_value::<agent_client_protocol::schema::v1::PromptResponse>(value)
+        serde_json::from_value::<agent_client_protocol::v1::schema::PromptResponse>(value)
             .map_err(agent_client_protocol::Error::into_internal_error)
     });
     match drive_turn(
@@ -2149,7 +2150,7 @@ struct Revive {
 /// killed under a conformance run).
 fn session_lost(
     error: &agent_client_protocol::Error,
-    session: &agent_client_protocol::schema::v1::SessionId,
+    session: &agent_client_protocol::v1::schema::SessionId,
 ) -> Option<bool> {
     if error.message.contains("process exited unexpectedly") {
         return Some(true);
@@ -2163,7 +2164,7 @@ fn session_lost(
         .and_then(|data| data.get("sessionId"))
         .and_then(serde_json::Value::as_str)
         .is_some_and(|named| named == session.to_string());
-    (error.code == agent_client_protocol::ErrorCode::ResourceNotFound && named).then_some(false)
+    (error.code == agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND && named).then_some(false)
 }
 
 /// Ask the agent for `session` back, as the window that started it would
@@ -2171,7 +2172,7 @@ fn session_lost(
 /// cannot hold the chat. `Err` with why when it will not.
 async fn revive_session(
     connection: &ConnectionTo<Agent>,
-    session: &agent_client_protocol::schema::v1::SessionId,
+    session: &agent_client_protocol::v1::schema::SessionId,
     revive: &Revive,
 ) -> Result<(), String> {
     if !revive.can_resume {
@@ -2194,7 +2195,7 @@ async fn revive_session(
 
 /// How a turn [`drive_turn`] followed came out.
 enum Turned {
-    Ended(Box<agent_client_protocol::schema::v1::PromptResponse>),
+    Ended(Box<agent_client_protocol::v1::schema::PromptResponse>),
     /// Refused or failed; the connection goes on.
     Failed,
     /// The agent lost the session ([`session_lost`]): under the turn
@@ -2212,7 +2213,7 @@ type TurnFuture<'a> = std::pin::Pin<
     Box<
         dyn std::future::Future<
                 Output = Result<
-                    agent_client_protocol::schema::v1::PromptResponse,
+                    agent_client_protocol::v1::schema::PromptResponse,
                     agent_client_protocol::Error,
                 >,
             > + Send
@@ -2224,7 +2225,7 @@ type TurnFuture<'a> = std::pin::Pin<
 /// queuing everything else behind it.
 async fn drive_turn(
     connection: &ConnectionTo<Agent>,
-    session_id: &agent_client_protocol::schema::v1::SessionId,
+    session_id: &agent_client_protocol::v1::schema::SessionId,
     mut turn: TurnFuture<'_>,
     queued: &mut std::collections::VecDeque<Command>,
     command_rx: &async_channel::Receiver<Command>,
@@ -2775,7 +2776,7 @@ mod tests {
             queued: None,
             id: Some(id.to_string()),
         };
-        let picture = ContentBlock::Image(agent_client_protocol::schema::v1::ImageContent::new(
+        let picture = ContentBlock::Image(agent_client_protocol::v1::schema::ImageContent::new(
             "iVBORw0KGgo=",
             "image/png",
         ));
@@ -3021,9 +3022,9 @@ mod tests {
 
         let request = RequestPermissionRequest::new(
             "session",
-            agent_client_protocol::schema::v1::ToolCallUpdate::new(
+            agent_client_protocol::v1::schema::ToolCallUpdate::new(
                 "call",
-                agent_client_protocol::schema::v1::ToolCallUpdateFields::new(),
+                agent_client_protocol::v1::schema::ToolCallUpdateFields::new(),
             ),
             options.to_vec(),
         );

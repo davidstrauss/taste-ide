@@ -1190,7 +1190,7 @@ impl ChatPane {
     /// conversation that started none.
     #[doc(hidden)]
     pub(super) fn seed_subagents_for_probe(self: &Rc<Self>, variant: &str) {
-        use agent_client_protocol::schema::v1::ContentChunk;
+        use agent_client_protocol::v1::schema::ContentChunk;
         let text = |t: &str| ContentChunk::new(ContentBlock::Text(TextContent::new(t)));
         self.render_update(SessionUpdate::UserMessageChunk(text(
             "Plan item 22, and have someone review the enrollment service in the \

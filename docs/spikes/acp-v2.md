@@ -14,11 +14,11 @@ off (`TASTE_ACP_V2=1`); "As built" says how.
   not frozen.
 - **The Rust schema calls it an unstable draft.** It is behind the
   `unstable_protocol_v2` feature, which exists in the crate the IDE pins
-  (`agent-client-protocol` 3.6, schema 1.13) and is not turned on. Newer
-  crates go up to `agent-client-protocol` 5.6.1 and schema 1.22.0. With the
-  feature on, `ProtocolVersion::LATEST` goes away, `Client.v2()` gives a
-  `V2ConnectionTo`, and `send_initialize` answers
-  `InitializeOutcome::{Initialized, LowerVersion}`.
+  (`agent-client-protocol` 5.7, schema 1.23, since 2026-12-10) and is not
+  turned on. The v1 client is `Client.v1()`, its connection
+  `v1::ConnectionTo`; with the feature on, `ProtocolVersion::LATEST` goes
+  away, `Client.v2()` gives a `v2::ConnectionTo`, and `send_initialize`
+  answers `v2::InitializeOutcome::{Initialized, LowerVersion}`.
 - **One connection speaks one version.** Falling back from v2 to v1 means
   closing the connection and opening a v1 client. The process can stay.
 - **No other agent the IDE ships is known to speak it.** Gemini
