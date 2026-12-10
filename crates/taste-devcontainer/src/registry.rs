@@ -1537,6 +1537,17 @@ impl EnvironmentRegistry {
     /// its window closing starts its clock. Gives up, leaving the ladder to
     /// refuse, only when no other project's VM is running at all.
     async fn wait_for_room(&self, pool: &crate::pool::Pool) {
+        // Room is for a VM to boot. One of this workspace's already up
+        // needs none, and the ladder resolves onto it: asked anyway, the
+        // wait stopped remise's VM for a workspace whose VM was running
+        // (2026-12-10).
+        if pool
+            .vms()
+            .await
+            .is_ok_and(|vms| vms.iter().any(|vm| vm.state.is_up()))
+        {
+            return;
+        }
         let mut waited = false;
         let mut stopped: Vec<String> = Vec::new();
         self.waiting_for_room.store(true, Ordering::SeqCst);

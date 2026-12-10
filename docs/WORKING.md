@@ -277,6 +277,14 @@ startup page's room list in `crates/taste-app/src/startup.rs`.
   long.
 - `TASTE_PROBE_STARTUP=full` poses the wait, and `=full-failed` the
   refusal that is left when no other project's VM is running at all.
+- Every `--init` in a guest is `provision::GUEST_PODMAN_INIT`, a copy of
+  catatonit labelled `container_file_t`, named by a containers.conf
+  drop-in. The guest's own is `bin_t`, which a nesting config's
+  `container_engine_t` may not execute, so from `44e6bae` (2026-12-07)
+  every container of a config that runs podman inside failed to start
+  ("exec container process `/run/podman-init`: Permission denied"). The
+  next start of such an environment makes its container again
+  (`podman run`), on the new init.
 
 ## Agents' background work, and ACP v2
 

@@ -3153,8 +3153,8 @@ is shouted, but nothing runs either. The rows say what is missing, and
   **A VM whose window has closed is a spot instance** (David,
   2026-12-10: "After the IDE closes and some minutes elapse, consider
   them like 'spot' instances"). It runs on for its work while the host has
-  room. When a launch finds no room for its own VM, the reconcile waits
-  rather than refusing (`EnvironmentRegistry::wait_for_room`), and each
+  room. When a launch finds no room to boot its own VM — one already
+  running needs none — the reconcile waits rather than refusing (`EnvironmentRegistry::wait_for_room`), and each
   other project's VM whose window, or whose keeper's window, has been
   closed for ten minutes (`provision::SPOT_AFTER`) is stopped for the
   room, working or not; a keeper serving one is stood down first

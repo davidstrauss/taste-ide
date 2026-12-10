@@ -876,6 +876,31 @@ pub const GUEST_PODMAN_KEYRING: (&str, &str) = (
     "[containers]\nkeyring = false\n",
 );
 
+/// Where the guest's podman finds the init it puts in front of a kept-up
+/// container (`supervisor::KEEP_UP_INIT`): a copy of its own catatonit,
+/// labelled `container_file_t`. The original is `bin_t`, which a
+/// container in `container_t` may execute and one in
+/// `container_engine_t` — the domain nesting asks for
+/// (`security::NESTING_RUN_ARGS`) — may not, so every container of a
+/// config that runs podman inside failed at its start with "exec
+/// container process `/run/podman-init`: Permission denied" from
+/// 2026-12-07, when the init came in, until 2026-12-10. Measured in the
+/// guest: the same binary, relabelled, starts under both domains. The
+/// copy is made, and its label kept, at every bring-up
+/// ([`guest_tuning_script`]), since a guest image's update may bring a
+/// new catatonit.
+pub const GUEST_PODMAN_INIT: &str = "/var/lib/taste/podman-init";
+
+/// podman told to use [`GUEST_PODMAN_INIT`] for every `--init` — a single
+/// container's, a Compose service's `init: true`, and the keeper's — in a
+/// new VM's files and an old one's tuning, the service restarted when it
+/// is new, as [`GUEST_PODMAN_KEYRING`]'s is. A container keeps the init it
+/// was made with, so one made before this is made again.
+pub const GUEST_PODMAN_INIT_CONF: (&str, &str) = (
+    "/etc/containers/containers.conf.d/10-taste-init.conf",
+    "[containers]\ninit_path = \"/var/lib/taste/podman-init\"\n",
+);
+
 /// The guest's idle power-off: a timer, every minute, that decides
 /// whether the VM may go, and powers it off when it may.
 ///
@@ -1504,6 +1529,7 @@ pub fn cloud_ignition(spec: &GuestSpec) -> Result<String> {
         GUEST_SSHD_CONF,
         GUEST_PODMAN_OOM,
         GUEST_PODMAN_KEYRING,
+        GUEST_PODMAN_INIT_CONF,
     ]) {
         files.push(serde_json::json!({
             "path": path,
@@ -1707,6 +1733,7 @@ fn guest_files(spec: &GuestSpec) -> Vec<(String, u32, String)> {
             GUEST_SSHD_CONF,
             GUEST_PODMAN_OOM,
             GUEST_PODMAN_KEYRING,
+            GUEST_PODMAN_INIT_CONF,
             GUEST_JOURNALD_CONF,
         ])
         .map(|(path, contents)| (path.to_string(), 0o644, contents.to_string()))
@@ -4540,8 +4567,26 @@ fn guest_tuning_script() -> String {
     // one is new: this runs once podman answers and before the IDE
     // attaches anything, so nothing of the IDE's rides the service it
     // restarts.
+    // The init the drop-in names, before the drop-in: the guest's own
+    // catatonit, copied when it differs and relabelled when its label is
+    // not the containers' ([`GUEST_PODMAN_INIT`]).
+    script.push_str(&format!(
+        "init={init}\n\
+         if ! cmp -s /usr/libexec/podman/catatonit \"$init\"; then \
+         mkdir -p \"$(dirname \"$init\")\" && cp /usr/libexec/podman/catatonit \"$init.new\" \
+         && chmod 755 \"$init.new\" && mv -f \"$init.new\" \"$init\" \
+         || echo \"taste-tune: the init for containers was not copied to $init\" >&2; fi\n\
+         if [ -e \"$init\" ] && ! ls -Z \"$init\" | grep -q ':container_file_t:'; then \
+         chcon -t container_file_t \"$init\" \
+         || echo \"taste-tune: the init for containers at $init was not relabelled\" >&2; fi\n",
+        init = GUEST_PODMAN_INIT,
+    ));
     script.push_str("podman_new=0\n");
-    for (name, (path, contents)) in [("oom", GUEST_PODMAN_OOM), ("keyring", GUEST_PODMAN_KEYRING)] {
+    for (name, (path, contents)) in [
+        ("oom", GUEST_PODMAN_OOM),
+        ("keyring", GUEST_PODMAN_KEYRING),
+        ("init", GUEST_PODMAN_INIT_CONF),
+    ] {
         script.push_str(&format!(
             "cat > /tmp/taste-tune-{name} <<'TASTE_EOF'\n{contents}TASTE_EOF\n\
              cmp -s /tmp/taste-tune-{name} {path} || podman_new=1\n\
@@ -4980,6 +5025,33 @@ mod tests {
     /// choice, and makes no kernel keyring, in a new VM and in an old one
     /// alike, and an old one's podman service is restarted to take them
     /// only when a drop-in is new.
+    /// Every `--init` in the guest is a copy of its catatonit labelled for
+    /// containers, which a nesting container's domain may execute: the
+    /// drop-in names the copy, a new VM's files carry the drop-in, and the
+    /// tuning makes the copy and labels it before the drop-in that may
+    /// restart podman's service.
+    #[test]
+    fn the_guests_init_is_one_a_nesting_container_may_run() {
+        let (path, contents) = super::GUEST_PODMAN_INIT_CONF;
+        assert_eq!(
+            contents,
+            format!(
+                "[containers]\ninit_path = \"{}\"\n",
+                super::GUEST_PODMAN_INIT
+            )
+        );
+        assert_eq!(whole(&isolated())[path].argument, contents);
+        let tuning = super::guest_tuning_script();
+        let copied = tuning
+            .find(&format!("init={}\n", super::GUEST_PODMAN_INIT))
+            .unwrap();
+        let labelled = tuning.find("chcon -t container_file_t").unwrap();
+        let named = tuning
+            .find(&format!("|| podman_new=1\nput /tmp/taste-tune-init {path}"))
+            .unwrap();
+        assert!(copied < labelled && labelled < named, "{tuning}");
+    }
+
     #[test]
     fn the_guests_podman_starts_what_it_runs_at_the_workload_score() {
         let tuning = super::guest_tuning_script();

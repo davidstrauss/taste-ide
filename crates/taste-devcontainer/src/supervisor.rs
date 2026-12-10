@@ -482,7 +482,9 @@ impl EnvironmentIdentity {
 /// held 359 zombies and every exec into it failed with crun's "join
 /// keyctl: Disk quota exceeded" (2026-12-07). VS Code keeps a container up
 /// with a shell loop, which reaps; here podman's own init (catatonit, in
-/// the guest) does.
+/// the guest) does — a copy of it labelled for containers
+/// (`provision::GUEST_PODMAN_INIT`), since the original may not be run by
+/// a nesting container's SELinux domain.
 pub(crate) const KEEP_UP_INIT: &str = "--init";
 
 const PROBE_TRIES: u32 = 4;
