@@ -9107,18 +9107,9 @@ mod tests {
     /// returning window had asked to stop drained (2026-12-10).
     #[tokio::test]
     async fn a_held_port_is_relayed_once_its_holder_lets_go() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Whether the relay listens is the question; what it carries is
+        // `a_relayed_connection_is_activated_then_joined_to_the_tunnel`'s.
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("port.sock");
-        let tunnel = tokio::net::UnixListener::bind(&socket).unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = tunnel.accept().await {
-                tokio::spawn(async move {
-                    let (mut read, mut write) = stream.split();
-                    let _ = tokio::io::copy(&mut read, &mut write).await;
-                });
-            }
-        });
         let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let host = holder.local_addr().unwrap().port();
         let relay = tokio::spawn(relay_port(
@@ -9126,29 +9117,23 @@ mod tests {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             host,
             3000,
-            socket,
+            dir.path().join("port.sock"),
         ));
         tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
         assert!(!relay.is_finished(), "the relay gave up on a held port");
         drop(holder);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut client = loop {
-            if let Ok(mut client) = tokio::net::TcpStream::connect(("127.0.0.1", host)).await {
-                // A connection the relay took is echoed; one that reached
-                // nothing is refused at the connect above.
-                if client.write_all(b"ping").await.is_ok() {
-                    break client;
-                }
-            }
+        while tokio::net::TcpStream::connect(("127.0.0.1", host))
+            .await
+            .is_err()
+        {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the port was never taken"
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        };
-        let mut echoed = [0u8; 4];
-        client.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(&echoed, b"ping");
+        }
+        assert!(!relay.is_finished(), "the relay ended instead of listening");
         relay.abort();
     }
 
