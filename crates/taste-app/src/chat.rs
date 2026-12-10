@@ -1721,6 +1721,11 @@ pub struct ChatPane {
     /// asked would have no way left to learn it happened. A fresh choice
     /// (`set_model_value`) clears it, and so does one that finally takes.
     model_refused: RefCell<Option<String>>,
+    /// A chosen model this session does not list as written, asked of the
+    /// agent in its own words and not yet answered
+    /// (`build_model_controls`), and whether it is one an earlier session
+    /// refused, asked again quietly.
+    model_asked: RefCell<Option<(String, bool)>>,
     /// One-shot: run this the next time the session reaches Ready. How
     /// `chat_create` waits for the sub-chat to come up before it validates
     /// a model and seeds the task.
@@ -4298,6 +4303,7 @@ impl ChatPane {
             advertised_models: RefCell::new(None),
             model_outcome: RefCell::new(None),
             model_refused: RefCell::new(None),
+            model_asked: RefCell::new(None),
             on_ready_once: RefCell::new(None),
             ready_ran: Cell::new(false),
         });
@@ -10933,7 +10939,58 @@ impl ChatPane {
             }
             SessionEvent::CommandFailed { message } => {
                 self.set_status("setting unchanged");
+                // A chosen model asked in its own words, refused: now it is
+                // refused, with the agent's own reason beside the list.
+                let asked = self.model_asked.borrow_mut().take();
+                if let Some((_, true)) = asked {
+                    // Asked again quietly, and refused again: still refused,
+                    // and already said.
+                    return;
+                }
+                if let Some((wanted, _)) = asked {
+                    let running = self
+                        .model_outcome
+                        .borrow()
+                        .as_ref()
+                        .map(|outcome| outcome.running().to_string())
+                        .unwrap_or_default();
+                    self.note(&format!(
+                        "{} ({message})",
+                        model_refusal(&self.agent_name(), &wanted, &self.advertised_models())
+                    ));
+                    self.model_value.borrow_mut().take();
+                    *self.model_refused.borrow_mut() = Some(wanted.clone());
+                    *self.model_outcome.borrow_mut() =
+                        Some(ModelOutcome::Refused { wanted, running });
+                    self.notify_persist();
+                    return;
+                }
                 self.meta_row(&format!("setting failed: {message}"));
+            }
+            SessionEvent::ConfigSet(options) => {
+                // A chosen model asked in its own words, taken: the value
+                // the agent chose for it is this chat's choice from now on,
+                // spelt as this agent lists it, so the next session finds
+                // it on its list as written.
+                let asked = self.model_asked.borrow_mut().take();
+                if let Some((wanted, _)) = asked {
+                    if let Some(value) = reported_model(&options) {
+                        if value != wanted {
+                            self.meta_row(&format!(
+                                "model {wanted:?} is listed as {value:?} by this version of \
+                                 {}, and this chat runs it",
+                                self.agent_name()
+                            ));
+                        }
+                        self.adopt_model(value);
+                        let modes = self.last_modes.borrow().clone();
+                        self.build_controls(modes, options);
+                        return;
+                    }
+                }
+                self.render_update(SessionUpdate::ConfigOptionUpdate(
+                    agent_client_protocol::v1::schema::ConfigOptionUpdate::new(options),
+                ));
             }
             SessionEvent::Closed(error) => {
                 let superseded = error.as_deref() == Some(taste_acp::SUPERSEDED);
@@ -12065,8 +12122,57 @@ impl ChatPane {
         // `chat_facts` reports it. Dropping the value silently is how a
         // model an orchestrator chose deliberately became the default with
         // nothing anywhere saying so (i-0029).
-        let outcome = resolve_model(self.model_value.borrow().as_deref(), choices, current_value);
-        let remembered = outcome.remembered().map(str::to_string);
+        let mut outcome =
+            resolve_model(self.model_value.borrow().as_deref(), choices, current_value);
+        // A choice not on this session's list as written is asked of the
+        // agent before it is called refused: the adapter maps a preference
+        // onto its list itself ("opus[1m]" runs its family's newest,
+        // `resolveModelPreference`), and the list's spelling moves with
+        // Claude Code's — "opus[1m]" left it once Opus's only window was
+        // 1M, and every chat that had chosen it was put on the default
+        // (2026-12-10). The re-apply below sends it; the answer adopts the
+        // value the agent chose or refuses with the agent's reason
+        // (`SessionEvent::ConfigSet`, `CommandFailed`). Once per value, so
+        // an answer's own redraw does not ask again.
+        let asked = |wanted: &str| {
+            self.model_asked
+                .borrow()
+                .as_ref()
+                .is_some_and(|(asked, _)| asked == wanted)
+        };
+        let asking = match &outcome {
+            ModelOutcome::Refused { wanted, running }
+                if !self.on_custom_upstream() && !asked(wanted) =>
+            {
+                *self.model_asked.borrow_mut() = Some((wanted.clone(), false));
+                outcome = ModelOutcome::Default(running.clone());
+                true
+            }
+            _ => false,
+        };
+        // A choice an earlier session refused is asked again, quietly — a
+        // refusal said once is not said at every session — since what
+        // refused it may have been the list's spelling rather than the
+        // model: the chats that met "opus[1m]"'s refusal kept only that.
+        if !asking && self.model_value.borrow().is_none() && !self.on_custom_upstream() {
+            let refused = self.model_refused.borrow().clone();
+            if let Some(refused) = refused.filter(|refused| !asked(refused)) {
+                let sent = match self.client.borrow().as_ref() {
+                    Some(client) => client
+                        .set_config_option(option.id.clone(), refused.clone().into())
+                        .is_ok(),
+                    None => false,
+                };
+                if sent {
+                    *self.model_asked.borrow_mut() = Some((refused, true));
+                }
+            }
+        }
+        let remembered = if asking {
+            self.model_value.borrow().clone()
+        } else {
+            outcome.remembered().map(str::to_string)
+        };
         if *self.model_value.borrow() != remembered {
             *self.model_value.borrow_mut() = remembered;
             self.notify_persist();

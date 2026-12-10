@@ -204,6 +204,10 @@ pub enum SessionEvent {
     },
     /// A config/auth command failed. Non-fatal.
     CommandFailed { message: String },
+    /// A select option was set, and the agent answered with every
+    /// option's value now — among them the one it chose for a value given
+    /// in its own words, a model preference it maps onto its list.
+    ConfigSet(Vec<SessionConfigOption>),
     /// The connection ended (process exit or protocol error).
     Closed(Option<String>),
 }
@@ -1971,7 +1975,7 @@ async fn serve_commands(
                 }
             }
             Command::SetConfigOption(config, value) => {
-                if let Err(e) = connection
+                let event = match connection
                     .send_request(SetSessionConfigOptionRequest::new(
                         session_id.clone(),
                         config,
@@ -1980,12 +1984,12 @@ async fn serve_commands(
                     .block_task()
                     .await
                 {
-                    let _ = event_tx
-                        .send(SessionEvent::CommandFailed {
-                            message: e.to_string(),
-                        })
-                        .await;
-                }
+                    Ok(response) => SessionEvent::ConfigSet(response.config_options),
+                    Err(e) => SessionEvent::CommandFailed {
+                        message: e.to_string(),
+                    },
+                };
+                let _ = event_tx.send(event).await;
             }
             Command::SetConfigBool(config, value) => {
                 use agent_client_protocol::v1::schema::SessionConfigOptionValue;

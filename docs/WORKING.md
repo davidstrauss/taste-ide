@@ -285,6 +285,13 @@ startup page's room list in `crates/taste-app/src/startup.rs`.
   ("exec container process `/run/podman-init`: Permission denied"). The
   next start of such an environment makes its container again
   (`podman run`), on the new init.
+- `SessionEvent::ConfigSet` (taste-acp) carries the agent's answer to a
+  `session/set_config_option`, every option's value as it now stands;
+  it used to be dropped. A chat's chosen model that its session does not
+  list as written is asked of the agent before it is called refused, and
+  the value the agent chose is adopted (`ChatPane::build_model_controls`):
+  claude-agent-acp maps "opus[1m]" itself, and stopped listing it once
+  Opus's only window was 1M. A match on `SessionEvent` needs the variant.
 
 ## Agents' background work, and ACP v2
 
