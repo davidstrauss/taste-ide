@@ -1645,6 +1645,10 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     // The environment's startup page (startup.rs): the checklist and the
     // log that take the editor's strip over while a start runs.
     let startup = crate::startup::StartupPage::new();
+    // The fleet, for its room list's Stop Now: every other page gets it in
+    // `startup_for`, and this one, made here, did not, so its Stop Now did
+    // nothing at all (2026-12-10).
+    startup.set_registry(environments.clone());
     // A page per environment, Personal's among them: selecting another
     // environment that is coming up shows ITS start, to watch (David,
     // 2026-09-23: "When I select another env that's coming up, show the

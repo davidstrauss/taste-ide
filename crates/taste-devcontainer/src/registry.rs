@@ -299,8 +299,9 @@ fn story_domain(
 /// set_keeper_door`]); without one, a folder whose lock is held is taken
 /// for a window's, and its VM is never stopped from here.
 pub trait KeeperDoor: Send + Sync {
-    /// Whether a keeper, rather than a window, holds `root`.
-    fn serving(&self, root: &Path) -> bool;
+    /// How long a keeper, rather than a window, has held `root`, which is
+    /// how long its window has been closed: `None` when none holds it.
+    fn serving_for(&self, root: &Path) -> Option<std::time::Duration>;
     /// Ask the keeper serving `root` to let it go, and wait a while for
     /// it to. Blocking.
     fn stand_down(&self, root: &Path);
@@ -519,6 +520,9 @@ pub struct EnvironmentRegistry {
     /// When this IDE first saw each other project's VM with no window,
     /// by domain ([`Self::room_vms`]).
     room_seen: Mutex<BTreeMap<String, std::time::Instant>>,
+    /// Why each VM's last stop for room did not happen, by domain, for its
+    /// row until it is tried again.
+    room_refused: Mutex<BTreeMap<String, String>>,
     /// Whether the environments on disk have been read back yet
     /// ([`Self::restored`]).
     restored: AtomicBool,
@@ -692,6 +696,7 @@ impl EnvironmentRegistry {
             stop_now: Mutex::new(BTreeSet::new()),
             room_wake: tokio::sync::Notify::new(),
             room_seen: Mutex::new(BTreeMap::new()),
+            room_refused: Mutex::new(BTreeMap::new()),
             restored: AtomicBool::new(false),
             vm_meters: Mutex::new(BTreeMap::new()),
             host_meter: Mutex::new(crate::host::HostMeter::default()),
@@ -1413,16 +1418,17 @@ impl EnvironmentRegistry {
         *self.keeper_door.lock().unwrap() = Some(door);
     }
 
-    /// Who holds `root`: nobody, a keeper, or a window. Blocking.
-    fn room_holder(&self, root: &Path) -> taste_core::RoomHolder {
+    /// Who holds `root` — nobody, a keeper, or a window — and, for a
+    /// keeper, how long it has, in seconds. Blocking.
+    fn room_holder(&self, root: &Path) -> (taste_core::RoomHolder, Option<u64>) {
         use taste_core::RoomHolder;
         if root.as_os_str().is_empty() || !taste_core::instance::held_elsewhere(root) {
-            return RoomHolder::Nobody;
+            return (RoomHolder::Nobody, None);
         }
         let door = self.keeper_door.lock().unwrap().clone();
-        match door {
-            Some(door) if door.serving(root) => RoomHolder::Keeper,
-            _ => RoomHolder::Window,
+        match door.and_then(|door| door.serving_for(root)) {
+            Some(serving) => (RoomHolder::Keeper, Some(serving.as_secs())),
+            None => (RoomHolder::Window, None),
         }
     }
 
@@ -1436,10 +1442,10 @@ impl EnvironmentRegistry {
     /// closed for [`crate::provision::SPOT_AFTER`] it is stopped for a
     /// project that needs the room (David, 2026-12-10: "After the IDE
     /// closes and some minutes elapse, consider them like 'spot'
-    /// instances"). How long it has been closed is the longer of what its
-    /// guest says and how long this IDE has seen it with no window — the
-    /// second because a guest still counting a stray client as the IDE
-    /// never says.
+    /// instances"). How long it has been closed is the longest of what its
+    /// guest says, how long a keeper has served it in its window's place,
+    /// and how long this IDE has seen it with no window — the guest's
+    /// count restarting with any stray client it takes for the IDE.
     pub async fn room_vms(&self) -> Vec<taste_core::RoomVm> {
         let pool = self.pool();
         let mine = crate::provision::vm_prefix(&self.workspace_root);
@@ -1459,13 +1465,13 @@ impl EnvironmentRegistry {
             .filter(|vm| vm.state.is_up() && !vm.domain.starts_with(&mine))
         {
             let root = vm.workspace_root.clone();
-            let holder = {
+            let (holder, kept_secs) = {
                 let registry = self.me.get().and_then(std::sync::Weak::upgrade);
                 match registry {
                     Some(registry) => {
                         tokio::task::spawn_blocking(move || registry.room_holder(&root))
                             .await
-                            .unwrap_or(taste_core::RoomHolder::Window)
+                            .unwrap_or((taste_core::RoomHolder::Window, None))
                     }
                     None => self.room_holder(&root),
                 }
@@ -1489,10 +1495,14 @@ impl EnvironmentRegistry {
                     )
                 }
             };
-            let closed_secs = match (status.as_ref().and_then(|s| s.left), unwatched) {
-                (Some(left), Some(seen)) => Some(left.max(seen)),
-                (left, seen) => left.or(seen),
-            };
+            // The longest of what says it: the guest's count restarts with
+            // any client it takes for the IDE, and this IDE's own begins
+            // only when it first looked; a keeper took over the moment its
+            // window closed.
+            let closed_secs = [status.as_ref().and_then(|s| s.left), unwatched, kept_secs]
+                .into_iter()
+                .flatten()
+                .max();
             let spot = crate::provision::SPOT_AFTER.as_secs();
             let stops_in_secs = match holder {
                 taste_core::RoomHolder::Window => None,
@@ -1506,6 +1516,7 @@ impl EnvironmentRegistry {
                 project: project_names(std::slice::from_ref(&vm)).remove(0),
                 memory_mib: memory.get(&vm.domain).copied().flatten(),
                 folder: vm.workspace_root.clone(),
+                refused: self.room_refused.lock().unwrap().get(&vm.domain).cloned(),
                 domain: vm.domain,
                 holder,
                 working,
@@ -1542,6 +1553,10 @@ impl EnvironmentRegistry {
                 .filter(|vm| vm.stops_in_secs == Some(0))
                 .collect();
             if !due.is_empty() {
+                // Said before it is done: a stop is up to a minute, and a
+                // Stop Now pressed with nothing changing reads as a button
+                // that does nothing.
+                self.events.publish(Event::RoomWait { vms: room.clone() });
                 for vm in due {
                     match self.stop_room_vm(pool, vm).await {
                         Ok(()) => stopped.push(vm.project.clone()),
@@ -1549,6 +1564,10 @@ impl EnvironmentRegistry {
                             tracing::warn!("{}: not stopped for room: {e:#}", vm.domain);
                             self.stop_now.lock().unwrap().remove(&vm.domain);
                             self.room_seen.lock().unwrap().remove(&vm.domain);
+                            self.room_refused
+                                .lock()
+                                .unwrap()
+                                .insert(vm.domain.clone(), format!("{e:#}"));
                         }
                     }
                 }
@@ -1634,7 +1653,7 @@ impl EnvironmentRegistry {
             if root.as_os_str().is_empty() {
                 return false;
             }
-            if let Some(door) = door.filter(|door| door.serving(&root)) {
+            if let Some(door) = door.filter(|door| door.serving_for(&root).is_some()) {
                 door.stand_down(&root);
             }
             taste_core::instance::held_elsewhere(&root)
@@ -1663,6 +1682,7 @@ impl EnvironmentRegistry {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         self.room_seen.lock().unwrap().remove(&vm.domain);
+        self.room_refused.lock().unwrap().remove(&vm.domain);
         taste_core::app_log::push(
             "info",
             "substrate",
@@ -1684,6 +1704,7 @@ impl EnvironmentRegistry {
     /// does it at once; otherwise — the start already refused — it is
     /// stopped here, and the start tried again.
     pub async fn stop_for_room(self: &Arc<Self>, domain: &str) -> Result<()> {
+        self.room_refused.lock().unwrap().remove(domain);
         self.stop_now.lock().unwrap().insert(domain.to_string());
         if self.waiting_for_room.load(Ordering::SeqCst) {
             self.room_wake.notify_one();

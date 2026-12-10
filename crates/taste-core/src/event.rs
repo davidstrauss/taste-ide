@@ -122,8 +122,11 @@ pub struct RoomVm {
     /// there, or it did not say.
     pub closed_secs: Option<u64>,
     /// When it is stopped for the room, in seconds from now; `None` for
-    /// one a window holds, which is not.
+    /// one a window holds, which is not. Zero while it is being stopped.
     pub stops_in_secs: Option<u64>,
+    /// Why its last stop for the room did not happen, until it is tried
+    /// again.
+    pub refused: Option<String>,
 }
 
 /// Who a migration notice is for (`taste_devcontainer::migration`).

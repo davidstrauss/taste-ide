@@ -1132,8 +1132,10 @@ impl StartupPage {
                 .use_markup(false)
                 .build();
             if vm.holder != taste_core::RoomHolder::Window {
+                let stopping = vm.stops_in_secs == Some(0);
                 let button = gtk::Button::builder()
-                    .label("Stop Now")
+                    .label(if stopping { "Stopping…" } else { "Stop Now" })
+                    .sensitive(!stopping)
                     .valign(gtk::Align::Center)
                     .build();
                 let weak = Rc::downgrade(self);
@@ -1492,6 +1494,7 @@ impl StartupPage {
                         holder,
                         working: None,
                         closed_secs: closed,
+                        refused: None,
                         stops_in_secs: closed.map(|closed| {
                             taste_devcontainer::provision::SPOT_AFTER
                                 .as_secs()
@@ -1773,10 +1776,16 @@ fn room_words(vm: &taste_core::RoomVm) -> String {
             .clone()
             .unwrap_or_else(|| "nothing at work in it".to_string()),
     );
-    if let Some(secs) = vm.stops_in_secs {
-        words.push(format!("stopped {}", in_words(secs)));
+    match vm.stops_in_secs {
+        Some(0) => words.push("being stopped".to_string()),
+        Some(secs) => words.push(format!("stopped {}", in_words(secs))),
+        None => {}
     }
-    sentence_case(&words.join(" · "))
+    let line = words.join(" · ");
+    match &vm.refused {
+        Some(why) => format!("Not stopped: {why} · {line}"),
+        None => sentence_case(&line),
+    }
 }
 
 fn sentence_case(text: &str) -> String {
@@ -1874,6 +1883,44 @@ mod tests {
             assert_eq!(page.row(Step::Files).status.get(), Status::Done);
             assert_eq!(page.row(Step::Place).status.get(), Status::Active);
         });
+    }
+
+    /// A room row says when its VM is stopped, that it is being stopped,
+    /// and, after a stop that did not happen, why.
+    #[test]
+    fn a_room_row_says_when_and_why_not() {
+        assert_eq!(super::in_words(0), "now");
+        assert_eq!(super::in_words(45), "in under a minute");
+        assert_eq!(super::in_words(60), "in 1 minute");
+        assert_eq!(super::in_words(536), "in 9 minutes");
+        let mut vm = taste_core::RoomVm {
+            domain: "taste-0-remise".into(),
+            folder: "/p/remise".into(),
+            project: "remise".into(),
+            memory_mib: Some(10_650),
+            holder: taste_core::RoomHolder::Keeper,
+            working: None,
+            closed_secs: Some(150),
+            stops_in_secs: Some(450),
+            refused: None,
+        };
+        assert_eq!(
+            super::room_words(&vm),
+            "10.4 GiB · window closed 2 minutes ago · a keeper serving its agents · \
+             nothing at work in it · stopped in 8 minutes"
+        );
+        vm.stops_in_secs = Some(0);
+        assert!(super::room_words(&vm).ends_with("· being stopped"));
+        vm.refused = Some("remise is open in an IDE, which stops its VM itself".into());
+        assert!(super::room_words(&vm)
+            .starts_with("Not stopped: remise is open in an IDE, which stops its VM itself · "));
+        vm.holder = taste_core::RoomHolder::Window;
+        vm.refused = None;
+        vm.stops_in_secs = None;
+        assert_eq!(
+            super::room_words(&vm),
+            "10.4 GiB · open in another window · nothing at work in it"
+        );
     }
 
     /// A Compose project starts and stops several containers, and the

@@ -3165,9 +3165,10 @@ is shouted, but nothing runs either. The rows say what is missing, and
   have to wait, let the IDE do that and keep me informed. Let me override
   it, too"). A VM open in another window is listed and waited on, and
   never stopped from here: its window closing starts its clock. How long a
-  window has been closed is the longer of what its guest says and how long
-  this IDE has seen the VM with no window, because a guest that takes a
-  stray client for the IDE never says. Those strays were real: until
+  window has been closed is the longest of what its guest says, how long a
+  keeper has served it in the window's place (its hello's time), and how
+  long this IDE has seen the VM with no window, because a guest's count
+  restarts with any stray client it takes for the IDE. Those strays were real: until
   2026-12-10 the IDE's followers of a container's logs and events
   (`podman logs --follow`, `podman events --stream`) outlived a window
   that quit, reparented to systemd, and held their guests "IDE here" for

@@ -98,8 +98,12 @@ pub fn hello(root: &Path) -> Option<Hello> {
 pub struct Door;
 
 impl taste_devcontainer::KeeperDoor for Door {
-    fn serving(&self, root: &Path) -> bool {
-        hello(root).is_some_and(|hello| hello.phase != WAITING)
+    /// From its hello's time: written "serving" once, as the keeper takes
+    /// the folder from the window that closed.
+    fn serving_for(&self, root: &Path) -> Option<Duration> {
+        hello(root).filter(|hello| hello.phase != WAITING)?;
+        let written = std::fs::metadata(hello_path(root)).ok()?.modified().ok()?;
+        Some(written.elapsed().unwrap_or_default())
     }
 
     fn stand_down(&self, root: &Path) {
