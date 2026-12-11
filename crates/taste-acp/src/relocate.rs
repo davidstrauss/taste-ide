@@ -608,6 +608,19 @@ const CLAUDE_MESSAGE_HOOK_FILE: &str = "taste-ide-messages.cjs";
 /// asks of injected context. Fails open, and quickly: an IDE that does not
 /// answer within four seconds, or answers with nothing, adds nothing, and
 /// the message is sent after the turn as before.
+///
+/// Only the main agent's own tool calls take a message. The hook fires for
+/// a subagent's tool calls too, and one that took the message put it in
+/// the subagent's context and nowhere else: the user's "Pls cancel it" went
+/// to the subagent it was about, which stopped, and the agent the user was
+/// talking to said the message never came through this chat (David,
+/// 2026-12-10: "The agent keeps thinking it got messages from me through
+/// some sort of operational channel instead of in a normal way"). Claude
+/// Code's hook input carries `agent_id` only when the hook fires within a
+/// subagent (`BaseHookInput`, "Use this field (not agent_type) to
+/// distinguish subagent calls from main-thread calls"), so a call that has
+/// one asks the IDE for nothing, and the message waits for the main
+/// agent's next tool call, or the turn's end.
 const CLAUDE_MESSAGE_HOOK: &str = r#"'use strict';
 // The IDE's message hook (taste-ide): after each tool call, the user's
 // messages waiting behind the turn, for the next step. Rewritten by the IDE
@@ -625,39 +638,54 @@ const finish = (text) => {
   process.exit(0);
 };
 setTimeout(() => finish(''), 4000);
+// What Claude Code says about the call, on stdin: `agent_id` is there only
+// for a subagent's, which leaves the messages for the main agent.
+let input = '';
+process.stdin.on('data', (data) => { input += data; });
+process.stdin.on('error', () => ask());
+process.stdin.on('end', () => {
+  let call = {};
+  try { call = JSON.parse(input); } catch (e) {}
+  if (call && call.agent_id) finish(''); else ask();
+});
 const words = (messages) => {
   const head = messages.length === 1
     ? 'The user sent this message while you were working on this turn. It reached you here, at your next step, rather than after the turn:'
     : `The user sent these ${messages.length} messages while you were working on this turn, in this order. They reached you here, at your next step, rather than after the turn:`;
   return head + '\n\n' + messages.join('\n\n---\n\n');
 };
-const socket = net.connect(process.argv[2]);
-socket.on('error', () => finish(''));
-socket.on('connect', () => {
-  socket.write(JSON.stringify({
-    jsonrpc: '2.0', id: 1, method: 'tools/call',
-    params: { name: 'TAKE_TOOL', arguments: {} },
-  }) + '\n');
-});
-let buffered = '';
-socket.on('data', (data) => {
-  buffered += data;
-  let end;
-  while ((end = buffered.indexOf('\n')) >= 0) {
-    const line = buffered.slice(0, end);
-    buffered = buffered.slice(end + 1);
-    try {
-      const reply = JSON.parse(line);
-      if (reply.id !== 1) continue;
-      const text = reply.result && reply.result.content && reply.result.content[0]
-        && reply.result.content[0].text;
-      const messages = text ? JSON.parse(text).messages : [];
-      finish(messages && messages.length ? words(messages) : '');
-    } catch (e) {
-      finish('');
+let asked = false;
+const ask = () => {
+  if (asked || done) return;
+  asked = true;
+  const socket = net.connect(process.argv[2]);
+  socket.on('error', () => finish(''));
+  socket.on('connect', () => {
+    socket.write(JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'TAKE_TOOL', arguments: {} },
+    }) + '\n');
+  });
+  let buffered = '';
+  socket.on('data', (data) => {
+    buffered += data;
+    let end;
+    while ((end = buffered.indexOf('\n')) >= 0) {
+      const line = buffered.slice(0, end);
+      buffered = buffered.slice(end + 1);
+      try {
+        const reply = JSON.parse(line);
+        if (reply.id !== 1) continue;
+        const text = reply.result && reply.result.content && reply.result.content[0]
+          && reply.result.content[0].text;
+        const messages = text ? JSON.parse(text).messages : [];
+        finish(messages && messages.length ? words(messages) : '');
+      } catch (e) {
+        finish('');
+      }
     }
-  }
-});
+  });
+};
 "#;
 
 #[cfg(test)]
@@ -1120,6 +1148,62 @@ mod tests {
             .unwrap();
         assert!(out.status.success());
         assert!(out.stdout.is_empty());
+        // A subagent's tool call, as Claude Code describes it on stdin: the
+        // IDE is not asked, so a waiting message stays for the main agent.
+        let socket = dir.path().join("subagent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let call = |input: &serde_json::Value| {
+            let mut child = std::process::Command::new("node")
+                .arg(&hook)
+                .arg(&socket)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let out = call(&serde_json::json!({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "agent_id": "a7f3", "agent_type": "general-purpose",
+        }));
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty());
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            listener.accept().is_err(),
+            "a subagent's tool call asked the IDE for the user's messages"
+        );
+        // The main agent's own, with the same input otherwise, does ask.
+        let asker = std::thread::spawn(move || call_main(&hook, &socket));
+        listener.set_nonblocking(false).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        drop(stream);
+        assert!(asker.join().unwrap().status.success());
+    }
+
+    fn call_main(hook: &std::path::Path, socket: &std::path::Path) -> std::process::Output {
+        use std::io::Write;
+        let mut child = std::process::Command::new("node")
+            .arg(hook)
+            .arg(socket)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "Bash" });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
     }
 
     /// The merge, run by node against a home of its own: the rules join

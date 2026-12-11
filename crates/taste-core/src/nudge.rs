@@ -18,9 +18,11 @@
 //!
 //! Claude Code needs neither: the IDE installs a hook of Claude Code's own
 //! (`PostToolUse`, its documented `additionalContext`) that, after each of
-//! the agent's tool calls — its own tools as well as the IDE's — takes the
-//! messages waiting behind the turn ([`TAKE_TOOL`]) and puts them beside
-//! the tool's result, for the agent's next step. The message is read within
+//! the agent's tool calls — its own tools as well as the IDE's, and the
+//! main agent's only, never a subagent's, which would keep the message
+//! from the agent the user is talking to — takes the messages waiting
+//! behind the turn ([`TAKE_TOOL`]) and puts them beside the tool's result,
+//! for the agent's next step. The message is read within
 //! the turn, as Claude Code's own editor integrations deliver it, and never
 //! sent again after it. A message with an attachment, or one sent while the
 //! agent makes no further tool call, still waits for the turn to end; other

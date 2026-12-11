@@ -302,6 +302,11 @@ startup page's room list in `crates/taste-app/src/startup.rs`.
   shell draw a redraw over its line. A new consumer of
   `Event::DevcontainerLog` or `ContainerOutput` that shows the text reads
   it through `redraw::read`, which strips the marks.
+- The `PostToolUse` message hook (`relocate::CLAUDE_MESSAGE_HOOK`) reads
+  its stdin and takes the user's waiting messages only for a main-thread
+  tool call: one with `agent_id` is a subagent's, and the message waits
+  for the main agent. A subagent used to take it, which put a mid-turn
+  "cancel" in the subagent and nowhere else.
 - A chat's loading page spins only while the agent itself starts
   (`Loading::starting`); while its environment comes up it says "Claude
   Code is not running yet" and why, with nothing turning.
