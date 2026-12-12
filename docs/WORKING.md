@@ -502,9 +502,14 @@ user's or the agent's: `policy::write_allowed(root, path)` takes no mode,
 binds the checkout writable with no `.devcontainer/` bind over it (so
 every baseline container's config hash changes once and it rebuilds),
 the file tree's locks and `TASTE_PROBE_WATCH_SAFE` are gone, and
-`ide_write_policy` answers the whole workspace but `.git`. The startup
-tab is never pinned, and closes while busy. Do not add a mode-dependent
-write check back (CLAUDE.md → "The modes say what runs").
+`ide_write_policy` answers the whole workspace. The startup tab is never
+pinned, and closes while busy. Do not add a mode-dependent write check
+back (CLAUDE.md → "The modes say what runs"). Found the same day: the
+guidance's "writes the whole checkout but its .git" (revision 36) was
+read by an agent as "you cannot commit", and it stopped committing;
+revision 37 says git commits through `ide_exec` as usual, and nothing
+agent-facing says "but its .git". Say what an agent may do, not the
+exception a tool makes.
 
 **For the sync stream, found 2026-12-11:** a schedule the simulation
 reaches fails every pass after it with "snapshotting …/checkout: fatal:

@@ -489,7 +489,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 36;
+pub const GUIDANCE_REVISION: u32 = 37;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -577,7 +577,7 @@ fn compose_guidance(env: &EnvironmentId, memory: Option<&str>) -> String {
              means yours. The environment tool says which one you are in, what is \
              writable, and what to do next; call it first, and again after any refusal. \
              Either mode, the project's container or the IDE's baseline (safe mode), \
-             writes the whole checkout but its .git. \
+             writes the whole checkout, and git commits through ide_exec as usual. \
              You are confined outside the IDE's process space (see \
              $TASTE_IDE_CONFINEMENT) — never infer IDE state from your own /proc; ask \
              the environment tool instead (it answering at all proves the IDE is alive). \
@@ -2295,8 +2295,7 @@ impl McpServer {
             tool(
                 "ide_write_policy",
                 "What is writable in this environment, and the devcontainer conventions. \
-                 Call it when a write fails: the whole checkout is writable but its .git, \
-                 in every mode.",
+                 Call it when a write fails: the whole checkout is writable in every mode.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -3104,10 +3103,7 @@ impl McpServer {
             "ide_write_policy" => {
                 let safe_mode = self.safe_mode(env)?;
                 let root = self.checkout_path(env)?;
-                let writable = vec![format!(
-                    "{} (the whole workspace but its .git)",
-                    root.display()
-                )];
+                let writable = vec![format!("{} (the whole workspace)", root.display())];
                 let path_check = args["path"].as_str().map(|raw| {
                     let requested = PathBuf::from(raw);
                     let path = if requested.is_absolute() {
@@ -3129,7 +3125,8 @@ impl McpServer {
                     "philosophy": "taste-ide runs all work in a container. When the project's \
                         own devcontainer is not the one running, the IDE's baseline container \
                         stands in (safe mode), and the work goes on there: the whole workspace \
-                        is writable but its .git, in either mode. The home directory is never \
+                        is writable in either mode, and git commits through ide_exec as usual \
+                        (the file tools leave .git itself to git). The home directory is never \
                         writable, and remote git is the IDE's to reach (git_fetch), never \
                         yours, in every mode.",
                     "conventions": format!("Devcontainer house style: base the image on a \
@@ -6588,8 +6585,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "ea2118c92ddb12ffa011935d5aa2e7f00f4a219e9de52463d4a5bf61e6ca68a1";
-        const AT_REVISION: u32 = 36;
+            "1dbbf4acf1e15b3a93f9339f81d8f5d4b4521e86d2ee65202cec47e3c29a844f";
+        const AT_REVISION: u32 = 37;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"

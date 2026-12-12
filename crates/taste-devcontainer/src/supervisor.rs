@@ -2839,8 +2839,11 @@ impl Supervisor {
         };
         // The same in every mode since 2026-12-12 (David: "this ends the
         // general restrictions during safe mode"); said anyway, since an
-        // agent briefed under the old rule is told the new one here.
-        let writable = "the whole checkout but its .git".to_string();
+        // agent briefed under the old rule is told the new one here. Said
+        // without "but its .git", which an agent read as "you cannot
+        // commit" (2026-12-12): git writes its own directory through
+        // ide_exec as it always has.
+        let writable = "the whole checkout".to_string();
         let passed_over = self.config_passed_over();
         let failure = match &state {
             SupervisorState::Failed { message } => Some(format!("the build failed: {message}")),
@@ -8140,10 +8143,7 @@ mod tests {
         let fresh = supervisor.situation();
         assert_eq!(fresh.mode, "safe");
         assert!(fresh.failure.is_none(), "{fresh:?}");
-        assert_eq!(
-            fresh.writable, "the whole checkout but its .git",
-            "{fresh:?}"
-        );
+        assert_eq!(fresh.writable, "the whole checkout", "{fresh:?}");
         assert!(fresh.next.contains("devcontainer_reload"), "{fresh:?}");
         // A failed build is named, and the log is where to look.
         supervisor.set_state_for_tests(SupervisorState::Failed {
