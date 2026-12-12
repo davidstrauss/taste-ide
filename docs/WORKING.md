@@ -450,6 +450,16 @@ the switch is an environment variable of the exec, inside it.
 
 ## Proposed, not approved
 
+- **Bring-up in the background** ([spikes/async-bringup.md](spikes/async-bringup.md),
+  2026-12-11, asked for by David and awaiting his four decisions there):
+  the window usable from the first frame, builds beside the running
+  container and a swap at the agent's quiet point, an agent in a
+  network-less micro-VM before the workspace VM is up (retiring the bwrap
+  rung, sandbox-host-side batch 4), and host-side egress for the
+  workspace VM (batch 8). Touches `reload_locked_with`, `place_primary`,
+  `Editor::show_startup`, `chat::container_gate`, and `sandbox::wrap`;
+  nothing is built yet.
+
 Ideas the review of 2026-12-06 raised that David has NOT approved
 ("Put 4 as unapproved"). Do not build them; they are here so nobody
 proposes them again as new.
