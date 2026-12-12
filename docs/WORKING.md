@@ -494,6 +494,13 @@ folder replica go through `cli::Git` since (constrained, `flatpak-spawn`
 inside the Flatpak, confined when held). Keep any new host git on
 `cli::Git`.
 
+**For every stream, 2026-12-12:** the USER's writes lock only under the
+baseline now (`ExecContext::holds_user_to_safe_scope`): the file tree's
+locks and file operations, and the editor's saves, ask it, and the editor
+asks it of the tab's environment at each save rather than recording a
+mode when the tab opened. The agent's writes still ask `!is_container()`.
+A new user-side write gate asks the former, never the latter.
+
 **For the sync stream, found 2026-12-11:** a schedule the simulation
 reaches fails every pass after it with "snapshotting …/checkout: fatal:
 'tpl/.git' not recognized as a git repository": mid-pass, the checkout

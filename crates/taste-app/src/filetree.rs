@@ -2436,7 +2436,7 @@ impl FileTree {
             check_anchor: RefCell::new(None),
             shift_click: std::cell::Cell::new(false),
             stash_discard: RefCell::new(None),
-            container_mode: std::cell::Cell::new(workspace.exec.is_container()),
+            container_mode: std::cell::Cell::new(!workspace.exec.holds_user_to_safe_scope()),
             commit_overlay,
             commit_blocker,
             pane: std::cell::Cell::new(PaneKind::None),
@@ -3098,16 +3098,19 @@ impl FileTree {
         self.watching.borrow().is_some()
     }
 
-    /// The checkout on screen is in safe mode: its own environment's
-    /// container is not running, so only devcontainer setup and workspace
-    /// dotfiles may be written there (`taste_core::policy::write_allowed`).
+    /// The checkout on screen is in safe mode: its own environment runs
+    /// the baseline in place of the project's config, so only devcontainer
+    /// setup and workspace dotfiles may be written there
+    /// (`taste_core::policy::write_allowed`). No container at all — a
+    /// start under way, a stop — locks nothing
+    /// (`ExecContext::holds_user_to_safe_scope`).
     /// Personal's, or another environment's — the locks are the one
     /// restriction every environment keeps (David, 2026-10-26: "The locks
     /// should still work for safe mode").
     fn safe_mode_here(&self) -> bool {
         match self.watching.borrow().as_ref() {
-            Some(aim) => !aim.exec.is_container(),
-            None => !self.workspace.exec.is_container(),
+            Some(aim) => aim.exec.holds_user_to_safe_scope(),
+            None => self.workspace.exec.holds_user_to_safe_scope(),
         }
     }
 
@@ -10344,7 +10347,7 @@ impl FileTree {
         }
 
         // The lock, for safe mode: the checkout on screen's own
-        // environment has no container running. Another environment's is
+        // environment runs the baseline. Another environment's is
         // otherwise the user's to edit as Personal's is (David, 2026-10-26:
         // "drop all the user restrictions for other envs"; "The locks
         // should still work for safe mode").

@@ -138,14 +138,14 @@ struct EditorPage {
     /// How this file's bytes are reached: this host's filesystem, or the
     /// service of the VM its checkout is in.
     files: Files,
-    /// Another environment's checkout's mode, for the write policy, as it
-    /// was when the tab opened; `None` for the workspace's own file, whose
-    /// mode is asked at each write ([`Editor::safe_mode_of`]). Captured for
-    /// those too, it outlived the moment: a tab opened while the safe-mode
-    /// baseline stood in at startup went on refusing saves as "read-only in
-    /// safe mode" after the project's container came up (David,
-    /// 2026-10-05: "But I'm not in safe mode").
-    origin_safe_mode: Option<bool>,
+    /// Another environment's checkout's mode, for the write policy, asked
+    /// at each write ([`Editor::safe_mode_of`]); `None` for the
+    /// workspace's own file, whose mode is the workspace's. A mode
+    /// captured when the tab opened outlived the moment: a tab opened while
+    /// the safe-mode baseline stood in at startup went on refusing saves as
+    /// "read-only in safe mode" after the project's container came up
+    /// (David, 2026-10-05: "But I'm not in safe mode").
+    origin_mode: Option<Mode>,
     /// Set when this tab is a REVIEW of a branch rather than a file on
     /// disk: the two sides come out of the object database, and there is
     /// nothing here to save, reload or edit.
@@ -373,9 +373,39 @@ pub fn tab_set_of(
     }
 }
 
-/// Which environment owns a file, the checkout it lives in, and whether
-/// that checkout is in safe mode.
-type FileOwner = (taste_core::environment::EnvironmentId, PathBuf, bool);
+/// Which environment owns a file, the checkout it lives in, and how that
+/// checkout's mode is asked.
+type FileOwner = (taste_core::environment::EnvironmentId, PathBuf, Mode);
+
+/// How a checkout's mode is asked for the write policy: of its
+/// environment's exec target at the moment of the write, never as it was
+/// when something was opened.
+#[derive(Clone)]
+enum Mode {
+    Exec(taste_core::ExecContext),
+    /// The probe's stand-in environment, which is never in safe mode.
+    Writable,
+}
+
+impl Mode {
+    /// Whether the user's writes are held to the safe-mode scope: only
+    /// under the baseline (`ExecContext::holds_user_to_safe_scope`).
+    fn user_safe(&self) -> bool {
+        match self {
+            Mode::Exec(exec) => exec.holds_user_to_safe_scope(),
+            Mode::Writable => false,
+        }
+    }
+
+    /// Whether an agent's writes are: whenever the project's own container
+    /// is not the one in force.
+    fn agent_safe(&self) -> bool {
+        match self {
+            Mode::Exec(exec) => !exec.is_container(),
+            Mode::Writable => false,
+        }
+    }
+}
 
 /// What an open resolved *before* it reached the main thread.
 ///
@@ -1917,7 +1947,7 @@ impl Editor {
         // fabricated is the binding — the tab, the badge and the refusal to
         // save are the real ones, driven by the real field.
         if let Some(env) = self.probe_owner.borrow().clone() {
-            return Checkouts::Probe((env, self.workspace.root().to_path_buf(), false));
+            return Checkouts::Probe((env, self.workspace.root().to_path_buf(), Mode::Writable));
         }
         let Some(environments) = self.environments.borrow().clone() else {
             return Checkouts::Real(Vec::new());
@@ -1930,7 +1960,7 @@ impl Editor {
                     (
                         supervisor.id().clone(),
                         supervisor.checkout().path().to_path_buf(),
-                        !supervisor.exec().is_container(),
+                        Mode::Exec(supervisor.exec().clone()),
                     )
                 })
                 .collect(),
@@ -4582,7 +4612,7 @@ impl Editor {
                 .map(|(_, root, _)| root.clone())
                 .unwrap_or_else(|| self.workspace.checkout_path()),
             files: files_among(path, &self.access()),
-            origin_safe_mode: owner.as_ref().map(|(_, _, safe_mode)| *safe_mode),
+            origin_mode: owner.as_ref().map(|(_, _, mode)| mode.clone()),
             review,
             judgment,
             notebook: RefCell::new(None),
@@ -5274,7 +5304,7 @@ impl Editor {
         // write. An agent in `calm-1` writing a file it has not asked the
         // user to open still writes inside `calm-1`.
         let (root, safe_mode) = match self.owning_environment(path) {
-            Some((_, root, safe_mode)) => (root, safe_mode),
+            Some((_, root, mode)) => (root, mode.agent_safe()),
             None => (
                 self.workspace.checkout_path(),
                 !self.workspace.exec.is_container(),
@@ -5551,12 +5581,14 @@ impl Editor {
         }
     }
 
-    /// The mode a write to this tab's file is judged under, now: the
-    /// workspace's own as it stands at this moment, or another
-    /// environment's as the tab recorded it.
+    /// The mode the user's write to this tab's file is judged under, now:
+    /// its environment's as it stands at this moment, which locks only
+    /// under the baseline (`ExecContext::holds_user_to_safe_scope`).
     fn safe_mode_of(&self, page: &EditorPage) -> bool {
-        page.origin_safe_mode
-            .unwrap_or_else(|| !self.workspace.exec.is_container())
+        match &page.origin_mode {
+            Some(mode) => mode.user_safe(),
+            None => self.workspace.exec.holds_user_to_safe_scope(),
+        }
     }
 
     /// Save on the USER's behalf (Ctrl+S, save-and-close). Another

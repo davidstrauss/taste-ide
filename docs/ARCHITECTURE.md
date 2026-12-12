@@ -148,6 +148,15 @@ the container can never disagree:
   and carries the start/rebuild/retry action; the file tree shows locks on
   out-of-scope rows; the editor refuses out-of-scope saves.
 
+  **The user's locks are the baseline's.** With no container at all — a
+  cold start building the project's config, a rebuild between containers,
+  an environment stopped — nothing has said the config is wrong, and the
+  user's own writes are not held to the scope
+  (`ExecContext::holds_user_to_safe_scope`; David, 2026-12-12, of saves
+  refused during a cold start: "Yes", to allowing them). The agent's are,
+  as before: `write_allowed` is asked with `!is_container()` for it, and an
+  agent with no container has nowhere to work from in any case.
+
   **Exec exists in safe mode**, which is the change the baseline made.
   "No exec in safe mode" was *derived* from there being no container — the
   only target would have been the host — and was never the principle
