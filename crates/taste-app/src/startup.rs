@@ -1218,7 +1218,8 @@ impl StartupPage {
     }
 
     /// Whether a step of the start on the page failed: its tab, no longer
-    /// busy, is marked for attention and may be closed (`Editor::show_startup`).
+    /// busy, is marked for attention, and offered again if it was closed
+    /// (`Editor::show_startup`).
     pub fn failed(&self) -> bool {
         self.underway.get()
             && self

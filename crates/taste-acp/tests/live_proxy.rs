@@ -168,7 +168,6 @@ async fn live_proxy_roundtrip() {
         home,
         None,
         None,
-        false,
         None,
         None,
     )

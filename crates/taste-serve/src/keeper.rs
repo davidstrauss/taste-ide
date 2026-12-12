@@ -548,7 +548,6 @@ async fn target_for(
         workspace_root: core.workspace.root().to_path_buf(),
         home_volume: aim.home_volume,
         relocation,
-        safe_mode: aim.safe_mode,
         auto_approve: entry.auto_approve,
     })
 }

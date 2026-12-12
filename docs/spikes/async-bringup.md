@@ -317,11 +317,14 @@ Each batch passes the gate on its own and is useful on its own.
    between the seed and the first pass (`sync_sim`, "during placement",
    on a random stream of its own so every seed's schedule is unchanged).
    *2026-12-12:* the Flatpak's own git, run only confined (the manifest's
-   `git` module); and the user's saves while nothing runs — the tree's
-   locks and the editor's refusals come with the baseline alone
-   (`ExecContext::holds_user_to_safe_scope`, ARCHITECTURE → "The user's
-   locks are the baseline's"), so a cold start's files are editable from
-   the first frame, as this part's title promises.
+   `git` module); safe mode's write scope gone for the user and the agent
+   alike (`policy::write_allowed` asks no mode, the baseline binds the
+   checkout writable, the tree's locks are gone; David: "this ends the
+   general restrictions during safe mode -- becoming basically a
+   non-devcontainer mode"), so a cold start's files are editable from the
+   first frame; and the start's tab holding nothing: never pinned,
+   closable while busy and kept closed for that start, offered again on a
+   failure ("and any exclusivity for the env build tab").
 2. **Prepare beside, then swap**, for rebuilds of a running environment:
    `reload_locked_with` split, the staging container, the quiet-point
    wait, the swap and its way back, the build's envelope, batch 1 for

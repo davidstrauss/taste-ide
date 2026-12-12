@@ -74,7 +74,6 @@ pub struct Target {
     pub home_volume: String,
     /// The agent's container and its host.
     pub relocation: Relocation,
-    pub safe_mode: bool,
     /// The chat's own auto-approve, as it was left.
     pub auto_approve: bool,
 }
@@ -327,7 +326,6 @@ impl Keep {
             },
             Some(target.relocation),
             None,
-            target.safe_mode,
             Some(restore),
             None,
         ) {

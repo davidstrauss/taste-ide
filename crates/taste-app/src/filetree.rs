@@ -682,9 +682,6 @@ pub struct FileTree {
     /// The Stashed view's discard, held to confirm: kept here because the
     /// button holds itself only weakly, for as long as its pane stands.
     stash_discard: RefCell<Option<Rc<crate::holdbutton::HoldButton>>>,
-    /// Mode the rows were last styled for (container vs safe): a flip must
-    /// restyle the read-only locks even when git status is unchanged.
-    container_mode: std::cell::Cell<bool>,
     /// The commit composer wrapped with its partial-selection blocker;
     /// parented into the intervention pane while the Staged view is open.
     commit_overlay: gtk::Overlay,
@@ -938,9 +935,6 @@ struct RowHandle {
     /// The state the row is currently PAINTED as, which is what a restyle
     /// diffs against — not what the status map said at any other moment.
     state: std::cell::Cell<FileState>,
-    /// The row carries a lock. Its dim-label is the lock's, not the Ignored
-    /// state's, so leaving Ignored must not un-dim it.
-    locked: bool,
     label: glib::WeakRef<gtk::Label>,
     badge: glib::WeakRef<gtk::Label>,
     /// Whether the row syncs by a rule of its own, which its badge says
@@ -1004,8 +998,7 @@ pub(crate) const REFRESH_COALESCE: std::time::Duration = std::time::Duration::fr
 /// checkout wherever it is, the files service that reads it, and the
 /// repository on this host holding its refs (its peer, or the clone
 /// itself while a checkout is local), and its execution target, which
-/// says whether its own container runs — the safe-mode locks are that
-/// environment's, as Personal's are Personal's.
+/// says whether its own container runs.
 #[derive(Clone)]
 pub struct Aim {
     pub env: taste_core::environment::EnvironmentId,
@@ -2436,7 +2429,6 @@ impl FileTree {
             check_anchor: RefCell::new(None),
             shift_click: std::cell::Cell::new(false),
             stash_discard: RefCell::new(None),
-            container_mode: std::cell::Cell::new(!workspace.exec.holds_user_to_safe_scope()),
             commit_overlay,
             commit_blocker,
             pane: std::cell::Cell::new(PaneKind::None),
@@ -3096,22 +3088,6 @@ impl FileTree {
     /// IDE's own log is the same everywhere — so those ask it.
     fn watching_other(&self) -> bool {
         self.watching.borrow().is_some()
-    }
-
-    /// The checkout on screen is in safe mode: its own environment runs
-    /// the baseline in place of the project's config, so only devcontainer
-    /// setup and workspace dotfiles may be written there
-    /// (`taste_core::policy::write_allowed`). No container at all — a
-    /// start under way, a stop — locks nothing
-    /// (`ExecContext::holds_user_to_safe_scope`).
-    /// Personal's, or another environment's — the locks are the one
-    /// restriction every environment keeps (David, 2026-10-26: "The locks
-    /// should still work for safe mode").
-    fn safe_mode_here(&self) -> bool {
-        match self.watching.borrow().as_ref() {
-            Some(aim) => aim.exec.holds_user_to_safe_scope(),
-            None => self.workspace.exec.holds_user_to_safe_scope(),
-        }
     }
 
     /// Aim the tree and the git views at an environment's checkout, or
@@ -5876,15 +5852,12 @@ impl FileTree {
     // --- file operations ---------------------------------------------------
 
     fn file_op_allowed(&self, path: &Path) -> bool {
-        let safe_mode = self.safe_mode_here();
-        taste_core::policy::write_allowed(&self.policy_root(), safe_mode, path)
+        taste_core::policy::write_allowed(&self.policy_root(), path)
     }
 
     fn op_denied_dialog(&self) {
         self.workspace.events.publish(Event::Toast(
-            "Read-only until the project's environment is running — only devcontainer \
-             setup and workspace dotfiles are editable"
-                .into(),
+            "Only files inside the project, outside its .git, can be changed".into(),
         ));
     }
 
@@ -7010,13 +6983,9 @@ impl FileTree {
         self.git_refused_since.borrow_mut().take();
         let is_repo = snapshot.is_some();
         let from_folder = snapshot.as_ref().is_some_and(|s| s.folder);
-        // A safe ↔ container flip restyles every row (the read-only locks)
-        // even when git status is identical — starting the devcontainer
-        // must not leave stale locks behind. So does the checkout's
-        // arrival in the VM, which gives the rows their git actions.
-        let container_mode = !self.safe_mode_here();
-        let mode_changed = (self.container_mode.replace(container_mode) != container_mode)
-            | (self.from_folder.replace(from_folder) != from_folder);
+        // The checkout's arrival in the VM restyles every row even when git
+        // status is identical: it gives the rows their git actions.
+        let mode_changed = self.from_folder.replace(from_folder) != from_folder;
         // Both arms assign it; no initializer, so a dead one can't hide.
         let unchanged;
         // Nothing but git state moved, so the rows that moved can be
@@ -10346,28 +10315,6 @@ impl FileTree {
             }
         }
 
-        // The lock, for safe mode: the checkout on screen's own
-        // environment runs the baseline. Another environment's is
-        // otherwise the user's to edit as Personal's is (David, 2026-10-26:
-        // "drop all the user restrictions for other envs"; "The locks
-        // should still work for safe mode").
-        let safe_mode = self.safe_mode_here();
-        let lock_reason = (safe_mode
-            && !taste_core::policy::write_allowed(&self.policy_root(), true, &node.path))
-        .then(|| {
-            "Read-only until the project's environment is running — only devcontainer setup \
-             and workspace dotfiles are editable"
-                .to_string()
-        });
-        let locked = lock_reason.is_some();
-        if let Some(reason) = lock_reason {
-            let lock = gtk::Image::from_icon_name("system-lock-screen-symbolic");
-            lock.add_css_class("dim-label");
-            lock.set_tooltip_text(Some(&reason));
-            row.append(&lock);
-            label.add_css_class("dim-label");
-        }
-
         // Addressable from here on: a later status tick restyles this row
         // rather than building another one over it.
         {
@@ -10381,7 +10328,6 @@ impl FileTree {
             let handle = RowHandle {
                 is_dir: node.is_dir,
                 state: std::cell::Cell::new(state),
-                locked,
                 label: label.downgrade(),
                 badge: badge_label.downgrade(),
                 own: std::cell::Cell::new(own),
@@ -11694,16 +11640,13 @@ impl FileTree {
         let root = self.workspace.root().to_path_buf();
         // Its own container running, said outright rather than inherited
         // from wherever the probe runs — a probe in the devcontainer reads
-        // `/run/.containerenv` as one — or, with
-        // `TASTE_PROBE_WATCH_SAFE=1`, none: safe mode, its rows locked.
+        // `/run/.containerenv` as one.
         let exec = taste_core::ExecContext::for_tests(false);
-        if std::env::var_os("TASTE_PROBE_WATCH_SAFE").is_none() {
-            exec.set_container(
-                "taste-probe-watched",
-                root.display().to_string(),
-                taste_core::ConfigAuthority::Project,
-            );
-        }
+        exec.set_container(
+            "taste-probe-watched",
+            root.display().to_string(),
+            taste_core::ConfigAuthority::Project,
+        );
         self.aim_at(Some(Aim {
             env,
             checkout: taste_core::environment::Checkout::Local(root.clone()),
@@ -11816,11 +11759,7 @@ impl FileTree {
             // nothing of, and its name stayed dim after (review, 2026-10-20).
             if let (_, Some(old)) = badge_style(painted, handle.own.get()) {
                 badge.remove_css_class(old);
-                // The lock painted dim-label for its own reason; leaving
-                // Ignored must not un-dim a locked row.
-                if !(handle.locked && old == "dim-label") {
-                    label.remove_css_class(old);
-                }
+                label.remove_css_class(old);
             }
             if handle.own.get() {
                 badge.remove_css_class("dim-label");
@@ -12537,8 +12476,7 @@ struct Ghost {
 }
 
 /// Allowlisted config paths the workspace doesn't have yet — shown as
-/// ghosts, each in the directory it belongs to. All of them are within the
-/// safe-mode writable scope, so creation is legitimate in either mode.
+/// ghosts, each in the directory it belongs to.
 fn ghost_candidates(files: &Files, root: &Path) -> Vec<Ghost> {
     // Shared with the MCP `ide_conventions` tool: one source of truth for
     // the conventional locations — asked of the checkout wherever it is.

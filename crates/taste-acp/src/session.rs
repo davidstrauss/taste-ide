@@ -469,7 +469,6 @@ impl AgentClient {
             },
             relocation,
             terminals,
-            aim.safe_mode,
             resume_session,
             ui_probe,
         )
@@ -483,9 +482,8 @@ impl AgentClient {
     /// workspace, so it is the environment as far as everything below is
     /// concerned. `mcp_bridge` is the stdio-bridge command registered so the
     /// agent can reach the IDE's MCP server, over the socket that tells the
-    /// IDE which environment is calling. `safe_mode` is that environment's
-    /// mode. Prefer [`Self::spawn_aimed`], which computes the three of them
-    /// from one binding.
+    /// IDE which environment is calling. Prefer [`Self::spawn_aimed`],
+    /// which computes them from one binding.
     /// `ui_probe` is the editor's live-buffer lookup: when present, the
     /// client declares `fs.readTextFile` and serves agent reads from open
     /// buffers — the agent sees the user's unsaved truth, not stale disk.
@@ -508,7 +506,6 @@ impl AgentClient {
         home: AgentHome,
         relocation: Option<crate::Relocation>,
         terminals: Option<crate::TerminalHost>,
-        safe_mode: bool,
         resume_session: Option<Restore>,
         ui_probe: Option<taste_core::ui_probe::UiProbe>,
     ) -> Result<Self> {
@@ -573,7 +570,6 @@ impl AgentClient {
                 resume_session,
                 ui_probe,
                 terminals,
-                safe_mode,
                 transport,
             ));
         }
@@ -604,7 +600,6 @@ impl AgentClient {
                 resume_session,
                 ui_probe,
                 terminals,
-                safe_mode,
                 Transport::Process { program, args },
             ));
         }
@@ -649,7 +644,6 @@ impl AgentClient {
             resume_session,
             ui_probe,
             terminals,
-            safe_mode,
             Transport::Process { program, args },
         ))
     }
@@ -669,7 +663,6 @@ impl AgentClient {
             None,
             None,
             None,
-            false,
             Transport::Process { program, args },
         )
     }
@@ -696,7 +689,6 @@ impl AgentClient {
             Some(resume_session.into()),
             None,
             None,
-            false,
             Transport::Process { program, args },
         )
     }
@@ -719,7 +711,6 @@ impl AgentClient {
             None,
             Some(ui_probe),
             None,
-            false,
             Transport::Process { program, args },
         )
     }
@@ -737,7 +728,6 @@ impl AgentClient {
         resume_session: Option<Restore>,
         ui_probe: Option<taste_core::ui_probe::UiProbe>,
         terminal_host: Option<crate::TerminalHost>,
-        safe_mode: bool,
         transport: Transport,
     ) -> Self {
         let (command_tx, command_rx) = async_channel::unbounded::<Command>();
@@ -895,7 +885,6 @@ impl AgentClient {
                                 probe.as_ref(),
                                 &files,
                                 &root,
-                                safe_mode,
                                 &request.path,
                                 &request.content,
                             )
@@ -2470,29 +2459,16 @@ async fn write_text_file(
     probe: Option<&taste_core::ui_probe::UiProbe>,
     files: &taste_core::files::Files,
     root: &std::path::Path,
-    safe_mode: bool,
     path: &std::path::Path,
     content: &str,
 ) -> Result<(), String> {
-    // Refuse before bothering the UI, and say which wall was hit: outside
-    // the workspace is a different mistake from safe mode, and an agent
-    // that knows which one can do something about it.
-    if !taste_core::policy::write_allowed(root, safe_mode, path) {
-        return Err(if safe_mode {
-            format!(
-                "{} is read-only in safe mode — the devcontainer is not running, so writes \
-                 are confined to the devcontainer setup and workspace dotfiles. Author \
-                 .devcontainer/, reload, and the workspace unlocks; ide_write_policy has \
-                 the details.",
-                path.display()
-            )
-        } else {
-            format!(
-                "{} is outside the writable workspace; agents write workspace files only \
-                 (and never .git). See ide_write_policy.",
-                path.display()
-            )
-        });
+    // Refuse before bothering the UI, with the one rule there is.
+    if !taste_core::policy::write_allowed(root, path) {
+        return Err(format!(
+            "{} is outside the writable workspace; agents write workspace files only \
+             (and never .git). See ide_write_policy.",
+            path.display()
+        ));
     }
     // The editor applies every write it can be asked to: a file it has
     // open — on this host or in a checkout in a VM, whose tabs read it
@@ -2512,15 +2488,8 @@ async fn write_text_file(
         return tokio::task::spawn_blocking(move || {
             let (_, format) = taste_core::textfile::load_via(&files, &path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            taste_core::textfile::save_via(
-                &files,
-                &root,
-                safe_mode,
-                &path,
-                &content,
-                &format.literal(),
-            )
-            .map(|_| ())
+            taste_core::textfile::save_via(&files, &root, &path, &content, &format.literal())
+                .map(|_| ())
         })
         .await
         .map_err(|e| format!("write task failed: {e}"))?;
@@ -2692,9 +2661,6 @@ pub struct LoginCommand {
 /// The sign-in command, run in a console tab so a login TUI gets a real
 /// pty. Confinement matches a normal agent spawn — including the workspace
 /// stand-in, since a sign-in flow has no business reading the project.
-///
-/// It takes no `safe_mode`: the agent's mount set no longer encodes the
-/// mode, because every write is checked when it is made.
 ///
 /// With a `relocation`, which is where the agent itself runs, the sign-in
 /// runs there too, so the credentials land in the home the agent reads.
@@ -3143,7 +3109,6 @@ mod tests {
             None,
             &taste_core::files::Files::Local,
             root.path(),
-            false,
             &new,
             "fn main() {}\n",
         )
@@ -3166,7 +3131,6 @@ mod tests {
             None,
             &taste_core::files::Files::Local,
             root.path(),
-            false,
             &secret,
             "no",
         )
@@ -3182,7 +3146,6 @@ mod tests {
             None,
             &taste_core::files::Files::Local,
             root.path(),
-            false,
             &dotdot,
             "no"
         )
@@ -3193,7 +3156,6 @@ mod tests {
             None,
             &taste_core::files::Files::Local,
             root.path(),
-            false,
             &git,
             "no"
         )
@@ -3201,37 +3163,36 @@ mod tests {
         .is_err());
     }
 
-    /// Safe mode binds the agent exactly as it binds the user: the
-    /// devcontainer setup is writable so the way out stays open, and
-    /// project source is not.
+    /// Safe mode binds the agent no more than container mode does: the
+    /// whole workspace is writable, and only what is outside it, or its
+    /// `.git`, is refused (David, 2026-12-12: "this ends the general
+    /// restrictions during safe mode").
     #[tokio::test]
-    async fn safe_mode_confines_agent_writes_to_the_devcontainer_scope() {
+    async fn agent_writes_go_anywhere_in_the_workspace_but_its_git() {
         let root = tempfile::tempdir().unwrap();
-        let config = root.path().join(".devcontainer").join("devcontainer.json");
+        let source = root.path().join("src").join("main.rs");
         write_text_file(
             None,
             &taste_core::files::Files::Local,
             root.path(),
-            true,
-            &config,
-            "{}\n",
+            &source,
+            "yes\n",
         )
         .await
         .unwrap();
-        assert!(config.exists());
+        assert!(source.exists());
 
-        let source = root.path().join("src").join("main.rs");
+        let git = root.path().join(".git").join("config");
         let denied = write_text_file(
             None,
             &taste_core::files::Files::Local,
             root.path(),
-            true,
-            &source,
+            &git,
             "no",
         )
         .await;
         let message = denied.unwrap_err();
-        assert!(message.contains("read-only in safe mode"), "{message}");
+        assert!(message.contains("never .git"), "{message}");
         assert!(message.contains("ide_write_policy"), "{message}");
     }
 
@@ -3271,7 +3232,6 @@ mod tests {
             Some(&probe),
             &taste_core::files::Files::Local,
             root.path(),
-            false,
             &file,
             "from the agent\n",
         )
@@ -3281,7 +3241,6 @@ mod tests {
             Some(&probe),
             &taste_core::files::Files::Local,
             root.path(),
-            false,
             &file,
             "refuse me\n",
         )

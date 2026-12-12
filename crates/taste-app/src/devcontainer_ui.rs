@@ -717,7 +717,7 @@ impl DevcontainerBanner {
         match state {
             DevcontainerStateEvent::ConfigDetected => {
                 self.set_face("system-run-symbolic", false);
-                self.set_title("Safe mode — devcontainer not running; only its setup is editable");
+                self.set_title("Safe mode — devcontainer not running");
                 self.action.set(ButtonAction::Reload);
                 self.set_button(Some("Start"));
                 self.set_revealed(true);
@@ -803,8 +803,7 @@ pub(crate) fn author_prompt() -> String {
     let mut text = "Write this project's devcontainer definition.\n\n\
      WHAT IS TRUE\n\
      The project has no .devcontainer/ yet. The IDE is running its own baseline environment \
-     (safe mode) so that one can be written: .devcontainer/ is writable, and the rest of the \
-     checkout is read-only until the project's own environment builds.\n\n\
+     (safe mode) in its place until one is written and builds.\n\n\
      HOW TO WORK\n\
      1. Learn what the project needs with your file tools: its README, build files, \
      lockfiles, and CI configuration name the languages, tools, and versions.\n\
@@ -860,7 +859,7 @@ pub(crate) fn author_prompt() -> String {
      the log, fix the files, and reload again. After a start, the IDE checks the container for \
      Task and for nested podman; a failure names what is missing and the change that fixes it. Stop after three attempts and report what you \
      tried.\n\
-     5. Once the start succeeds, the whole checkout is writable. If it has no Taskfile \
+     5. Once the start succeeds, if the project has no Taskfile \
      (Taskfile.yml, or another name Task reads), write Taskfile.yml at its root: one task \
      for each command a developer runs here — build, test, lint, each server — taken from \
      the README, build files, and CI configuration you read in step 1. Check it with \
@@ -881,11 +880,9 @@ pub(crate) fn author_prompt() -> String {
 /// first.
 ///
 /// Two failures, two prompts. A build that did not happen leaves the
-/// baseline running and only `.devcontainer/` writable, and the causes
-/// are the config's. A lifecycle command that failed leaves the project's
-/// own container up and the whole checkout writable, and the cause is
-/// what the command needed and did not find; telling that agent its
-/// checkout is read-only would be wrong in the way that costs turns.
+/// baseline running, and the causes are the config's. A lifecycle command
+/// that failed leaves the project's own container up, and the cause is
+/// what the command needed and did not find.
 pub(crate) fn repair_prompt(
     supervisor: &taste_devcontainer::Supervisor,
 ) -> (String, Option<String>) {
@@ -919,7 +916,7 @@ pub(crate) fn repair_prompt(
              WHAT HAPPENED\n\
              The IDE built and started the environment from .devcontainer/devcontainer.json. \
              Then one of its lifecycle commands failed, and the commands after it were \
-             skipped. The container is running and the whole checkout is writable. The \
+             skipped. The container is running. The \
              failure, as the IDE read it:\n  {reason}\n{evidence}\n\n\
              HOW TO WORK\n\
              1. Read .devcontainer/devcontainer.json with your file tools, and any file it \
@@ -976,8 +973,8 @@ pub(crate) fn repair_prompt(
          bind sources must be under ${{localWorkspaceFolder}}, written in the string \
          form;\n\
             - a postCreateCommand that needs a tool the image does not have.\n\
-         3. Edit files under .devcontainer/ only. That directory is writable; the rest \
-         of the checkout is read-only until the environment builds.\n\
+         3. Edit files under .devcontainer/ only: the build is what failed, not the \
+         project's source.\n\
          4. Do not run podman, docker, or the build yourself. When the files are ready, \
          call the devcontainer_reload tool once. The IDE builds the environment and asks \
          the user before running any lifecycle command.\n\

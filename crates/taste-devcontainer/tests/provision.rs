@@ -946,7 +946,6 @@ async fn a_vm_is_provisioned_isolates_and_is_taken_down() {
                 }),
             }),
             None,
-            false,
             restore,
             None,
         )

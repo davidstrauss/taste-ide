@@ -360,8 +360,11 @@ untagged compatibility variants, no default-env fallbacks.
 Each environment is in exactly one of the two modes, and since the baseline
 shipped (below) the mode is derived from **whose config** its running
 container was built from rather than from whether one is running at all.
-Writes stay confined to the safe-mode scope **of that environment's clone**
-in safe mode; what changed is that safe mode now has somewhere to run:
+Safe mode confined writes to `.devcontainer/` and a few dotfiles until
+2026-12-12, and confines nothing since (David: "this ends the general
+restrictions during safe mode -- becoming basically a non-devcontainer
+mode"): the mode says whose config runs, never what may be written. What
+the baseline changed is that safe mode has somewhere to run:
 
 - A chat whose environment is down, broken, or not yet built can author or
   repair that environment's devcontainer config, with the IDE's baseline
@@ -663,10 +666,8 @@ aimed at does, by explicit action only:
   do, and nothing marks it locked: no row locks, no refused saves, no
   tint on the panel (David, 2026-10-26: "drop all the user restrictions
   for other envs … There really isn't any reason to not let humans
-  leverage the other envs more directly"). Safe mode still locks, and
-  per environment: one whose own container is not running wears the
-  safe-mode locks, as Personal does in the same state ("The locks should
-  still work for safe mode"). Push from another environment
+  leverage the other envs more directly"). Safe mode locks nothing either,
+  in any environment, since 2026-12-12. Push from another environment
   sends that environment's branch, from its peer, to the push target the
   branch names, with the user's keys, on the user's press. An agent
   working there meets the user's edits as it meets any change to its

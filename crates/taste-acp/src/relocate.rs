@@ -1014,7 +1014,7 @@ mod tests {
         }
         // ...and they are not the aim's host socket, which stays correct for
         // every outside-confined topology and wrong for this one.
-        let aim = crate::AgentAim::new(Path::new("/work/p"), env, "/usr/bin/taste-ide", true);
+        let aim = crate::AgentAim::new(Path::new("/work/p"), env, "/usr/bin/taste-ide");
         assert_ne!(relocation.mcp_socket, aim.mcp_socket);
     }
 

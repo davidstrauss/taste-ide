@@ -489,7 +489,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 35;
+pub const GUIDANCE_REVISION: u32 = 36;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -576,6 +576,8 @@ fn compose_guidance(env: &EnvironmentId, memory: Option<&str>) -> String {
              bound to it: every tool that names a checkout, a container or a shell \
              means yours. The environment tool says which one you are in, what is \
              writable, and what to do next; call it first, and again after any refusal. \
+             Either mode, the project's container or the IDE's baseline (safe mode), \
+             writes the whole checkout but its .git. \
              You are confined outside the IDE's process space (see \
              $TASTE_IDE_CONFINEMENT) — never infer IDE state from your own /proc; ask \
              the environment tool instead (it answering at all proves the IDE is alive). \
@@ -1010,9 +1012,9 @@ impl McpServer {
         Ok(self.supervisor(env)?.peer().to_path_buf())
     }
 
-    /// Safe mode, evaluated per environment: no container of its own means
-    /// no exec target and a narrowed write scope, whatever the other
-    /// environments are doing.
+    /// Safe mode, evaluated per environment: the project's own container
+    /// not the one in force, whatever the other environments are doing.
+    /// It says what runs, and nothing about what may be written.
     fn safe_mode(&self, env: &EnvironmentId) -> Result<bool> {
         Ok(!self.supervisor(env)?.exec().is_container())
     }
@@ -2292,9 +2294,9 @@ impl McpServer {
             ),
             tool(
                 "ide_write_policy",
-                "What is writable in this environment right now, and why. Call it when a \
-                 write fails: in safe mode only .devcontainer/ and the workspace dotfiles \
-                 are writable until the project's environment builds.",
+                "What is writable in this environment, and the devcontainer conventions. \
+                 Call it when a write fails: the whole checkout is writable but its .git, \
+                 in every mode.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -3102,14 +3104,10 @@ impl McpServer {
             "ide_write_policy" => {
                 let safe_mode = self.safe_mode(env)?;
                 let root = self.checkout_path(env)?;
-                let writable: Vec<String> = if safe_mode {
-                    taste_core::policy::safe_mode_scope(&root)
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect()
-                } else {
-                    vec![format!("{} (the whole workspace)", root.display())]
-                };
+                let writable = vec![format!(
+                    "{} (the whole workspace but its .git)",
+                    root.display()
+                )];
                 let path_check = args["path"].as_str().map(|raw| {
                     let requested = PathBuf::from(raw);
                     let path = if requested.is_absolute() {
@@ -3119,7 +3117,7 @@ impl McpServer {
                     };
                     json!({
                         "path": path.display().to_string(),
-                        "writable": taste_core::policy::write_allowed(&root, safe_mode, &path),
+                        "writable": taste_core::policy::write_allowed(&root, &path),
                     })
                 });
                 Ok(json!({
@@ -3128,12 +3126,10 @@ impl McpServer {
                     "root": root.display().to_string(),
                     "writable": writable,
                     "path": path_check,
-                    "philosophy": "taste-ide runs all real work inside a project devcontainer. \
-                        Until that container is running, the IDE is in safe mode: a recovery \
-                        console whose sole purpose is getting the devcontainer working. In safe \
-                        mode, writes are limited to the devcontainer setup (.devcontainer/) and \
-                        workspace dotfiles (.editorconfig, .gitignore, .gitattributes); the rest \
-                        of the workspace is readable context. The home directory is never \
+                    "philosophy": "taste-ide runs all work in a container. When the project's \
+                        own devcontainer is not the one running, the IDE's baseline container \
+                        stands in (safe mode), and the work goes on there: the whole workspace \
+                        is writable but its .git, in either mode. The home directory is never \
                         writable, and remote git is the IDE's to reach (git_fetch), never \
                         yours, in every mode.",
                     "conventions": format!("Devcontainer house style: base the image on a \
@@ -3156,17 +3152,15 @@ impl McpServer {
                         taste_core::conventions::VS_CODE
                     ),
                     "act_accordingly": if safe_mode {
-                        "Focus on authoring or fixing the devcontainer configuration \
-                         following the conventions above; call environment with include \
+                        "The baseline container is running in place of the project's own. \
+                         Work as usual. To give the project a devcontainer of its own, \
+                         follow the conventions above; call environment with include \
                          [\"log\"] to diagnose, then devcontainer_reload to build and \
-                         start it. Once it runs, the whole workspace becomes writable \
-                         and your work continues uninterrupted; then, if the project has \
-                         no Taskfile, write Taskfile.yml at the root with a task for each \
-                         command a developer runs here (build, test, lint, each server)."
+                         start it."
                     } else {
-                        "The devcontainer is running: the workspace is writable. Keep writes \
-                         inside it; build and run things in the container rather than \
-                         expecting host access."
+                        "The devcontainer is running. Keep writes inside the workspace; \
+                         build and run things in the container rather than expecting host \
+                         access."
                     },
                 }))
             }
@@ -5535,18 +5529,10 @@ impl McpServer {
         use taste_core::ui_probe::{UiReply, UiRequest};
         let path = self.checkout_file(env, args, name)?;
         let root = self.checkout_path(env)?;
-        let safe_mode = self.safe_mode(env)?;
         let shown = path.display().to_string();
         let config = is_config_path(&root, &path);
-        if !taste_core::policy::write_allowed(&root, safe_mode, &path) {
-            anyhow::bail!(if safe_mode {
-                format!(
-                    "{shown} is read-only in safe mode; .devcontainer/ is writable. See \
-                     ide_write_policy"
-                )
-            } else {
-                format!("{shown} is not writable (never .git). See ide_write_policy")
-            });
+        if !taste_core::policy::write_allowed(&root, &path) {
+            anyhow::bail!("{shown} is not writable (never .git). See ide_write_policy");
         }
         let edit = if name == "ide_edit_file" {
             Some((
@@ -5620,8 +5606,7 @@ impl McpServer {
                     None => (content, None),
                 };
                 let format = if literal { format.literal() } else { format };
-                taste_core::textfile::save_via(&files, &root, safe_mode, &path, &next, &format)
-                    .map(|_| done)
+                taste_core::textfile::save_via(&files, &root, &path, &next, &format).map(|_| done)
             })
             .await
             .context("the write did not finish")?
@@ -6603,8 +6588,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "3bd94521d28265d351b06c59233c9ea63e8bcc422e98504b1d9b5ec394a30ee6";
-        const AT_REVISION: u32 = 35;
+            "ea2118c92ddb12ffa011935d5aa2e7f00f4a219e9de52463d4a5bf61e6ca68a1";
+        const AT_REVISION: u32 = 36;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"
@@ -8324,35 +8309,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_policy_explains_safe_mode_and_checks_paths() {
+    async fn write_policy_writes_the_whole_workspace_in_safe_mode_too() {
         let dir = tempfile::tempdir().unwrap();
         let (socket, _workspace) = start_test_server(dir.path()).await;
         let mut stream = UnixStream::connect(&socket).await.unwrap();
 
-        let denied = call_tool(
+        let source = call_tool(
             &mut stream,
             "ide_write_policy",
             json!({"path": "src/main.rs"}),
         )
         .await;
-        assert_eq!(denied["mode"], "safe");
-        assert_eq!(denied["path"]["writable"], false);
-        assert!(denied["philosophy"]
-            .as_str()
-            .unwrap()
-            .contains("devcontainer"));
-        assert!(denied["act_accordingly"]
+        assert_eq!(source["mode"], "safe");
+        assert_eq!(source["path"]["writable"], true);
+        assert!(source["act_accordingly"]
             .as_str()
             .unwrap()
             .contains("devcontainer_reload"));
 
-        let allowed = call_tool(
+        let git = call_tool(
             &mut stream,
             "ide_write_policy",
-            json!({"path": ".devcontainer/devcontainer.json"}),
+            json!({"path": ".git/config"}),
         )
         .await;
-        assert_eq!(allowed["path"]["writable"], true);
+        assert_eq!(git["path"]["writable"], false);
     }
 
     #[tokio::test]
@@ -8551,8 +8532,7 @@ mod tests {
 
     /// With no window, the file tools read and change the disk through
     /// the editor's own save code, under the same write policy: here, a
-    /// safe-mode checkout, where `.devcontainer/` is writable and the rest
-    /// is not.
+    /// safe-mode checkout, which writes as container mode does.
     #[test]
     fn the_config_is_the_devcontainer_folder_and_its_root_file() {
         let root = std::path::Path::new("/w");
@@ -8715,19 +8695,28 @@ mod tests {
             "{missing}"
         );
 
-        let refused = call_tool(
+        // Safe mode writes project source as container mode does.
+        let written = call_tool(
             &mut stream,
             "ide_write_file",
             json!({"path": "src/main.rs", "content": "fn main() { }\n"}),
         )
         .await;
-        assert!(
-            refused["error"].as_str().unwrap().contains("safe mode"),
-            "{refused}"
-        );
+        assert!(written.get("error").is_none(), "{written}");
         assert_eq!(
             std::fs::read_to_string(dir.path().join("src/main.rs")).unwrap(),
-            "fn main() {}\n"
+            "fn main() { }\n"
+        );
+
+        let refused = call_tool(
+            &mut stream,
+            "ide_write_file",
+            json!({"path": ".git/config", "content": "no\n"}),
+        )
+        .await;
+        assert!(
+            refused["error"].as_str().unwrap().contains("never .git"),
+            "{refused}"
         );
     }
 

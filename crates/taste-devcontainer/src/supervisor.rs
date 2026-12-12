@@ -984,25 +984,11 @@ fn exists_containerenv() -> bool {
 /// started with, as a label — hashed with the mounts; see `ide_mounts`.
 const LABEL_USERNS_GENERATION: &str = "taste.userns-generation";
 
-/// The podman flags the environment's checkout is bound with.
-///
-/// `Z` in both modes (a private SELinux label, so one container's relabel
-/// does not hand the directory to another), plus `ro` under the baseline.
-///
-/// **This is the physical half of the safe-mode write wall, and it is not
-/// the enforcing half.** `taste_core::policy::write_allowed` remains the
-/// single source of truth for writes that go THROUGH the IDE, exactly as
-/// before; the read-only bind is what stops the *other* route — a shell in
-/// the baseline container, which safe mode now has — from editing project
-/// source that the mediated path would have refused. The two agree because
-/// the mount is strictly the more restrictive of the pair: nothing is
-/// writable in here that `write_allowed` would have permitted. The one
-/// thing `write_allowed` permits in safe mode that a read-only bind would
-/// refuse — the devcontainer config itself — is bound writable over it
-/// (`ide_mounts`), because the pinned adapter writes files natively rather
-/// than through the IDE, and "EROFS: read-only file system, mkdir
-/// .devcontainer" was the agent's whole experience of a project with no
-/// config (2026-09-16).
+/// The podman flags the environment's checkout is bound with: writable in
+/// both modes. The baseline once bound it read-only, the physical half of
+/// a safe-mode write wall that is gone (David, 2026-12-12: "this ends the
+/// general restrictions during safe mode -- becoming basically a
+/// non-devcontainer mode").
 ///
 /// **`Z` on this host, `z` in a VM.** `Z` gives the bind a label private to
 /// this one container, which on the host is what keeps one environment's
@@ -1028,12 +1014,11 @@ fn share_label_in_vm(mount: &str) -> String {
         .join(",")
 }
 
-fn workspace_bind_flags(authority: ConfigAuthority, shared_label: bool) -> &'static str {
-    match (authority, shared_label) {
-        (ConfigAuthority::Project, false) => "Z",
-        (ConfigAuthority::Baseline, false) => "ro,Z",
-        (ConfigAuthority::Project, true) => "z",
-        (ConfigAuthority::Baseline, true) => "ro,z",
+fn workspace_bind_flags(shared_label: bool) -> &'static str {
+    if shared_label {
+        "z"
+    } else {
+        "Z"
     }
 }
 
@@ -1994,16 +1979,6 @@ impl Supervisor {
         }
     }
 
-    /// The SELinux label flag a bind of this checkout carries: private on
-    /// this host, shared in a VM. See `workspace_bind_flags`.
-    fn label_flag(&self) -> &'static str {
-        if self.checkout().is_local() {
-            "Z"
-        } else {
-            "z"
-        }
-    }
-
     /// Make a directory inside the checkout, wherever the checkout is.
     fn make_dir_in_checkout(&self, dir: &Path) -> std::io::Result<()> {
         self.with_files(|files| files.mkdir_all(dir))
@@ -2862,14 +2837,10 @@ impl Supervisor {
         } else {
             ("safe", "none")
         };
-        let writable = if container {
-            "the whole checkout".to_string()
-        } else {
-            "only .devcontainer/ and the workspace dotfiles (.editorconfig, .gitignore, \
-             .gitattributes); the rest of the checkout is read-only until the project's \
-             environment builds"
-                .to_string()
-        };
+        // The same in every mode since 2026-12-12 (David: "this ends the
+        // general restrictions during safe mode"); said anyway, since an
+        // agent briefed under the old rule is told the new one here.
+        let writable = "the whole checkout but its .git".to_string();
         let passed_over = self.config_passed_over();
         let failure = match &state {
             SupervisorState::Failed { message } => Some(format!("the build failed: {message}")),
@@ -2927,7 +2898,9 @@ impl Supervisor {
                  call devcontainer_reload."
                     .to_string()
             }
-            _ if !has_config => "This checkout has no devcontainer config. Write \
+            _ if !has_config => "This checkout has no devcontainer config, so the IDE's \
+                 baseline container runs in its place and ide_exec runs there. Work \
+                 normally. To give the project its own environment, write \
                  .devcontainer/devcontainer.json (and its Containerfile, if it builds one), \
                  then call devcontainer_reload. A single container runs as a non-root user \
                  named dev with uid 1000: create it in the Containerfile (useradd --uid 1000 \
@@ -2935,9 +2908,10 @@ impl Supervisor {
                  (\"dockerComposeFile\") sets \"remoteUser\": \"root\" instead. \
                  ide_conventions names the exact paths."
                 .to_string(),
-            _ => "Read the failure above, fix it under .devcontainer/ (that directory is \
-                 writable), then call devcontainer_reload. Call environment with include \
-                 [\"log\"] for the build output."
+            _ => "The IDE's baseline container runs in place of the project's, and \
+                 ide_exec runs there. To fix the project's own, read the failure above, fix \
+                 it under .devcontainer/, then call devcontainer_reload. Call environment \
+                 with include [\"log\"] for the build output."
                 .to_string(),
         };
         Situation {
@@ -3319,7 +3293,7 @@ impl Supervisor {
     /// The whole setup as one hash — every file the config reads, plus
     /// the IDE's own mounts — so that any edit reads as a change.
     fn setup_hash(&self, config: &DevcontainerConfig) -> Option<String> {
-        config_hash(config, &self.ide_mounts(config, ConfigAuthority::Project)).ok()
+        config_hash(config, &self.ide_mounts(config)).ok()
     }
 
     pub fn pending_changes(&self) -> bool {
@@ -4153,10 +4127,7 @@ impl Supervisor {
                 //     repair loop finishes: the banner lights up, and
                 //     `devcontainer_reload` asks the user to apply it.
                 let resolved = self.resolve_config()?;
-                let hash = config_hash(
-                    &resolved.config,
-                    &self.ide_mounts(&resolved.config, resolved.authority),
-                )?;
+                let hash = config_hash(&resolved.config, &self.ide_mounts(&resolved.config))?;
                 let drift = self.running_hash().as_deref() != Some(hash.as_str())
                     // A change of authority is drift even if the hashes
                     // somehow agreed: it is a change of mode.
@@ -4335,12 +4306,9 @@ impl Supervisor {
         *self.authority.lock().unwrap() = authority;
         *self.running_hash.lock().unwrap() = Some(started_hash.clone());
         *self.git_exec.lock().unwrap() = Some((name.clone(), user));
-        let drift = config_hash(
-            &resolved.config,
-            &self.ide_mounts(&resolved.config, resolved.authority),
-        )
-        .map(|hash| hash != started_hash)
-        .unwrap_or(true)
+        let drift = config_hash(&resolved.config, &self.ide_mounts(&resolved.config))
+            .map(|hash| hash != started_hash)
+            .unwrap_or(true)
             || authority != resolved.authority;
         self.set_pending(drift);
         self.log(format!(
@@ -4444,7 +4412,7 @@ impl Supervisor {
     /// HASHED — see `config_hash`. Change what is mounted and every running
     /// container goes stale by itself, which is the only version of this
     /// that survives someone forgetting.
-    fn ide_mounts(&self, config: &DevcontainerConfig, authority: ConfigAuthority) -> Vec<String> {
+    fn ide_mounts(&self, config: &DevcontainerConfig) -> Vec<String> {
         let workdir = config.workspace_folder().to_string();
         let mut mounts: Vec<String> = Vec::new();
 
@@ -4453,50 +4421,14 @@ impl Supervisor {
         // both sides — no translation layer — and it keeps the agent
         // conversation history findable, since the adapter keys history by
         // working directory.
-        //
-        // Read-only under the baseline, like the first bind: an agent in
-        // safe mode reads the repo natively and writes nothing but its
-        // config, through the IDE. Both binds must carry the same flags or
-        // the second is a way around the first.
+        // Both binds carry the same flags.
         let host_path = self.checkout().path().display().to_string();
         if host_path != workdir {
             mounts.push("-v".into());
             mounts.push(format!(
                 "{host_path}:{host_path}:{}",
-                workspace_bind_flags(authority, !self.checkout().is_local())
+                workspace_bind_flags(!self.checkout().is_local())
             ));
-        }
-
-        // The devcontainer config, writable over the read-only checkout
-        // under the baseline — at both container paths, for the same
-        // reason both checkout binds carry the same flags. Safe mode's
-        // whole point is that the agent AUTHORS `.devcontainer/` and the
-        // user applies it (`devcontainer_reload`), and `write_allowed`
-        // has always said yes to this directory; but the pinned adapter's
-        // Write and Edit are Claude Code's own, not the IDE's fs methods,
-        // so the yes reached a mount that said no. The directory is made
-        // on the host before the container starts (`start`), since a bind
-        // needs a source; it is empty until the agent writes, and an empty
-        // `.devcontainer/` is not a config (`DevcontainerConfig::discover`
-        // reads files, not directories), so nothing else changes.
-        if authority == ConfigAuthority::Baseline {
-            // The checkout where it is NOW — the identity's is where it
-            // started, which for a placed primary is a folder the VM does
-            // not have (the first launch after the move failed here with
-            // `statfs …/.devcontainer: no such file or directory`).
-            let source = self
-                .checkout()
-                .path()
-                .join(".devcontainer")
-                .display()
-                .to_string();
-            mounts.push("-v".into());
-            let label = self.label_flag();
-            mounts.push(format!("{source}:{workdir}/.devcontainer:{label}"));
-            if host_path != workdir {
-                mounts.push("-v".into());
-                mounts.push(format!("{source}:{host_path}/.devcontainer:{label}"));
-            }
         }
 
         // The agent own home. A volume so credentials and history outlive a
@@ -5112,7 +5044,7 @@ impl Supervisor {
                 ),
             }
         }
-        let hash = config_hash(&config, &self.ide_mounts(&config, authority))?;
+        let hash = config_hash(&config, &self.ide_mounts(&config))?;
         let name = self.container_name();
 
         // In transition BEFORE the teardown, not after it: a relocated
@@ -5273,7 +5205,7 @@ impl Supervisor {
                     args.push("-v".into());
                     args.push(format!(
                         "{local_workspace_folder}:{workdir}:{}",
-                        workspace_bind_flags(authority, !self.checkout().is_local())
+                        workspace_bind_flags(!self.checkout().is_local())
                     ));
                 }
             }
@@ -5284,20 +5216,7 @@ impl Supervisor {
                 }
             }
 
-            // The bind source for the config the agent may write (`ide_mounts`):
-            // a bind needs one, and a project with no config has none yet.
-            if authority == ConfigAuthority::Baseline {
-                let config_dir = self.checkout().path().join(".devcontainer");
-                // On this host. A checkout in a VM has the directory made over
-                // there, by the files service, before the run.
-                if let Err(e) = self.make_dir_in_checkout(&config_dir) {
-                    tracing::warn!(
-                        "could not make {} for the agent to write its config into: {e}",
-                        config_dir.display()
-                    );
-                }
-            }
-            args.extend(self.ide_mounts(&config, authority));
+            args.extend(self.ide_mounts(&config));
             for (k, v) in &config.container_env {
                 args.push("-e".into());
                 args.push(format!("{k}={v}"));
@@ -5902,7 +5821,7 @@ impl Supervisor {
                 self.env.id.to_string(),
             ),
         ]);
-        let ide = self.ide_mounts(config, authority);
+        let ide = self.ide_mounts(config);
         let files = self.files();
         let path_check = |path: &Path| {
             crate::security::bind_stays_inside(&files, &checkout, path).map_err(|e| e.to_string())
@@ -8221,8 +8140,8 @@ mod tests {
         let fresh = supervisor.situation();
         assert_eq!(fresh.mode, "safe");
         assert!(fresh.failure.is_none(), "{fresh:?}");
-        assert!(
-            fresh.writable.starts_with("only .devcontainer/"),
+        assert_eq!(
+            fresh.writable, "the whole checkout but its .git",
             "{fresh:?}"
         );
         assert!(fresh.next.contains("devcontainer_reload"), "{fresh:?}");
@@ -8757,70 +8676,33 @@ mod tests {
         let remote = make_env(dir.path(), identity);
         let config =
             crate::baseline::ensure_baseline_config_in(&dir.path().join("baseline")).unwrap();
-        let mounts = remote
-            .ide_mounts(&config, ConfigAuthority::Baseline)
-            .join(" ");
+        let mounts = remote.ide_mounts(&config).join(" ");
         assert!(
-            mounts.contains("/var/home/core/taste/x/i-0001:/var/home/core/taste/x/i-0001:ro,z"),
+            mounts.contains("/var/home/core/taste/x/i-0001:/var/home/core/taste/x/i-0001:z"),
             "{mounts}"
         );
-        assert!(mounts.contains("/.devcontainer:z"), "{mounts}");
         assert!(!mounts.contains(":Z"), "no private label in a VM: {mounts}");
-        assert_eq!(workspace_bind_flags(ConfigAuthority::Project, true), "z");
-        assert_eq!(workspace_bind_flags(ConfigAuthority::Project, false), "Z");
+        assert_eq!(workspace_bind_flags(true), "z");
+        assert_eq!(workspace_bind_flags(false), "Z");
     }
 
-    /// The clone is read-only in the baseline and writable under the
-    /// project's own config — on BOTH binds. The second bind exists so the
-    /// agent's paths mean the same thing on both sides; if it kept `rw`
-    /// while the first went `ro`, it would simply be the way around it.
+    /// The checkout is writable under the baseline as under the project's
+    /// own config — on BOTH binds, and with no config bind over it, since
+    /// nothing is read-only for one to punch through.
     #[test]
-    fn the_baseline_mounts_the_checkout_read_only_on_every_bind() {
+    fn the_baseline_mounts_the_checkout_writable_on_every_bind() {
         let dir = tempfile::tempdir().unwrap();
         let sup = make(dir.path());
         let config =
             crate::baseline::ensure_baseline_config_in(&tempfile::tempdir().unwrap().keep())
                 .unwrap();
-
-        let baseline = sup.ide_mounts(&config, ConfigAuthority::Baseline).join(" ");
+        let mounts = sup.ide_mounts(&config).join(" ");
         let host_path = dir.path().display().to_string();
         assert!(
-            baseline.contains(&format!("{host_path}:{host_path}:ro,Z")),
-            "the host-path bind must be read-only under the baseline: {baseline}"
+            mounts.contains(&format!("{host_path}:{host_path}:Z")) && !mounts.contains("ro,"),
+            "{mounts}"
         );
-
-        // ...except the config the agent is there to author, which is
-        // bound writable over it at both container paths.
-        let workdir = config.workspace_folder().to_string();
-        assert!(
-            baseline.contains(&format!(
-                "{host_path}/.devcontainer:{workdir}/.devcontainer:Z"
-            )),
-            "the config directory must be writable at the workdir: {baseline}"
-        );
-        assert!(
-            baseline.contains(&format!(
-                "{host_path}/.devcontainer:{host_path}/.devcontainer:Z"
-            )),
-            "the config directory must be writable at the host path: {baseline}"
-        );
-
-        // And the project's own config keeps the workspace writable, with
-        // no config bind — the checkout is already writable whole.
-        let project = sup.ide_mounts(&config, ConfigAuthority::Project).join(" ");
-        assert!(
-            project.contains(&format!("{host_path}:{host_path}:Z")) && !project.contains("ro,Z"),
-            "container mode is writable: {project}"
-        );
-        assert!(!project.contains("/.devcontainer:"), "{project}");
-
-        // Both flag sets are hashed, so a container started under one
-        // authority reads as stale the moment the other is resolved —
-        // which is what makes the mode change survive a reload.
-        assert_ne!(
-            config_hash(&config, &sup.ide_mounts(&config, ConfigAuthority::Baseline)).unwrap(),
-            config_hash(&config, &sup.ide_mounts(&config, ConfigAuthority::Project)).unwrap(),
-        );
+        assert!(!mounts.contains("/.devcontainer:"), "{mounts}");
     }
 
     /// A project image that would not build or pull is passed over for the
@@ -8937,7 +8819,7 @@ mod tests {
         let host_path = dir.path().display().to_string();
 
         for authority in [ConfigAuthority::Project, ConfigAuthority::Baseline] {
-            let mounts = sup.ide_mounts(&config, authority).join(" ");
+            let mounts = sup.ide_mounts(&config).join(" ");
             // cwd: the checkout at its REAL host path, both topologies.
             assert!(
                 mounts.contains(&format!("{host_path}:{host_path}")),
@@ -9077,7 +8959,7 @@ mod tests {
         write_config(dir.path());
         let sup = make(dir.path());
         let config = DevcontainerConfig::discover(dir.path()).unwrap().unwrap();
-        let mounts = sup.ide_mounts(&config, ConfigAuthority::Project).join(" ");
+        let mounts = sup.ide_mounts(&config).join(" ");
 
         let root = dir.path().display().to_string();
         assert!(mounts.contains(&format!("{root}:{root}:Z")), "{mounts}");
@@ -9107,10 +8989,9 @@ mod tests {
         write_config(dir.path());
         let sup = make(dir.path());
         let config = DevcontainerConfig::discover(dir.path()).unwrap().unwrap();
-        let full =
-            config_hash(&config, &sup.ide_mounts(&config, ConfigAuthority::Project)).unwrap();
+        let full = config_hash(&config, &sup.ide_mounts(&config)).unwrap();
         let without: Vec<String> = sup
-            .ide_mounts(&config, ConfigAuthority::Project)
+            .ide_mounts(&config)
             .into_iter()
             .filter(|m| !m.contains(&environment::env_home_volume(dir.path(), sup.id())))
             .collect();
@@ -9374,7 +9255,7 @@ mod tests {
         // Simulate a running container recorded at the current hash.
         let config = DevcontainerConfig::discover(dir.path()).unwrap().unwrap();
         *sup.running_hash.lock().unwrap() =
-            Some(config_hash(&config, &sup.ide_mounts(&config, ConfigAuthority::Project)).unwrap());
+            Some(config_hash(&config, &sup.ide_mounts(&config)).unwrap());
         sup.set_state(SupervisorState::Running {
             container_id: "x".into(),
         });

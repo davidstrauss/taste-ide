@@ -26,10 +26,9 @@
 //!   `sandbox::ensure_workspace_stub`). One stub per workspace would have
 //!   served one environment's conventions to all of them.
 //! - **Write policy follows the cwd too.** `AgentClient` checks agent
-//!   writes with `taste_core::policy::write_allowed(cwd, safe_mode, path)`,
-//!   so a bound chat's writes are bounded by its own clone and its own
-//!   mode — an agent in a down environment may author that environment's
-//!   `.devcontainer/`, and nothing in the user's checkout.
+//!   writes with `taste_core::policy::write_allowed(cwd, path)`, so a bound
+//!   chat's writes are bounded by its own clone, and nothing in the user's
+//!   checkout.
 //! - **The home volume is per environment, and it is the history.** The
 //!   adapter stores conversations under `$HOME`; a machine-global agent
 //!   home (what the single-environment scheme used) would have put every
@@ -64,10 +63,6 @@ pub struct AgentAim {
     /// topologies must mount the *same* volume at the *same* path or
     /// relocation silently loses the conversation.
     pub home_volume: String,
-    /// This environment's mode at spawn time. Safe mode is per environment:
-    /// an environment with no container of its own is in it, whatever the
-    /// others are doing.
-    pub safe_mode: bool,
     /// How the IDE reaches this environment's files when the agent asks it
     /// to — `fs/read_text_file` and `fs/write_text_file`. This host's for
     /// a local checkout; the VM's keeper for one that lives there.
@@ -86,15 +81,8 @@ pub struct AgentAim {
 impl AgentAim {
     /// Aim an agent at one environment of `workspace_root`.
     ///
-    /// `bridge_command` is the IDE binary's own path; `container_running`
-    /// is whether *this* environment has a container up, which is the whole
-    /// of what decides its mode.
-    pub fn new(
-        workspace_root: &Path,
-        environment: EnvironmentId,
-        bridge_command: &str,
-        container_running: bool,
-    ) -> Self {
+    /// `bridge_command` is the IDE binary's own path.
+    pub fn new(workspace_root: &Path, environment: EnvironmentId, bridge_command: &str) -> Self {
         let mcp_socket = environment::env_socket_path(workspace_root, &environment);
         Self {
             cwd: environment::env_repo_root(workspace_root, &environment),
@@ -105,7 +93,6 @@ impl AgentAim {
             home_volume: environment::env_home_volume(workspace_root, &environment),
             mcp_socket,
             environment,
-            safe_mode: !container_running,
             workspace_root: workspace_root.to_path_buf(),
             files: taste_core::files::Files::Local,
         }
@@ -121,14 +108,8 @@ impl AgentAim {
         cwd: PathBuf,
         files: taste_core::files::Files,
         bridge_command: &str,
-        container_running: bool,
     ) -> Self {
-        let mut aim = Self::new(
-            workspace_root,
-            environment,
-            bridge_command,
-            container_running,
-        );
+        let mut aim = Self::new(workspace_root, environment, bridge_command);
         aim.cwd = cwd;
         aim.files = files;
         aim
@@ -137,13 +118,8 @@ impl AgentAim {
     /// The unbound chat's aim: the primary environment, the main checkout,
     /// the socket agents have always used. An unbound chat is not a chat
     /// with no environment — it is a chat in the primary one.
-    pub fn primary(workspace_root: &Path, bridge_command: &str, container_running: bool) -> Self {
-        Self::new(
-            workspace_root,
-            EnvironmentId::primary(),
-            bridge_command,
-            container_running,
-        )
+    pub fn primary(workspace_root: &Path, bridge_command: &str) -> Self {
+        Self::new(workspace_root, EnvironmentId::primary(), bridge_command)
     }
 }
 
@@ -154,19 +130,17 @@ mod tests {
     const IDE: &str = "/usr/bin/taste-ide";
 
     /// An unbound chat must keep behaving exactly as it did before
-    /// environments existed: the main checkout, the primary socket, the
-    /// workspace's own mode.
+    /// environments existed: the main checkout and the primary socket.
     #[test]
     fn an_unbound_chat_is_aimed_at_the_main_checkout() {
         let root = Path::new("/work/project");
-        let aim = AgentAim::primary(root, IDE, true);
+        let aim = AgentAim::primary(root, IDE);
         assert!(aim.environment.is_primary());
         assert_eq!(aim.cwd, root);
         assert_eq!(
             aim.mcp_socket,
             environment::env_socket_path(root, &EnvironmentId::primary())
         );
-        assert!(!aim.safe_mode, "a running container is container mode");
         assert_eq!(aim.mcp_bridge.0, IDE);
         assert_eq!(
             aim.mcp_bridge.1,
@@ -177,14 +151,14 @@ mod tests {
         );
     }
 
-    /// A bound chat aims at its environment's clone, its environment's
-    /// socket, and its environment's mode — none of which is the primary's.
+    /// A bound chat aims at its environment's clone and its environment's
+    /// socket — neither of which is the primary's.
     #[test]
     fn a_bound_chat_is_aimed_at_its_environments_clone() {
         let root = Path::new("/work/project");
         let review = EnvironmentId::parse("review").unwrap();
-        let bound = AgentAim::new(root, review.clone(), IDE, false);
-        let unbound = AgentAim::primary(root, IDE, true);
+        let bound = AgentAim::new(root, review.clone(), IDE);
+        let unbound = AgentAim::primary(root, IDE);
 
         assert_eq!(bound.environment, review);
         assert_eq!(bound.cwd, environment::env_repo_root(root, &review));
@@ -198,10 +172,6 @@ mod tests {
             .mcp_bridge
             .1
             .contains(&bound.mcp_socket.display().to_string()));
-
-        // Mode is per environment: this one is down while the primary is up.
-        assert!(bound.safe_mode);
-        assert!(!unbound.safe_mode);
     }
 
     /// Two environments share nothing a spawn cares about. Notably they get
@@ -210,8 +180,8 @@ mod tests {
     #[test]
     fn no_two_environments_share_a_spawn_target() {
         let root = Path::new("/work/project");
-        let a = AgentAim::new(root, EnvironmentId::parse("alpha").unwrap(), IDE, false);
-        let b = AgentAim::new(root, EnvironmentId::parse("beta").unwrap(), IDE, false);
+        let a = AgentAim::new(root, EnvironmentId::parse("alpha").unwrap(), IDE);
+        let b = AgentAim::new(root, EnvironmentId::parse("beta").unwrap(), IDE);
         assert_ne!(a.cwd, b.cwd);
         assert_ne!(a.mcp_socket, b.mcp_socket);
         assert_ne!(a.mcp_bridge.1, b.mcp_bridge.1);
@@ -228,12 +198,12 @@ mod tests {
     fn the_home_volume_is_this_environments_own() {
         let root = Path::new("/work/project");
         let review = EnvironmentId::parse("review").unwrap();
-        let aim = AgentAim::new(root, review.clone(), IDE, true);
+        let aim = AgentAim::new(root, review.clone(), IDE);
         assert_eq!(aim.home_volume, environment::env_home_volume(root, &review));
         assert_ne!(aim.home_volume, "taste-agent-home");
         assert_ne!(
             aim.home_volume,
-            AgentAim::primary(Path::new("/work/other"), IDE, true).home_volume,
+            AgentAim::primary(Path::new("/work/other"), IDE).home_volume,
             "two workspaces must not share one agent home either"
         );
     }

@@ -6,13 +6,12 @@
 //!
 //! - a workspace with **no devcontainer config at all** comes up anyway,
 //!   with a real container an agent can run commands in; and
-//! - that container's view of the checkout is **read-only**, so the shell
-//!   safe mode now has cannot edit project source the mediated write path
-//!   would have refused.
+//! - that container's view of the checkout is **writable**, as a project
+//!   container's is (since 2026-12-12, when safe mode stopped restricting
+//!   writes).
 //!
 //! Neither is provable in a unit test: the first is a build and a run, and
-//! the second is a mount flag that either holds in the kernel or does not.
-//! An assertion that `"ro,Z"` appears in an argv proves we *asked*.
+//! the second is a mount that either holds in the kernel or does not.
 //!
 //! `#[ignore]`d because it needs podman. It costs no tokens, touches no
 //! credential, and cleans up the container it starts.
@@ -89,8 +88,8 @@ fn podman(args: &[&str]) -> std::process::Output {
         .unwrap_or_else(|e| panic!("running `podman {}`: {e}", args.join(" ")))
 }
 
-/// What this host's SELinux is doing, for the record: a read-only bind
-/// proven on `Permissive` proves less than one proven on `Enforcing`.
+/// What this host's SELinux is doing, for the record: a bind proven
+/// writable on `Permissive` proves less than one proven on `Enforcing`.
 fn selinux_mode() -> String {
     Command::new("getenforce")
         .output()
@@ -147,8 +146,8 @@ fn exec_in_environment(sup: &Supervisor, argv: &[&str]) -> std::process::Output 
 
 /// The whole baseline claim, end to end: a repo with no devcontainer gets a
 /// container anyway, it is the baseline, commands run in it, and the
-/// checkout is read-only inside it while an IDE-mediated write to the
-/// config scope still lands and is visible.
+/// checkout is writable inside it, as under a project's own config (David,
+/// 2026-12-12: "this ends the general restrictions during safe mode").
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live: needs podman on this machine"]
 async fn a_workspace_with_no_config_gets_a_baseline_it_can_run_in() {
@@ -182,8 +181,8 @@ async fn a_workspace_with_no_config_gets_a_baseline_it_can_run_in() {
         "a workspace with no devcontainer runs the IDE's config, not the project's"
     );
 
-    // The mode, as the rest of the IDE reads it: safe mode (so writes stay
-    // confined and the tree stays locked), with somewhere to run.
+    // The mode, as the rest of the IDE reads it: safe mode (the project's
+    // own config is not the one in force), with somewhere to run.
     assert!(
         !sup.exec().is_container(),
         "the baseline is not container mode"
@@ -211,54 +210,29 @@ async fn a_workspace_with_no_config_gets_a_baseline_it_can_run_in() {
         "the checkout must be readable at its host path: {out:?}"
     );
 
-    // ...and read-only. This is the assertion the mount flag exists for:
-    // the shell safe mode now has must not be able to edit project source.
+    // ...and writable, from the shell as through the IDE.
     let out = exec_in_environment(
         &sup,
         &[
             "sh",
             "-c",
-            &format!("echo pwned >> {}/src/main.rs", root.display()),
+            &format!("echo edited >> {}/src/main.rs", root.display()),
         ],
     );
     assert!(
-        !out.status.success(),
-        "the checkout must be READ-ONLY in the baseline; the write succeeded"
+        out.status.success(),
+        "the baseline writes the checkout: {out:?}"
     );
-    assert_eq!(
-        std::fs::read_to_string(root.join("src/main.rs")).unwrap(),
-        "fn main() {}\n",
-        "and nothing may have reached the host copy"
-    );
+    assert!(std::fs::read_to_string(root.join("src/main.rs"))
+        .unwrap()
+        .contains("edited"));
 
-    // Creating a new project file is refused for the same reason.
-    let out = exec_in_environment(
-        &sup,
-        &["sh", "-c", &format!("touch {}/planted", root.display())],
-    );
-    assert!(
-        !out.status.success(),
-        "the bind is read-only for creates too"
-    );
-    assert!(!root.join("planted").exists());
-
-    // The repair loop's write, host-side and IDE-mediated: authoring the
-    // config is precisely what safe mode is for, and `write_allowed` is
-    // what permits it. The mount does not, and must not need to.
+    // A config written beside it is seen in the container at once.
     let dc = root.join(".devcontainer");
     std::fs::create_dir_all(&dc).unwrap();
     let config_path = dc.join("devcontainer.json");
-    assert!(
-        taste_core::policy::write_allowed(root, true, &config_path),
-        "safe mode exists so this write is allowed"
-    );
-    assert!(
-        !taste_core::policy::write_allowed(root, true, &root.join("src/main.rs")),
-        "and so this one is not"
-    );
+    assert!(taste_core::policy::write_allowed(root, &config_path));
     std::fs::write(&config_path, "{\"image\": \"registry.example/img:1\"}\n").unwrap();
-
-    // The agent sees its own edit through the read-only bind, immediately.
     let out = exec_in_environment(
         &sup,
         &[
@@ -269,7 +243,7 @@ async fn a_workspace_with_no_config_gets_a_baseline_it_can_run_in() {
     assert!(
         out.status.success()
             && String::from_utf8_lossy(&out.stdout).contains("registry.example/img:1"),
-        "an IDE-mediated write must be visible in the container: {out:?}"
+        "a write must be visible in the container: {out:?}"
     );
 
     // And now the loop closes: a healthy project config beside a running
@@ -335,8 +309,8 @@ async fn a_workspace_with_a_usable_config_still_gets_container_mode() {
     assert!(sup.exec().is_container(), "that is container mode");
     assert!(!sup.exec().is_baseline());
 
-    // And in container mode the workspace is writable, which is the
-    // difference the whole authority split exists to express.
+    // And in container mode the workspace is writable, as it is under the
+    // baseline.
     let out = exec_in_environment(
         &sup,
         &[

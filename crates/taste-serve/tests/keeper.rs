@@ -283,7 +283,6 @@ fn spawn(
         },
         Some(relocation),
         None,
-        false,
         restore,
         None,
     )
@@ -634,7 +633,6 @@ async fn role_of(role: &str) {
                         workspace_root: root.clone(),
                         home_volume: volume,
                         relocation: relocation(&container, &channel),
-                        safe_mode: false,
                         auto_approve: false,
                     };
                     // The channel lives as long as the keeper does.

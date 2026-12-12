@@ -324,11 +324,6 @@ where every folder's New file… and New folder… rows are;
 clears it, printing the folders open before, while it stands, and after —
 after must be before, since a query's end puts back the folders its tree
 opened;
-`TASTE_PROBE_WATCH_SAFE=1` poses the watched environment
-(`TASTE_PROBE_VIEW=watching`) in safe mode, its own container not running,
-so its rows wear the safe-mode locks; without it the environment's
-container runs, and its rows, git, and files are the user's to work in as
-Personal's are;
 `TASTE_PROBE_SELECTION=1` puts README.md in front, opens a folder above
 it, makes files above it and refreshes the tree in place, then lights a
 folder and takes the focus out of the tree, printing the lit row against
@@ -484,8 +479,8 @@ tab unpinned and marked for attention —, either with `:open`
 to select the tab five seconds in, as a click does, to see its page)
 poses the environment's startup page — the checklist over the stripes,
 the log below, the safe-mode note on the fallback faces
-— offered in the editor's strip as a real start offers it, pinned and
-spinning while busy, and selected five seconds in as a click selects it
+— offered in the editor's strip as a real start offers it, spinning
+while busy, and selected five seconds in as a click selects it
 (`:aside` leaves it unselected, the editor in front, which is how a
 launch's first frames look with a file open), which
 otherwise needs a bring-up under way; — the project's config ready to
@@ -939,18 +934,19 @@ to.
   falling through. Below the baseline sits one last rung: no podman, so
   nothing builds, and the agent keeps the outside-confined topology with
   no exec target at all.
+  **The modes say what runs, never what may be written.** Safe mode once
+  held writes, the user's and the agent's, to `.devcontainer/` and a few
+  dotfiles, with the baseline binding the checkout read-only; since
+  2026-12-12 it restricts nothing, and is the environment of a project
+  without a working config of its own (David: "this ends the general
+  restrictions during safe mode -- becoming basically a non-devcontainer
+  mode"). Do not bring a mode-dependent write scope back.
   `taste_core::policy::write_allowed` is the single source of truth for
-  write checks — for the user and the agent alike; consult it, don't
-  reimplement it, and don't reintroduce a second mechanism that has to
-  agree with it. Know its reach: it bounds writes that go THROUGH the IDE.
-  In container mode `ide_exec` is a shell with the workspace writable, so
-  it is not a wall around the agent there. In safe mode the baseline binds
-  the checkout **read-only**, which is the mount backing the same answer up
-  for the shell the baseline now has — strictly more restrictive than
-  `write_allowed`, never a second opinion about what is writable — with
-  `.devcontainer/` bound writable over it, because the pinned adapter
-  writes files natively and that directory is the write safe mode exists
-  to grant.
+  write checks — inside the workspace, never its `.git`, for the user and
+  the agent alike; consult it, don't reimplement it, and don't reintroduce
+  a second mechanism that has to agree with it. Know its reach: it bounds
+  writes that go THROUGH the IDE. `ide_exec` is a shell with the workspace
+  writable in either mode, so it is not a wall around the agent.
 - **Third-party code that parses untrusted content runs in a confined
   helper, not in the IDE.** The IDE's process is the host side of the
   boundary — the Flatpak grants it the home, the network, and the portal

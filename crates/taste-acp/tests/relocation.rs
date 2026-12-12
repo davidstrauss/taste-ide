@@ -456,7 +456,6 @@ impl Relocated {
                 }),
             }),
             Some(terminals),
-            false,
             None,
             None,
         )
@@ -977,7 +976,6 @@ async fn a_hosted_agents_turn_outlives_its_attachment() {
                 }),
             }),
             None,
-            false,
             restore,
             None,
         )
@@ -1254,7 +1252,6 @@ async fn a_turn_the_host_begins_is_followed_by_the_attached_chat() {
                 }),
             }),
             None,
-            false,
             restore,
             None,
         )
@@ -1526,7 +1523,6 @@ async fn restart_half(role: &str) {
                 }),
             }),
             None,
-            false,
             restore,
             None,
         )

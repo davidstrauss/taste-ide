@@ -2999,7 +2999,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         // picks which of its multi-environment faces to shoot, because one
         // pane gets one screenshot: `watching` (the default — another
         // environment's checkout, the user's to work in, its container
-        // running, or with `TASTE_PROBE_WATCH_SAFE=1` not, its rows locked),
+        // running),
         // `review` (one environment's branch against the merge base), or
         // the views that leave it at home.
         // `seed_watching_for_probe` aims the TREE directly, and in the

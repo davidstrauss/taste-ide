@@ -139,7 +139,6 @@ fn spawn(
         },
         Some(relocation(env, link)),
         None,
-        false,
         restore,
         None,
     )

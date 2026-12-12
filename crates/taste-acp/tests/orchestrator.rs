@@ -189,7 +189,6 @@ fn attach_strip(
                         },
                         None,
                         None,
-                        true,
                         None,
                         None,
                     )
@@ -417,7 +416,6 @@ async fn an_orchestrator_delegates_and_a_second_agent_starts_working() {
         },
         None,
         None,
-        true,
         None,
         None,
     )

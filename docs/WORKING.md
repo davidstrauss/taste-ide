@@ -494,12 +494,17 @@ folder replica go through `cli::Git` since (constrained, `flatpak-spawn`
 inside the Flatpak, confined when held). Keep any new host git on
 `cli::Git`.
 
-**For every stream, 2026-12-12:** the USER's writes lock only under the
-baseline now (`ExecContext::holds_user_to_safe_scope`): the file tree's
-locks and file operations, and the editor's saves, ask it, and the editor
-asks it of the tab's environment at each save rather than recording a
-mode when the tab opened. The agent's writes still ask `!is_container()`.
-A new user-side write gate asks the former, never the latter.
+**For every stream, 2026-12-12:** safe mode restricts no writes, the
+user's or the agent's: `policy::write_allowed(root, path)` takes no mode,
+`textfile::save`/`save_via` and `AgentClient::spawn` lost their
+`safe_mode` arguments, `AgentAim` its `safe_mode` field (and `new`,
+`for_checkout`, and `primary` their `container_running`), the baseline
+binds the checkout writable with no `.devcontainer/` bind over it (so
+every baseline container's config hash changes once and it rebuilds),
+the file tree's locks and `TASTE_PROBE_WATCH_SAFE` are gone, and
+`ide_write_policy` answers the whole workspace but `.git`. The startup
+tab is never pinned, and closes while busy. Do not add a mode-dependent
+write check back (CLAUDE.md → "The modes say what runs").
 
 **For the sync stream, found 2026-12-11:** a schedule the simulation
 reaches fails every pass after it with "snapshotting …/checkout: fatal:

@@ -6863,11 +6863,9 @@ impl ChatPane {
                 Waited::Coming => {}
                 Waited::NotComing => {
                     // Nothing will come: say so once, and let the agent
-                    // start outside rather than never. What it may do
-                    // there is the safe-mode policy's, since with no
-                    // container its aim is safe mode (`AgentAim::new`):
-                    // writes only under `.devcontainer/`
-                    // (`policy::write_allowed`), and no shell, there being
+                    // start outside rather than never: it reads and
+                    // writes the checkout through the IDE
+                    // (`policy::write_allowed`), with no shell, there being
                     // nothing to run one in.
                     let why = if matches!(state, S::Stopped) {
                         "is stopped"
@@ -6876,8 +6874,8 @@ impl ChatPane {
                     };
                     self.note(&format!(
                         "{} {why}, so this agent starts outside its container: no shell, \
-                         and it may write only .devcontainer/, enough to repair the setup. \
-                         It moves into the container once one is up",
+                         though it reads and writes the checkout through the IDE. It moves \
+                         into the container once one is up",
                         self.environment
                     ));
                     self.container_wait.set(ContainerWait::GaveUp);
@@ -10406,15 +10404,13 @@ impl ChatPane {
         // was given (`on_models_refreshed`).
         *self.spawned_top_tier.borrow_mut() = taste_acp::authproxy::top_tier_model_id();
         self.status_spinner.start();
-        // The one status that earns screen space; safe mode still rides
-        // along because it changes what prompts can do, and the environment
+        // The one status that earns screen space, the environment in it
         // because it changes where the work lands.
         self.status_label
-            .set_label(&match (aim.safe_mode, aim.environment.is_primary()) {
-                (true, true) => "Connecting… (safe mode)".to_string(),
-                (false, true) => "Connecting…".to_string(),
-                (true, false) => format!("Connecting to {}… (safe mode)", aim.environment),
-                (false, false) => format!("Connecting to {}…", aim.environment),
+            .set_label(&if aim.environment.is_primary() {
+                "Connecting…".to_string()
+            } else {
+                format!("Connecting to {}…", aim.environment)
             });
         let _ = &spec.display_name;
 

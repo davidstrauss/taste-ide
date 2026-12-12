@@ -367,8 +367,9 @@ impl ExecContext {
     /// running *baseline* container, which is a real place to run commands
     /// but not the project's environment.
     ///
-    /// This is the mode predicate: write checks, tree locks, the mode label
-    /// and the agent's own aim all read it. Asking "is there a container at
+    /// This is the mode predicate: the mode label and the agent's own aim
+    /// read it. It decides nothing about writes, which are the same in
+    /// both modes (`policy::write_allowed`, since 2026-12-12). Asking "is there a container at
     /// all" is a different question — see [`Self::has_exec_target`].
     pub fn is_container(&self) -> bool {
         self.inside_container
@@ -407,21 +408,6 @@ impl ExecContext {
     /// project's own — i.e. safe mode with somewhere to run.
     pub fn is_baseline(&self) -> bool {
         matches!(self.authority(), Some(ConfigAuthority::Baseline))
-    }
-
-    /// Whether the USER's writes through the IDE — a save, a new file, a
-    /// rename — are held to the safe-mode scope: only while the baseline
-    /// is the container in force, which is safe mode as the user meets it
-    /// (the project's config absent or broken, and the console up to fix
-    /// it). With no container at all — a cold start building, a rebuild
-    /// between containers, an environment stopped — nothing has said the
-    /// project's config is wrong, and the files are the user's to edit
-    /// while it comes up (David, 2026-12-12, of saves refused during a
-    /// cold start: "Yes", to allowing them). The agent's writes are still
-    /// judged by [`Self::is_container`]: an agent with no container has
-    /// nowhere to work from.
-    pub fn holds_user_to_safe_scope(&self) -> bool {
-        !self.inside_container && self.is_baseline()
     }
 
     /// The raw fact (labels, terminal context) — not the mode.
@@ -866,8 +852,8 @@ mod tests {
         assert!(project.has_exec_target());
         assert!(!project.is_baseline());
 
-        // Rung 2 — the baseline: NOT container mode (so writes stay
-        // confined and the tree stays locked), but a real place to run.
+        // Rung 2 — the baseline: NOT container mode (the project's own
+        // config is not the one in force), but a real place to run.
         // This pairing is the whole point of the baseline.
         let baseline = ExecContext::for_tests(false);
         baseline.set_container("c", "/workspace", ConfigAuthority::Baseline);
@@ -893,27 +879,6 @@ mod tests {
         baseline.set_host();
         assert!(!baseline.has_exec_target());
         assert!(!baseline.is_container());
-    }
-
-    /// The user's writes lock under the baseline and nowhere else: not
-    /// while nothing runs yet — a cold start building, a rebuild between
-    /// containers, a stop — which the agent's writes still are, an agent
-    /// with no container having nowhere to work from.
-    #[test]
-    fn only_the_baseline_holds_the_user_to_the_safe_scope() {
-        let ctx = ExecContext::for_tests(false);
-        assert!(
-            !ctx.holds_user_to_safe_scope(),
-            "nothing running yet: the files are the user's"
-        );
-        assert!(!ctx.is_container(), "but not the agent's");
-        ctx.set_container("c", "/w", ConfigAuthority::Baseline);
-        assert!(ctx.holds_user_to_safe_scope(), "the baseline is safe mode");
-        ctx.set_container("c", "/w", ConfigAuthority::Project);
-        assert!(!ctx.holds_user_to_safe_scope());
-        ctx.set_host();
-        assert!(!ctx.holds_user_to_safe_scope(), "a stop locks nothing");
-        assert!(!ExecContext::for_tests(true).holds_user_to_safe_scope());
     }
 
     /// Container mode always implies an exec target; the converse is what

@@ -134,28 +134,25 @@ the container can never disagree:
   broken. The environment runs the IDE's own **baseline** definition
   instead (`taste_devcontainer::baseline`, bundled in-tree: node for the
   adapters and the MCP bridge, git, and an inspection set, on a
-  digest-pinned base). Think of it as the project's recovery console — its
-  purpose is defining, debugging and entering the project's own setup — but
-  it is a console with tools in it now. In safe mode, *both the user and
-  the AI* may write only the safe-mode scope: the devcontainer setup
-  (`.devcontainer/`, `.devcontainer.json`) plus the workspace-ergonomics
-  dotfiles (`.editorconfig`, `.gitignore`, `.gitattributes`) — configuring
-  the container is work, and work deserves its comforts. Everything else is
-  readable (context matters when writing config) but locked. The agent
-  reconfigures the environment — which is not the lesser permission it
-  sounds like, since applying a config runs its lifecycle commands, so the
-  *user* applies it (see Trust model). The persistent banner names the mode
-  and carries the start/rebuild/retry action; the file tree shows locks on
-  out-of-scope rows; the editor refuses out-of-scope saves.
+  digest-pinned base). It is the environment of a project without a
+  working config of its own, and **it restricts nothing**: the user and
+  the agent write what they would in container mode — the whole
+  workspace but its `.git` (`taste_core::policy::write_allowed`, which no
+  longer asks the mode) — and the baseline binds the checkout writable.
+  The persistent banner names the mode and carries the
+  start/rebuild/retry action; the agent is told how to give the project
+  an environment of its own, and told to work normally meanwhile.
 
-  **The user's locks are the baseline's.** With no container at all — a
-  cold start building the project's config, a rebuild between containers,
-  an environment stopped — nothing has said the config is wrong, and the
-  user's own writes are not held to the scope
-  (`ExecContext::holds_user_to_safe_scope`; David, 2026-12-12, of saves
-  refused during a cold start: "Yes", to allowing them). The agent's are,
-  as before: `write_allowed` is asked with `!is_container()` for it, and an
-  agent with no container has nowhere to work from in any case.
+  Until 2026-12-12 safe mode was a recovery console: writes, the user's
+  and the agent's, were held to `.devcontainer/` and the ergonomics
+  dotfiles, the file tree locked every other row, and the baseline bound
+  the checkout read-only with `.devcontainer/` bound writable over it. A
+  cold start then left the user's files read-only until the project's
+  container ran, and David ended it: "this ends the general restrictions
+  during safe mode -- becoming basically a non-devcontainer mode". None of
+  it was a security boundary — the agent and the repository are one
+  principal (Trust model), and the boundary is the host — so nothing that
+  boundary rests on moved with it.
 
   **Exec exists in safe mode**, which is the change the baseline made.
   "No exec in safe mode" was *derived* from there being no container — the
@@ -163,27 +160,7 @@ the container can never disagree:
   itself. The principle is that no agent-triggered process runs on the
   user's machine, and it is untouched: `ide_exec`, rust-analyzer and agent
   terminals ask `ExecContext::has_exec_target()`, and when that is false
-  they refuse rather than fall through. What the repair loop gains is real:
-  an agent debugging a broken build can now run things to find out why.
-
-  **The checkout is bound read-only in the baseline**, on both binds. That
-  is the mount half of the write wall, and it exists because safe mode now
-  has a shell — `taste_core::policy::write_allowed` remains the single
-  source of truth for writes that go through the IDE, and the mount is
-  strictly the more restrictive of the pair rather than a second opinion.
-  Reads go native, which is the one mode where a read-only bind was always
-  the right answer: the agent must read the repo to repair its config, and
-  must write nothing but the config. The config directory itself,
-  `.devcontainer/`, is bound writable over the read-only checkout at both
-  container paths (made on the host first, empty, which is not a config):
-  the pinned adapter's Write and Edit are Claude Code's own rather than
-  the IDE's fs methods, so the one write safe mode grants has to be
-  possible on the mount, or the agent's experience of a project with no
-  config is "EROFS: read-only file system" (2026-09-16).
-
-  The mode is evaluated per operation, not baked into anything at startup.
-  An agent session started in safe mode sees the workspace unlock the
-  moment the project's devcontainer comes up — it does not need restarting.
+  they refuse rather than fall through.
 
 Below both sits one **last rung**: a substrate too broken to build even the
 baseline (no podman). The environment lands in `Failed` with no exec target
@@ -264,7 +241,7 @@ What that leaves genuinely enforced, in every mode:
   nothing to point elsewhere and nothing to swap after checking.
 - **Configuration authority is execution authority, in the VM.** Applying
   a devcontainer config runs its lifecycle commands, and `.devcontainer/`
-  is the one thing writable in safe mode. Those commands run in the
+  is the agent's to write, as the rest of the workspace is. Those commands run in the
   environment's VM, on its kernel, with nothing of the user's in reach —
   so the agent may write the config and apply it, and `devcontainer_reload`
   asks nobody. The user learns how it ended: the startup page when that
@@ -280,13 +257,11 @@ like it should be:
 
 - **One write check** (`taste_core::policy::write_allowed`): every agent
   write arriving as ACP `fs/write_text_file` passes the same check the
-  user's own edits do — inside the workspace, never `.git`, and in safe
-  mode only the safe-mode scope. Symlinks are resolved before deciding,
-  because the repo can commit them. **In container mode this bounds the
-  mediated path, not the agent**: `ide_exec` gives it a shell with the
-  workspace writable, so treat the check as the IDE keeping its own
-  writes honest, not as a wall around the agent. Safe mode is where it
-  confines, because there is nothing to exec into.
+  user's own edits do — inside the workspace, never `.git`, in either
+  mode. Symlinks are resolved before deciding, because the repo can commit
+  them. **This bounds the mediated path, not the agent**: `ide_exec` gives
+  it a shell with the workspace writable, so treat the check as the IDE
+  keeping its own writes honest, not as a wall around the agent.
 - **Why configuration authority needed splitting.** `.devcontainer/`
   defines what runs at container start (`postCreateCommand`);
   `security.rs` validates `runArgs` and mounts but deliberately not
@@ -884,7 +859,7 @@ no-op at every other width.
 - `.gitignore` honored via the `ignore` crate (ignored files hidden by
   default, toggleable).
 - Every row carries git status (new/modified/staged/conflicted) as icon +
-  color, fed by `taste-git`; in safe mode, out-of-scope rows carry a lock.
+  color, fed by `taste-git`.
 - Find-in-project lives in the pane header (case-insensitive, .gitignore-
   aware, binary-skipping); results replace the tree and click through to
   file:line. Right-click rows for file operations (new/rename/delete),
@@ -1189,10 +1164,10 @@ no-op at every other width.
   the search, the selections and any open panel do not, because they were
   about the other checkout. The state is never persisted (a fresh IDE
   opens on the user's own checkout).
-  - Every row wears the lock, the same affordance safe mode uses, because
-    it means the same thing to the user: you are looking, not editing.
-    Watching's reason wins where both apply — "this is calm-1's file" is
-    the more useful answer than "the devcontainer is down".
+  - No row wears a lock: another environment's files are the user's to
+    edit as Personal's are (David, 2026-10-26: "drop all the user
+    restrictions for other envs"), and safe mode locks nothing since
+    2026-12-12.
   - File operations, stage/discard/stash/commit/push and branch
     operations are **disabled, never hidden**, and every
     one of them refuses at its entry point as well, naming the

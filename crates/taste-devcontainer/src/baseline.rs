@@ -18,12 +18,13 @@
 //!   whole design defends. A baseline container is not the host, so the
 //!   principle is untouched while the repair loop gains real tools — an
 //!   agent fixing a broken build can now *run* things to find out why.
-//! - **The write wall does not move.** The baseline mounts the environment's
-//!   checkout **read-only**, and IDE-mediated writes stay bounded by
-//!   `taste_core::policy::write_allowed`'s safe-mode scope. Reads go native,
-//!   which is the one mode where a read-only bind was always the right
-//!   answer: the agent needs to read the repo to repair its config, and it
-//!   needs to write nothing but the config.
+//! - **It restricts nothing.** The baseline once bound the checkout
+//!   read-only, and IDE-mediated writes were held to a scope of
+//!   `.devcontainer/` and a few dotfiles: a recovery console. Since
+//!   2026-12-12 it is the environment of a project without a working config
+//!   of its own, writable like any other (David: "this ends the general
+//!   restrictions during safe mode -- becoming basically a non-devcontainer
+//!   mode").
 //!
 //! The definition is **bundled, not fetched**: the bytes are compiled into
 //! the IDE binary and written out at first need. The rung that exists to

@@ -138,14 +138,6 @@ struct EditorPage {
     /// How this file's bytes are reached: this host's filesystem, or the
     /// service of the VM its checkout is in.
     files: Files,
-    /// Another environment's checkout's mode, for the write policy, asked
-    /// at each write ([`Editor::safe_mode_of`]); `None` for the
-    /// workspace's own file, whose mode is the workspace's. A mode
-    /// captured when the tab opened outlived the moment: a tab opened while
-    /// the safe-mode baseline stood in at startup went on refusing saves as
-    /// "read-only in safe mode" after the project's container came up
-    /// (David, 2026-10-05: "But I'm not in safe mode").
-    origin_mode: Option<Mode>,
     /// Set when this tab is a REVIEW of a branch rather than a file on
     /// disk: the two sides come out of the object database, and there is
     /// nothing here to save, reload or edit.
@@ -282,8 +274,8 @@ const DOC_PREVIEW_ICON: &str = "x-office-document-symbolic";
 const DOC_SOURCE_ICON: &str = "text-x-generic-symbolic";
 const STARTUP_KEY: &str = "startup:primary";
 
-/// Whether a start's tab is busy: pinned, its spinner up, not to be
-/// closed. A failed start is not, though a fallback may run on under it.
+/// Whether a start's tab is busy: its spinner up. A failed start is not,
+/// though a fallback may run on under it.
 fn startup_busy(page: &crate::startup::StartupPage) -> bool {
     page.underway() && !page.settled() && !page.failed()
 }
@@ -373,39 +365,8 @@ pub fn tab_set_of(
     }
 }
 
-/// Which environment owns a file, the checkout it lives in, and how that
-/// checkout's mode is asked.
-type FileOwner = (taste_core::environment::EnvironmentId, PathBuf, Mode);
-
-/// How a checkout's mode is asked for the write policy: of its
-/// environment's exec target at the moment of the write, never as it was
-/// when something was opened.
-#[derive(Clone)]
-enum Mode {
-    Exec(taste_core::ExecContext),
-    /// The probe's stand-in environment, which is never in safe mode.
-    Writable,
-}
-
-impl Mode {
-    /// Whether the user's writes are held to the safe-mode scope: only
-    /// under the baseline (`ExecContext::holds_user_to_safe_scope`).
-    fn user_safe(&self) -> bool {
-        match self {
-            Mode::Exec(exec) => exec.holds_user_to_safe_scope(),
-            Mode::Writable => false,
-        }
-    }
-
-    /// Whether an agent's writes are: whenever the project's own container
-    /// is not the one in force.
-    fn agent_safe(&self) -> bool {
-        match self {
-            Mode::Exec(exec) => !exec.is_container(),
-            Mode::Writable => false,
-        }
-    }
-}
+/// Which environment owns a file, and the checkout it lives in.
+type FileOwner = (taste_core::environment::EnvironmentId, PathBuf);
 
 /// What an open resolved *before* it reached the main thread.
 ///
@@ -436,15 +397,11 @@ enum Checkouts {
 /// **Does filesystem IO.** Free of `self` so it can run off the main
 /// thread; see [`Editor::checkouts`].
 fn owner_among(path: &Path, checkouts: &[FileOwner]) -> Option<FileOwner> {
-    let roots: Vec<(taste_core::environment::EnvironmentId, PathBuf)> = checkouts
-        .iter()
-        .map(|(env, root, _)| (env.clone(), root.clone()))
-        .collect();
-    let env = tab_set_of(path, &roots);
+    let env = tab_set_of(path, checkouts);
     if env.is_primary() {
         return None;
     }
-    checkouts.iter().find(|(id, _, _)| *id == env).cloned()
+    checkouts.iter().find(|(id, _)| *id == env).cloned()
 }
 
 /// How `path`'s bytes are reached: the files of the checkout whose root
@@ -833,9 +790,12 @@ pub struct Editor {
             Rc<dyn Fn(taste_core::environment::EnvironmentId, String, Option<(String, String)>)>,
         >,
     >,
-    /// The startup page's tab while a start is on screen: the one the
-    /// selection is held to (`show_startup`).
+    /// The startup page's tab while a start is offered (`show_startup`).
     startup_tab: RefCell<Option<adw::TabPage>>,
+    /// The user closed the start's tab while the start went on: it is not
+    /// offered again until the start fails or another begins
+    /// (`hide_startup`).
+    startup_closed: Cell<bool>,
     /// Guards toggle updates driven by page switches from re-triggering.
     /// Edit ↔ changes-view toggle for the selected tab.
     /// Latest git states of uncommitted files (absolute paths), for the
@@ -1028,6 +988,7 @@ impl Editor {
             on_prompt_task: RefCell::new(None),
             on_prompt_agent: RefCell::new(None),
             startup_tab: RefCell::new(None),
+            startup_closed: Cell::new(false),
             git_dirty: RefCell::new(HashMap::new()),
             git_refresh: crate::filetree::RefreshGate::default(),
             environments: RefCell::new(None),
@@ -1320,12 +1281,12 @@ impl Editor {
                     tabs.close_page_finish(page, false);
                     return glib::Propagation::Stop;
                 }
-                // And a start's own the same way (`show_startup`); one
-                // that failed closes, and a later state offers it again.
+                // A start's own closes whenever the user says, busy or not,
+                // and stays closed for the rest of that start unless it
+                // fails (`show_startup`).
                 if key == Path::new(STARTUP_KEY) {
-                    if matches!(&surface.kind, SurfaceKind::Startup(p) if startup_busy(p)) {
-                        tabs.close_page_finish(page, false);
-                        return glib::Propagation::Stop;
+                    if matches!(&surface.kind, SurfaceKind::Startup(p) if !p.failed()) {
+                        editor.startup_closed.set(true);
                     }
                     editor.startup_tab.borrow_mut().take();
                 }
@@ -1947,7 +1908,7 @@ impl Editor {
         // fabricated is the binding — the tab, the badge and the refusal to
         // save are the real ones, driven by the real field.
         if let Some(env) = self.probe_owner.borrow().clone() {
-            return Checkouts::Probe((env, self.workspace.root().to_path_buf(), Mode::Writable));
+            return Checkouts::Probe((env, self.workspace.root().to_path_buf()));
         }
         let Some(environments) = self.environments.borrow().clone() else {
             return Checkouts::Real(Vec::new());
@@ -1960,7 +1921,6 @@ impl Editor {
                     (
                         supervisor.id().clone(),
                         supervisor.checkout().path().to_path_buf(),
-                        Mode::Exec(supervisor.exec().clone()),
                     )
                 })
                 .collect(),
@@ -2758,19 +2718,28 @@ impl Editor {
     /// `seed` is what the log holds now; new lines arrive through
     /// [`Editor::append_log`].
     /// The environment's startup as a tab beside the others: offered, never
-    /// put in front. The editor, the tree, and the composer are the user's
-    /// while the environment comes up (docs/spikes/async-bringup.md, "The
-    /// window is the user's from the first frame"), so the tab is selected
-    /// only by a click, or by being the only thing open. While the start
-    /// is under way it is pinned, first, its spinner in the icon's place,
-    /// and cannot be closed; a failure unpins it, marked for attention, to
-    /// be read and closed. Asked again as the start goes on, it only
-    /// restyles the tab. It held the strip until 2026-12-11, the other tabs
-    /// dimmed (David, 2026-09-22), which the background bring-up undoes.
+    /// put in front, and holding nothing. The editor, the tree, and the
+    /// composer are the user's while the environment comes up
+    /// (docs/spikes/async-bringup.md, "The window is the user's from the
+    /// first frame"), so the tab is selected only by a click, or by being
+    /// the only thing open. It wears a spinner while the start is under
+    /// way, and closes whenever the user closes it; closed, it stays so
+    /// for the rest of that start, unless the start fails, which offers it
+    /// again, marked for attention. Asked again as the start goes on, it
+    /// only restyles the tab. It held the strip until 2026-12-11, the other
+    /// tabs dimmed (David, 2026-09-22), and stayed pinned and unclosable
+    /// while busy until 2026-12-12 (David: "this ends ... any exclusivity
+    /// for the env build tab").
     pub fn show_startup(self: &Rc<Self>, page: Rc<crate::startup::StartupPage>) {
         // The page offered as a tab gives its widget to the one in front.
         self.withdraw_offered_startup(&page);
         let existing = self.startup_tab.borrow().clone();
+        if existing.is_none() && self.startup_closed.get() {
+            if !page.failed() {
+                return;
+            }
+            self.startup_closed.set(false);
+        }
         let tab = match existing {
             Some(tab) => {
                 self.bring_into_strip(&tab);
@@ -2811,15 +2780,6 @@ impl Editor {
             "The environment's startup: what is done and what is still to do"
         });
         tab.set_loading(busy);
-        if tab.is_pinned() != busy {
-            self.tabs().set_page_pinned(&tab, busy);
-        }
-        // First of the pinned while busy; leading the others once not.
-        if busy {
-            self.tabs().reorder_first(&tab);
-        } else {
-            self.tabs().reorder_page(&tab, self.tabs().n_pinned_pages());
-        }
         if failed && !tab.is_selected() {
             tab.set_needs_attention(true);
         }
@@ -2924,8 +2884,9 @@ impl Editor {
         }
     }
 
-    /// The start is over: the tab goes and the strip is the user's again.
+    /// The start is over: the tab goes, and the next start offers it again.
     pub fn hide_startup(self: &Rc<Self>) {
+        self.startup_closed.set(false);
         let Some(tab) = self.startup_tab.borrow_mut().take() else {
             return;
         };
@@ -2933,7 +2894,6 @@ impl Editor {
             .borrow_mut()
             .remove(&PathBuf::from(STARTUP_KEY));
         self.bring_into_strip(&tab);
-        self.tabs().set_page_pinned(&tab, false);
         self.tabs().close_page(&tab);
         self.sync_toggle_to_selection();
     }
@@ -3331,7 +3291,7 @@ impl Editor {
         let files = files_among(path, &self.access());
         let env = self
             .owning_environment(path)
-            .map(|(env, _, _)| env)
+            .map(|(env, _)| env)
             .unwrap_or_else(taste_core::environment::EnvironmentId::primary);
         let events = self.workspace.events.clone();
         let weak = Rc::downgrade(self);
@@ -3980,7 +3940,7 @@ impl Editor {
             // anything. Only for an open still wanted (`still_wanted`); any
             // other lands in its own environment's view.
             if editor.still_wanted(&asked_on, background) {
-                editor.follow_to(prepared.owner.as_ref().map(|(env, _, _)| env.clone()));
+                editor.follow_to(prepared.owner.as_ref().map(|(env, _)| env.clone()));
             }
             // Re-check: another path may have opened it while we read.
             let already = editor.pages.borrow().get(&path).cloned();
@@ -4047,7 +4007,7 @@ impl Editor {
             };
             let Some(editor) = weak.upgrade() else { return };
             let env = owner
-                .map(|(env, _, _)| env)
+                .map(|(env, _)| env)
                 .unwrap_or_else(taste_core::environment::EnvironmentId::primary);
             if editor.still_wanted(&asked_on, background) {
                 editor.follow_to(Some(env.clone()));
@@ -4192,7 +4152,7 @@ impl Editor {
     /// there. Nothing happens when it is already the one on screen, which
     /// is every ordinary open.
     fn follow_to_owner(self: &Rc<Self>, path: &Path) {
-        let owner = self.owning_environment(path).map(|(env, _, _)| env);
+        let owner = self.owning_environment(path).map(|(env, _)| env);
         self.follow_to(owner);
     }
 
@@ -4519,7 +4479,7 @@ impl Editor {
         } else {
             let home = owner
                 .as_ref()
-                .map(|(env, _, _)| env.clone())
+                .map(|(env, _)| env.clone())
                 .unwrap_or_else(taste_core::environment::EnvironmentId::primary);
             self.view_for(&home)
         };
@@ -4545,7 +4505,7 @@ impl Editor {
             // natural-width here, and a file from an agent's world must be
             // distinguishable from your own copy of the same file at a
             // glance, not on hover.
-            (None, Some((env, _, _))) => {
+            (None, Some((env, _))) => {
                 tab.set_title(&format!("{file_name} · {env}"));
                 tab.set_tooltip(&format!(
                     "{}\n{env}'s checkout, which its agent is working in",
@@ -4606,13 +4566,12 @@ impl Editor {
             edits: Cell::new(0),
             warned: Cell::new(false),
             scroller: scroller.clone(),
-            foreign_env: owner.as_ref().map(|(env, _, _)| env.clone()),
+            foreign_env: owner.as_ref().map(|(env, _)| env.clone()),
             origin_root: owner
                 .as_ref()
-                .map(|(_, root, _)| root.clone())
+                .map(|(_, root)| root.clone())
                 .unwrap_or_else(|| self.workspace.checkout_path()),
             files: files_among(path, &self.access()),
-            origin_mode: owner.as_ref().map(|(_, _, mode)| mode.clone()),
             review,
             judgment,
             notebook: RefCell::new(None),
@@ -5303,12 +5262,9 @@ impl Editor {
         // Same rule as an open page: the file's own checkout bounds the
         // write. An agent in `calm-1` writing a file it has not asked the
         // user to open still writes inside `calm-1`.
-        let (root, safe_mode) = match self.owning_environment(path) {
-            Some((_, root, mode)) => (root, mode.agent_safe()),
-            None => (
-                self.workspace.checkout_path(),
-                !self.workspace.exec.is_container(),
-            ),
+        let root = match self.owning_environment(path) {
+            Some((_, root)) => root,
+            None => self.workspace.checkout_path(),
         };
         let path = path.to_path_buf();
         let events = self.workspace.events.clone();
@@ -5325,7 +5281,7 @@ impl Editor {
                         let mut buffer = HeadlessBuffer { text, format };
                         let outcome = edit(&mut buffer)?;
                         let format = agent_format(&buffer.format, literal);
-                        textfile::save_via(&files, &root, safe_mode, &path, &buffer.text, &format)?;
+                        textfile::save_via(&files, &root, &path, &buffer.text, &format)?;
                         Ok(outcome)
                     })
                     .await
@@ -5581,16 +5537,6 @@ impl Editor {
         }
     }
 
-    /// The mode the user's write to this tab's file is judged under, now:
-    /// its environment's as it stands at this moment, which locks only
-    /// under the baseline (`ExecContext::holds_user_to_safe_scope`).
-    fn safe_mode_of(&self, page: &EditorPage) -> bool {
-        match &page.origin_mode {
-            Some(mode) => mode.user_safe(),
-            None => self.workspace.exec.holds_user_to_safe_scope(),
-        }
-    }
-
     /// Save on the USER's behalf (Ctrl+S, save-and-close). Another
     /// environment's file is saved into that environment's checkout, as
     /// Personal's is into Personal's: what was once refused here, the user
@@ -5645,7 +5591,6 @@ impl Editor {
         let edits = page.edits.get();
         let files = page.files.clone();
         let root = page.origin_root.clone();
-        let safe_mode = self.safe_mode_of(page);
         page.saving.set(page.saving.get() + 1);
         let weak = Rc::downgrade(self);
         let page = page.clone();
@@ -5658,7 +5603,7 @@ impl Editor {
                 // one implementation so the two can never drift.
                 let written = crate::runtime::runtime()
                     .spawn_blocking(move || {
-                        textfile::save_via(&files, &root, safe_mode, &target, &text, &format)
+                        textfile::save_via(&files, &root, &target, &text, &format)
                     })
                     .await
                     .unwrap_or_else(|e| Err(format!("the save did not finish: {e}")));
@@ -6618,9 +6563,10 @@ mod tests {
         });
     }
 
-    /// A start is offered, never put in front: the file the user is in
-    /// stays selected, a click away from the start stays away, and a
-    /// failure leaves a tab to read and close (docs/spikes/async-bringup.md).
+    /// A start is offered, never put in front, and holds nothing: the file
+    /// the user is in stays selected, the tab is never pinned, it closes
+    /// while busy and stays closed for that start, and a failure offers it
+    /// again, marked (docs/spikes/async-bringup.md).
     #[test]
     fn a_start_is_offered_beside_what_the_user_has_open() {
         crate::gtk_test::on_gtk_thread("startup offered: no display — skipped", || {
@@ -6639,18 +6585,22 @@ mod tests {
             let tab = editor.startup_tab.borrow().clone().unwrap();
             assert_eq!(editor.tabs().selected_page().as_ref(), Some(&log));
             assert!(
-                tab.is_pinned() && tab.is_loading(),
-                "busy: pinned, spinning"
+                !tab.is_pinned() && tab.is_loading(),
+                "busy: spinning, never pinned"
             );
             // A click on it, and back: nothing holds the selection.
             editor.tabs().set_selected_page(&tab);
             editor.tabs().set_selected_page(&log);
             assert_eq!(editor.tabs().selected_page().as_ref(), Some(&log));
-            // Asked again as the start goes on: still not in front.
+            // Closed while busy: gone, and the start going on does not
+            // bring it back.
+            editor.tabs().close_page(&tab);
+            assert!(editor.startup_tab.borrow().is_none());
+            assert!(!editor.in_strip(&tab));
             page.on_state(&S::Starting, false);
             editor.show_startup(page.clone());
-            assert_eq!(editor.tabs().selected_page().as_ref(), Some(&log));
-            // It fails: unpinned, marked, and closable.
+            assert!(editor.startup_tab.borrow().is_none(), "closed stays closed");
+            // It fails: offered again, marked, and closable.
             page.on_state(
                 &S::Failed {
                     message: "the build failed".into(),
@@ -6658,11 +6608,25 @@ mod tests {
                 false,
             );
             editor.show_startup(page.clone());
+            let tab = editor
+                .startup_tab
+                .borrow()
+                .clone()
+                .expect("a failure is offered");
             assert!(!tab.is_pinned() && !tab.is_loading());
             assert!(tab.needs_attention());
+            assert_eq!(editor.tabs().selected_page().as_ref(), Some(&log));
             editor.tabs().close_page(&tab);
             assert!(editor.startup_tab.borrow().is_none());
-            assert!(!editor.in_strip(&tab));
+            // The next start is offered again.
+            editor.hide_startup();
+            let next = crate::startup::StartupPage::new();
+            next.on_state(&S::Building, false);
+            editor.show_startup(next);
+            assert!(
+                editor.startup_tab.borrow().is_some(),
+                "a new start is offered"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

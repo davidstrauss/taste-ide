@@ -1,16 +1,16 @@
 //! The IDE's confinement policy.
 //!
-//! taste-ide has exactly two modes, both derived from whether the
-//! devcontainer is running (`ExecContext::is_container()`):
+//! What may be written is the same in every mode: anything inside the
+//! workspace but its `.git`, after symlinks are resolved. Safe mode — the
+//! IDE's baseline container standing in for a project config that is
+//! absent or broken — once confined writes, the user's and the agent's,
+//! to the devcontainer setup and a few dotfiles. It no longer does: it is
+//! the environment of a project without a working config of its own, not
+//! a recovery console (David, 2026-12-12: "this ends the general
+//! restrictions during safe mode -- becoming basically a non-devcontainer
+//! mode").
 //!
-//! - **Container mode**: the only real working mode. Work happens in the
-//!   devcontainer; the workspace is writable.
-//! - **Safe mode**: the total fallback when the devcontainer is absent or
-//!   won't start. Its sole purpose is defining, debugging, and entering the
-//!   rootless devcontainer setup — so writes (by the user *and* the AI) are
-//!   confined to the devcontainer configuration.
-//!
-//! In both modes — i.e. all the time — the AI has no general home-directory
+//! All the time, the AI has no general home-directory
 //! access, and its remote git operations are read-only (fetch/pull yes,
 //! push no). Anything needing broader host access is built *inside* the
 //! devcontainer and deployed by the user. Enforcement lives in
@@ -34,27 +34,6 @@ pub fn devcontainer_scope(workspace_root: &Path) -> [PathBuf; 2] {
         workspace_root.join(".devcontainer"),
         workspace_root.join(".devcontainer.json"),
     ]
-}
-
-/// The full safe-mode writable set: the devcontainer setup plus the
-/// workspace-ergonomics dotfiles. Configuring the container is *work*, and
-/// work deserves its comforts — editorconfig, ignore rules — without
-/// unlocking project source. The Taskfile is not here: what the project's
-/// commands are is the project's, not the environment's setup (David,
-/// 2026-10-05: "Taskfile probably shouldn't be writable in safe mode").
-///
-/// Everything here is offered as a ghost in the file tree while it is
-/// missing (David, 2026-10-05: "every safe mode writable file should always
-/// be shown as a ghost. Ghosts can be a superset of safe mode writable
-/// files") — `.devcontainer.json` aside, the other spelling of the config
-/// the `.devcontainer/` folder's ghost offers. `conventions`' tests hold
-/// the two together.
-pub fn safe_mode_scope(workspace_root: &Path) -> Vec<PathBuf> {
-    let mut scope: Vec<PathBuf> = devcontainer_scope(workspace_root).into();
-    for name in [".editorconfig", ".gitignore", ".gitattributes"] {
-        scope.push(workspace_root.join(name));
-    }
-    scope
 }
 
 /// The files that configure the AGENT rather than the project: its
@@ -133,12 +112,10 @@ fn resolve_existing(path: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
-/// Whether writing `path` is allowed under the current mode.
-///
-/// Always requires the path to be inside the workspace — after resolving
-/// symlinks, since the repo itself is untrusted. In safe mode it must
-/// additionally be inside the devcontainer scope.
-pub fn write_allowed(workspace_root: &Path, safe_mode: bool, path: &Path) -> bool {
+/// Whether writing `path` through the IDE is allowed: inside the
+/// workspace — after resolving symlinks, since the repo itself is
+/// untrusted — and not in its `.git`. The same in every mode.
+pub fn write_allowed(workspace_root: &Path, path: &Path) -> bool {
     let Some(root) = normalize(workspace_root) else {
         return false;
     };
@@ -155,16 +132,7 @@ pub fn write_allowed(workspace_root: &Path, safe_mode: bool, path: &Path) -> boo
         return false;
     }
     // Never allow touching the git object store directly, in either mode.
-    if path.starts_with(root.join(".git")) {
-        return false;
-    }
-    if safe_mode {
-        safe_mode_scope(&root)
-            .iter()
-            .any(|scope| path.starts_with(scope))
-    } else {
-        true
-    }
+    !path.starts_with(root.join(".git"))
 }
 
 /// Whether `path` lives in an environment's checkout — the predicate that
@@ -604,42 +572,29 @@ mod tests {
     }
 
     #[test]
-    fn container_mode_allows_workspace_writes_only() {
+    fn writes_stay_inside_the_workspace() {
         let root = Path::new(ROOT);
-        assert!(write_allowed(root, false, &root.join("src/main.rs")));
-        assert!(!write_allowed(root, false, Path::new("/home/user/.bashrc")));
-        assert!(!write_allowed(root, false, &root.join(".git/config")));
+        assert!(write_allowed(root, &root.join("src/main.rs")));
+        assert!(!write_allowed(root, Path::new("/home/user/.bashrc")));
+        assert!(!write_allowed(root, &root.join(".git/config")));
     }
 
+    /// Safe mode writes what container mode does (David, 2026-12-12:
+    /// "this ends the general restrictions during safe mode"): there is no
+    /// mode to ask about.
     #[test]
-    fn safe_mode_confines_writes_to_devcontainer_scope() {
+    fn the_whole_workspace_is_writable_but_its_git() {
         let root = Path::new(ROOT);
-        assert!(write_allowed(
-            root,
-            true,
-            &root.join(".devcontainer/devcontainer.json")
-        ));
-        assert!(write_allowed(
-            root,
-            true,
-            &root.join(".devcontainer/Containerfile")
-        ));
-        assert!(write_allowed(root, true, &root.join(".devcontainer.json")));
-        assert!(!write_allowed(root, true, &root.join("src/main.rs")));
-        assert!(!write_allowed(root, true, &root.join("Cargo.toml")));
-    }
-
-    #[test]
-    fn safe_mode_allows_workspace_ergonomics_dotfiles() {
-        let root = Path::new(ROOT);
-        assert!(write_allowed(root, true, &root.join(".editorconfig")));
-        assert!(write_allowed(root, true, &root.join(".gitignore")));
-        assert!(write_allowed(root, true, &root.join(".gitattributes")));
-        assert!(!write_allowed(root, true, &root.join("Taskfile.yml")));
-        // But not arbitrary dotfiles.
-        assert!(!write_allowed(root, true, &root.join(".env")));
-        // And not similarly-named files elsewhere... the scope is exact.
-        assert!(!write_allowed(root, true, &root.join("src/.editorconfig")));
+        for writable in [
+            "src/main.rs",
+            "Cargo.toml",
+            "Taskfile.yml",
+            ".env",
+            ".devcontainer/devcontainer.json",
+        ] {
+            assert!(write_allowed(root, &root.join(writable)), "{writable}");
+        }
+        assert!(!write_allowed(root, &root.join(".git/HEAD")));
     }
 
     #[test]
@@ -649,61 +604,31 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), ws.path().join("evil")).unwrap();
 
-        // Lexically inside; resolves outside → denied in both modes.
+        // Lexically inside; resolves outside → denied.
         let target = ws.path().join("evil/steal.txt");
-        assert!(!write_allowed(ws.path(), false, &target));
-        assert!(!write_allowed(ws.path(), true, &target));
+        assert!(!write_allowed(ws.path(), &target));
         // Honest paths still work, including not-yet-existing files.
-        assert!(write_allowed(
-            ws.path(),
-            false,
-            &ws.path().join("new/file.rs")
-        ));
+        assert!(write_allowed(ws.path(), &ws.path().join("new/file.rs")));
     }
 
     #[test]
     fn traversal_cannot_escape_the_workspace() {
         let root = Path::new(ROOT);
+        assert!(!write_allowed(root, &root.join("../outside/file.txt")));
         assert!(!write_allowed(
             root,
-            false,
-            &root.join("../outside/file.txt")
-        ));
-        assert!(!write_allowed(
-            root,
-            true,
             &root.join(".devcontainer/../../etc/passwd")
         ));
         // `..` that stays inside is fine.
         assert!(write_allowed(
             root,
-            true,
             &root.join(".devcontainer/sub/../devcontainer.json")
         ));
     }
 
-    /// Agent context is readable, never writable: the scope exists so an
-    /// agent arrives knowing the project's conventions, not so it can
-    /// rewrite them. `write_allowed` must not be softened for it.
-    #[test]
-    fn agent_context_is_not_writable_in_either_mode() {
-        let root = Path::new(ROOT);
-        for path in agent_context_scope(root) {
-            assert!(
-                !write_allowed(root, true, &path),
-                "{} writable in safe mode",
-                path.display()
-            );
-        }
-        // In container mode the whole workspace is writable by policy —
-        // the read-only-ness of these comes from the mount, and that is
-        // the mount's job, not this function's.
-        assert!(write_allowed(root, false, &root.join("CLAUDE.md")));
-    }
-
     /// Watching is looking, never editing. An environment's clone lives
-    /// outside the workspace, so the ordinary write check refuses it in
-    /// both modes — and `in_environment_checkout` says whose it is, which
+    /// outside the workspace, so the ordinary write check refuses it —
+    /// and `in_environment_checkout` says whose it is, which
     /// is what lets the refusal name the environment.
     #[test]
     fn another_environments_checkout_is_read_only_and_named() {
@@ -714,10 +639,9 @@ mod tests {
         let file = clone.join("src/main.rs");
         std::fs::write(&file, "fn main() {}").unwrap();
 
-        // The user's own write path refuses it, in either mode, with no
-        // new rule: it is not in the workspace.
-        assert!(!write_allowed(workspace.path(), false, &file));
-        assert!(!write_allowed(workspace.path(), true, &file));
+        // The user's own write path refuses it with no new rule: it is
+        // not in the workspace.
+        assert!(!write_allowed(workspace.path(), &file));
 
         // And it is attributable: this file belongs to that environment,
         // even once the panes are aimed back at the primary.

@@ -386,30 +386,6 @@ mod tests {
         assert!(!ghosts.iter().any(|c| c.path.ends_with(".taste.yaml")));
     }
 
-    /// Everything safe mode lets be written is offered as a ghost while it
-    /// is missing (`.devcontainer.json` aside, the other spelling of the
-    /// config the `.devcontainer/` folder offers). The ghosts may offer
-    /// more — the Taskfile, which safe mode does not write.
-    #[test]
-    fn whatever_safe_mode_writes_is_a_ghost() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let ghosts: Vec<PathBuf> = conventions(root)
-            .into_iter()
-            .filter(|c| c.ghost && !c.exists)
-            .map(|c| c.path)
-            .collect();
-        for scope in crate::policy::safe_mode_scope(root) {
-            let offered = ghosts.iter().any(|ghost| ghost.starts_with(&scope));
-            let spelling = scope == root.join(".devcontainer.json");
-            assert!(
-                offered || spelling,
-                "{} is writable in safe mode and offered by no ghost",
-                scope.display()
-            );
-        }
-    }
-
     #[test]
     fn a_taskfile_under_any_of_tasks_names_is_present() {
         let dir = tempfile::tempdir().unwrap();

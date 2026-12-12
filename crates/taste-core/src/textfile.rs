@@ -411,20 +411,15 @@ pub fn load_via(files: &crate::files::Files, path: &Path) -> std::io::Result<(St
 pub fn save_via(
     files: &crate::files::Files,
     root: &Path,
-    safe_mode: bool,
     path: &Path,
     text: &str,
     format: &FileFormat,
 ) -> Result<u64, String> {
     if files.is_local() {
-        return save(root, safe_mode, path, text, format);
+        return save(root, path, text, format);
     }
-    if !crate::policy::write_allowed(root, safe_mode, path) {
-        return Err(format!(
-            "{} is read-only in safe mode — only devcontainer setup and \
-             workspace dotfiles are editable until the devcontainer runs",
-            path.display()
-        ));
+    if !crate::policy::write_allowed(root, path) {
+        return Err(refused(path));
     }
     let rendered = render(text, format);
     let bytes = encode(&rendered, format).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -432,6 +427,14 @@ pub fn save_via(
         .write(path, &bytes)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(content_hash(&rendered))
+}
+
+/// What a refused write says: the one rule there is.
+fn refused(path: &Path) -> String {
+    format!(
+        "{} is not written: only files inside the workspace, outside its .git, are",
+        path.display()
+    )
 }
 
 /// The exact bytes a save should write for `text`.
@@ -471,21 +474,11 @@ pub fn content_hash(text: &str) -> u64 {
 /// Render and write `text` to `path`, refusing whatever the write policy
 /// refuses. Returns the hash of the bytes written.
 ///
-/// The policy check binds the agent exactly as it binds the user: in safe
-/// mode only the safe-mode scope is writable, whoever is asking.
-pub fn save(
-    root: &Path,
-    safe_mode: bool,
-    path: &Path,
-    text: &str,
-    format: &FileFormat,
-) -> Result<u64, String> {
-    if !crate::policy::write_allowed(root, safe_mode, path) {
-        return Err(format!(
-            "{} is read-only in safe mode — only devcontainer setup and \
-             workspace dotfiles are editable until the devcontainer runs",
-            path.display()
-        ));
+/// The policy check binds the agent exactly as it binds the user: inside
+/// the workspace, never its `.git`, whoever is asking and in either mode.
+pub fn save(root: &Path, path: &Path, text: &str, format: &FileFormat) -> Result<u64, String> {
+    if !crate::policy::write_allowed(root, path) {
+        return Err(refused(path));
     }
     let rendered = render(text, format);
     let bytes = encode(&rendered, format).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -539,9 +532,9 @@ mod tests {
         let (text, format) = load(&latin).unwrap();
         assert_eq!(text, "caf\u{e9}\n");
         assert_eq!(format.encoding, Some(encoding_rs::WINDOWS_1252));
-        save(root, false, &latin, "caf\u{e9} cr\u{e8}me\n", &format).unwrap();
+        save(root, &latin, "caf\u{e9} cr\u{e8}me\n", &format).unwrap();
         assert_eq!(std::fs::read(&latin).unwrap(), b"caf\xe9 cr\xe8me\n");
-        let refused = save(root, false, &latin, "\u{2603}\n", &format).unwrap_err();
+        let refused = save(root, &latin, "\u{2603}\n", &format).unwrap_err();
         assert!(refused.contains('\u{2603}'), "{refused}");
         assert_eq!(std::fs::read(&latin).unwrap(), b"caf\xe9 cr\xe8me\n");
 
@@ -553,7 +546,7 @@ mod tests {
         std::fs::write(&wide, &bytes).unwrap();
         let (text, format) = load(&wide).unwrap();
         assert_eq!((text.as_str(), format.bom), ("hi\n", true));
-        save(root, false, &wide, &text, &format).unwrap();
+        save(root, &wide, &text, &format).unwrap();
         assert_eq!(std::fs::read(&wide).unwrap(), bytes);
 
         // Plain UTF-8 asks nobody, and is what it always was.
@@ -849,16 +842,16 @@ mod tests {
     fn save_refuses_what_the_policy_refuses() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let blocked = root.join("src/main.rs");
+        let blocked = root.join(".git/config");
         let format = FileFormat::default();
-        // Safe mode: only devcontainer setup and dotfiles are writable.
-        let err = save(root, true, &blocked, "x", &format).unwrap_err();
-        assert!(err.contains("read-only in safe mode"), "{err}");
+        let err = save(root, &blocked, "x", &format).unwrap_err();
+        assert!(err.contains("not written"), "{err}");
         assert!(!blocked.exists(), "a refused save must not write");
 
-        // Container mode: the same path goes through, parents and all.
-        let hash = save(root, false, &blocked, "x", &format).unwrap();
-        assert_eq!(std::fs::read_to_string(&blocked).unwrap(), "x\n");
+        // Any other path in the workspace goes through, parents and all.
+        let written = root.join("src/main.rs");
+        let hash = save(root, &written, "x", &format).unwrap();
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), "x\n");
         assert_eq!(hash, content_hash("x\n"));
     }
 }

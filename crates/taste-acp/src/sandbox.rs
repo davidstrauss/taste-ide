@@ -26,9 +26,9 @@
 //! Note what is NOT here any more: the mount set does not encode the mode.
 //! Safe mode used to be baked in at spawn, so a session started in safe
 //! mode stayed confined until it was restarted. Writes are now checked
-//! against `taste_core::policy::write_allowed` when they are made, which is
-//! both stricter (one rule, the same one the user's edits pass) and kinder
-//! (the workspace unlocks for the session already running).
+//! against `taste_core::policy::write_allowed` when they are made — one
+//! rule, the same one the user's edits pass, and since 2026-12-12 the same
+//! in both modes.
 //!
 //! Remote git is read-only by construction: the agent's home contains no ssh
 //! keys and no credential helpers, so authenticated push is impossible, and
@@ -466,8 +466,7 @@ pub fn wrap(
     // Safe mode used to be baked in at spawn, so a session started in safe
     // mode stayed confined until it was restarted. Now every write is
     // checked against `taste_core::policy::write_allowed` when it is made,
-    // so bringing the devcontainer up unlocks the workspace for the
-    // session already running.
+    // which no longer asks the mode at all.
     let root = workspace_root.display().to_string();
     args.push("--ro-bind".into());
     args.push(workspace_stub.display().to_string());
@@ -772,20 +771,6 @@ mod tests {
         );
         // And it still has somewhere to be.
         assert!(joined.contains("--chdir /work/p"), "{joined}");
-    }
-
-    /// The mode is no longer baked into the mount set, so bringing the
-    /// devcontainer up unlocks the workspace for the session already
-    /// running instead of the next one.
-    #[test]
-    fn confinement_does_not_encode_the_mode() {
-        let joined = wrap_args().join(" ");
-        for scope in taste_core::policy::safe_mode_scope(Path::new("/work/p")) {
-            assert!(
-                !joined.contains(&scope.display().to_string()),
-                "the safe-mode scope must not appear in the mount set: {joined}"
-            );
-        }
     }
 
     /// The one thing the agent may see without asking the IDE: its own

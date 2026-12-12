@@ -33,9 +33,8 @@ pub fn aim(
             supervisor.checkout().path().to_path_buf(),
             supervisor.files(),
             bridge_command,
-            supervisor.exec().is_container(),
         ),
-        None => AgentAim::new(workspace_root, environment, bridge_command, false),
+        None => AgentAim::new(workspace_root, environment, bridge_command),
     }
 }
 
