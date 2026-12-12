@@ -599,7 +599,6 @@ fn main() -> glib::ExitCode {
                  .startup-step-done .caption { color: @view_fg_color; }\n\
                  .startup-step-failed { color: @error_color; }\n\
                  .startup-step-pending { opacity: 0.7; }\n\
-                 tabbar.startup-locked tab:not(:selected) { opacity: 0.45; }\n\
                  .composer-action, .composer-action > button, \
                  button.composer-action, button.composer-action.circular { \
                    min-width: 26px; min-height: 26px; padding: 2px; \

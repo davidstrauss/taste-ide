@@ -477,10 +477,13 @@ image downloading partway, the page OFFERED as a tab beside the others,
 pinned while busy, and the selection left where it was
 (`Editor::offer_startup`) —, `premove-failed` — that download failing, the
 tab unpinned and marked for attention —, either with `:open`
-to select the tab three seconds in, as a click does, to see its page)
+to select the tab five seconds in, as a click does, to see its page)
 poses the environment's startup page — the checklist over the stripes,
 the log below, the safe-mode note on the fallback faces
-— pinned in front of the editor's strip as a real start puts it, which
+— offered in the editor's strip as a real start offers it, pinned and
+spinning while busy, and selected five seconds in as a click selects it
+(`:aside` leaves it unselected, the editor in front, which is how a
+launch's first frames look with a file open), which
 otherwise needs a bring-up under way; — the project's config ready to
 rebuild into, its image failed to build (View Log, Prompt Agent),
 refused, or absent — which otherwise needs a checkout in that state

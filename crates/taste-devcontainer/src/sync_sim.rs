@@ -1118,6 +1118,22 @@ impl World {
     /// quiet, every conflict answered and every divergence merged, and
     /// every check.
     fn run(&self, steps: usize) {
+        // The window is the user's while the checkout is placed
+        // (docs/spikes/async-bringup.md): a save lands in the folder after
+        // the seed's snapshot and before the folder's watch is live, and
+        // the first pass, which the keeper's arrival starts for it
+        // (`Supervisor::watch_folder_ahead`), is what carries it. Drawn
+        // from a stream of its own, so every seed's schedule after it is
+        // the one it was before this interleaving was added.
+        let schedule = self.rng.0.get();
+        self.rng.0.set(self.seed ^ 0x9ace_0000_0000_0001);
+        if self.rng.chance(50) && !self.locked.get() {
+            self.say("during placement:");
+            for _ in 0..1 + self.rng.below(3) {
+                self.act(Where::Folder);
+            }
+        }
+        self.rng.0.set(schedule);
         self.settle(None);
         for _ in 0..steps {
             match self.rng.below(100) {
@@ -1455,7 +1471,8 @@ fn git_in(dir: &Path) -> std::process::Command {
     git
 }
 
-const COVERAGE: [(&str, &str); 18] = [
+const COVERAGE: [(&str, &str); 19] = [
+    ("saves during placement", "during placement:"),
     ("links made", ": link "),
     ("rules changed", ": rules:"),
     ("branches switched", ": switch to "),

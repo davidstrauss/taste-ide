@@ -1217,6 +1217,16 @@ impl StartupPage {
         self.preparing_move.get() && self.underway.get()
     }
 
+    /// Whether a step of the start on the page failed: its tab, no longer
+    /// busy, is marked for attention and may be closed (`Editor::show_startup`).
+    pub fn failed(&self) -> bool {
+        self.underway.get()
+            && self
+                .rows
+                .iter()
+                .any(|row| row.status.get() == Status::Failed)
+    }
+
     /// Whether the page's last word is a move that failed.
     pub fn move_failed(&self) -> bool {
         self.move_failed.get()

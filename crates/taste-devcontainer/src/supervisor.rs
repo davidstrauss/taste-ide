@@ -818,6 +818,13 @@ pub struct Supervisor {
     transfers: crate::transfers::Transfers,
     /// The watch on the user's folder (`watch_folder`), held for its life.
     folder_watch: Mutex<Option<notify::RecommendedWatcher>>,
+    /// Whether the folder's watch sends what it sees to the checkout: not
+    /// before the keeper is set, while the checkout is being placed
+    /// ([`Self::watch_folder_ahead`]).
+    folder_live: Arc<AtomicBool>,
+    /// A change the watch saw before it was live, which the first pass
+    /// once it is carries ([`Self::set_keeper`]).
+    folder_missed: Arc<AtomicBool>,
     /// Held for the whole of a primary sync, fetch to resnapshot: one at a
     /// time. A sync starts from half a dozen places (the folder watch, the
     /// keeper watch, the chat cadence, the file tree, a publish, a close),
@@ -1221,6 +1228,8 @@ impl Supervisor {
             folder_conflicts: Mutex::new(Vec::new()),
             transfers,
             folder_watch: Mutex::new(None),
+            folder_live: Arc::new(AtomicBool::new(false)),
+            folder_missed: Arc::new(AtomicBool::new(false)),
             folder_sync: Mutex::new(()),
             folder_passes: AtomicU64::new(0),
             agent_notes: Mutex::new(Vec::new()),
@@ -1577,7 +1586,22 @@ impl Supervisor {
         // the folder's rules, which mirror the checkout's tracked ones.
         let carried = ChangeJudge::for_folder(primary.then_some(self.env.peer.as_path()));
         if primary {
+            self.folder_live.store(true, Ordering::SeqCst);
             self.watch_folder(carried.clone());
+            // What the folder changed while the checkout was being placed
+            // — a file saved while the environment came up, after the
+            // seed's snapshot — goes now, rather than with whatever
+            // change comes next.
+            if self.folder_missed.swap(false, Ordering::SeqCst) {
+                let weak = Arc::downgrade(self);
+                std::thread::spawn(move || {
+                    if let Some(supervisor) = weak.upgrade() {
+                        if let Err(e) = supervisor.sync_peer_blocking() {
+                            tracing::warn!("sync after a change made during placement: {e:#}");
+                        }
+                    }
+                });
+            }
         }
         // The tree the panes show has its changes over there become the
         // events inotify would have raised here — the editor reloads, the
@@ -2448,9 +2472,23 @@ impl Supervisor {
     /// that remains is the burst's: the sync runs two seconds after its
     /// LAST event, so a checkout or a build writing for longer is not sent
     /// half-written.
+    /// The folder's watch started before the checkout is placed, which is
+    /// while the window is the user's and a save can land between the
+    /// seed's snapshot and the keeper's arrival (docs/spikes/async-bringup.md):
+    /// until [`Self::set_keeper`] it only notes that something changed,
+    /// and the keeper's arrival sends it. Nothing if a watch is up.
+    pub fn watch_folder_ahead(self: &Arc<Self>) {
+        if !self.env.id.is_primary() || self.folder_watch.lock().unwrap().is_some() {
+            return;
+        }
+        self.watch_folder(ChangeJudge::for_folder(Some(self.env.peer.as_path())));
+    }
+
     fn watch_folder(self: &Arc<Self>, carried: ChangeJudge) {
         use notify::Watcher;
         let folder = self.env.peer.clone();
+        let live = self.folder_live.clone();
+        let missed = self.folder_missed.clone();
         let weak = Arc::downgrade(self);
         let pending = Arc::new(AtomicBool::new(false));
         let last = Arc::new(Mutex::new(std::time::Instant::now()));
@@ -2461,6 +2499,21 @@ impl Supervisor {
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else { return };
             if matches!(event.kind, notify::EventKind::Access(_)) {
+                return;
+            }
+            // Before the keeper, noted and nothing more: there is no
+            // checkout to send it to yet.
+            if !live.load(Ordering::SeqCst) {
+                let counts = event.paths.iter().any(|path| {
+                    path.strip_prefix(&root).is_ok_and(|rel| {
+                        let rel = rel.to_string_lossy();
+                        !rel.is_empty() && git_part(&rel).is_none() && carried.counts(&rel)
+                    })
+                });
+                if counts {
+                    folder_changes.fetch_add(1, Ordering::SeqCst);
+                    missed.store(true, Ordering::SeqCst);
+                }
                 return;
             }
             // Each working-tree file the folder changed is waiting to go up.

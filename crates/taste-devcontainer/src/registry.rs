@@ -2703,6 +2703,9 @@ impl EnvironmentRegistry {
             );
             return Ok(None);
         };
+        // Watching before the seed's snapshot, so a save made while the
+        // checkout is placed reaches it (`Supervisor::watch_folder_ahead`).
+        primary.watch_folder_ahead();
         let keeper = self.keeper_for(vm)?;
         // Back to this stage's own words if the keeper's image had to be
         // built on the way.

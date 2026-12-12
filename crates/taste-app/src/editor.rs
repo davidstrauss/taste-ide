@@ -282,8 +282,14 @@ const DOC_PREVIEW_ICON: &str = "x-office-document-symbolic";
 const DOC_SOURCE_ICON: &str = "text-x-generic-symbolic";
 const STARTUP_KEY: &str = "startup:primary";
 
-/// An environment's startup page offered as a tab rather than put in
-/// front (`Editor::offer_startup`), by environment.
+/// Whether a start's tab is busy: pinned, its spinner up, not to be
+/// closed. A failed start is not, though a fallback may run on under it.
+fn startup_busy(page: &crate::startup::StartupPage) -> bool {
+    page.underway() && !page.settled() && !page.failed()
+}
+
+/// A move's startup page offered as a tab beside the others
+/// (`Editor::offer_startup`), by environment.
 fn offered_startup_key(env: &taste_core::environment::EnvironmentId) -> PathBuf {
     PathBuf::from(format!("startup-offered:{env}"))
 }
@@ -1210,16 +1216,6 @@ impl Editor {
             if let Some(page) = tabs.selected_page() {
                 page.set_needs_attention(false);
             }
-            // While a start is on screen it is the current tab, whatever
-            // was clicked: the other tabs stay, dimmed, and take the
-            // selection back when the start is over.
-            let held = editor.startup_tab.borrow().clone();
-            if let Some(held) = held {
-                if tabs.selected_page().is_some_and(|page| page != held) {
-                    tabs.set_selected_page(&held);
-                    return;
-                }
-            }
             editor.sync_toggle_to_selection();
             if let Some((path, _)) = editor.selected() {
                 editor.record_visit(path);
@@ -1293,6 +1289,15 @@ impl Editor {
                 {
                     tabs.close_page_finish(page, false);
                     return glib::Propagation::Stop;
+                }
+                // And a start's own the same way (`show_startup`); one
+                // that failed closes, and a later state offers it again.
+                if key == Path::new(STARTUP_KEY) {
+                    if matches!(&surface.kind, SurfaceKind::Startup(p) if startup_busy(p)) {
+                        tabs.close_page_finish(page, false);
+                        return glib::Propagation::Stop;
+                    }
+                    editor.startup_tab.borrow_mut().take();
                 }
                 editor.surfaces.borrow_mut().remove(&key);
                 editor.task_prompts.borrow_mut().remove(&key);
@@ -1783,6 +1788,10 @@ impl Editor {
         // The window's own tabs go with the screen: a grafted pane's faces
         // and the startup page are not any environment's.
         let startup = self.startup_tab.borrow().clone();
+        // In front on arrival only if it was in front on leaving.
+        let startup_selected = startup
+            .as_ref()
+            .is_some_and(|tab| leaving.selected_page().as_ref() == Some(tab));
         let carried: Vec<adw::TabPage> = (0..leaving.n_pages())
             .map(|index| leaving.nth_page(index))
             .filter(|page| {
@@ -1805,22 +1814,17 @@ impl Editor {
         self.reordering.set(false);
         self.enforce_family_order();
         // The arriving view's own bar, shown: the bar furniture at its end
-        // and the startup lock's look go with the screen.
+        // goes with the screen.
         let arriving_bar = self.bars.borrow().get(env).cloned();
         if let Some(bar) = arriving_bar {
             let leaving_bar = self.tab_bar();
-            let locked = leaving_bar.has_css_class("startup-locked");
-            leaving_bar.remove_css_class("startup-locked");
             leaving_bar.set_end_action_widget(gtk::Widget::NONE);
             bar.set_end_action_widget(Some(&self.end_actions));
-            if locked {
-                bar.add_css_class("startup-locked");
-            }
             self.bar_stack.set_visible_child(&bar);
             *self.tab_bar.borrow_mut() = bar;
         }
         self.show_view();
-        if let Some(startup) = startup {
+        if let Some(startup) = startup.filter(|_| startup_selected) {
             arriving.set_selected_page(&startup);
         }
         // The scrolls go back after the pages have been allocated: setting
@@ -2723,46 +2727,72 @@ impl Editor {
     /// Open (or focus) a log as a tab: read-only, at its end, following.
     /// `seed` is what the log holds now; new lines arrive through
     /// [`Editor::append_log`].
-    /// Put the environment's startup in front: a pinned tab, first in the
-    /// strip and held current until `hide_startup`, the other tabs dimmed
-    /// but in place (David, 2026-09-22: "Take over the main code
-    /// view/editing panel/region, disabling but not hiding the tab bar").
+    /// The environment's startup as a tab beside the others: offered, never
+    /// put in front. The editor, the tree, and the composer are the user's
+    /// while the environment comes up (docs/spikes/async-bringup.md, "The
+    /// window is the user's from the first frame"), so the tab is selected
+    /// only by a click, or by being the only thing open. While the start
+    /// is under way it is pinned, first, its spinner in the icon's place,
+    /// and cannot be closed; a failure unpins it, marked for attention, to
+    /// be read and closed. Asked again as the start goes on, it only
+    /// restyles the tab. It held the strip until 2026-12-11, the other tabs
+    /// dimmed (David, 2026-09-22), which the background bring-up undoes.
     pub fn show_startup(self: &Rc<Self>, page: Rc<crate::startup::StartupPage>) {
         // The page offered as a tab gives its widget to the one in front.
         self.withdraw_offered_startup(&page);
-        if let Some(tab) = self.startup_tab.borrow().clone() {
-            self.bring_into_strip(&tab);
-            self.tabs().set_selected_page(&tab);
-            return;
-        }
-        let tab = self.tabs().append(&page.widget);
-        tab.set_title("Environment");
-        tab.set_icon(Some(&gtk::gio::ThemedIcon::new(STARTUP_ICON)));
-        tab.set_tooltip("The environment's startup: what is done and what is still to do");
-        self.tabs().set_page_pinned(&tab, true);
-        self.tabs().reorder_first(&tab);
-        {
-            let (vm_log, build_log) = page.logs();
-            for log in [vm_log, build_log] {
-                let weak = Rc::downgrade(self);
-                log.set_on_follow_changed(move |_| {
-                    if let Some(editor) = weak.upgrade() {
-                        editor.sync_toggle_to_selection();
-                    }
-                });
+        let existing = self.startup_tab.borrow().clone();
+        let tab = match existing {
+            Some(tab) => {
+                self.bring_into_strip(&tab);
+                tab
             }
+            None => {
+                let tab = self.tabs().append(&page.widget);
+                tab.set_title("Environment");
+                tab.set_icon(Some(&gtk::gio::ThemedIcon::new(STARTUP_ICON)));
+                {
+                    let (vm_log, build_log) = page.logs();
+                    for log in [vm_log, build_log] {
+                        let weak = Rc::downgrade(self);
+                        log.set_on_follow_changed(move |_| {
+                            if let Some(editor) = weak.upgrade() {
+                                editor.sync_toggle_to_selection();
+                            }
+                        });
+                    }
+                }
+                self.surfaces.borrow_mut().insert(
+                    PathBuf::from(STARTUP_KEY),
+                    Rc::new(SurfaceEntry {
+                        tab: tab.clone(),
+                        env: taste_core::environment::EnvironmentId::primary(),
+                        kind: SurfaceKind::Startup(page.clone()),
+                    }),
+                );
+                *self.startup_tab.borrow_mut() = Some(tab.clone());
+                tab
+            }
+        };
+        let failed = page.failed();
+        let busy = startup_busy(&page);
+        tab.set_tooltip(if failed {
+            "The environment's startup failed: what went wrong, and what stands in"
+        } else {
+            "The environment's startup: what is done and what is still to do"
+        });
+        tab.set_loading(busy);
+        if tab.is_pinned() != busy {
+            self.tabs().set_page_pinned(&tab, busy);
         }
-        self.surfaces.borrow_mut().insert(
-            PathBuf::from(STARTUP_KEY),
-            Rc::new(SurfaceEntry {
-                tab: tab.clone(),
-                env: taste_core::environment::EnvironmentId::primary(),
-                kind: SurfaceKind::Startup(page),
-            }),
-        );
-        *self.startup_tab.borrow_mut() = Some(tab.clone());
-        self.tab_bar().add_css_class("startup-locked");
-        self.tabs().set_selected_page(&tab);
+        // First of the pinned while busy; leading the others once not.
+        if busy {
+            self.tabs().reorder_first(&tab);
+        } else {
+            self.tabs().reorder_page(&tab, self.tabs().n_pinned_pages());
+        }
+        if failed && !tab.is_selected() {
+            tab.set_needs_attention(true);
+        }
         self.sync_toggle_to_selection();
     }
 
@@ -2826,15 +2856,16 @@ impl Editor {
         }
     }
 
-    /// The offered tab selected, as a click on it does: the probe's way to
-    /// see the page it offers.
+    /// The startup's tab selected, a start's or a move's offered one, as a
+    /// click on it does: the probe's way to see the page.
     #[doc(hidden)]
-    pub fn select_offered_startup_for_probe(&self, env: &taste_core::environment::EnvironmentId) {
-        let tab = self
-            .surfaces
-            .borrow()
-            .get(&offered_startup_key(env))
-            .map(|s| s.tab.clone());
+    pub fn select_startup_for_probe(&self, env: &taste_core::environment::EnvironmentId) {
+        let tab = self.startup_tab.borrow().clone().or_else(|| {
+            self.surfaces
+                .borrow()
+                .get(&offered_startup_key(env))
+                .map(|s| s.tab.clone())
+        });
         if let Some(tab) = tab {
             self.tabs().set_selected_page(&tab);
         }
@@ -2868,7 +2899,6 @@ impl Editor {
         let Some(tab) = self.startup_tab.borrow_mut().take() else {
             return;
         };
-        self.tab_bar().remove_css_class("startup-locked");
         self.surfaces
             .borrow_mut()
             .remove(&PathBuf::from(STARTUP_KEY));
@@ -6552,6 +6582,55 @@ mod tests {
             editor.aim_at(&home);
             pump(300);
             window.close();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// A start is offered, never put in front: the file the user is in
+    /// stays selected, a click away from the start stays away, and a
+    /// failure leaves a tab to read and close (docs/spikes/async-bringup.md).
+    #[test]
+    fn a_start_is_offered_beside_what_the_user_has_open() {
+        crate::gtk_test::on_gtk_thread("startup offered: no display — skipped", || {
+            use taste_core::event::DevcontainerStateEvent as S;
+            let dir = std::env::temp_dir().join(format!("taste-offered-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::languages::register();
+            let editor = super::Editor::new(taste_core::Workspace::open(dir.clone()));
+            let primary = taste_core::environment::EnvironmentId::primary();
+            editor.open_log(&primary, crate::logview::LogKind::Vm, Vec::new());
+            let log = editor.tabs().selected_page().unwrap();
+            let page = crate::startup::StartupPage::new();
+            page.on_state(&S::Building, false);
+            editor.show_startup(page.clone());
+            let tab = editor.startup_tab.borrow().clone().unwrap();
+            assert_eq!(editor.tabs().selected_page().as_ref(), Some(&log));
+            assert!(
+                tab.is_pinned() && tab.is_loading(),
+                "busy: pinned, spinning"
+            );
+            // A click on it, and back: nothing holds the selection.
+            editor.tabs().set_selected_page(&tab);
+            editor.tabs().set_selected_page(&log);
+            assert_eq!(editor.tabs().selected_page().as_ref(), Some(&log));
+            // Asked again as the start goes on: still not in front.
+            page.on_state(&S::Starting, false);
+            editor.show_startup(page.clone());
+            assert_eq!(editor.tabs().selected_page().as_ref(), Some(&log));
+            // It fails: unpinned, marked, and closable.
+            page.on_state(
+                &S::Failed {
+                    message: "the build failed".into(),
+                },
+                false,
+            );
+            editor.show_startup(page.clone());
+            assert!(!tab.is_pinned() && !tab.is_loading());
+            assert!(tab.needs_attention());
+            editor.tabs().close_page(&tab);
+            assert!(editor.startup_tab.borrow().is_none());
+            assert!(!editor.in_strip(&tab));
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

@@ -4451,9 +4451,13 @@ with what may act on the primary at each step (audited 2026-09-21; the
 code is `window.rs` → `EnvironmentRegistry::reconcile`, and the
 supervisor's `reload_locked_with`).
 
-**How it is shown** (2026-09-22): the startup takes the editor's strip
-over for as long as it runs — a pinned tab, first and held current, the
-other tabs dimmed in place — as a checklist of these steps over the
+**How it is shown** (2026-12-11): the startup is OFFERED in the editor's
+strip for as long as it runs — a pinned tab, first, its spinner in the
+icon's place, selected only by a click or by being the only thing open,
+and on a failure unpinned and marked for attention — while the editor,
+the tree, and the composer stay the user's (docs/spikes/async-bringup.md;
+from 2026-09-22 it took the strip over, held current with the other tabs
+dimmed) — as a checklist of these steps over the
 construction stripes, slowed to a crawl at that size, with the log the
 current step is writing beneath it: the Virtual Machine log until the
 container's build begins, the Environment Build log from there

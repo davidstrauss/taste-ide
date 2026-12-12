@@ -423,7 +423,9 @@ out. Changes you might trip on:
 - The simulation takes `tpl` out and puts it back.
 - P4 checks the submodule only while the folder declares it.
 
-Seeds 1000 to 1199 of the simulation pass (`sim_many_seeded_schedules_hold_the_specification`).
+Seeds 1000 to 1199 of the simulation pass (`sim_many_seeded_schedules_hold_the_specification`)
+— all but 1124 since 2026-12-11, when the bring-up stream added edits
+during placement (see "Bring-up in the background" for its schedule).
 
 A fifth, 2026-12-10, in ground the environments stream shares. Our own
 conventions (`taste_core::conventions::VS_CODE`, and the setup prompt in
@@ -457,8 +459,35 @@ and a swap), `place_primary`'s window before `watch_folder`, and later
 the VM launch in `provision.rs`.
 
 **Plan:** [spikes/async-bringup.md](spikes/async-bringup.md), decided by
-David on 2026-12-11. Batches in its part five, in order; batch 1 (the
-window is the user's from the first frame) is first.
+David on 2026-12-11. Batches in its part five, in order.
+
+**Batch 1 done (2026-12-11):** the startup page is OFFERED, never held in
+front — `Editor::show_startup` pins it and spins while busy, selects it
+only when nothing else is open, and on a failure unpins it and marks it
+for attention; the `startup-locked` class, the selection snap-back, and
+the dimming are gone. The primary's folder is watched from before the
+seed (`Supervisor::watch_folder_ahead`): a change seen before the keeper
+is noted, and sent by a pass when it arrives. The tree's git before
+placement is NOT done: it contradicts David's 2026-12-06 decision in
+`FileTree::query_status`, and waits on him. `TASTE_PROBE_STARTUP=<kind>`
+now selects the page five seconds in, as a click does; `:aside` leaves
+the editor in front.
+
+**For the sync stream, found 2026-12-11:** a schedule the simulation
+reaches fails every pass after it with "snapshotting …/checkout: fatal:
+'tpl/.git' not recognized as a git repository": mid-pass, the checkout
+takes `tpl` out (`git rm`) while the pass is bringing tpl's working copy
+into the folder, then writes `tpl/n.txt`, then switches branch. It came
+up as seed 1023 while this batch's interleaving drew from the main
+stream (since moved to its own, so 1023 replays its old, passing schedule
+again); the schedule is the one above, read off the run. And one that
+does replay: **seed 1124** (`TASTE_SYNC_SIM_SEED=1124 cargo test -p
+taste-devcontainer --lib a_few_seeded -- --nocapture`) fails P4 at `a`,
+`a~Updated upstream_0`, and `b~Stashed changes`, its last pass saying
+"rm: cannot remove 'tpl': Is a directory". Its edit during placement is
+carried by the first pass ("sent 2"); what fails is later, both sides
+taking `tpl` out around a stash of the checkout's — the edit only moved
+the seed onto that schedule. The other 199 of 1000 to 1199 pass.
 
 **For the others:** a rebuild will stop removing the running container
 before it builds. Code that assumes an environment is down for the whole

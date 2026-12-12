@@ -81,6 +81,12 @@ marked for attention on a failure, selected only when the user selects it
 (or when nothing else is open). The editor, the file tree, and the
 composer work throughout.
 
+**Not done, and David's to decide (2026-12-11):** the tree's git from
+the folder below contradicts his decision of 2026-12-06 in
+`FileTree::query_status` ("I would hold off on showing git status until
+it can all run in the VM"), which this spike did not weigh. Batch 1
+shipped without it; the tree keeps its one line saying what comes first.
+
 Before placement the tree reads the folder as it already does, and gains
 git: the folder IS a repository the host's git reads today for the peer,
 run the constrained way (`taste_git::cli`, hooks off). Its status is the
@@ -288,7 +294,14 @@ Each batch passes the gate on its own and is useful on its own.
    on every bring-up; the tree's git from the folder before placement;
    the sync simulation's new interleaving. A probe of the launch's first
    frames (`TASTE_PROBE_STARTUP=vm` with a file open) shows the editor in
-   front.
+   front. *Done 2026-12-11, less the tree's git (part two, 1):* the page
+   offered (`Editor::show_startup`: pinned and spinning while busy, never
+   selected but by a click or by being alone, unpinned and marked on a
+   failure); the folder watched from before the seed, a change seen
+   before the keeper sent by a pass at its arrival
+   (`Supervisor::watch_folder_ahead`); the simulation's folder edits
+   between the seed and the first pass (`sync_sim`, "during placement",
+   on a random stream of its own so every seed's schedule is unchanged).
 2. **Prepare beside, then swap**, for rebuilds of a running environment:
    `reload_locked_with` split, the staging container, the quiet-point
    wait, the swap and its way back, the build's envelope, batch 1 for

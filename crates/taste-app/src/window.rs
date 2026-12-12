@@ -1712,30 +1712,37 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         }));
     }
     // `TASTE_PROBE_STARTUP=vm|image|novm|place|build|failed|noconfig|ready|move`: the page at
-    // that stage, in front, which otherwise needs a start under way.
+    // that stage, which otherwise needs a start under way, offered as a
+    // real start offers it and then selected five seconds in, as a click would, to see
+    // the page; `:aside` leaves the selection where the start left it, the
+    // editor in front (with `TASTE_PROBE_PREVIEW` for a file open).
     // `premove` and `premove-failed` are a move getting ready while the
     // environment runs on, and that failing: offered as a tab, the
-    // selection left where it was; `:open` after either selects the tab,
-    // as a click would, to see the page.
+    // selection left where it was; `:open` after either selects the tab.
     if let Ok(kind) = std::env::var("TASTE_PROBE_STARTUP") {
-        let (kind, open) = match kind.strip_suffix(":open") {
-            Some(kind) => (kind.to_string(), true),
-            None => (kind, false),
+        let (kind, open) = if let Some(kind) = kind.strip_suffix(":open") {
+            (kind.to_string(), true)
+        } else if let Some(kind) = kind.strip_suffix(":aside") {
+            (kind.to_string(), false)
+        } else {
+            let open = !kind.starts_with("premove");
+            (kind, open)
         };
         startup.pose_for_probe(&kind);
+        let primary = taste_core::environment::EnvironmentId::primary();
         if kind.starts_with("premove") {
-            let primary = taste_core::environment::EnvironmentId::primary();
             editor.offer_startup(&primary, startup.clone());
-            // After the view's own tabs, which take the selection as
-            // they open.
-            if open {
-                let editor = editor.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_secs(3), move || {
-                    editor.select_offered_startup_for_probe(&primary);
-                });
-            }
         } else {
             editor.show_startup(startup.clone());
+        }
+        // After the view's own tabs and a `TASTE_PROBE_PREVIEW`'s file
+        // (opened 2.6s in, and read off the main thread), which take the
+        // selection as they open.
+        if open {
+            let editor = editor.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
+                editor.select_startup_for_probe(&primary);
+            });
         }
     }
     // `TASTE_PROBE_PENDING=e-p3n9wd`: the panes gone to an environment still
@@ -4782,6 +4789,10 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                                     // is not the page's end.
                                     if page.underway() && !page.preparing_move() {
                                         page.mark_settled();
+                                        // Its spinner stops for the linger.
+                                        if aimed && *startup_shown.borrow() == env {
+                                            editor.show_startup(page.clone());
+                                        }
                                         let page = page.clone();
                                         let editor = editor.clone();
                                         let shown = startup_shown.clone();
