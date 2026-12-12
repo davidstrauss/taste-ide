@@ -448,17 +448,25 @@ chat or the keeper, add its v2 form to `acp2.js` and a case to
 `acp2_test.js`. A v2 spawn keeps the `taste_core::oom::protected` wrapper;
 the switch is an environment variable of the exec, inside it.
 
+## Bring-up in the background
+
+**Touching:** `Editor::show_startup` and `offer_startup`, the file tree's
+`awaiting` branch, `Supervisor::reload_locked_with` (split into a prepare
+and a swap), `place_primary`'s window before `watch_folder`, and later
+`chat::container_gate`, `taste_acp::sandbox::wrap` (to be removed), and
+the VM launch in `provision.rs`.
+
+**Plan:** [spikes/async-bringup.md](spikes/async-bringup.md), decided by
+David on 2026-12-11. Batches in its part five, in order; batch 1 (the
+window is the user's from the first frame) is first.
+
+**For the others:** a rebuild will stop removing the running container
+before it builds. Code that assumes an environment is down for the whole
+of a build (a reload's `Building` state meaning "no container") will be
+wrong once batch 2 lands, and is to be named here when found.
+
 ## Proposed, not approved
 
-- **Bring-up in the background** ([spikes/async-bringup.md](spikes/async-bringup.md),
-  2026-12-11, asked for by David and awaiting his four decisions there):
-  the window usable from the first frame, builds beside the running
-  container and a swap at the agent's quiet point, an agent in a
-  network-less micro-VM before the workspace VM is up (retiring the bwrap
-  rung, sandbox-host-side batch 4), and host-side egress for the
-  workspace VM (batch 8). Touches `reload_locked_with`, `place_primary`,
-  `Editor::show_startup`, `chat::container_gate`, and `sandbox::wrap`;
-  nothing is built yet.
 
 Ideas the review of 2026-12-06 raised that David has NOT approved
 ("Put 4 as unapproved"). Do not build them; they are here so nobody

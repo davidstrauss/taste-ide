@@ -9,10 +9,10 @@ resource usage." And, of the same work: "Let's consider whether we can
 close any standing security gaps in the sandbox model as we revisit all
 this."
 
-This is a proposal. Nothing here is built. Part one is what bring-up is
-today, measured and read off the code; part two is the design; part three
-is what it closes in the sandbox and what it must not open; part four is
-what is David's to decide; part five is the work, in batches.
+Part one is what bring-up is today, measured and read off the code; part
+two is the design; part three is what it closes in the sandbox and what it
+must not open; part four is what David decided of it; part five is the
+work, in batches.
 
 ## Part one: what bring-up is today
 
@@ -238,8 +238,8 @@ and 8 are not.
   it. `<workspace>.localhost`, which browsers resolve to loopback
   themselves, or a loopback address of the workspace's own out of
   `127.0.0.0/8`, separates both. It costs the apps that insist on the
-  literal `localhost`, an OAuth callback chief among them, so it is
-  David's (below).
+  literal `localhost`, an OAuth callback chief among them; David chose
+  the name (part four).
 
 **Not closed, and not made worse:** WebKitGTK rendering a dev server in
 the IDE's process (its network process is not sandboxed at all, as the
@@ -262,23 +262,23 @@ folder are the same writes the mirror makes, through the same
   project's checkout, never the project's config: config authority stays
   where it is until the project's own container runs.
 
-## Part four: David's
+## Part four: decided
 
-1. **When the swap happens.** Proposed: by itself, at the agent's next
-   quiet point, with a line in the chat when it does; Switch Now on the
-   startup tab for sooner, and a five-minute deadline. The alternative is
-   a button the user always presses.
-2. **Where onCreate and updateContent run.** Proposed: in the new
-   container before the swap, as Codespaces prebuilds do, so the swap's
-   gap is only a container start and the post commands. The cost: those
-   commands write the shared checkout (an `npm ci` into `node_modules`)
-   while the old container's processes still use it.
-3. **Whether the micro-VM is worth a second guest image.** It is what
-   gives an agent in seconds and retires the bwrap rung; the rest of this
-   design stands without it, with the agent waiting for the workspace VM
-   and the rung removed as batch 4 says.
-4. **Ports on a name per workspace**, at the cost of the literal
-   `localhost`.
+David, 2026-12-11, each the proposal above:
+
+1. **The swap happens by itself at the agent's next quiet point**, with a
+   line in the chat when it does, Switch Now on the startup tab for
+   sooner, and a five-minute deadline.
+2. **onCreate and updateContent run in the new container before the
+   swap**, as Codespaces prebuilds do, accepting that they write the
+   shared checkout while the old container still runs.
+3. **The micro-VM is measured before it is built**: a kernel and an
+   initramfs with node and the adapter, booted by vmspawn to a listening
+   agent host, timed on this machine. It goes ahead only if that is a few
+   seconds; if not, the bwrap rung is removed as batch 4 says, with no
+   early agent.
+4. **Each workspace's ports get a name of their own**
+   (`<workspace>.localhost`), at the cost of the literal `localhost`.
 
 ## Part five: the work
 
@@ -301,4 +301,4 @@ Each batch passes the gate on its own and is useful on its own.
 4. **The micro-VM agent**, and batch 4 with it: the rung removed, the
    interim exec container, the carry of its home at the swap.
 5. **Batch 8 for the workspace VM**, after its two measurements.
-6. **Ports on a name per workspace**, if David wants it.
+6. **Ports on a name per workspace** (decision 4).
