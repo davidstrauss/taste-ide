@@ -49,6 +49,34 @@
             ]
         },
         {
+            "name": "git",
+            "buildsystem": "simple",
+            "build-commands": [
+                "make -j${FLATPAK_BUILDER_N_JOBS} prefix=/app NO_RUST=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease NO_PERL=YesPlease NO_PYTHON=YesPlease NO_CURL=YesPlease NO_EXPAT=YesPlease USE_LIBPCRE2=YesPlease INSTALL_SYMLINKS=YesPlease all",
+                "make prefix=/app NO_RUST=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease NO_PERL=YesPlease NO_PYTHON=YesPlease NO_CURL=YesPlease NO_EXPAT=YesPlease USE_LIBPCRE2=YesPlease INSTALL_SYMLINKS=YesPlease install"
+            ],
+            "cleanup": [
+                "/share/bash-completion",
+                "/bin/git-shell",
+                "/bin/git-cvsserver",
+                "/bin/scalar",
+                "/libexec/git-core/git-daemon",
+                "/libexec/git-core/git-http-backend",
+                "/libexec/git-core/git-imap-send",
+                "/libexec/git-core/git-shell",
+                "/libexec/git-core/git-p4",
+                "/libexec/git-core/scalar",
+                "/libexec/git-core/mergetools"
+            ],
+            "sources": [
+                {
+                    "type": "archive",
+                    "url": "https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz",
+                    "sha256": "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f"
+                }
+            ]
+        },
+        {
             "name": "taste-ide",
             "buildsystem": "simple",
             "build-commands": [

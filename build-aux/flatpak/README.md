@@ -9,6 +9,18 @@ internals and the manual fallback.
 - **`net.davidstrauss.Taste.json`** — the flatpak-builder manifest. The vte
   module is pinned by tarball sha256 (the GNOME runtime doesn't ship libvte
   for apps); bump the URL + hash together when updating.
+- **The `git` module** builds git from kernel.org's tarball, pinned by
+  sha256 (check it against kernel.org's signed `sha256sums.asc` when
+  bumping). It is not the git the IDE's commands use — those reach the
+  host's through `flatpak-spawn --host` — but the one it runs CONFINED
+  (`taste_git::cli::confined`: Landlock and seccomp, read the folder,
+  write nothing, no socket) to show a folder's status before its checkout
+  is in the VM. A host program reached through `flatpak-spawn` is beyond
+  any confinement the app applies, so that git has to be in `/app`. It is
+  built small: no Rust, Perl, Python, Tcl/Tk, gettext, curl, or expat (it
+  only reads local repositories), and the daemon, server, and mail tools
+  are cleaned out. Without it the folder's git simply is not shown until
+  the checkout is placed.
 - **`cargo-sources.json`** — generated from `Cargo.lock`, committed so
   builds are reproducible offline. Regenerate whenever `Cargo.lock`
   changes — in the devcontainer, since the host has no Python deps:

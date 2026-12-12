@@ -596,27 +596,20 @@ impl Worktree {
     pub fn run_git(&self, args: &[&str], envs: &[(String, String)]) -> Result<ExecOutput> {
         match self {
             Worktree::Local(path) => self.on_host(|| {
-                let output = if taste_git::cli::confining() {
-                    // A held folder's: the IDE's one git, which runs
-                    // confined inside `on_host`.
-                    let mut argv = vec!["--no-optional-locks"];
-                    argv.extend_from_slice(args);
-                    taste_git::cli::Git::at(path)
-                        .command(&argv)
-                        .envs(envs.iter().cloned())
-                        .stdin(std::process::Stdio::null())
-                        .output()
-                } else {
-                    std::process::Command::new("git")
-                        .args(taste_git::private::cli_prefix(path))
-                        .arg("--no-optional-locks")
-                        .args(args)
-                        .envs(taste_git::non_interactive_env())
-                        .envs(envs.iter().cloned())
-                        .stdin(std::process::Stdio::null())
-                        .output()
+                // The IDE's one git on this host (`taste_git::cli`):
+                // constrained, through `flatpak-spawn` inside the Flatpak,
+                // and confined for a held folder, inside `on_host`.
+                let mut argv = vec!["--no-optional-locks"];
+                argv.extend_from_slice(args);
+                let mut git = taste_git::cli::Git::at(path);
+                for (key, value) in taste_git::non_interactive_env().iter().chain(envs.iter()) {
+                    git = git.env(key, value);
                 }
-                .context("running git")?;
+                let output = git
+                    .command(&argv)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .context("running git")?;
                 Ok(ExecOutput {
                     status: output.status.code().unwrap_or(-1),
                     stdout: output.stdout,

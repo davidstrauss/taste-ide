@@ -472,7 +472,11 @@ tree shows the folder's git, read by a git confined to its repository
 (`taste_git::cli::confined`: Landlock and seccomp through `taste_confine`,
 read-only, no socket), and offers no git action on it; the window holds
 the folder (`worktree::hold_folder`) until `CheckoutMoved`, so every
-`Worktree::Local` git on it runs confined meanwhile.
+`Worktree::Local` git on it runs confined meanwhile. Inside the Flatpak
+that git is the app's own, which the manifest's `git` module builds
+(git 2.56.1, no Rust, curl, or Perl; checked with Sdk 50 and under
+Platform 50 and 51, not yet by flatpak-builder, which CI's flatpak.yml
+runs).
 `TASTE_PROBE_STARTUP=<kind>`
 now selects the page five seconds in, as a click does; `:aside` leaves
 the editor in front.
@@ -483,7 +487,12 @@ confined inside `taste_git::cli::confined` (a thread-local scope), and a
 `run_git` included. Placement and the peer never go through a `Worktree`
 and are not held; keep it that way, since a held folder's git writes
 nothing. `taste_confine::Policy` gained `devices` (write to `/dev/null`,
-which git opens for its children).
+which git opens for its children). With the Flatpak carrying a git of its
+own, a bare `Command::new("git")` there now finds it and runs it
+unconstrained, where before it failed: `Worktree::run_git` and repair's
+folder replica go through `cli::Git` since (constrained, `flatpak-spawn`
+inside the Flatpak, confined when held). Keep any new host git on
+`cli::Git`.
 
 **For the sync stream, found 2026-12-11:** a schedule the simulation
 reaches fails every pass after it with "snapshotting …/checkout: fatal:

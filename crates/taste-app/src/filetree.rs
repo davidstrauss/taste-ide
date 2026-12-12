@@ -6763,10 +6763,25 @@ impl FileTree {
             // git itself said no, beside the files: the VM is
             // answering, so this is not `Unreachable`.
             Err(e)
-                if e.downcast_ref::<taste_devcontainer::worktree::GitFailed>()
-                    .is_some() =>
+                if !from_folder
+                    && e.downcast_ref::<taste_devcontainer::worktree::GitFailed>()
+                        .is_some() =>
             {
                 return Err(StatusFail::Git(format!("{e}")));
+            }
+            // The folder read by a confined git that then refused it — a
+            // config it includes from outside the folder, which the
+            // confinement does not let it read, is one way — is a
+            // repository git will not read here, never one to
+            // initialize; a folder with no `.git` at all waits for its
+            // checkout like any other.
+            Err(e) if from_folder => {
+                return Err(StatusFail::Awaiting(root.join(".git").exists().then(
+                    || match e.downcast_ref::<taste_devcontainer::worktree::GitFailed>() {
+                        Some(said) => said.0.clone(),
+                        None => format!("{e:#}"),
+                    },
+                )));
             }
             Err(e) => {
                 // A checkout on this host that is not a repository
@@ -6876,8 +6891,8 @@ impl FileTree {
     /// Personal's checkout is not in the VM yet, so there is no git to show:
     /// the branch, the sync tools, and the git filters give way to a line
     /// saying what comes first — the environment's own words while it comes
-    /// up — or, for a repository the host's git refuses, that it does, and
-    /// git's own reason as the tooltip.
+    /// up — or, for a repository git refuses (confined, or not at all), that
+    /// it does, and git's own reason as the tooltip.
     /// Never Initialize Repository: a folder this is said of may be a
     /// repository already.
     fn apply_awaiting(self: &Rc<Self>, root: &Path, unreadable: Option<String>) {
@@ -6890,9 +6905,7 @@ impl FileTree {
         let (words, whole) = match &unreadable {
             Some(why) => (
                 "Git refuses this repository".to_string(),
-                Some(format!(
-                    "The host's git will not read this repository: {why}"
-                )),
+                Some(format!("Git will not read this repository: {why}")),
             ),
             None => {
                 let env = self.aimed_environment();

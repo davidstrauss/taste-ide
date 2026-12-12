@@ -25,7 +25,6 @@
 //! forever in git's words.
 
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -161,23 +160,10 @@ struct Folder<'a>(&'a Path);
 
 impl Replica for Folder<'_> {
     fn git(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<(bool, Vec<u8>, String)> {
-        let mut child = std::process::Command::new("git")
-            .arg("-C")
-            .arg(self.0)
-            .args(args)
-            .stdin(if stdin.is_some() {
-                std::process::Stdio::piped()
-            } else {
-                std::process::Stdio::null()
-            })
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .context("running git")?;
-        if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            pipe.write_all(bytes).context("writing to git")?;
-        }
-        let output = child.wait_with_output().context("waiting for git")?;
+        // The IDE's one git on this host (`taste_git::cli`): constrained,
+        // and reached through `flatpak-spawn` inside the Flatpak, whose own
+        // git is only ever run confined.
+        let output = taste_git::cli::Git::exactly(self.0, None).output(args, stdin)?;
         Ok((
             output.status.success(),
             output.stdout,

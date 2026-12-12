@@ -32,7 +32,11 @@
 //! (`taste_confine`): it reads the repository and the system and nothing
 //! else, writes nothing anywhere, and opens no socket (David, 2026-12-11,
 //! of holding git off until the VM: "This really means 'until safely
-//! sandboxed.' That's actually possible without the full VM").
+//! sandboxed.' That's actually possible without the full VM"). Inside the
+//! Flatpak that git is the app's own, `/app/bin/git`, which the manifest
+//! builds (`build-aux/flatpak`'s `git` module), since the host's is
+//! reached only through `flatpak-spawn` and so beyond any confinement this
+//! process can apply (David, 2026-12-11: "I don't care if you bundle git").
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -434,9 +438,12 @@ impl Confinement {
 /// they miss.
 ///
 /// Fails, running nothing, where git cannot be confined: a kernel without
-/// Landlock ABI 3, a Flatpak with no git of its own (the GNOME runtime
-/// carries none, and the host's is reached only by `flatpak-spawn`), or a
-/// folder inside a larger repository, whose git would read the larger one.
+/// Landlock ABI 3, a Flatpak built without its own git (the GNOME runtime
+/// carries none, and the host's is reached only by `flatpak-spawn`, so the
+/// manifest bundles one), or a folder inside a larger repository, whose
+/// git would read the larger one. A repository whose config includes a
+/// file outside it is refused by git itself, which cannot read the
+/// include: the question fails, and nothing outside is read.
 pub fn confined<T>(folder: &Path, question: impl FnOnce() -> T) -> Result<T> {
     let confinement = Arc::new(confinement_for(folder)?);
     struct Restore(Option<Arc<Confinement>>);
@@ -546,7 +553,7 @@ fn confinable_git() -> Result<(PathBuf, Option<PathBuf>)> {
             let git = git
                 .ok_or_else(|| {
                     if sandboxed() {
-                        "this Flatpak carries no git of its own to confine".to_string()
+                        "this Flatpak was built without its own git to confine".to_string()
                     } else {
                         "no git on PATH".to_string()
                     }

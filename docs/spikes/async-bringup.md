@@ -91,9 +91,15 @@ and opens no socket. The window holds the folder until the checkout moves
 (`worktree::hold_folder`), so every git the panes run on it through a
 `Worktree` is confined, the editor's included; the tree shows the status
 and offers nothing to do with it until the checkout is in the VM. Where
-git cannot be confined — no Landlock ABI 3, a folder inside a larger
-repository, or the Flatpak, whose runtime has no git of its own — the
-tree keeps its one line saying what comes first.
+git cannot be confined — no Landlock ABI 3, or a folder inside a larger
+repository — the tree keeps its one line saying what comes first. The
+Flatpak's runtime has no git, and the host's is reached through
+`flatpak-spawn`, beyond any confinement the app applies, so the manifest
+bundles one (`build-aux/flatpak`'s `git` module; David, 2026-12-11: "I
+don't care if you bundle git"), built small and confined the same way. A
+repository whose config includes a file outside it is refused by git
+itself, which cannot read the include, and the tree says git refuses it
+with git's words, never "not a git repository".
 
 Before placement the tree reads the folder as it already does, and gains
 git: the folder IS a repository the host's git reads today for the peer,
