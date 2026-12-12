@@ -10,6 +10,8 @@ anyhow.workspace = true
 getrandom.workspace = true
 ignore.workspace = true
 tracing.workspace = true
+# A git on a folder not yet placed runs confined (`cli::confined`).
+taste-confine.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

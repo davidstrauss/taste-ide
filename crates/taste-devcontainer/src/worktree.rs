@@ -124,6 +124,48 @@ fn succeeded(out: ExecOutput) -> Result<String> {
     Ok(out.stdout_utf8())
 }
 
+/// Folders on this host whose git runs confined ([`hold_folder`]).
+static HELD: tracing_mutex::stdsync::Mutex<Vec<PathBuf>> =
+    tracing_mutex::stdsync::Mutex::new(Vec::new());
+
+/// Hold `folder`: from now until [`release_folder`], every git a
+/// [`Worktree::Local`] runs on it, or beneath it, runs confined to its
+/// repository (`taste_git::cli::confined`) — reading it and the system,
+/// writing nothing, reaching nothing else of the user's. What the window
+/// does with the primary's folder until its checkout is placed in the VM,
+/// when the panes read the folder and its git is the repository's to
+/// steer (David, 2026-12-11: "until safely sandboxed"). Where git cannot
+/// be confined, nothing runs. Placement's own work on the folder — the
+/// peer, which is the user's and writes — does not go through a
+/// `Worktree`, and is not held.
+pub fn hold_folder(folder: &Path) {
+    let folder = folder
+        .canonicalize()
+        .unwrap_or_else(|_| folder.to_path_buf());
+    let mut held = HELD.lock().unwrap();
+    if !held.contains(&folder) {
+        held.push(folder);
+    }
+}
+
+/// Let `folder` go: its git runs as every git on this host does again.
+pub fn release_folder(folder: &Path) {
+    let folder = folder
+        .canonicalize()
+        .unwrap_or_else(|_| folder.to_path_buf());
+    HELD.lock().unwrap().retain(|held| *held != folder);
+}
+
+/// The held folder `path` is, or is in.
+fn held_folder(path: &Path) -> Option<PathBuf> {
+    let held = HELD.lock().unwrap();
+    if held.is_empty() {
+        return None;
+    }
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    held.iter().find(|folder| path.starts_with(folder)).cloned()
+}
+
 /// The working tree of one environment, on this host or in a VM.
 #[derive(Clone)]
 pub enum Worktree {
@@ -230,7 +272,10 @@ impl Worktree {
     /// What relative paths are relative to.
     pub fn workdir(&self) -> Option<PathBuf> {
         match self {
-            Worktree::Local(_) => self.local().ok().map(|git| git.workdir().to_path_buf()),
+            Worktree::Local(_) => self
+                .on_host(|| self.local())
+                .ok()
+                .map(|git| git.workdir().to_path_buf()),
             Worktree::Remote { path, .. } => Some(path.clone()),
         }
     }
@@ -517,6 +562,17 @@ impl Worktree {
         }
     }
 
+    /// `run`, which runs git on this tree: confined, when the tree is a
+    /// held folder's ([`hold_folder`]), and refused where it cannot be.
+    fn on_host<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        if let Worktree::Local(path) = self {
+            if let Some(folder) = held_folder(path) {
+                return taste_git::cli::confined(&folder, run)?;
+            }
+        }
+        run()
+    }
+
     fn local(&self) -> Result<GitWorkspace> {
         match self {
             Worktree::Local(path) => GitWorkspace::discover(path)
@@ -539,22 +595,34 @@ impl Worktree {
     /// still locks it.
     pub fn run_git(&self, args: &[&str], envs: &[(String, String)]) -> Result<ExecOutput> {
         match self {
-            Worktree::Local(path) => {
-                let output = std::process::Command::new("git")
-                    .args(taste_git::private::cli_prefix(path))
-                    .arg("--no-optional-locks")
-                    .args(args)
-                    .envs(taste_git::non_interactive_env())
-                    .envs(envs.iter().cloned())
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    .context("running git")?;
+            Worktree::Local(path) => self.on_host(|| {
+                let output = if taste_git::cli::confining() {
+                    // A held folder's: the IDE's one git, which runs
+                    // confined inside `on_host`.
+                    let mut argv = vec!["--no-optional-locks"];
+                    argv.extend_from_slice(args);
+                    taste_git::cli::Git::at(path)
+                        .command(&argv)
+                        .envs(envs.iter().cloned())
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                } else {
+                    std::process::Command::new("git")
+                        .args(taste_git::private::cli_prefix(path))
+                        .arg("--no-optional-locks")
+                        .args(args)
+                        .envs(taste_git::non_interactive_env())
+                        .envs(envs.iter().cloned())
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                }
+                .context("running git")?;
                 Ok(ExecOutput {
                     status: output.status.code().unwrap_or(-1),
                     stdout: output.stdout,
                     stderr: output.stderr,
                 })
-            }
+            }),
             Worktree::Remote { files, path, .. } => {
                 // `Files::exec` takes no environment, so what the caller
                 // asked for rides in through `env(1)`. It is not optional:
@@ -693,7 +761,7 @@ impl Worktree {
     /// ([`Self::stat_only`]).
     pub fn status(&self) -> Result<HashMap<PathBuf, FileState>> {
         match self {
-            Worktree::Local(_) => self.local()?.status(),
+            Worktree::Local(_) => self.on_host(|| self.local()?.status()),
             Worktree::Remote { .. } => {
                 let args =
                     ["status", "--porcelain=v1", "-z", "--untracked-files=all"].map(String::from);
@@ -918,7 +986,10 @@ impl Worktree {
     /// The branch HEAD is on, or `None` when detached or unborn.    /// The branch HEAD is on, or `None` when detached or unborn.
     pub fn branch_name(&self) -> Option<String> {
         match self {
-            Worktree::Local(_) => self.local().ok()?.branch_name(),
+            Worktree::Local(_) => self
+                .on_host(|| Ok(self.local().ok().and_then(|git| git.branch_name())))
+                .ok()
+                .flatten(),
             Worktree::Remote { .. } => self
                 .git_ok(&["symbolic-ref", "--short", "-q", "HEAD"])
                 .ok()
@@ -931,8 +1002,7 @@ impl Worktree {
     pub fn rebase_in_progress(&self) -> bool {
         match self {
             Worktree::Local(_) => self
-                .local()
-                .map(|git| git.rebase_in_progress())
+                .on_host(|| self.local().map(|git| git.rebase_in_progress()))
                 .unwrap_or(false),
             Worktree::Remote { files, path, .. } => {
                 let git_dir = self
@@ -953,7 +1023,7 @@ impl Worktree {
     /// Stage one path — an addition, a change, or a deletion.
     pub fn stage(&self, rel: &Path) -> Result<()> {
         match self {
-            Worktree::Local(_) => self.local()?.stage(rel),
+            Worktree::Local(_) => self.on_host(|| self.local()?.stage(rel)),
             Worktree::Remote { .. } => {
                 self.sandbox_ok(&["add", "-A", "--", &rel.display().to_string()])?;
                 Ok(())
@@ -964,7 +1034,7 @@ impl Worktree {
     /// Take one path back out of the index.
     pub fn unstage(&self, rel: &Path) -> Result<()> {
         match self {
-            Worktree::Local(_) => self.local()?.unstage(rel),
+            Worktree::Local(_) => self.on_host(|| self.local()?.unstage(rel)),
             Worktree::Remote { .. } => {
                 let rel = rel.display().to_string();
                 if self.git_ok(&["reset", "-q", "--", &rel]).is_err() {
@@ -987,7 +1057,7 @@ impl Worktree {
     /// left alone, as the local arm leaves it.
     pub fn restore_file(&self, rel: &Path) -> Result<()> {
         match self {
-            Worktree::Local(_) => self.local()?.restore_file(rel),
+            Worktree::Local(_) => self.on_host(|| self.local()?.restore_file(rel)),
             Worktree::Remote { .. } => {
                 let rel = rel.display().to_string();
                 let unmerged = !self
@@ -1011,7 +1081,9 @@ impl Worktree {
     /// Commit the index. Returns the new commit's id.
     pub fn commit(&self, message: &str) -> Result<String> {
         let id = match self {
-            Worktree::Local(_) => self.local()?.commit(message)?.to_string(),
+            Worktree::Local(_) => {
+                self.on_host(|| Ok(self.local()?.commit(message)?.to_string()))?
+            }
             Worktree::Remote { .. } => {
                 self.git_ok(&["commit", "-q", "-m", message])?;
                 self.git_ok(&["rev-parse", "HEAD"])?.trim().to_string()
@@ -1024,7 +1096,10 @@ impl Worktree {
     /// HEAD's content of one path, when it is text.
     pub fn head_content(&self, rel: &Path) -> Option<String> {
         match self {
-            Worktree::Local(_) => self.local().ok()?.head_content(rel),
+            Worktree::Local(_) => self
+                .on_host(|| Ok(self.local().ok().and_then(|git| git.head_content(rel))))
+                .ok()
+                .flatten(),
             Worktree::Remote { .. } => {
                 let out = self
                     .run_git(&["show", &format!("HEAD:{}", rel.display())], &[])
@@ -1113,7 +1188,7 @@ impl Worktree {
     /// The staged diff, as a patch, cut at `max_bytes`.
     pub fn staged_diff(&self, max_bytes: usize) -> Result<String> {
         match self {
-            Worktree::Local(_) => self.local()?.staged_diff(max_bytes),
+            Worktree::Local(_) => self.on_host(|| self.local()?.staged_diff(max_bytes)),
             Worktree::Remote { .. } => {
                 // No external diff driver: one a repository names is a command
                 // of its own, and it is not run here.
@@ -1133,7 +1208,7 @@ impl Worktree {
 
     pub fn switch_branch(&self, name: &str) -> Result<()> {
         match self {
-            Worktree::Local(_) => self.local()?.switch_branch(name)?,
+            Worktree::Local(_) => self.on_host(|| self.local()?.switch_branch(name))?,
             Worktree::Remote { .. } => {
                 self.sandbox_ok(&["switch", "-q", name])?;
             }
@@ -1146,7 +1221,7 @@ impl Worktree {
     /// to it: a branch the remote has that this checkout has none of.
     pub fn track_branch(&self, remote: &str, name: &str) -> Result<()> {
         match self {
-            Worktree::Local(_) => self.local()?.track_branch(remote, name)?,
+            Worktree::Local(_) => self.on_host(|| self.local()?.track_branch(remote, name))?,
             Worktree::Remote { .. } => {
                 let upstream = format!("{remote}/{name}");
                 self.sandbox_ok(&["switch", "-q", "-c", name, "--track", &upstream])?;
@@ -1158,7 +1233,7 @@ impl Worktree {
 
     pub fn create_branch(&self, name: &str) -> Result<()> {
         match self {
-            Worktree::Local(_) => self.local()?.create_branch(name)?,
+            Worktree::Local(_) => self.on_host(|| self.local()?.create_branch(name))?,
             Worktree::Remote { .. } => {
                 self.git_ok(&["switch", "-q", "-c", name])?;
             }
@@ -1174,7 +1249,7 @@ impl Worktree {
     /// in the same checkout — moves every one below it down.
     pub fn stash_entries(&self) -> Result<Vec<StashEntry>> {
         match self {
-            Worktree::Local(_) => self.local()?.stash_entries(),
+            Worktree::Local(_) => self.on_host(|| self.local()?.stash_entries()),
             Worktree::Remote { .. } => {
                 let list = self.git_ok(&["stash", "list", "--format=%H"])?;
                 let mut entries = Vec::new();
@@ -1957,6 +2032,53 @@ mod tests {
             .arg("--version")
             .output()
             .is_ok()
+    }
+
+    /// A held folder's git reads and writes nothing: the status and the
+    /// branch come back, a stage is refused and leaves the index as it
+    /// was, and once the folder is let go the stage goes through.
+    #[test]
+    fn a_held_folders_git_reads_and_writes_nothing() {
+        if !git_present() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        repo_with_commit(dir.path());
+        if let Err(e) = taste_git::cli::can_confine(dir.path()) {
+            eprintln!("git cannot be confined here ({e:#}): not tested");
+            return;
+        }
+        std::fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+        let tree = Worktree::Local(dir.path().to_path_buf());
+        struct Release(PathBuf);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                release_folder(&self.0);
+            }
+        }
+        hold_folder(dir.path());
+        let release = Release(dir.path().to_path_buf());
+        let status = tree.status().unwrap();
+        assert_eq!(
+            status.get(Path::new("a.txt")),
+            Some(&FileState::Modified),
+            "{status:?}"
+        );
+        assert_eq!(tree.branch_name().as_deref(), Some("main"));
+        assert!(
+            tree.stage(Path::new("a.txt")).is_err(),
+            "a held folder's git wrote"
+        );
+        let staged = taste_git::cli::Git::exactly(dir.path(), None)
+            .text(&["diff", "--cached", "--name-only"])
+            .unwrap();
+        assert_eq!(staged, "");
+        drop(release);
+        tree.stage(Path::new("a.txt")).unwrap();
+        let staged = taste_git::cli::Git::exactly(dir.path(), None)
+            .text(&["diff", "--cached", "--name-only"])
+            .unwrap();
+        assert_eq!(staged, "a.txt");
     }
 
     /// A repository on `main` with `a.txt` and `b.txt` committed, its

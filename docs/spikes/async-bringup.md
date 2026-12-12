@@ -81,11 +81,19 @@ marked for attention on a failure, selected only when the user selects it
 (or when nothing else is open). The editor, the file tree, and the
 composer work throughout.
 
-**Not done, and David's to decide (2026-12-11):** the tree's git from
-the folder below contradicts his decision of 2026-12-06 in
+**Confined, as decided (2026-12-11):** David's 2026-12-06 decision in
 `FileTree::query_status` ("I would hold off on showing git status until
-it can all run in the VM"), which this spike did not weigh. Batch 1
-shipped without it; the tree keeps its one line saying what comes first.
+it can all run in the VM") "really means 'until safely sandboxed.' That's
+actually possible without the full VM." So the folder's git runs in the
+kernel's confinement (`taste_git::cli::confined`, `taste_confine`): it
+reads the repository and the system and nothing else, writes nothing,
+and opens no socket. The window holds the folder until the checkout moves
+(`worktree::hold_folder`), so every git the panes run on it through a
+`Worktree` is confined, the editor's included; the tree shows the status
+and offers nothing to do with it until the checkout is in the VM. Where
+git cannot be confined — no Landlock ABI 3, a folder inside a larger
+repository, or the Flatpak, whose runtime has no git of its own — the
+tree keeps its one line saying what comes first.
 
 Before placement the tree reads the folder as it already does, and gains
 git: the folder IS a repository the host's git reads today for the peer,
@@ -294,7 +302,7 @@ Each batch passes the gate on its own and is useful on its own.
    on every bring-up; the tree's git from the folder before placement;
    the sync simulation's new interleaving. A probe of the launch's first
    frames (`TASTE_PROBE_STARTUP=vm` with a file open) shows the editor in
-   front. *Done 2026-12-11, less the tree's git (part two, 1):* the page
+   front. *Done 2026-12-11:* the folder's git, confined (part two, 1); the page
    offered (`Editor::show_startup`: pinned and spinning while busy, never
    selected but by a click or by being alone, unpinned and marked on a
    failure); the folder watched from before the seed, a change seen

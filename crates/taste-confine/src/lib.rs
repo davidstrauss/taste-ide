@@ -16,7 +16,8 @@
 //!
 //! - **Landlock, filesystem**: read (and execute) beneath the paths the
 //!   [`Policy`] names, and nothing else — no write, create, remove,
-//!   rename, truncate, or device ioctl anywhere. A path that does not
+//!   rename, truncate, or device ioctl anywhere, but to a character device
+//!   the policy names (`/dev/null`). A path that does not
 //!   exist is skipped; one that cannot be opened is an error.
 //! - **Landlock, network**: no TCP bind or connect (ABI 4 on).
 //! - **Landlock, scoping**: no abstract unix sockets and no signals to
@@ -56,6 +57,11 @@ pub struct Policy {
     pub exec: Vec<PathBuf>,
     /// Read and list beneath each, and nothing more.
     pub read: Vec<PathBuf>,
+    /// Character devices it may also write, which is to say `/dev/null`:
+    /// a program that starts its own children gives them a null stdin
+    /// and stdout by opening it for both (git does). Anything here that
+    /// is not a character device is refused.
+    pub devices: Vec<PathBuf>,
     /// The ceiling on the process's address space, in bytes.
     pub memory: u64,
 }
@@ -77,6 +83,7 @@ impl Policy {
         Ok(Self {
             exec,
             read,
+            devices: Vec::new(),
             memory: 4 << 30,
         })
     }
@@ -268,6 +275,7 @@ const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 
 const ACCESS_FS_EXECUTE: u64 = 1 << 0;
 const ACCESS_FS_READ_FILE: u64 = 1 << 2;
+const ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
 const ACCESS_FS_READ_DIR: u64 = 1 << 3;
 /// Every filesystem right ABI 1 knows: execute, write, read, list,
 /// remove, and make each kind of node.
@@ -349,6 +357,17 @@ fn ruleset(abi: u32, policy: &Policy) -> Result<OwnedFd> {
         for path in paths {
             allow(&ruleset, path, access)?;
         }
+    }
+    for device in &policy.devices {
+        use std::os::unix::fs::FileTypeExt;
+        let is_device = std::fs::metadata(device).is_ok_and(|m| m.file_type().is_char_device());
+        if !is_device {
+            bail!(
+                "{} is not a character device, and only those are granted writes",
+                device.display()
+            );
+        }
+        allow(&ruleset, device, ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE)?;
     }
     Ok(ruleset)
 }

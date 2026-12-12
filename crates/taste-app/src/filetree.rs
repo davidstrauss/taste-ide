@@ -909,6 +909,10 @@ pub struct FileTree {
     /// refuses the repository, when that is the reason.
     awaiting: RefCell<Option<Option<String>>>,
     unreachable_retry_armed: Cell<bool>,
+    /// The status on screen is the folder's, read confined before
+    /// Personal's checkout is placed (`read_status`): its rows offer no
+    /// git action, since none would be let run.
+    from_folder: Cell<bool>,
 }
 
 /// The branch row's widest name, cut in the middle past it, where a long
@@ -1123,6 +1127,9 @@ struct StatusSnapshot {
     sync_ignored: taste_devcontainer::worktree::SyncIgnored,
     /// What the sync counts' cards say of submodules.
     submodule_sync: SubmoduleSync,
+    /// Read from the folder by a confined git, before Personal's checkout
+    /// is in the VM: shown, and acted on only once it is.
+    folder: bool,
 }
 
 /// The submodules in a push or a pull of the branch, for the ↑, ↓, and ⇊
@@ -2461,6 +2468,7 @@ impl FileTree {
             git_refused_since: RefCell::new(None),
             awaiting: RefCell::new(None),
             unreachable_retry_armed: Cell::new(false),
+            from_folder: Cell::new(false),
         });
         tree.discover_git();
         {
@@ -6654,19 +6662,27 @@ impl FileTree {
         let worktree = self.worktree();
         let refs_root = self.refs_root();
         let project_root = self.workspace.root().to_path_buf();
-        // Personal's git is the checkout's in the VM, and shown from there
-        // only: before that checkout is placed, the folder on this host is
-        // not what the panes will act on (David, 2026-12-06: "I would hold
-        // off on showing git status until it can all run in the VM"). A
+        // Personal's git is the checkout's in the VM. Before that checkout
+        // is placed, the folder's is shown, read by a git confined to its
+        // repository (`taste_git::cli::confined`): nothing of the folder's
+        // config can make it read anything else, write anything, or reach
+        // the network (David, 2026-12-06: "I would hold off on showing git
+        // status until it can all run in the VM"; and 2026-12-11: "This
+        // really means 'until safely sandboxed'"). Where git cannot be
+        // confined, the line saying what comes first stands instead. A
         // probe opens a folder on this host on purpose, and keeps its
         // status.
         //
-        // `TASTE_PROBE_AWAITING` poses it anyway: `=1` as a start shows it,
-        // `=refused` as a repository the host's git refuses does.
-        let posed = std::env::var("TASTE_PROBE_AWAITING").ok();
+        // `TASTE_PROBE_AWAITING` poses that line: `=1` as git that cannot
+        // be confined shows it, `=refused` as a repository git refuses
+        // does, and `=folder` the folder's confined status.
+        let posed = std::env::var("TASTE_PROBE_AWAITING")
+            .ok()
+            .filter(|posed| posed != "folder");
         let awaiting = self.watching.borrow().is_none()
             && worktree.is_local()
-            && (std::env::var_os("TASTE_PROBE_CHECK").is_none() || posed.is_some());
+            && (std::env::var_os("TASTE_PROBE_CHECK").is_none()
+                || std::env::var_os("TASTE_PROBE_AWAITING").is_some());
         // The answer belongs to the checkout it was asked about, and an
         // older answer must not be applied to a newer aim.
         let root_for_apply = root.clone();
@@ -6675,122 +6691,28 @@ impl FileTree {
         glib::spawn_future_local(async move {
             let handle = crate::runtime::runtime().spawn_blocking(move || {
                 if awaiting {
-                    return Err(StatusFail::Awaiting(match posed.as_deref() {
-                        Some("refused") => {
-                            Some("unknown repository extension found: frobnicate".to_string())
-                        }
-                        Some(_) => None,
-                        None => taste_git::private::unreadable_repository(&root),
-                    }));
-                }
-                // The working tree answers for itself, wherever it is; the
-                // relation to the upstream is the peer's, on this host,
-                // which holds the remote-tracking refs the user fetched.
-                let status = match worktree.status() {
-                    Ok(status) => status,
-                    // git itself said no, beside the files: the VM is
-                    // answering, so this is not `Unreachable`.
-                    Err(e)
-                        if e.downcast_ref::<taste_devcontainer::worktree::GitFailed>()
-                            .is_some() =>
-                    {
-                        return Err(StatusFail::Git(format!("{e}")));
+                    if let Some(posed) = posed.as_deref() {
+                        return Err(StatusFail::Awaiting((posed == "refused").then(|| {
+                            "unknown repository extension found: frobnicate".to_string()
+                        })));
                     }
-                    Err(e) => {
-                        // A checkout on this host that is not a repository
-                        // says so quietly; one in a VM that cannot be read
-                        // is a files service that is down — the VM
-                        // stopped, or its keeper gone — which is a
-                        // different fact, told differently
-                        // (`apply_unreachable`), and worth a line in the
-                        // terminal.
-                        if !worktree.is_local() {
-                            // Once a minute, not once a query: the same
-                            // sentence three times a second is noise over
-                            // the line that would say when it changed.
-                            static LAST_WARNED: tracing_mutex::stdsync::Mutex<
-                                Option<std::time::Instant>,
-                            > = tracing_mutex::stdsync::Mutex::new(None);
-                            let mut last = LAST_WARNED.lock().unwrap();
-                            if last
-                                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60))
-                            {
-                                *last = Some(std::time::Instant::now());
-                                tracing::warn!(
-                                    "file tree: status of {} failed: {e:#}",
-                                    root.display()
-                                );
-                            }
-                            return Err(StatusFail::Unreachable);
+                    // Every git below runs confined, the checks of the
+                    // repository included; what offers to act — the
+                    // author, the merged branch, a submodule to clone — waits
+                    // for the checkout.
+                    let folder = root.clone();
+                    let answer = taste_git::cli::confined(&folder, || {
+                        if let Some(why) = taste_git::private::unreadable_repository(&root) {
+                            return Err(StatusFail::Awaiting(Some(why)));
                         }
-                        return Err(StatusFail::NotRepo);
-                    }
-                };
-                // The branch the WORKING TREE is on, asked of the repository
-                // that holds the remote-tracking refs: for a checkout in a
-                // VM that is the peer, whose own HEAD is whatever the
-                // folder last fast-forwarded to — asking about HEAD there
-                // read a branch just made in the VM as main against
-                // origin/main.
-                let branch = worktree.branch_name();
-                let folder = GitWorkspace::discover(if worktree.is_local() {
-                    &root
-                } else {
-                    &refs_root
-                });
-                let sync = folder.as_ref().and_then(|git| match &branch {
-                    Some(branch) => git.sync_status_of(branch).ok(),
-                    None => git.sync_status().ok(),
-                });
-                let merged = crate::merged_bar::posed_for_probe().or_else(|| {
-                    let branch = branch.as_deref()?;
-                    folder.as_ref()?.merged_into_default(branch)
-                });
-                let submodule_sync = match (folder.as_ref(), branch.as_deref()) {
-                    (Some(git), Some(branch)) => SubmoduleSync::read(git, branch),
-                    _ => SubmoduleSync::default(),
-                };
-                // The project's own author, or none — in which case the
-                // banner asks for one, its fields filled with a suggestion
-                // from the files above the folder and the standard ones,
-                // written only when the user says to (`author_bar.rs`).
-                let author_offer =
-                    crate::author_bar::posed_for_probe(&project_root).or_else(|| {
-                        taste_devcontainer::supervisor::project_author(&project_root)
-                            .is_none()
-                            .then(|| crate::author_bar::AuthorOffer::read(&project_root))
+                        Self::read_status(&root, &worktree, &refs_root, &project_root, true)
                     });
-                Ok(StatusSnapshot {
-                    submodule_sync,
-                    merged,
-                    author_offer,
-                    submodules: worktree.submodule_heads(),
-                    submodule_setup: crate::submodule_bar::posed_for_probe().unwrap_or_else(|| {
-                        folder
-                            .as_ref()
-                            .map(|git| git.submodules_to_set_up())
-                            .unwrap_or_default()
-                    }),
-                    sync_ignored: synced_for_probe()
-                        .unwrap_or_else(|| worktree.sync_ignored(&status)),
-                    status,
-                    stashed: worktree.stashed_paths().unwrap_or_default(),
-                    ignore_rules: worktree
-                        .files()
-                        .read_to_string(&root.join(".gitignore"))
-                        .map(|text| {
-                            text.lines()
-                                .filter(|l| {
-                                    let l = l.trim();
-                                    !l.is_empty() && !l.starts_with('#')
-                                })
-                                .count()
-                        })
-                        .unwrap_or(0),
-                    branch,
-                    sync,
-                    rebasing: worktree.rebase_in_progress(),
-                })
+                    return answer.unwrap_or_else(|e| {
+                        tracing::debug!("the folder's git, unconfined, is not shown: {e:#}");
+                        Err(StatusFail::Awaiting(None))
+                    });
+                }
+                Self::read_status(&root, &worktree, &refs_root, &project_root, false)
             });
             let snapshot = handle.await;
             let Some(tree) = weak.upgrade() else { return };
@@ -6813,6 +6735,128 @@ impl FileTree {
                 tree.refresh_status();
             }
         });
+    }
+
+    /// The status the tree shows of the checkout at `root`, read through
+    /// `worktree`, with the folder's refs at `refs_root` for how it stands
+    /// against its upstream. `from_folder` is the folder read before
+    /// Personal's checkout is placed, inside a confined git, which shows
+    /// what is and offers nothing to do: no author to save, no merged
+    /// branch to leave, no submodule to clone.
+    fn read_status(
+        root: &Path,
+        worktree: &Worktree,
+        refs_root: &Path,
+        project_root: &Path,
+        from_folder: bool,
+    ) -> Result<StatusSnapshot, StatusFail> {
+        let (root, refs_root, project_root) = (
+            root.to_path_buf(),
+            refs_root.to_path_buf(),
+            project_root.to_path_buf(),
+        );
+        // The working tree answers for itself, wherever it is; the
+        // relation to the upstream is the peer's, on this host,
+        // which holds the remote-tracking refs the user fetched.
+        let status = match worktree.status() {
+            Ok(status) => status,
+            // git itself said no, beside the files: the VM is
+            // answering, so this is not `Unreachable`.
+            Err(e)
+                if e.downcast_ref::<taste_devcontainer::worktree::GitFailed>()
+                    .is_some() =>
+            {
+                return Err(StatusFail::Git(format!("{e}")));
+            }
+            Err(e) => {
+                // A checkout on this host that is not a repository
+                // says so quietly; one in a VM that cannot be read
+                // is a files service that is down — the VM
+                // stopped, or its keeper gone — which is a
+                // different fact, told differently
+                // (`apply_unreachable`), and worth a line in the
+                // terminal.
+                if !worktree.is_local() {
+                    // Once a minute, not once a query: the same
+                    // sentence three times a second is noise over
+                    // the line that would say when it changed.
+                    static LAST_WARNED: tracing_mutex::stdsync::Mutex<Option<std::time::Instant>> =
+                        tracing_mutex::stdsync::Mutex::new(None);
+                    let mut last = LAST_WARNED.lock().unwrap();
+                    if last.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
+                        *last = Some(std::time::Instant::now());
+                        tracing::warn!("file tree: status of {} failed: {e:#}", root.display());
+                    }
+                    return Err(StatusFail::Unreachable);
+                }
+                return Err(StatusFail::NotRepo);
+            }
+        };
+        // The branch the WORKING TREE is on, asked of the repository
+        // that holds the remote-tracking refs: for a checkout in a
+        // VM that is the peer, whose own HEAD is whatever the
+        // folder last fast-forwarded to — asking about HEAD there
+        // read a branch just made in the VM as main against
+        // origin/main.
+        let branch = worktree.branch_name();
+        let folder = GitWorkspace::discover(if worktree.is_local() {
+            &root
+        } else {
+            &refs_root
+        });
+        let sync = folder.as_ref().and_then(|git| match &branch {
+            Some(branch) => git.sync_status_of(branch).ok(),
+            None => git.sync_status().ok(),
+        });
+        let merged = crate::merged_bar::posed_for_probe().or_else(|| {
+            let branch = branch.as_deref().filter(|_| !from_folder)?;
+            folder.as_ref()?.merged_into_default(branch)
+        });
+        let submodule_sync = match (folder.as_ref(), branch.as_deref()) {
+            (Some(git), Some(branch)) => SubmoduleSync::read(git, branch),
+            _ => SubmoduleSync::default(),
+        };
+        // The project's own author, or none — in which case the
+        // banner asks for one, its fields filled with a suggestion
+        // from the files above the folder and the standard ones,
+        // written only when the user says to (`author_bar.rs`).
+        let author_offer = crate::author_bar::posed_for_probe(&project_root).or_else(|| {
+            (!from_folder
+                && taste_devcontainer::supervisor::project_author(&project_root).is_none())
+            .then(|| crate::author_bar::AuthorOffer::read(&project_root))
+        });
+        Ok(StatusSnapshot {
+            submodule_sync,
+            merged,
+            author_offer,
+            submodules: worktree.submodule_heads(),
+            submodule_setup: crate::submodule_bar::posed_for_probe().unwrap_or_else(|| {
+                folder
+                    .as_ref()
+                    .filter(|_| !from_folder)
+                    .map(|git| git.submodules_to_set_up())
+                    .unwrap_or_default()
+            }),
+            sync_ignored: synced_for_probe().unwrap_or_else(|| worktree.sync_ignored(&status)),
+            status,
+            stashed: worktree.stashed_paths().unwrap_or_default(),
+            ignore_rules: worktree
+                .files()
+                .read_to_string(&root.join(".gitignore"))
+                .map(|text| {
+                    text.lines()
+                        .filter(|l| {
+                            let l = l.trim();
+                            !l.is_empty() && !l.starts_with('#')
+                        })
+                        .count()
+                })
+                .unwrap_or(0),
+            branch,
+            sync,
+            rebasing: worktree.rebase_in_progress(),
+            folder: from_folder,
+        })
     }
 
     /// The checkout is in a VM that is not answering — stopped, or its
@@ -6949,11 +6993,14 @@ impl FileTree {
         self.awaiting.borrow_mut().take();
         self.git_refused_since.borrow_mut().take();
         let is_repo = snapshot.is_some();
+        let from_folder = snapshot.as_ref().is_some_and(|s| s.folder);
         // A safe ↔ container flip restyles every row (the read-only locks)
         // even when git status is identical — starting the devcontainer
-        // must not leave stale locks behind.
+        // must not leave stale locks behind. So does the checkout's
+        // arrival in the VM, which gives the rows their git actions.
         let container_mode = !self.safe_mode_here();
-        let mode_changed = self.container_mode.replace(container_mode) != container_mode;
+        let mode_changed = (self.container_mode.replace(container_mode) != container_mode)
+            | (self.from_folder.replace(from_folder) != from_folder);
         // Both arms assign it; no initializer, so a dead one can't hide.
         let unchanged;
         // Nothing but git state moved, so the rows that moved can be
@@ -7400,6 +7447,25 @@ impl FileTree {
         }
         self.push_button.set_visible(is_repo);
         self.sync_button.set_visible(is_repo);
+        // The folder's git, before the checkout is placed: what it shows
+        // is read confined, and nothing here acts on it — a switch, a pull,
+        // or a push is the checkout's, once it is in the VM.
+        if from_folder {
+            for button in [
+                &self.pull_button,
+                &self.push_button,
+                &self.sync_button,
+                &self.canon_button,
+            ] {
+                button.set_visible(false);
+            }
+            self.branch_label.set_sensitive(false);
+            let branch = self.status_branch.borrow().clone().unwrap_or_default();
+            self.branch_child.set_tooltip_text(Some(&format!(
+                "{branch}, as the folder's git reads it; switching, pulling, and pushing come \
+                 with the checkout in the VM"
+            )));
+        }
         // Disable, never hide: the git-state filters mean nothing without
         // a repository; All keeps working.
         self.stashed_toggle.set_sensitive(is_repo);
@@ -7935,6 +8001,13 @@ impl FileTree {
             menu_box.append(&item);
         }
         row.add_suffix(&more);
+        // The folder's status, before the checkout is placed: shown, not
+        // acted on.
+        if self.from_folder.get() {
+            check.set_sensitive(false);
+            discard.set_visible(false);
+            more.set_visible(false);
+        }
         {
             let weak = Rc::downgrade(self);
             let abs = workdir

@@ -307,11 +307,15 @@ names no git author (`author_bar.rs`), its name and email fields filled
 with a made-up identity rather than the photographer's own (`=edited`
 changes the email from it, `=above` chooses the nearest folder above on
 the save menu, and `=menu` opens that menu, shot as `window.author-menu`);
-`TASTE_PROBE_AWAITING=1` poses the file tree as Personal's checkout leaves
-it before it is in the VM — no git, one line saying what comes first
-(`FileTree::apply_awaiting`) — and `=refused` as a repository the host's
-git refuses leaves it (an extension it does not know, its reason the
-tooltip), since a probe otherwise reads its folder's status here;
+`TASTE_PROBE_AWAITING=folder` poses the file tree as Personal's checkout
+leaves it before it is in the VM — the folder's git, read by a git
+confined to its repository (`taste_git::cli::confined`,
+`worktree::hold_folder`), its branch dimmed and its rows and sync tools
+offering nothing to do — `=1` as a machine that cannot confine git leaves
+it, with no git and one line saying what comes first
+(`FileTree::apply_awaiting`), and `=refused` as a repository git refuses
+leaves it (an extension it does not know, its reason the tooltip), since
+a probe otherwise reads its folder's status unconfined;
 `TASTE_PROBE_ALIGN=1` prints where the file tree header's folder, branch,
 and All rows start their icon and text, which stand in one column;
 `TASTE_PROBE_TREE_END=1` scrolls the file tree to the end of its listing,
@@ -790,7 +794,9 @@ to.
   relocated agent reaches it through its environment channel.
 - `crates/taste-git` — status/stage/commit/push, through the host's
   `git` run one constrained way (`cli.rs`: no hooks, no drivers, no
-  machine config), in either object format (docs/spikes/git-cli.md).
+  machine config), in either object format (docs/spikes/git-cli.md);
+  confined as well (`cli::confined`: read-only, the repository alone, no
+  socket) for a folder the panes read before its checkout is placed.
 - `crates/taste-devcontainer` — config discovery/hashing, podman lifecycle,
   and the substrate: which podman (a VM of the workspace's pool, or a
   remote connection) those containers actually run on — never the host's.

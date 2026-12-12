@@ -467,11 +467,23 @@ only when nothing else is open, and on a failure unpins it and marks it
 for attention; the `startup-locked` class, the selection snap-back, and
 the dimming are gone. The primary's folder is watched from before the
 seed (`Supervisor::watch_folder_ahead`): a change seen before the keeper
-is noted, and sent by a pass when it arrives. The tree's git before
-placement is NOT done: it contradicts David's 2026-12-06 decision in
-`FileTree::query_status`, and waits on him. `TASTE_PROBE_STARTUP=<kind>`
+is noted, and sent by a pass when it arrives. Before placement the
+tree shows the folder's git, read by a git confined to its repository
+(`taste_git::cli::confined`: Landlock and seccomp through `taste_confine`,
+read-only, no socket), and offers no git action on it; the window holds
+the folder (`worktree::hold_folder`) until `CheckoutMoved`, so every
+`Worktree::Local` git on it runs confined meanwhile.
+`TASTE_PROBE_STARTUP=<kind>`
 now selects the page five seconds in, as a click does; `:aside` leaves
 the editor in front.
+
+**For the git and sync streams, 2026-12-11:** `cli::Git::command` runs
+confined inside `taste_git::cli::confined` (a thread-local scope), and a
+`Worktree::Local` on a held folder runs every git inside it, its raw
+`run_git` included. Placement and the peer never go through a `Worktree`
+and are not held; keep it that way, since a held folder's git writes
+nothing. `taste_confine::Policy` gained `devices` (write to `/dev/null`,
+which git opens for its children).
 
 **For the sync stream, found 2026-12-11:** a schedule the simulation
 reaches fails every pass after it with "snapshotting …/checkout: fatal:

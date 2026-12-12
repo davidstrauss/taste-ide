@@ -25,13 +25,24 @@
 //! `flatpak-spawn --host`, as podman does (`taste_core::podman::host_argv`);
 //! the environment does not cross that line on its own, so each variable
 //! is passed with `--env`.
+//!
+//! **Or confined, for a folder not yet placed** ([`confined`]). Until the
+//! primary's checkout is in its VM, the panes read the folder, and the git
+//! that shows its status runs in the kernel's confinement
+//! (`taste_confine`): it reads the repository and the system and nothing
+//! else, writes nothing anywhere, and opens no socket (David, 2026-12-11,
+//! of holding git off until the VM: "This really means 'until safely
+//! sandboxed.' That's actually possible without the full VM").
 
+use std::cell::RefCell;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 /// The `-c` settings every command runs under: what turns off code a
 /// repository or its config could otherwise have git run.
@@ -125,7 +136,7 @@ impl Git {
     }
 
     /// The command for `args`, constrained, wrapped for the sandbox when
-    /// there is one.
+    /// there is one, and confined inside [`confined`].
     pub fn command<S: AsRef<str>>(&self, args: &[S]) -> Command {
         let mut argv: Vec<String> = Vec::new();
         for setting in CONSTRAINTS {
@@ -162,6 +173,9 @@ impl Git {
         }
         env.extend(self.env.iter().cloned());
 
+        if let Some(confinement) = CONFINED.with(|c| c.borrow().clone()) {
+            return confinement.command(&argv, env);
+        }
         if sandboxed() {
             let mut command = Command::new("flatpak-spawn");
             command.arg("--host");
@@ -367,6 +381,197 @@ pub(crate) fn sandboxed() -> bool {
     Path::new("/.flatpak-info").exists()
 }
 
+thread_local! {
+    /// The confinement every git made on this thread runs in, while
+    /// [`confined`] is running its question.
+    static CONFINED: RefCell<Option<Arc<Confinement>>> = const { RefCell::new(None) };
+}
+
+/// A git that reads one folder's repository and nothing else of the user's.
+#[derive(Debug)]
+struct Confinement {
+    /// The program run: one in this process's own world, never
+    /// `flatpak-spawn --host`, whose git would run outside the confinement
+    /// (and whose D-Bus a confined process could not reach anyway).
+    git: PathBuf,
+    policy: taste_confine::Policy,
+}
+
+impl Confinement {
+    fn command(&self, argv: &[String], env: Vec<(String, String)>) -> Command {
+        let mut command = Command::new(&self.git);
+        command.args(argv).env_clear().envs(env);
+        // No home to read config, ignores, or attributes from: each of
+        // those is the machine's, and the confinement refuses them anyway,
+        // which git reports as a warning a missing file does not earn.
+        command
+            .env("HOME", "/nonexistent")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("PATH", "/usr/bin:/bin");
+        if let Err(e) = taste_confine::confine(&mut command, &self.policy) {
+            tracing::warn!("a git on a folder not yet placed could not be confined: {e:#}");
+            // Refused rather than run unconfined: the child fails before
+            // its exec, and the caller sees an error.
+            // SAFETY: allocates nothing; an error of a bare kind is a
+            // constant.
+            unsafe {
+                command.pre_exec(|| Err(std::io::ErrorKind::PermissionDenied.into()));
+            }
+        }
+        command
+    }
+}
+
+/// Run `question` with every git it makes on this thread confined to the
+/// repository of `folder`: read beneath the folder, its repository's own
+/// directory where a `.git` file names one elsewhere, and the IDE's private
+/// repository for a folder without git; read and execute git itself and
+/// the system it loads; write nothing, anywhere; no socket and no network
+/// (`taste_confine`). What a repository's config could make git do beyond
+/// reading it — a hook, a filter, an fsmonitor, an `include.path` aimed at
+/// a key — the constraints above turn off, and the kernel refuses whatever
+/// they miss.
+///
+/// Fails, running nothing, where git cannot be confined: a kernel without
+/// Landlock ABI 3, a Flatpak with no git of its own (the GNOME runtime
+/// carries none, and the host's is reached only by `flatpak-spawn`), or a
+/// folder inside a larger repository, whose git would read the larger one.
+pub fn confined<T>(folder: &Path, question: impl FnOnce() -> T) -> Result<T> {
+    let confinement = Arc::new(confinement_for(folder)?);
+    struct Restore(Option<Arc<Confinement>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            CONFINED.with(|c| *c.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(CONFINED.with(|c| c.borrow_mut().replace(confinement)));
+    Ok(question())
+}
+
+/// Whether [`confined`] could confine a git for `folder`, and why not.
+pub fn can_confine(folder: &Path) -> Result<()> {
+    confinement_for(folder).map(|_| ())
+}
+
+/// Whether this thread is inside [`confined`].
+pub fn confining() -> bool {
+    CONFINED.with(|c| c.borrow().is_some())
+}
+
+fn confinement_for(folder: &Path) -> Result<Confinement> {
+    match taste_confine::landlock_abi() {
+        Some(abi) if abi >= 3 => {}
+        Some(abi) => bail!("this kernel's Landlock is ABI {abi}; confining git needs ABI 3"),
+        None => bail!("this kernel has no Landlock, so git cannot be confined"),
+    }
+    let (git, exec_git) = confinable_git()?;
+    let mut policy = taste_confine::Policy::for_program(&git)?;
+    if let Some(exec_git) = exec_git.filter(|e| *e != git) {
+        policy.exec.push(exec_git);
+    }
+    policy.read.extend(folder_reads(folder)?);
+    // Its own children's null stdin and stdout: git opens it for both.
+    policy.devices.push(PathBuf::from("/dev/null"));
+    // Address space, not memory: git maps pack windows of a gigabyte.
+    policy.memory = 32 << 30;
+    Ok(Confinement { git, policy })
+}
+
+/// What a confined git on `folder` may read: the folder, and the
+/// repository's own directories where a `.git` file puts them elsewhere —
+/// read here from the files themselves, since asking git would be asking
+/// an unconfined one.
+fn folder_reads(folder: &Path) -> Result<Vec<PathBuf>> {
+    let folder = folder
+        .canonicalize()
+        .with_context(|| format!("reading {}", folder.display()))?;
+    let mut reads = vec![folder.clone()];
+    if let Some(above) = folder
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").symlink_metadata().is_ok())
+    {
+        if folder.join(".git").symlink_metadata().is_err() {
+            bail!(
+                "{} is inside the repository at {}, which a git confined to the folder cannot \
+                 read",
+                folder.display(),
+                above.display()
+            );
+        }
+    }
+    let dot = folder.join(".git");
+    if dot.is_file() {
+        let text =
+            std::fs::read_to_string(&dot).with_context(|| format!("reading {}", dot.display()))?;
+        if let Some(named) = text.lines().find_map(|l| l.strip_prefix("gitdir:")) {
+            let git_dir = folder.join(named.trim());
+            if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
+                reads.push(git_dir.join(common.trim()));
+            }
+            reads.push(git_dir);
+        }
+    }
+    // The IDE's own repository for a folder without git, found by name:
+    // `private::find_private` would ask an unconfined git first.
+    if let Some(private) = folder
+        .ancestors()
+        .filter_map(crate::private::private_dir)
+        .find(|dir| dir.join("HEAD").exists())
+    {
+        reads.push(private);
+    }
+    Ok(reads)
+}
+
+/// The git a confined command runs, and the one beneath its exec path,
+/// which git runs for a submodule: inside the Flatpak the app's own, and
+/// on a host the first on `PATH`.
+fn confinable_git() -> Result<(PathBuf, Option<PathBuf>)> {
+    static FOUND: OnceLock<std::result::Result<(PathBuf, Option<PathBuf>), String>> =
+        OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let git = if sandboxed() {
+                Some(PathBuf::from("/app/bin/git")).filter(|git| git.is_file())
+            } else {
+                std::env::var_os("PATH").and_then(|path| {
+                    std::env::split_paths(&path)
+                        .map(|dir| dir.join("git"))
+                        .find(|git| git.is_file())
+                })
+            };
+            let git = git
+                .ok_or_else(|| {
+                    if sandboxed() {
+                        "this Flatpak carries no git of its own to confine".to_string()
+                    } else {
+                        "no git on PATH".to_string()
+                    }
+                })?
+                .canonicalize()
+                .map_err(|e| format!("finding git: {e}"))?;
+            // Asked of no repository, from the root, with nothing of the
+            // environment: it reads no config.
+            let exec_path = Command::new(&git)
+                .arg("--exec-path")
+                .env_clear()
+                .current_dir("/")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()));
+            let exec_git = exec_path
+                .map(|dir| dir.join("git"))
+                .and_then(|git| git.canonicalize().ok());
+            Ok((git, exec_git))
+        })
+        .clone()
+        .map_err(|e| anyhow!(e))
+}
+
 #[cfg(test)]
 pub(crate) mod fixtures {
     //! Repositories made by `git` itself, in each object format the IDE
@@ -429,6 +634,99 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    /// Whether this kernel confines, which the devcontainer's does; a
+    /// test of the confinement says so and passes where it cannot.
+    fn confines() -> bool {
+        let ok = taste_confine::landlock_abi().is_some_and(|abi| abi >= 3);
+        if !ok {
+            eprintln!("no Landlock ABI 3 here: the confinement is not tested");
+        }
+        ok
+    }
+
+    /// A confined git answers what the tree asks — the status, the branch,
+    /// the head — in either object format.
+    #[test]
+    fn a_confined_git_reads_the_folder() {
+        if !confines() {
+            return;
+        }
+        for format in FORMATS {
+            let repo = repository(format);
+            std::fs::write(repo.path().join("README.md"), "changed\n").unwrap();
+            std::fs::write(repo.path().join("new"), "new\n").unwrap();
+            let (status, branch) = confined(repo.path(), || {
+                assert!(confining());
+                let git = Git::at(repo.path());
+                (
+                    git.text(&["status", "--porcelain"]).unwrap(),
+                    git.text(&["branch", "--show-current"]).unwrap(),
+                )
+            })
+            .unwrap();
+            assert!(!confining());
+            assert_eq!(status, " M README.md\n?? new", "{format}");
+            assert_eq!(branch, "main");
+        }
+    }
+
+    /// Nothing a confined git does writes: a commit is refused, and the
+    /// repository is as it was.
+    #[test]
+    fn a_confined_git_writes_nothing() {
+        if !confines() {
+            return;
+        }
+        let repo = repository("sha1");
+        let git = Git::at(repo.path()).author("t", "t@example.invalid");
+        let head = git.text(&["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(repo.path().join("b"), "b\n").unwrap();
+        let tried = confined(repo.path(), || {
+            git.run(&["add", "b"])
+                .and_then(|_| git.run(&["commit", "-q", "-m", "b"]))
+        })
+        .unwrap();
+        assert!(tried.is_err(), "a confined git wrote");
+        assert_eq!(git.text(&["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(git.text(&["status", "--porcelain"]).unwrap(), "?? b");
+    }
+
+    /// What the repository's config points at outside the folder is not
+    /// read: an `include.path` aimed at a file of the user's gives git
+    /// nothing of it.
+    #[test]
+    fn a_confined_git_reads_nothing_outside_the_folder() {
+        if !confines() {
+            return;
+        }
+        let repo = repository("sha1");
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "[user]\n\tname = SECRET\n").unwrap();
+        let git = Git::at(repo.path());
+        git.run(&["config", "include.path", &secret.to_string_lossy()])
+            .unwrap();
+        assert_eq!(git.text(&["config", "user.name"]).unwrap(), "SECRET");
+        let read = confined(repo.path(), || {
+            git.output(&["config", "user.name"], None).unwrap()
+        })
+        .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&read.stdout).contains("SECRET"),
+            "a confined git read a file outside the folder"
+        );
+    }
+
+    /// A folder inside a larger repository is refused: its git would read
+    /// the larger one.
+    #[test]
+    fn a_folder_inside_a_larger_repository_is_not_confined() {
+        let repo = repository("sha1");
+        let inner = repo.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        assert!(can_confine(&inner).is_err());
+    }
 
     #[test]
     fn a_repository_in_either_format_answers() {

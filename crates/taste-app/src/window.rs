@@ -96,6 +96,14 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     // from a throwaway process.
     let probe_mode = std::env::var("TASTE_PROBE_CHECK").is_ok();
     let workspace = Workspace::open(root.clone());
+    // The folder is what the panes read until Personal's checkout is in
+    // its VM, and every git the panes run on it until then runs confined
+    // (`worktree::hold_folder`), released when the checkout moves. A probe
+    // opens a folder on this host on purpose and keeps its git, but for
+    // `TASTE_PROBE_AWAITING`, which poses the wait.
+    if !probe_mode || std::env::var_os("TASTE_PROBE_AWAITING").is_some() {
+        taste_devcontainer::worktree::hold_folder(workspace.root());
+    }
 
     // --- one folder, one supervisor --------------------------------------
     // N windows on N folders is the design (main.rs, NON_UNIQUE) and every
@@ -4670,6 +4678,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         if env.is_primary() {
                             if !checkout.is_local() {
                                 sync_status_for_events.show();
+                                // The panes read the checkout now; the
+                                // folder's git is the peer's again.
+                                taste_devcontainer::worktree::release_folder(workspace.root());
                             }
                             let from = workspace.checkout_path();
                             workspace.set_checkout(checkout.clone(), files);
