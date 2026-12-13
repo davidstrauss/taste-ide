@@ -423,6 +423,38 @@ impl McpServer {
         result
     }
 
+    /// The environment's news for its agent (`Supervisor::post_news`),
+    /// riding on the first result after it is posted unless a prompt
+    /// carried it first; and the folder's catch-up said where it matters
+    /// (`Supervisor::begin_catch_up`): a file tool's path that the user's
+    /// changes have not reached yet gets a note beside the answer. A note on the file it touched
+    /// is evidence where the agent is looking, which a line it read at the
+    /// start of its turn is not.
+    fn catch_up_notes(&self, env: &EnvironmentId, params: &Value, mut result: Value) -> Value {
+        let Some(supervisor) = self.environments.get(env) else {
+            return result;
+        };
+        let mut notes: Vec<String> = Vec::new();
+        let name = params["name"].as_str().unwrap_or_default();
+        if matches!(name, "ide_read_file" | "ide_edit_file" | "ide_write_file") {
+            let path = self
+                .checkout_file(env, &params["arguments"], name)
+                .ok()
+                .zip(self.checkout_path(env).ok())
+                .and_then(|(path, root)| path.strip_prefix(&root).ok().map(Path::to_path_buf));
+            if let Some(note) = path.and_then(|rel| supervisor.catch_up_note_for(&rel)) {
+                notes.push(note);
+            }
+        }
+        notes.extend(supervisor.take_news());
+        if let Some(content) = result["content"].as_array_mut() {
+            for note in notes {
+                content.push(json!({ "type": "text", "text": note }));
+            }
+        }
+        result
+    }
+
     /// After a call a detached server answered: a file written or the
     /// memory changed is said to the sink, for the IDE that comes back.
     fn detached_effects(&self, env: &EnvironmentId, params: &Value, result: &Value) {
@@ -901,6 +933,7 @@ impl McpServer {
             "lifecycle_failed": supervisor.hook_failure(),
             "failure": situation.failure,
             "git_author": situation.author,
+            "folder_sync": situation.folder_sync,
             "next": situation.next,
             "ide": {
                 "name": "taste-ide",
@@ -1648,6 +1681,7 @@ impl McpServer {
                 let result = self.tool_call_result(env, tools, &params).await;
                 self.detached_effects(env, &params, &result);
                 let result = self.detached_notes(env, result);
+                let result = self.catch_up_notes(env, &params, result);
                 Response::ok(id, self.nudged(env, result))
             }
             "tasks/get" | "tasks/update" | "tasks/cancel" => {

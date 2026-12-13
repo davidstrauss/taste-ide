@@ -466,12 +466,18 @@ own, since the tool reads ports from a resolved config a probe never has
 (`PortPage::check`; serve something on the port first);
 `TASTE_PROBE_BANNER=ready` (or `failed`, `passed`, `none`) poses the
 safe-mode banner's running-baseline face;
-`TASTE_PROBE_STARTUP=vm` (or `full` — the host with no room for the workspace's VM, the reconcile waiting on other projects' VMs, each with when it is stopped and its Stop Now (`Event::RoomWait`) —, `full-failed` — the refusal left when nothing else holds the room —, `image` — the guest image fetching inside
-the VM's bring-up —, `verify` — the unpacked image's digest check partway,
+`TASTE_PROBE_STARTUP=vm` (its ring and time left against the last
+boot; or `full` — the host with no room for the workspace's VM, the reconcile waiting on other projects' VMs, each with when it is stopped and its Stop Now (`Event::RoomWait`) —, `full-failed` — the refusal left when nothing else holds the room —, `image` — the guest image fetching inside
+the VM's bring-up, its rate's time left —, `verify` — the unpacked image's digest check partway,
 read and hashed as its row's detail —, `novm` — that bring-up failing once the image is in,
 as a host with VT-x off does —, `service` — the files service's image building
 in the VM, its podman step as the row's detail —, `place` — the checkout's seed partway,
-git's progress as its detail —, `build`, `failed`, `waiting` — a build that could not reach
+git's progress as its detail, its percent as the ring, and the time left —, `catchup` — a checkout already in the VM, the
+folder's changes following it in beside the image's build, its ring and
+time left (`taste_devcontainer::catch_up`) —, `catchup-ready` — the same
+still going once the environment is ready, which keeps the page up —, `build`
+(its ring and time left against the last build of the same image,
+`taste_devcontainer::timings`; `build-over` past it), `failed`, `waiting` — a build that could not reach
 the network trying again, the wait on its row —, `offline` — the same after its last try,
 the page saying the network was the reason —, `noconfig`, `ready`, `compose` —
 the start of a Compose project of three services, its step in the plural —, `move` —

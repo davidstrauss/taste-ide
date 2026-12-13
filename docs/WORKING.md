@@ -566,6 +566,27 @@ inside the Flatpak, confined when held). Keep any new host git on
   from the folder's objects, with no network (`GIT_NO_LAZY_FETCH`), before
   dropping its promisor settings — or leaves it untouched and exits 9
   when the copy holds a ref the folder lacks.
+- **The agent no longer waits for the folder's sync.** A checkout already
+  in the VM with the folder ahead of it starts its container and agent at
+  once; the pass runs beside them as a catch-up (`Supervisor::
+  begin_catch_up`, `catch_up_blocking`, `catch_up.rs`), the panes staying
+  on the folder until it lands. What is incomplete is the pass's own
+  account, read off peer.rs's `Say` lines ("syncing the submodule X (i of
+  n)"), not transfers.rs's marks. The agent is told through
+  `Situation.folder_sync`, a note on a file tool's result for a path not
+  caught up, and the environment's news (`Supervisor::post_news` /
+  `take_news`: one entry per kind, delivered with the next prompt or the
+  next tool result, whichever comes first, never waking anyone) — the
+  channel the baseline-first start's notices will use too. Keep the `Say`
+  line's wording, or change `catch_up::submodule_line` with it.
+- **The startup page counts down.** `Event::StartupProgress` puts a ring
+  and a time left on a step (the catch-up, the seed, the guest image), and
+  the build and the VM's boot are measured against their last time
+  (`timings.rs`, `Event::StartupLast`); `taste_core::eta` holds the
+  smoothing and the words. A step with progress runs beside later ones
+  until its own conclusion. The page's fit now runs at `HIGH_IDLE`: at
+  idle priority, under the stripes' animation on a slow renderer, it
+  never ran.
 
 **For every stream, 2026-12-12:** safe mode restricts no writes, the
 user's or the agent's: `policy::write_allowed(root, path)` takes no mode,

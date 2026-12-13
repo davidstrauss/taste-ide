@@ -375,6 +375,49 @@ pub struct Situation {
     /// Said when the project names no git author: a commit will fail, and
     /// the agent must not set one of its own.
     pub author: Option<&'static str>,
+    /// Said while the user's folder has changes not yet in the checkout,
+    /// at a launch whose agent started before they landed
+    /// ([`Supervisor::begin_catch_up`]): which, and what not to do.
+    pub folder_sync: Option<String>,
+}
+
+/// What an agent is told while none of the folder's changes have landed
+/// yet ([`Situation::folder_sync`]).
+const CATCH_UP_EVERYTHING: &str = "incomplete: changes the user made on their machine are \
+    still being copied into this checkout, so any file here may be out of date. Read and \
+    plan, but do not edit files until a message says the sync is done.";
+
+/// The kind of news ([`Supervisor::post_news`]) the folder's catch-up
+/// posts.
+pub const NEWS_CATCH_UP: &str = "catch-up";
+
+/// The word an agent told the catch-up was under way is owed once it is
+/// done ([`Supervisor::post_news`]).
+pub const CATCH_UP_DONE: &str = "The sync from the user's machine is done: this checkout \
+    now has all their changes. Read a file again before editing it if you read it before \
+    this note.";
+
+/// A few paths, and how many more: "lib/a, lib/b, and 3 more".
+fn some_paths(paths: &[PathBuf]) -> String {
+    const NAMED: usize = 5;
+    let mut named: Vec<String> = paths
+        .iter()
+        .take(NAMED)
+        .map(|p| p.display().to_string())
+        .collect();
+    let more = paths.len().saturating_sub(NAMED);
+    if more > 0 {
+        named.push(format!("{more} more"));
+    }
+    match named.len() {
+        0 => "nothing".to_string(),
+        1 => named.remove(0),
+        2 => format!("{} and {}", named[0], named[1]),
+        _ => {
+            let last = named.pop().unwrap_or_default();
+            format!("{}, and {last}", named.join(", "))
+        }
+    }
 }
 
 /// What an agent is told when the project names no git author: up front in
@@ -842,9 +885,26 @@ pub struct Supervisor {
     /// that rewrote a branch it did not know was pushed told the user to
     /// run a push that would be refused (2026-10-19).
     agent_notes: Mutex<Vec<String>>,
+    /// The folder's changes on their way into Personal's checkout at a
+    /// launch, while the container and the agent start beside them
+    /// ([`Self::begin_catch_up`], `crate::catch_up`): what the startup page
+    /// draws and what the agent is told is not here yet. `None` once a pass
+    /// has landed them.
+    catch_up: Mutex<Option<crate::catch_up::CatchUp>>,
+    /// The agent was told the folder's changes were still on their way,
+    /// and is owed word when they have landed.
+    catch_up_told: AtomicBool,
+    /// The environment's news for its agent, by kind, each kind its latest
+    /// word: taken by whichever reaches the agent first, its next prompt or
+    /// its next tool result ([`Self::post_news`], [`Self::take_news`]).
+    news: Mutex<Vec<(&'static str, String)>>,
     /// When the checkout's git was last tidied of what its replaced
     /// snapshots left (`taste_git::snapshot::TIDY_SCRIPT`).
     last_tidy: Mutex<Option<std::time::Instant>>,
+    /// How long the image this start builds took the last time it was
+    /// built (`crate::timings`), set before the state says `Building`, for
+    /// the startup page's time left ([`Self::last_build`]).
+    last_build: Mutex<Option<std::time::Duration>>,
     /// What the last hosting probe found of the IDE's own node
     /// (`Supervisor::agent_node_bin`).
     agent_node: Mutex<Option<String>>,
@@ -1218,7 +1278,11 @@ impl Supervisor {
             folder_sync: Mutex::new(()),
             folder_passes: AtomicU64::new(0),
             agent_notes: Mutex::new(Vec::new()),
+            catch_up: Mutex::new(None),
+            catch_up_told: AtomicBool::new(false),
+            news: Mutex::new(Vec::new()),
             last_tidy: Mutex::new(None),
+            last_build: Mutex::new(None),
             agent_node: Mutex::new(None),
             agent_task: Mutex::new(None),
             exec_uid: Mutex::new(None),
@@ -2276,23 +2340,7 @@ impl Supervisor {
         // its own; an agent environment's is refs only, and takes the
         // checkout's word whole.
         if self.env.id.is_primary() {
-            let _one = self.folder_sync.lock().unwrap_or_else(|e| e.into_inner());
-            // The changes either side had made when the pass began: a pass
-            // that succeeds took Personal's snapshot and brought it here,
-            // so it settles every one of them (`folder_in_step`). Marked
-            // here, by the pass, not by whoever asked for it after, which
-            // was seconds later and behind a tidy, so a close that waited
-            // the pass out still found the folder out of step.
-            let seen = self.folder_changes.load(Ordering::SeqCst);
-            let pass = self.sync_primary_blocking(&vm_info, &keys, &path, None, 0);
-            self.folder_passes.fetch_add(1, Ordering::SeqCst);
-            pass?;
-            self.folder_settled.store(seen, Ordering::SeqCst);
-            // Each pass puts the checkout's upstreams back to the folder's,
-            // so one set there lasts until the next ref moves, not longer.
-            if let Err(e) = crate::peer::share_tracking(&self.env.peer, &self.files(), &path) {
-                tracing::debug!("the checkout's upstreams were not set: {e:#}");
-            }
+            self.primary_pass(&vm_info, &keys, &path, None)?;
         } else {
             crate::peer::fetch_from_guest(
                 &self.env.peer,
@@ -2304,6 +2352,217 @@ impl Supervisor {
         }
         self.share_personal();
         Ok(())
+    }
+
+    /// One of Personal's passes, one at a time, with what it settles: the
+    /// folder's changes it saw, and the checkout's upstreams. `also` is
+    /// told each phase besides the title bar's sync.
+    fn primary_pass(
+        &self,
+        vm: &crate::provision::Vm,
+        keys: &crate::keys::Keys,
+        path: &Path,
+        also: Option<crate::peer::Say>,
+    ) -> Result<crate::peer::PeerSync> {
+        let _one = self.folder_sync.lock().unwrap_or_else(|e| e.into_inner());
+        // The changes either side had made when the pass began: a pass
+        // that succeeds took Personal's snapshot and brought it here, so it
+        // settles every one of them (`folder_in_step`). Marked here, by the
+        // pass, not by whoever asked for it after, which was seconds later
+        // and behind a tidy, so a close that waited the pass out still
+        // found the folder out of step.
+        let seen = self.folder_changes.load(Ordering::SeqCst);
+        let pass = self.sync_primary_blocking(vm, keys, path, None, 0, also);
+        self.folder_passes.fetch_add(1, Ordering::SeqCst);
+        let sync = pass?;
+        self.folder_settled.store(seen, Ordering::SeqCst);
+        // Each pass puts the checkout's upstreams back to the folder's, so
+        // one set there lasts until the next ref moves, not longer.
+        if let Err(e) = crate::peer::share_tracking(&self.env.peer, &self.files(), path) {
+            tracing::debug!("the checkout's upstreams were not set: {e:#}");
+        }
+        Ok(sync)
+    }
+
+    /// The folder's changes are about to follow the checkout into the VM,
+    /// beside the container's start rather than ahead of it
+    /// (`EnvironmentRegistry::place_primary_now`; David, 2026-12-13: "Move
+    /// up starting Claude Code, but let it know if the sync is incomplete
+    /// on its side"): from now until a pass lands them, the agent is told
+    /// so and the startup page draws how far they have got.
+    pub fn begin_catch_up(&self) {
+        *self.catch_up.lock().unwrap() =
+            Some(crate::catch_up::CatchUp::new(std::time::Instant::now()));
+        self.catch_up_told.store(false, Ordering::SeqCst);
+        self.withdraw_news(NEWS_CATCH_UP);
+        self.publish_catch_up();
+    }
+
+    /// How long the image this start builds took the last time it was
+    /// built, when it has been: the startup page draws the build's ring and
+    /// time left against it.
+    pub fn last_build(&self) -> Option<std::time::Duration> {
+        *self.last_build.lock().unwrap()
+    }
+
+    /// Whether the folder's changes are still on their way in
+    /// ([`Self::begin_catch_up`]).
+    pub fn catching_up(&self) -> bool {
+        self.catch_up.lock().unwrap().is_some()
+    }
+
+    /// The launch's pass ([`Self::begin_catch_up`]), its progress published
+    /// for the startup page once a second and at each repository it
+    /// reaches. What it did, for the step's conclusion. Blocking: minutes,
+    /// on a project of many submodules.
+    pub fn catch_up_blocking(&self) -> Result<crate::peer::PeerSync> {
+        let Checkout::Remote { vm, path } = self.checkout() else {
+            bail!("the checkout is not in a VM, so there is nothing to catch up");
+        };
+        let vm_info = self
+            .substrate()
+            .vm_details()
+            .cloned()
+            .with_context(|| format!("{}'s substrate is not its VM {vm}", self.env.id))?;
+        let keys = crate::keys::Keys::for_workspace(&self.env.workspace_root);
+        // Each repository's share, counted before the pass takes the lock:
+        // a git per repository in the folder, about a second on 107k files.
+        let repos = crate::catch_up::measure(&self.env.peer);
+        if let Some(catch_up) = self.catch_up.lock().unwrap().as_mut() {
+            catch_up.measured(repos);
+        }
+        self.publish_catch_up();
+        let running = AtomicBool::new(true);
+        let sync = std::thread::scope(|scope| {
+            // The time left ticks down between the pass's own words, a
+            // second at a time: no oftener, since each is a redraw.
+            scope.spawn(|| {
+                let mut ticks = 0u32;
+                while running.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    ticks += 1;
+                    if ticks % 4 == 0 && running.load(Ordering::SeqCst) {
+                        self.publish_catch_up();
+                    }
+                }
+            });
+            let also = |line: &str| {
+                if let Some(catch_up) = self.catch_up.lock().unwrap().as_mut() {
+                    catch_up.said(line, std::time::Instant::now());
+                }
+                if line.starts_with("syncing the submodule ") {
+                    self.publish_catch_up();
+                }
+            };
+            let sync = self.primary_pass(&vm_info, &keys, &path, Some(&also));
+            running.store(false, Ordering::SeqCst);
+            sync
+        })?;
+        self.share_personal();
+        Ok(sync)
+    }
+
+    /// How far the catch-up has got, to the startup page.
+    fn publish_catch_up(&self) {
+        let progress = self
+            .catch_up
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|catch_up| catch_up.progress(std::time::Instant::now()));
+        if let Some((fraction, detail)) = progress {
+            self.events.publish(Event::StartupProgress {
+                stage: taste_core::StartupStage::Place,
+                fraction,
+                detail,
+            });
+        }
+    }
+
+    /// A pass landed everything the folder had: the catch-up is over, and
+    /// an agent told it was under way is owed word that it is done.
+    fn land_catch_up(&self) {
+        if self.catch_up.lock().unwrap().take().is_none() {
+            return;
+        }
+        if self.catch_up_told.swap(false, Ordering::SeqCst) {
+            self.post_news(NEWS_CATCH_UP, CATCH_UP_DONE);
+        }
+    }
+
+    /// News of this environment for its agent: said once, with whichever
+    /// reaches the agent first, its next prompt (the chat) or its next tool
+    /// result (`taste_mcp`), and nothing wakes an idle agent for it. One
+    /// word per `kind`, the latest: news of a state that has since moved on
+    /// is not worth an agent's reading. The folder's catch-up says it is
+    /// done here; an environment's own changes of state are said the same
+    /// way.
+    pub fn post_news(&self, kind: &'static str, text: impl Into<String>) {
+        let text = text.into();
+        let mut news = self.news.lock().unwrap();
+        news.retain(|(k, _)| *k != kind);
+        news.push((kind, text));
+    }
+
+    /// News of `kind` not yet delivered, withdrawn: the state it told of
+    /// is gone before the agent heard of it.
+    pub fn withdraw_news(&self, kind: &'static str) {
+        self.news.lock().unwrap().retain(|(k, _)| *k != kind);
+    }
+
+    /// The news not yet delivered, taken: each is said once.
+    pub fn take_news(&self) -> Vec<String> {
+        std::mem::take(&mut *self.news.lock().unwrap())
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    /// What the agent is told while the folder's changes are on their way
+    /// in, as its situation's `folder_sync`; `None` once they have landed.
+    /// Saying it is what makes the agent owed the word that they have.
+    fn catch_up_words(&self) -> Option<String> {
+        let catch_up = self.catch_up.lock().unwrap();
+        let pending = catch_up.as_ref()?.pending();
+        self.catch_up_told.store(true, Ordering::SeqCst);
+        Some(match pending {
+            crate::catch_up::Pending::Everything => CATCH_UP_EVERYTHING.to_string(),
+            crate::catch_up::Pending::Under(paths) => format!(
+                "incomplete: changes the user made on their machine under {} are still \
+                 being copied into this checkout, so files there may be out of date. Do not \
+                 edit under those paths until a message says the sync is done; the rest of \
+                 the checkout is current.",
+                some_paths(&paths)
+            ),
+        })
+    }
+
+    /// For a file tool's result: a note when `rel`, a path in the checkout,
+    /// is among what the catch-up has not landed yet. Saying it is what
+    /// makes the agent owed the word that it has.
+    pub fn catch_up_note_for(&self, rel: &Path) -> Option<String> {
+        let catch_up = self.catch_up.lock().unwrap();
+        let within = match catch_up.as_ref()?.pending() {
+            crate::catch_up::Pending::Everything => None,
+            crate::catch_up::Pending::Under(paths) => {
+                Some(paths.into_iter().find(|repo| rel.starts_with(repo))?)
+            }
+        };
+        self.catch_up_told.store(true, Ordering::SeqCst);
+        Some(match within {
+            None => format!(
+                "Note: the sync from the user's machine has not finished, so {} may be out \
+                 of date. Do not edit it until a message says the sync is done.",
+                rel.display()
+            ),
+            Some(repo) => format!(
+                "Note: {} is in {}, which the sync from the user's machine has not reached \
+                 yet, so it may be out of date. Do not edit it until a message says the sync \
+                 is done.",
+                rel.display(),
+                repo.display()
+            ),
+        })
     }
 
     /// The primary's sync, and what follows from it: a write that did not
@@ -2320,7 +2579,8 @@ impl Supervisor {
         path: &Path,
         resolve: Option<&crate::peer::Resolve>,
         depth: u8,
-    ) -> Result<()> {
+        also: Option<crate::peer::Say>,
+    ) -> Result<crate::peer::PeerSync> {
         let events = self.events.clone();
         events.publish(Event::FolderSync(taste_core::FolderSync::Running {
             step: "Comparing your folder with Personal".into(),
@@ -2350,6 +2610,9 @@ impl Supervisor {
                     .lock()
                     .unwrap()
                     .push((line.to_string(), std::time::Instant::now()));
+                if let Some(also) = also {
+                    also(line);
+                }
                 let mut chars = line.chars();
                 let step = match chars.next() {
                     Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -2429,9 +2692,20 @@ impl Supervisor {
                 why.push("the folder's commits went to Personal".into());
             }
             tracing::info!("Personal's sync goes again: {}", why.join("; "));
-            return self.sync_primary_blocking(vm, keys, path, None, depth + 1);
+            self.sync_primary_blocking(vm, keys, path, None, depth + 1, also)?;
+            return Ok(sync);
         }
-        Ok(())
+        // Nothing left for another pass, and neither side partway through
+        // an operation that held the pass back: what the folder had is in
+        // the checkout.
+        let held = sync
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains(" is partway through "));
+        if sync.missed == 0 && !sync.pushed && !held {
+            self.land_catch_up();
+        }
+        Ok(sync)
     }
 
     /// Watch the user's folder — the primary's peer, on this host — so a
@@ -2593,6 +2867,13 @@ impl Supervisor {
         }
     }
 
+    /// A change the folder's watch saw before it went live is left to a
+    /// pass already on its way (`EnvironmentRegistry::place_primary_with`'s
+    /// catch-up), rather than sent by the keeper's arrival as well.
+    pub fn forget_folder_missed(&self) {
+        self.folder_missed.store(false, Ordering::SeqCst);
+    }
+
     /// The placement's own pass found the folder and the checkout in step,
     /// before either watcher counted a change: settled as of now.
     pub fn settle_folder_at_placement(&self) {
@@ -2644,7 +2925,8 @@ impl Supervisor {
                 .cloned()
                 .collect(),
         };
-        self.sync_primary_blocking(&vm_info, &keys, &path, Some(&resolve), 0)
+        self.sync_primary_blocking(&vm_info, &keys, &path, Some(&resolve), 0, None)
+            .map(|_| ())
     }
 
     /// Write the peer's `refnames` into the checkout in the VM, forced: a
@@ -2924,6 +3206,7 @@ impl Supervisor {
             failure,
             next,
             author: (*self.authorless.lock().unwrap() == Some(true)).then_some(NO_AUTHOR),
+            folder_sync: self.catch_up_words(),
         }
     }
 
@@ -5049,6 +5332,16 @@ impl Supervisor {
         }
         let hash = config_hash(&config, &self.ide_mounts(&config))?;
         let name = self.container_name();
+        // How long this image took the last time, for the page's time left
+        // (David, 2026-12-13: "I want progress and a countdown"): read here,
+        // off the GTK thread, before the state that asks for it is said.
+        let building_tag = config
+            .dockerfile_path()
+            .and_then(|_| self.image_tag(&config).ok());
+        *self.last_build.lock().unwrap() = building_tag
+            .as_deref()
+            .and_then(|tag| crate::timings::last_build(&self.env.workspace_root, tag));
+        let building_since = std::time::Instant::now();
 
         // In transition BEFORE the teardown, not after it: a relocated
         // agent lives in the container being removed, and it dies during
@@ -5138,7 +5431,18 @@ impl Supervisor {
                 let built = if args.is_empty() {
                     Ok(())
                 } else {
-                    self.run_logged(args).await
+                    let built = self.run_logged(args).await;
+                    // A build that ran, kept as this image's last time: the
+                    // teardown and the staging with it, as the page's step
+                    // counts them.
+                    if built.is_ok() {
+                        crate::timings::record_build(
+                            &self.env.workspace_root,
+                            &tag,
+                            building_since.elapsed(),
+                        );
+                    }
+                    built
                 };
                 built.inspect_err(|e| {
                     if authority == ConfigAuthority::Project {
@@ -8417,6 +8721,101 @@ mod tests {
             .space_note("exit status 1", &[full.to_string()])
             .is_some());
         assert_eq!(supervisor.space_note("exit status 127", &[]), None);
+    }
+
+    /// While the folder's changes are on their way in, the situation says
+    /// so, a file tool touching what has not landed gets a note, and the
+    /// agent that was told is owed the word that it is done — once, and
+    /// not at all by one that never heard.
+    #[test]
+    fn the_agent_hears_of_the_catch_up_and_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = make_env(
+            dir.path(),
+            EnvironmentIdentity::cloned(dir.path(), env("calm-1")),
+        );
+        assert_eq!(supervisor.situation().folder_sync, None);
+        supervisor.begin_catch_up();
+        let said = supervisor.situation().folder_sync.unwrap();
+        assert!(
+            said.starts_with("incomplete:") && said.contains("any file"),
+            "{said}"
+        );
+        assert!(supervisor
+            .catch_up_note_for(Path::new("src/main.rs"))
+            .unwrap()
+            .contains("has not finished"));
+        {
+            let mut catch_up = supervisor.catch_up.lock().unwrap();
+            let catch_up = catch_up.as_mut().unwrap();
+            catch_up.measured(vec![
+                crate::catch_up::Repo {
+                    path: PathBuf::new(),
+                    units: 1.0,
+                },
+                crate::catch_up::Repo {
+                    path: PathBuf::from("lib/tinyusb"),
+                    units: 1.0,
+                },
+            ]);
+            catch_up.said(
+                "syncing the submodule lib/tinyusb (1 of 1)",
+                std::time::Instant::now(),
+            );
+        }
+        let said = supervisor.situation().folder_sync.unwrap();
+        assert!(said.contains("under lib/tinyusb"), "{said}");
+        assert_eq!(supervisor.catch_up_note_for(Path::new("src/main.rs")), None);
+        assert!(supervisor
+            .catch_up_note_for(Path::new("lib/tinyusb/src/usb.c"))
+            .unwrap()
+            .contains("is in lib/tinyusb"));
+        assert!(supervisor.take_news().is_empty(), "nothing done yet");
+        supervisor.land_catch_up();
+        assert_eq!(supervisor.situation().folder_sync, None);
+        assert_eq!(supervisor.take_news(), vec![CATCH_UP_DONE.to_string()]);
+        assert!(supervisor.take_news().is_empty(), "said once");
+        // Never told, owed nothing.
+        supervisor.begin_catch_up();
+        supervisor.land_catch_up();
+        assert!(supervisor.take_news().is_empty());
+    }
+
+    /// One word per kind, the latest, and a withdrawn one is gone.
+    #[test]
+    fn news_keeps_the_latest_of_each_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = make_env(
+            dir.path(),
+            EnvironmentIdentity::cloned(dir.path(), env("calm-1")),
+        );
+        supervisor.post_news("build", "building, step 2 of 9");
+        supervisor.post_news(NEWS_CATCH_UP, CATCH_UP_DONE);
+        supervisor.post_news("build", "building, step 5 of 9");
+        assert_eq!(
+            supervisor.take_news(),
+            vec![
+                CATCH_UP_DONE.to_string(),
+                "building, step 5 of 9".to_string()
+            ]
+        );
+        supervisor.post_news("build", "building");
+        supervisor.withdraw_news("build");
+        assert!(supervisor.take_news().is_empty());
+    }
+
+    #[test]
+    fn a_few_paths_and_how_many_more() {
+        let paths = |n: usize| -> Vec<PathBuf> {
+            (0..n).map(|i| PathBuf::from(format!("lib/{i}"))).collect()
+        };
+        assert_eq!(some_paths(&paths(1)), "lib/0");
+        assert_eq!(some_paths(&paths(2)), "lib/0 and lib/1");
+        assert_eq!(some_paths(&paths(3)), "lib/0, lib/1, and lib/2");
+        assert_eq!(
+            some_paths(&paths(8)),
+            "lib/0, lib/1, lib/2, lib/3, lib/4, and 3 more"
+        );
     }
 
     /// The situation says the project names no author only once a carry

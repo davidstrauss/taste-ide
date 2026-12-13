@@ -18,6 +18,7 @@ pub mod configprint;
 pub mod conventions;
 pub mod discovery;
 pub mod environment;
+pub mod eta;
 pub mod event;
 pub mod exec;
 pub mod files;

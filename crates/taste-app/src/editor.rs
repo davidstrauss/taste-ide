@@ -277,7 +277,7 @@ const STARTUP_KEY: &str = "startup:primary";
 /// Whether a start's tab is busy: its spinner up. A failed start is not,
 /// though a fallback may run on under it.
 fn startup_busy(page: &crate::startup::StartupPage) -> bool {
-    page.underway() && !page.settled() && !page.failed()
+    page.underway() && (!page.settled() || page.beside_running()) && !page.failed()
 }
 
 /// A move's startup page offered as a tab beside the others

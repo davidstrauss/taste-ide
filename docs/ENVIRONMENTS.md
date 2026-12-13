@@ -4524,8 +4524,32 @@ questions.
       registered, and one keeper per VM is connected.
    4. *placing the checkout in the VM*: `place_primary_now`, one caller
       at a time — the checkout made from the folder with its uncommitted
-      work, or synced when it is there. The folder becomes the peer.
-      `Event::CheckoutMoved` re-aims the panes.
+      work, or, when it is there, handed to the primary at once with the
+      folder's changes following it in on a thread of their own, the
+      **catch-up** (`Supervisor::catch_up_blocking`, 2026-12-13). The
+      folder becomes the peer. The container, and the agent with it, no
+      longer wait for that pass, which on a project of many submodules is
+      minutes (David, 2026-12-13: "Move up starting Claude Code, but let it
+      know if the sync is incomplete on its side (i.e., stuff on the host
+      it can't see yet) -- and let it know when done. I believe the other
+      direction is irrelevant to it"). Until it lands, the agent is told
+      what has not: its situation's `folder_sync` (the orientation's
+      "Folder sync:" line, and the `environment` tool's field) names the
+      submodules still to come, or the whole checkout before the
+      project's own files have landed, and a file tool touching one of
+      them carries a note beside its answer. When it lands, an agent that
+      was told hears so once, on its next prompt or its next tool result,
+      whichever comes first (`Supervisor::post_news`, the environment's
+      news for its agent, which nothing wakes an idle agent for). What is
+      pending is the pass's own account — the project's files, then each
+      submodule as the pass reaches it (`taste_devcontainer::catch_up`) —
+      and never the transfer marks, which fill with a submodule clone's own
+      writes. The startup page's "Sync checkout into VM" runs on beside the
+      build with its ring and time left, and stays up past ready until
+      the pass concludes. `Event::CheckoutMoved` re-aims the panes once it
+      has, since until then the folder is the newer of the two for
+      everything the user changed while the IDE was closed; a seed re-aims
+      them at once.
    5. environments whose checkouts are still on this host are moved into
       the VM (`migrate_environment`); environments whose VM is gone are
       placed anew (`replace_environment`).

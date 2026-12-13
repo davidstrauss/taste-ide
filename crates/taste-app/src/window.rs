@@ -4837,6 +4837,13 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                                 page.set_containers(s.containers());
                             }
                             page.on_state(&state, baseline);
+                            // The build's last time, read by the supervisor
+                            // before it said `Building`.
+                            if let (S::Building, Some(last)) =
+                                (&state, supervisor.as_ref().and_then(|s| s.last_build()))
+                            {
+                                page.expect_build(last);
+                            }
                             // Forward only for the environment the panes are
                             // aimed at — one still being made included,
                             // which Start aims them at from its first click
@@ -4884,8 +4891,13 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                                             crate::startup::READY_LINGER,
                                             move || {
                                                 // Unless another start
-                                                // began in the meantime.
-                                                if matches!(startup_state_now(&page), Some(true)) {
+                                                // began in the meantime, or
+                                                // a step runs on beside it,
+                                                // whose conclusion ends it
+                                                // (`Event::StartupConcluded`).
+                                                if matches!(startup_state_now(&page), Some(true))
+                                                    || page.beside_running()
+                                                {
                                                     return;
                                                 }
                                                 page.end();
@@ -4995,7 +5007,44 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         }
                     }
                     Event::StartupConcluded { stage, summary } => {
+                        let was_beside = startup.beside_running();
                         startup.on_concluded(stage, &summary);
+                        // The checkout's catch-up, the last thing a start
+                        // that was ready waited on: the page goes as a
+                        // ready one does, two seconds on.
+                        if was_beside
+                            && !startup.beside_running()
+                            && startup.settled()
+                            && !probe_mode
+                        {
+                            let page = startup.clone();
+                            let editor = editor.clone();
+                            let shown = startup_shown.clone();
+                            let env = primary_env.clone();
+                            glib::timeout_add_local_once(crate::startup::READY_LINGER, move || {
+                                if matches!(startup_state_now(&page), Some(true))
+                                    || page.beside_running()
+                                {
+                                    return;
+                                }
+                                page.end();
+                                if *shown.borrow() == env {
+                                    editor.hide_startup();
+                                }
+                            });
+                        }
+                    }
+                    Event::StartupProgress {
+                        stage,
+                        fraction,
+                        detail,
+                    } => {
+                        startup.on_progress(stage, fraction, &detail);
+                    }
+                    Event::StartupLast { stage, took } => {
+                        if stage == taste_core::StartupStage::Vm && !probe_mode {
+                            startup.expect_boot(took);
+                        }
                     }
                     // This workspace's VM waiting for room on the host: the
                     // primary's page draws what it waits on.

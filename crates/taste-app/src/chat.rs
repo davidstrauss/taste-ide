@@ -8680,11 +8680,15 @@ impl ChatPane {
         // that did not know its branch was pushed rewrote it and told the
         // user to push it plainly (2026-10-19).
         if let Some(supervisor) = self.environments.get(&self.environment) {
-            let notes = supervisor.take_agent_notes();
+            let mut notes = supervisor.take_agent_notes();
+            // The environment's news — the folder's changes all landed,
+            // for an agent told they had not — unless a tool result
+            // carried it first (`Supervisor::post_news`).
+            notes.extend(supervisor.take_news());
             taken.clone_from(&notes);
             if !notes.is_empty() {
                 self.meta_row(&format!(
-                    "told what happened to its git outside this conversation: {}",
+                    "told what changed outside this conversation: {}",
                     notes.join(" ")
                 ));
                 front.push(format!(
@@ -8783,6 +8787,9 @@ impl ChatPane {
         }
         if let Some(author) = situation.author {
             text.push_str(&format!("Git author: {author}\n"));
+        }
+        if let Some(sync) = &situation.folder_sync {
+            text.push_str(&format!("Folder sync: {sync}\n"));
         }
         text.push_str(&format!(
             "Next: {}\n\

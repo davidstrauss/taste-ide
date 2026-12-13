@@ -1806,6 +1806,12 @@ impl EnvironmentRegistry {
             } else if fetched {
                 format!("Booted: {size}")
             } else {
+                // The boot's own time, kept for the next one's estimate; a
+                // boot that waited on the guest image's download is not.
+                let root = self.workspace_root.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || crate::timings::record_boot(&root, took))
+                        .await;
                 format!("Booted in {}: {size}", duration_words(took))
             };
             match (
@@ -2653,7 +2659,7 @@ impl EnvironmentRegistry {
             // promise about a VM that is not coming.
             bail!("{}", substrate.refusal(&self.primary().checkout()));
         };
-        self.place_primary(&vm)
+        self.place_primary_with(&vm, true)
     }
 
     /// Put the primary's checkout in `vm`, or bring it and the user's
@@ -2668,7 +2674,30 @@ impl EnvironmentRegistry {
     /// folder that is not a git repository has nothing to move and stays.
     /// Blocking; the peer sync it did is returned for the log.
     pub fn place_primary(&self, vm: &Vm) -> Result<Option<crate::peer::PeerSync>> {
+        self.place_primary_with(vm, false)
+    }
+
+    /// [`Self::place_primary`]; `ahead`, a checkout already in the VM is
+    /// handed to the primary at once and the folder's changes follow it on
+    /// a thread of their own (`Supervisor::catch_up_blocking`), so the
+    /// container, and the agent with it, start without waiting for them
+    /// (David, 2026-12-13: "Move up starting Claude Code, but let it know if
+    /// the sync is incomplete on its side (i.e., stuff on the host it can't
+    /// see yet) -- and let it know when done"). What only the folder has is
+    /// what the agent is told is not there yet; what only the checkout has
+    /// is nothing it lacks. The panes stay on the folder until the pass has
+    /// landed it, since the folder is the newer of the two for everything
+    /// the user changed while the IDE was closed: shown the checkout, an
+    /// open file would go back to what it was before their edit, under
+    /// their cursor. `None` is returned then, the pass's outcome said by
+    /// its own conclusion when it lands.
+    fn place_primary_with(&self, vm: &Vm, ahead: bool) -> Result<Option<crate::peer::PeerSync>> {
         let primary = self.primary();
+        // Placed already, its catch-up still on its way: nothing more to do,
+        // and a second pass begun beside it would only queue behind it.
+        if ahead && primary.catching_up() && !primary.checkout().is_local() {
+            return Ok(None);
+        }
         let peer = self.workspace_root.clone();
         // A repository the host's git refuses is still the user's history,
         // and nothing can carry it into the VM; placing a stand-in in its
@@ -2747,40 +2776,28 @@ impl EnvironmentRegistry {
                     ),
                 }
             }
-            let sync = crate::peer::sync_primary_peer(&peer, vm, &keys, &files, &path, &say)?;
-            // A whole pass, before the watchers start: when it left nothing
-            // for another, the folder is in step, and a close soon after
-            // need make none (it said "no pass has finished", 2026-10-26).
-            if sync.missed == 0 && !sync.pushed && sync.conflicts.is_empty() {
-                primary.settle_folder_at_placement();
+            if ahead {
+                // The catch-up is said from here on, before anything can
+                // start an agent that would not be told of it.
+                primary.begin_catch_up();
+                self.note_vm(
+                    &vm.domain,
+                    "the folder's changes follow the checkout in on their own; the container \
+                     starts meanwhile",
+                );
+                Landing::Behind
+            } else {
+                let sync = crate::peer::sync_primary_peer(&peer, vm, &keys, &files, &path, &say)?;
+                // A whole pass, before the watchers start: when it left
+                // nothing for another, the folder is in step, and a close
+                // soon after need make none (it said "no pass has finished",
+                // 2026-10-26).
+                if sync.missed == 0 && !sync.pushed && sync.conflicts.is_empty() {
+                    primary.settle_folder_at_placement();
+                }
+                self.conclude_in_step(vm, &sync);
+                Landing::Synced(sync)
             }
-            self.note_vm(
-                &vm.domain,
-                match &sync.note {
-                    Some(note) => format!("checkout and folder in step: {note}"),
-                    None if sync.fast_forwarded => {
-                        "checkout and folder in step; the folder was fast-forwarded".to_string()
-                    }
-                    None => "checkout and folder in step".to_string(),
-                },
-            );
-            let branch = sync.branch.as_deref().unwrap_or("its branch");
-            self.conclude(
-                taste_core::StartupStage::Place,
-                match (&sync.note, sync.fast_forwarded, sync.pushed) {
-                    (Some(note), _, _) => format!("Already in the VM, on {branch}; {note}."),
-                    (None, true, _) => format!(
-                        "Already in the VM, on {branch}; the folder was fast-forwarded to it."
-                    ),
-                    (None, _, true) => {
-                        format!("Already in the VM, on {branch}; it took the folder's new commits.")
-                    }
-                    (None, false, false) => {
-                        format!("Already in the VM, on {branch}, in step with the folder.")
-                    }
-                },
-            );
-            Some(sync)
         } else {
             let branch = host.branch_name().unwrap_or_else(|| "main".to_string());
             let workspace_dir = crate::provision::guest_workspace_dir(&peer);
@@ -2865,6 +2882,10 @@ impl EnvironmentRegistry {
             // The sending phase's last print: what crossed, for the
             // conclusion.
             let mut sent: Option<crate::peer::GitProgress> = None;
+            // The phase under way, when it began, and its time left as
+            // shown: git's percentage is the phase's own, so each phase
+            // has its ring and its countdown.
+            let mut phase: Option<(String, std::time::Instant, taste_core::eta::Countdown)> = None;
             crate::peer::push_to_guest_with_progress(
                 &peer,
                 vm,
@@ -2889,6 +2910,30 @@ impl EnvironmentRegistry {
                                 "seeding the checkout: writing its files in the VM",
                             );
                         }
+                    } else if let Some(percent) = p.percent.filter(|percent| *percent < 100) {
+                        let now = std::time::Instant::now();
+                        if phase.as_ref().is_none_or(|(name, _, _)| *name != p.phase) {
+                            phase = Some((p.phase.clone(), now, Default::default()));
+                        }
+                        let mut detail = said;
+                        if let Some((_, began, countdown)) = phase.as_mut() {
+                            let into = now.saturating_duration_since(*began);
+                            // A pace from a few percent and a few seconds:
+                            // before that, the fraction alone.
+                            if percent >= 3 && into >= std::time::Duration::from_secs(3) {
+                                let left =
+                                    into.mul_f64(f64::from(100 - percent) / f64::from(percent));
+                                detail.push_str(" · ");
+                                detail.push_str(&taste_core::eta::left_words(
+                                    countdown.observe(now, left),
+                                ));
+                            }
+                        }
+                        self.events.publish(Event::StartupProgress {
+                            stage: taste_core::StartupStage::Place,
+                            fraction: f64::from(percent) / 100.0,
+                            detail,
+                        });
                     } else {
                         self.progress_vm(&vm.domain, said);
                     }
@@ -2931,7 +2976,7 @@ impl EnvironmentRegistry {
                 "."
             });
             self.conclude(taste_core::StartupStage::Place, words);
-            None
+            Landing::Seeded
         };
         let checkout = Checkout::Remote {
             vm: vm.domain.clone(),
@@ -2952,6 +2997,13 @@ impl EnvironmentRegistry {
         }
         primary.set_checkout(checkout.clone());
         primary.set_substrate(self.substrate_for(&checkout));
+        if matches!(sync, Landing::Behind) {
+            // A change the folder's watch saw before now is the catch-up's
+            // to carry, which starts once the watch is live: sent besides by
+            // the keeper's arrival, it was a second whole pass, minutes on
+            // a project of many submodules.
+            primary.forget_folder_missed();
+        }
         primary.set_keeper(keeper);
         // A privately tracked folder's excludes are the checkout's too:
         // they live in the private repository, not in a .gitignore the
@@ -2964,6 +3016,14 @@ impl EnvironmentRegistry {
                 }
             }
         }
+        let sync = match sync {
+            Landing::Behind => {
+                self.catch_up_behind(vm.clone(), checkout, files);
+                return Ok(None);
+            }
+            Landing::Synced(sync) => Some(sync),
+            Landing::Seeded => None,
+        };
         self.note_vm(
             &vm.domain,
             "the panes now read the checkout through the files service; the container comes next",
@@ -2977,6 +3037,101 @@ impl EnvironmentRegistry {
             tracing::info!("Personal's branches not shared with every environment: {e:#}");
         }
         Ok(sync)
+    }
+
+    /// The placement's pass, said as the startup page's conclusion for
+    /// the step and a line of the VM's story.
+    fn conclude_in_step(&self, vm: &Vm, sync: &crate::peer::PeerSync) {
+        self.note_vm(
+            &vm.domain,
+            match &sync.note {
+                Some(note) => format!("checkout and folder in step: {note}"),
+                None if sync.fast_forwarded => {
+                    "checkout and folder in step; the folder was fast-forwarded".to_string()
+                }
+                None => "checkout and folder in step".to_string(),
+            },
+        );
+        let branch = sync.branch.as_deref().unwrap_or("its branch");
+        self.conclude(
+            taste_core::StartupStage::Place,
+            match (&sync.note, sync.fast_forwarded, sync.pushed) {
+                (Some(note), _, _) => format!("Already in the VM, on {branch}; {note}."),
+                (None, true, _) => {
+                    format!("Already in the VM, on {branch}; the folder was fast-forwarded to it.")
+                }
+                (None, _, true) => {
+                    format!("Already in the VM, on {branch}; it took the folder's new commits.")
+                }
+                (None, false, false) => {
+                    format!("Already in the VM, on {branch}, in step with the folder.")
+                }
+            },
+        );
+    }
+
+    /// The folder's changes following a checkout already handed to the
+    /// primary ([`Self::place_primary_with`]), on a thread of their own:
+    /// the pass, its conclusion, and then the panes moved onto the checkout
+    /// it brought in step. A pass that fails still moves them — the
+    /// checkout is the primary's either way, and the title bar's sync says
+    /// what failed and tries again with the next change — and says so where
+    /// the user is looking.
+    fn catch_up_behind(&self, vm: Vm, checkout: Checkout, files: Files) {
+        let Some(registry) = self.me.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("catch-up".into())
+            .spawn(move || {
+                let primary = registry.primary();
+                let began = std::time::Instant::now();
+                match primary.catch_up_blocking() {
+                    Ok(sync) => {
+                        registry.conclude_in_step(&vm, &sync);
+                        tracing::info!(
+                            "the folder's changes caught up with Personal in {:.1} s",
+                            began.elapsed().as_secs_f64()
+                        );
+                        if let Some(note) = sync.note {
+                            let note = format!("the folder you opened: {note}");
+                            taste_core::app_log::push("info", "environments", &note);
+                            registry.events.publish(Event::Toast(note));
+                        }
+                    }
+                    Err(e) => {
+                        let note = format!(
+                            "the folder's changes did not all reach Personal's checkout \
+                             ({e:#}); they go with the next change either side makes"
+                        );
+                        registry.note_vm(&vm.domain, &note);
+                        registry.conclude(
+                            taste_core::StartupStage::Place,
+                            format!(
+                                "Already in the VM; the folder's changes did not all reach it \
+                                 yet ({}).",
+                                crate::supervisor::plain_failure(None, &e)
+                            ),
+                        );
+                        taste_core::app_log::push("warn", "environments", &note);
+                    }
+                }
+                registry.note_vm(
+                    &vm.domain,
+                    "the panes now read the checkout through the files service",
+                );
+                registry.events.publish(Event::CheckoutMoved {
+                    env: EnvironmentId::primary(),
+                    checkout,
+                    files,
+                });
+                if let Err(e) = registry.share_personal(None) {
+                    tracing::info!("Personal's branches not shared with every environment: {e:#}");
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("the folder's catch-up could not start: {e}");
+        }
     }
 
     /// Where the environment's checkout is, as recorded when it was made:
@@ -4263,6 +4418,19 @@ impl EnvironmentRegistry {
         if let Ok(vms) = pool.vms().await {
             was_running = vms.iter().any(|vm| vm.state.is_up());
             self.follow_vm_consoles(&vms);
+        }
+        // A VM to boot, as against one already up: how long the last boot
+        // took, for the page's ring and time left.
+        if !was_running {
+            let root = self.workspace_root.clone();
+            if let Ok(Some(last)) =
+                tokio::task::spawn_blocking(move || crate::timings::last_boot(&root)).await
+            {
+                self.events.publish(Event::StartupLast {
+                    stage: taste_core::StartupStage::Vm,
+                    took: last,
+                });
+            }
         }
         let bringing_up = std::time::Instant::now();
         self.set_substrate(Substrate::resolve_in(&pool, reporter).await);
@@ -6995,6 +7163,18 @@ fn carry_stashes_in(files: &Files, path: &Path, bundle: &[u8]) -> Result<()> {
 /// checkout: the primary's synced with an empty Personal for good, and an
 /// agent environment's was refused as "already exists" at every retry
 /// (2026-10-22's audit).
+
+/// How the placement left the folder and the checkout
+/// ([`EnvironmentRegistry::place_primary_with`]).
+enum Landing {
+    /// Already in the VM, and brought in step with the folder now.
+    Synced(crate::peer::PeerSync),
+    /// Already in the VM, the folder's changes following on their own.
+    Behind,
+    /// Made fresh from the folder, which it is.
+    Seeded,
+}
+
 fn staging_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".placing");

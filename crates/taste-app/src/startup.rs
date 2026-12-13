@@ -182,10 +182,19 @@ pub(crate) enum Status {
 pub(crate) struct StepRow {
     pub(crate) row: gtk::Box,
     icon: gtk::Image,
+    /// In the mark's place while the step is under way with a measure:
+    /// the app's progress ring (`holdbutton::draw_ring`), filled to
+    /// [`Self::fraction`], where a step with none spins.
+    ring: gtk::DrawingArea,
+    fraction: Rc<Cell<Option<f64>>>,
     title: gtk::Label,
     detail: gtk::Label,
     /// How long the active step has been at it, at the row's end.
     elapsed: gtk::Label,
+    /// The time left by the last time the same step ran, under the
+    /// detail: "About 2 min left, from the last build"
+    /// ([`StartupPage::expect`]).
+    estimate: gtk::Label,
     /// A checked step shows its title alone, its conclusion left out, on a
     /// page short of room ([`StartupPage::fit`]).
     terse: Cell<bool>,
@@ -211,8 +220,26 @@ impl StepRow {
             .pixel_size(16)
             .build();
         let spinner = crate::spinner::image(16);
+        let fraction: Rc<Cell<Option<f64>>> = Rc::default();
+        let ring = gtk::DrawingArea::builder()
+            .content_width(16)
+            .content_height(16)
+            .build();
+        {
+            let fraction = fraction.clone();
+            ring.set_draw_func(move |area, cr, width, height| {
+                crate::holdbutton::draw_ring(
+                    area,
+                    cr,
+                    width,
+                    height,
+                    fraction.get().unwrap_or(0.0),
+                );
+            });
+        }
         mark.add_named(&icon, Some("icon"));
         mark.add_named(&spinner, Some("spinner"));
+        mark.add_named(&ring, Some("ring"));
         mark.set_visible_child_name("icon");
         let words = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let title = gtk::Label::builder()
@@ -230,8 +257,15 @@ impl StepRow {
             .css_classes(["caption", "dim-label", "numeric"])
             .visible(false)
             .build();
+        let estimate = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["caption", "dim-label", "numeric"])
+            .visible(false)
+            .build();
         words.append(&title);
         words.append(&detail);
+        words.append(&estimate);
         let elapsed = gtk::Label::builder()
             .valign(gtk::Align::Start)
             .css_classes(["caption", "dim-label", "numeric"])
@@ -243,9 +277,12 @@ impl StepRow {
         let this = Self {
             row,
             icon,
+            ring,
+            fraction,
             title,
             detail,
             elapsed,
+            estimate,
             terse: Cell::new(false),
             status: Cell::new(Status::Pending),
             conclusion: RefCell::new(None),
@@ -277,6 +314,30 @@ impl StepRow {
         self.elapsed.set_visible(true);
     }
 
+    /// How far the step has got, where it has a measure: its ring in the
+    /// spinner's place, filled that far; `None` spins again. Redrawn only
+    /// when the fill moves by a pixel's worth or more.
+    pub(crate) fn set_fraction(&self, fraction: Option<f64>) {
+        let fraction = fraction.map(|f| f.clamp(0.0, 1.0));
+        let before = self.fraction.replace(fraction);
+        let moved = match (before, fraction) {
+            (Some(a), Some(b)) => (a - b).abs() >= 0.005,
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        if before.is_some() != fraction.is_some() && self.status.get() == Status::Active {
+            if let Some(mark) = self.icon.parent().and_downcast::<gtk::Stack>() {
+                mark.set_visible_child_name(if fraction.is_some() {
+                    "ring"
+                } else {
+                    "spinner"
+                });
+            }
+        }
+        if moved {
+            self.ring.queue_draw();
+        }
+    }
+
     /// What a checked step came to, shown under its check.
     pub(crate) fn conclude(&self, text: &str) {
         self.conclusion.replace(Some(text.to_string()));
@@ -303,10 +364,10 @@ impl StepRow {
         self.row.add_css_class(class);
         self.icon.set_icon_name(Some(icon));
         if let Some(mark) = mark {
-            if status == Status::Active {
-                mark.set_visible_child_name("spinner");
-            } else {
-                mark.set_visible_child_name("icon");
+            match (status, self.fraction.get()) {
+                (Status::Active, Some(_)) => mark.set_visible_child_name("ring"),
+                (Status::Active, None) => mark.set_visible_child_name("spinner"),
+                _ => mark.set_visible_child_name("icon"),
             }
         }
         // The active step says what it is doing — its current substep,
@@ -337,6 +398,20 @@ impl StepRow {
         } else {
             self.title.remove_css_class("heading");
             self.elapsed.set_visible(false);
+            self.estimate.set_visible(false);
+        }
+    }
+
+    /// The time left by the last time, under the detail; `None` hides it.
+    fn show_estimate(&self, words: Option<&str>) {
+        match words {
+            Some(words) => {
+                if self.estimate.label() != words {
+                    self.estimate.set_label(words);
+                }
+                self.estimate.set_visible(true);
+            }
+            None => self.estimate.set_visible(false),
         }
     }
 }
@@ -368,6 +443,21 @@ pub struct StartupPage {
     /// When the current step became current, for the conclusions the
     /// page works out itself — the build's and the container's.
     since: Cell<Option<std::time::Instant>>,
+    /// A step still under way beside the current one, and since when: the
+    /// checkout's catch-up with the folder, which the container and the
+    /// agent no longer wait for (David, 2026-12-13: "Move up starting
+    /// Claude Code"). Later steps do not check it off; its own conclusion
+    /// does ([`Self::on_concluded`]), and the page stays until then.
+    beside: Cell<Option<Step>>,
+    beside_since: Cell<Option<std::time::Instant>>,
+    /// How long steps of this start took the last time, with what they
+    /// were ("build", "boot"): the ring and the time left drawn against
+    /// it while the step runs ([`Self::expect`]).
+    expected: RefCell<Vec<(Step, std::time::Duration, &'static str)>>,
+    /// The guest image's last reading, for its rate: when, how far, in
+    /// which phase, and the rate it gave, smoothed.
+    guest_read: RefCell<Option<(std::time::Instant, taste_core::GuestImageFetch, f64)>>,
+    guest_left: RefCell<taste_core::eta::Countdown>,
     /// The image build's step count and how many of them the cache
     /// answered, read off its log.
     build_steps: Cell<(u32, u32)>,
@@ -537,6 +627,11 @@ impl StartupPage {
             build_log,
             current: Cell::new(None),
             since: Cell::new(None),
+            beside: Cell::new(None),
+            beside_since: Cell::new(None),
+            expected: RefCell::new(Vec::new()),
+            guest_read: RefCell::new(None),
+            guest_left: RefCell::new(taste_core::eta::Countdown::default()),
             build_steps: Cell::new((0, 0)),
             containers: Cell::new(1),
             underway: Cell::new(false),
@@ -622,9 +717,16 @@ impl StartupPage {
         self.note.set_visible(false);
         self.room.set_visible(false);
         self.since.set(None);
+        self.beside.set(None);
+        self.beside_since.set(None);
+        self.expected.borrow_mut().clear();
+        self.guest_read.replace(None);
+        self.guest_left
+            .replace(taste_core::eta::Countdown::default());
         self.build_steps.set((0, 0));
         for row in &self.rows {
             row.conclusion.replace(None);
+            row.set_fraction(None);
             row.set(Status::Pending, None);
             row.detail.set_visible(false);
         }
@@ -670,6 +772,10 @@ impl StartupPage {
             area.queue_draw();
             if let (Some(step), Some(since)) = (this.current.get(), this.since.get()) {
                 this.row(step).show_elapsed(since.elapsed());
+                this.show_expected(step, since.elapsed());
+            }
+            if let (Some(step), Some(since)) = (this.beside.get(), this.beside_since.get()) {
+                this.row(step).show_elapsed(since.elapsed());
             }
             glib::ControlFlow::Continue
         });
@@ -682,16 +788,24 @@ impl StartupPage {
     /// moved — changed sizes GTK was in the middle of giving out, and the
     /// log's scrollbar was drawn with none ("Trying to snapshot GtkGizmo
     /// without a current allocation", 2026-10-27).
+    ///
+    /// Before the next frame rather than when the loop is idle: the
+    /// stripes animate while the start is under way, and where a frame
+    /// takes longer to draw than the clock gives it (llvmpipe, a busy
+    /// machine) the loop is never idle, so a fit at idle priority never
+    /// ran and the checklist ran off the bottom of a short strip, unfolded
+    /// (2026-12-13). Between frames is still after the layout that asked.
     fn queue_fit(&self) {
         if self.fit_queued.replace(true) {
             return;
         }
         let weak = self.me.borrow().clone();
-        glib::idle_add_local_once(move || {
+        glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
             if let Some(this) = weak.upgrade() {
                 this.fit_queued.set(false);
                 this.fit();
             }
+            glib::ControlFlow::Break
         });
     }
 
@@ -822,6 +936,13 @@ impl StartupPage {
         }
         for earlier in Step::ALL.iter().filter(|s| **s < step) {
             let row = self.row(*earlier);
+            // Under way beside the rest: its own conclusion checks it off.
+            if self.beside.get() == Some(*earlier) && row.status.get() == Status::Active {
+                if self.beside_since.get().is_none() {
+                    self.beside_since.set(self.since.get());
+                }
+                continue;
+            }
             if row.status.get() == Status::Active {
                 self.conclude_own(*earlier);
             }
@@ -887,29 +1008,159 @@ impl StartupPage {
         row.conclusion.replace(Some(words));
     }
 
+    /// How long `step` took the last time it ran (`what`: "build",
+    /// "boot"): while it runs, its ring fills against that time, held short
+    /// of done, and the time left is said under its detail, until it runs
+    /// past it, when that is said instead — never a number below nothing
+    /// (`taste_core::eta::against_last`).
+    fn expect(&self, step: Step, last: std::time::Duration, what: &'static str) {
+        let mut expected = self.expected.borrow_mut();
+        expected.retain(|(s, _, _)| *s != step);
+        expected.push((step, last, what));
+    }
+
+    /// The image build took `last` the last time this config was built
+    /// (`Supervisor::last_build`).
+    pub fn expect_build(&self, last: std::time::Duration) {
+        self.expect(Step::Build, last, "build");
+    }
+
+    /// The workspace's VM took `last` to boot the last time
+    /// (`Event::StartupLast`).
+    pub fn expect_boot(&self, last: std::time::Duration) {
+        self.expect(Step::Vm, last, "boot");
+    }
+
+    /// The ring and the time left of `step`, `elapsed` into it, against its
+    /// last time, where there is one. A row the guest image or a catch-up
+    /// measures itself is left to that.
+    fn show_expected(&self, step: Step, elapsed: std::time::Duration) {
+        let row = self.row(step);
+        if row.status.get() != Status::Active || self.beside.get() == Some(step) {
+            return;
+        }
+        let Some((last, what)) = self
+            .expected
+            .borrow()
+            .iter()
+            .find(|(s, _, _)| *s == step)
+            .map(|(_, last, what)| (*last, *what))
+        else {
+            return;
+        };
+        let (fraction, left) = taste_core::eta::against_last(elapsed, last);
+        row.set_fraction(Some(fraction));
+        let words = match left {
+            Some(left) => sentence_case(&format!(
+                "{}, from the last {what}",
+                taste_core::eta::left_words(left)
+            )),
+            None => format!(
+                "Longer than the last {what}, which took {}",
+                duration_words(last)
+            ),
+        };
+        row.show_estimate(Some(&words));
+    }
+
+    /// The guest image's reading as its step's detail and ring: what is
+    /// under way, how far, and — once a rate is known — the time left,
+    /// smoothed so it neither jumps with one slow second nor sticks.
+    fn guest_reading(&self, fetch: &taste_core::GuestImageFetch) -> String {
+        let now = std::time::Instant::now();
+        let rate = match &*self.guest_read.borrow() {
+            Some((at, previous, rate))
+                if previous.phase == fetch.phase && fetch.done >= previous.done =>
+            {
+                let seconds = now.duration_since(*at).as_secs_f64();
+                if seconds <= 0.0 {
+                    *rate
+                } else {
+                    let instant = (fetch.done - previous.done) as f64 / seconds;
+                    if *rate > 0.0 {
+                        0.7 * rate + 0.3 * instant
+                    } else {
+                        instant
+                    }
+                }
+            }
+            _ => {
+                self.guest_left
+                    .replace(taste_core::eta::Countdown::default());
+                0.0
+            }
+        };
+        self.guest_read.replace(Some((now, fetch.clone(), rate)));
+        let mut detail = fetch_detail(fetch);
+        if rate > 0.0 && fetch.total > fetch.done {
+            let left = std::time::Duration::from_secs_f64((fetch.total - fetch.done) as f64 / rate);
+            let shown = self.guest_left.borrow_mut().observe(now, left);
+            detail.push_str(" · ");
+            detail.push_str(&taste_core::eta::left_words(shown));
+        }
+        detail
+    }
+
     /// A step's conclusion as the registry says it, shown under its check
     /// once the step is done — now, when it already is.
     pub fn on_concluded(&self, stage: taste_core::StartupStage, summary: &str) {
-        use taste_core::StartupStage as S;
         if !self.underway.get() {
             return;
         }
-        let step = match stage {
-            S::Sweep => Step::Sweep,
-            S::GuestImage => Step::GuestImage,
-            S::Vm => Step::Vm,
-            S::ServiceImage => Step::ServiceImage,
-            S::Files => Step::Files,
-            S::Place => Step::Place,
-        };
+        let step = step_of_stage(stage);
         let row = self.row(step);
         // Whole, and wrapped if it must: a conclusion is read once and
         // does not move, so there is nothing to keep to one line.
         row.conclusion.replace(Some(summary.trim().to_string()));
+        if self.beside.get() == Some(step) {
+            self.beside.set(None);
+            self.beside_since.set(None);
+            row.set_fraction(None);
+            // Behind the current step, it is done now; still the current
+            // one, the next step checks it off as ever.
+            if self.current.get() != Some(step) && row.status.get() == Status::Active {
+                row.set(Status::Done, None);
+            }
+        }
         if row.status.get() == Status::Done {
             row.set(Status::Done, None);
         }
         self.queue_fit();
+    }
+
+    /// How far a step with a measure has got (`Event::StartupProgress`):
+    /// its ring filled that far and `detail` under it. A step that says
+    /// how far it has got runs until it says what it came to, so a later
+    /// step's start does not check it off ([`Self::beside`]).
+    pub fn on_progress(&self, stage: taste_core::StartupStage, fraction: f64, detail: &str) {
+        if !self.underway.get() {
+            return;
+        }
+        let step = step_of_stage(stage);
+        let row = self.row(step);
+        if row.status.get() != Status::Active {
+            return;
+        }
+        if self.beside.get() != Some(step) {
+            self.beside.set(Some(step));
+            self.beside_since.set(
+                self.since
+                    .get()
+                    .filter(|_| self.current.get() == Some(step)),
+            );
+        }
+        row.set_fraction(Some(fraction));
+        row.set(Status::Active, Some(detail));
+    }
+
+    /// Whether a step is still under way beside a start that has reached
+    /// its end ([`Self::beside`]): the page stays up until it concludes.
+    pub fn beside_running(&self) -> bool {
+        self.underway.get()
+            && self
+                .beside
+                .get()
+                .is_some_and(|step| self.row(step).status.get() == Status::Active)
     }
 
     /// Every step done; the heading says so.
@@ -921,7 +1172,8 @@ impl StartupPage {
         }
         for step in Step::ALL {
             let row = self.row(step);
-            if row.status.get() != Status::Failed {
+            let beside = self.beside.get() == Some(step) && row.status.get() == Status::Active;
+            if row.status.get() != Status::Failed && !beside {
                 row.set(Status::Done, None);
             }
         }
@@ -963,7 +1215,10 @@ impl StartupPage {
                 // current one: the guest image's fetch runs behind the VM's.
                 let failed = Step::ALL
                     .into_iter()
-                    .find(|step| self.row(*step).status.get() == Status::Active)
+                    .find(|step| {
+                        self.row(*step).status.get() == Status::Active
+                            && self.beside.get() != Some(*step)
+                    })
                     .or(self.current.get())
                     .unwrap_or(Step::Build);
                 self.row(failed).set(Status::Failed, Some(&first));
@@ -1201,13 +1456,14 @@ impl StartupPage {
             }
             return;
         }
-        let detail = fetch_detail(fetch);
+        let detail = self.guest_reading(fetch);
         for later in Step::ALL.iter().filter(|s| **s > Step::GuestImage) {
             let row = self.row(*later);
             if row.status.get() == Status::Active {
                 row.set(Status::Pending, None);
             }
         }
+        self.row(Step::GuestImage).set_fraction(fetch.fraction());
         self.activate(Step::GuestImage, Some(&detail));
     }
 
@@ -1258,7 +1514,9 @@ impl StartupPage {
                 fetch.release
             ));
         }
-        self.activate(Step::GuestImage, Some(&fetch_detail(fetch)));
+        let detail = self.guest_reading(fetch);
+        self.row(Step::GuestImage).set_fraction(fetch.fraction());
+        self.activate(Step::GuestImage, Some(&detail));
     }
 
     /// The move failed, and the environment runs on where it was until it
@@ -1379,7 +1637,7 @@ impl StartupPage {
     }
 
     /// TASTE_PROBE_CHECK only: pose the page at a stage —
-    /// `TASTE_PROBE_STARTUP=vm|image|novm|service|place|build|failed|full|full-failed|noconfig|ready` — with a few
+    /// `TASTE_PROBE_STARTUP=vm|image|novm|service|place|catchup|catchup-ready|build|build-over|failed|full|full-failed|noconfig|ready` — with a few
     /// lines in its log, since a start is a minute of a machine's life and
     /// a shot has none of it.
     #[doc(hidden)]
@@ -1464,11 +1722,19 @@ impl StartupPage {
                     "Step 2 of 4 · Installing: poppler-24.02.0-6.fc44.x86_64 100% | 1.2 MiB/s",
                 );
             }
-            "build" => {
+            "build" | "build-over" => {
                 self.activate(Step::Vm, None);
                 self.activate(Step::Files, None);
                 self.activate(Step::Place, None);
                 self.activate(Step::Build, None);
+                // A minute and a half into a build that took four minutes
+                // and ten seconds the last time — or, `build-over`, five
+                // minutes into it, past its last time.
+                self.expect_build(std::time::Duration::from_secs(250));
+                let into = if kind == "build-over" { 300 } else { 95 };
+                self.since.set(
+                    std::time::Instant::now().checked_sub(std::time::Duration::from_secs(into)),
+                );
                 for line in [
                     "STEP 1/9: FROM registry.fedoraproject.org/fedora:44",
                     "STEP 2/9: RUN dnf install -y gcc git",
@@ -1647,6 +1913,15 @@ impl StartupPage {
                     done: done * 1024 * 1024,
                     total: total * 1024 * 1024,
                 };
+                // Ten seconds after a reading 100 MiB back, for the rate
+                // and so the time left.
+                self.guest_read.replace(Some((
+                    std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(10))
+                        .unwrap_or_else(std::time::Instant::now),
+                    fetch(taste_core::GuestImagePhase::Fetching, 512, 976),
+                    0.0,
+                )));
                 self.on_guest_image(&fetch(taste_core::GuestImagePhase::Fetching, 612, 976));
                 if kind == "verify" {
                     self.on_guest_image(&fetch(taste_core::GuestImagePhase::Verifying, 812, 2003));
@@ -1666,13 +1941,52 @@ impl StartupPage {
                     );
                 }
             }
+            // The checkout already in the VM, the folder's changes
+            // following it in beside the container's start: the catch-up
+            // partway, its ring and time left, under the image's build
+            // (`catchup`), or still going once the environment is ready
+            // (`catchup-ready`).
+            "catchup" | "catchup-ready" => {
+                self.activate(Step::Vm, None);
+                self.activate(Step::Files, None);
+                self.activate(
+                    Step::Place,
+                    Some("syncing: looking at Personal's working copy"),
+                );
+                self.on_progress(
+                    taste_core::StartupStage::Place,
+                    0.46,
+                    "lib/tinyusb (12 of 26) · about 3 min left",
+                );
+                self.activate(Step::Build, None);
+                // A minute and a half into the catch-up, so the shot shows
+                // its clock beside the time left.
+                self.beside_since
+                    .set(std::time::Instant::now().checked_sub(std::time::Duration::from_secs(95)));
+                for line in [
+                    "STEP 1/6: FROM registry.fedoraproject.org/fedora:44",
+                    "STEP 2/6: RUN dnf install -y gcc git cmake",
+                ] {
+                    self.on_build_line(line);
+                }
+                if kind == "catchup-ready" {
+                    self.activate(Step::Start, None);
+                    self.finish();
+                }
+            }
             "place" => {
                 self.activate(Step::Vm, None);
                 self.activate(Step::Files, None);
                 self.activate(Step::Place, None);
                 self.on_vm_line("[taste-ide] seeding the checkout: counting objects, done");
-                self.on_vm_progress(
-                    "seeding the checkout: sending objects, 45% (1364 of 3031), 40.20 MiB",
+                // As the registry says a seed's progress
+                // (`Event::StartupProgress`): git's percent as the ring,
+                // and the time left once its pace is known.
+                self.on_progress(
+                    taste_core::StartupStage::Place,
+                    0.45,
+                    "seeding the checkout: sending objects, 45% (1364 of 3031), 40.20 MiB · \
+                     about 50 s left",
                 );
             }
             "ready" => {
@@ -1683,8 +1997,28 @@ impl StartupPage {
                 self.activate(Step::Start, None);
                 self.finish();
             }
-            _ => self.activate(Step::Vm, Some("bringing up the workspace's VM")),
+            // The VM booting, twelve seconds into a boot that took 41 the
+            // last time.
+            _ => {
+                self.activate(Step::Vm, Some("bringing up the workspace's VM"));
+                self.expect_boot(std::time::Duration::from_secs(41));
+                self.since
+                    .set(std::time::Instant::now().checked_sub(std::time::Duration::from_secs(12)));
+            }
         }
+    }
+}
+
+/// The row a stage of the registry's names.
+fn step_of_stage(stage: taste_core::StartupStage) -> Step {
+    use taste_core::StartupStage as S;
+    match stage {
+        S::Sweep => Step::Sweep,
+        S::GuestImage => Step::GuestImage,
+        S::Vm => Step::Vm,
+        S::ServiceImage => Step::ServiceImage,
+        S::Files => Step::Files,
+        S::Place => Step::Place,
     }
 }
 
@@ -1836,8 +2170,9 @@ fn sentence_case(text: &str) -> String {
         .next()
         .unwrap_or("");
     let mut chars = text.chars();
+    // A path keeps its own spelling too: "lib/tinyusb (12 of 26)".
     match chars.next() {
-        Some(c) if !LOWERCASE_NAMES.contains(&first_word) => {
+        Some(c) if !LOWERCASE_NAMES.contains(&first_word) && !first_word.contains('/') => {
             c.to_uppercase().collect::<String>() + chars.as_str()
         }
         _ => text.to_string(),
@@ -1923,6 +2258,52 @@ mod tests {
             );
             assert_eq!(page.row(Step::ServiceImage).status.get(), Status::Done);
             assert_eq!(page.row(Step::Files).status.get(), Status::Done);
+            assert_eq!(page.row(Step::Place).status.get(), Status::Active);
+        });
+    }
+
+    /// The checkout's catch-up runs on beside the build: a later step
+    /// does not check it off, nor does the environment being ready, and a
+    /// failure of the build is the build's; its own conclusion ends it.
+    #[test]
+    fn a_step_with_progress_runs_beside_the_rest() {
+        crate::gtk_test::on_gtk_thread("startup beside: no display — skipped", || {
+            let page = super::StartupPage::new();
+            let preparing = |what: &str| taste_core::event::DevcontainerStateEvent::Preparing {
+                what: what.into(),
+            };
+            page.on_state(&preparing("placing the checkout in the VM"), false);
+            page.on_progress(taste_core::StartupStage::Place, 0.3, "lib/a (2 of 9)");
+            page.on_state(&taste_core::event::DevcontainerStateEvent::Building, false);
+            assert_eq!(page.row(Step::Place).status.get(), Status::Active);
+            assert_eq!(page.row(Step::Build).status.get(), Status::Active);
+            assert_eq!(page.row(Step::Place).detail.label(), "lib/a (2 of 9)");
+            page.on_state(
+                &taste_core::event::DevcontainerStateEvent::Running {
+                    container_id: "c".into(),
+                },
+                false,
+            );
+            assert_eq!(page.row(Step::Place).status.get(), Status::Active);
+            assert!(page.beside_running());
+            page.on_concluded(
+                taste_core::StartupStage::Place,
+                "Already in the VM, on main, in step with the folder.",
+            );
+            assert_eq!(page.row(Step::Place).status.get(), Status::Done);
+            assert!(!page.beside_running());
+
+            let page = super::StartupPage::new();
+            page.on_state(&preparing("placing the checkout in the VM"), false);
+            page.on_progress(taste_core::StartupStage::Place, 0.3, "lib/a (2 of 9)");
+            page.on_state(&taste_core::event::DevcontainerStateEvent::Building, false);
+            page.on_state(
+                &taste_core::event::DevcontainerStateEvent::Failed {
+                    message: "podman build: exit 1".into(),
+                },
+                false,
+            );
+            assert_eq!(page.row(Step::Build).status.get(), Status::Failed);
             assert_eq!(page.row(Step::Place).status.get(), Status::Active);
         });
     }

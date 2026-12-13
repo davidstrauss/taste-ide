@@ -13,6 +13,7 @@
 pub mod activation;
 pub mod agentnode;
 pub mod baseline;
+pub mod catch_up;
 pub mod channel;
 pub mod cloud;
 pub mod compose;
@@ -46,6 +47,7 @@ pub mod substrate;
 pub mod supervisor;
 #[cfg(test)]
 mod sync_sim;
+pub mod timings;
 pub mod transfers;
 pub mod worktree;
 

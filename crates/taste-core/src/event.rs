@@ -248,6 +248,26 @@ pub enum Event {
         stage: StartupStage,
         summary: String,
     },
+    /// How far a startup step with a measure has got, and its detail with
+    /// the time left in it where that is known — "lib/tinyusb (12 of 26) ·
+    /// about 3 min left" — said at most once a second. The startup page
+    /// fills the step's ring to `fraction` and shows `detail` under it
+    /// (David, 2026-12-13: "I want progress and a countdown, not just
+    /// elapsed time"). The checkout's catch-up with the folder says it
+    /// while the container and the agent start beside it, so it may come
+    /// after later steps have begun.
+    StartupProgress {
+        stage: StartupStage,
+        fraction: f64,
+        detail: String,
+    },
+    /// How long a startup step took the last time it ran — the
+    /// workspace VM's boot — said as it begins, for the startup page to
+    /// draw its ring and time left against (`taste_core::eta::against_last`).
+    StartupLast {
+        stage: StartupStage,
+        took: std::time::Duration,
+    },
     /// This workspace's VM is waiting for room on the host: the other
     /// projects' VMs that hold it, with when each is stopped for it.
     /// Published as the wait's picture changes, and once more, empty, when
@@ -537,6 +557,8 @@ impl Event {
             | Event::VmLog { .. }
             | Event::VmProgress { .. }
             | Event::StartupConcluded { .. }
+            | Event::StartupProgress { .. }
+            | Event::StartupLast { .. }
             | Event::RoomWait { .. }
             | Event::MigrationNotice { .. }
             | Event::TaskOutput { .. }
