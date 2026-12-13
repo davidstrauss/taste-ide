@@ -525,6 +525,10 @@ fn runtime_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })))
 }
 
+/// A VM unit's CPU and IO weight, against the 100 every other unit of the
+/// user's has ([`vmspawn_argv`]).
+pub const VM_WEIGHT: u32 = 20;
+
 /// The `systemd-run` arguments that run `record` as a VM: a transient user
 /// service, [`vm_unit`], running `systemd-vmspawn --user --keep-unit` on
 /// the record's disk with the record's size, its pinned vsock CID, and its
@@ -551,6 +555,15 @@ fn runtime_dir() -> PathBuf {
 ///   it, measured), so the unit is given its own mount namespace with a
 ///   tmpfs there instead, which goes with the unit however it ends.
 /// - **`IOAccounting=yes`**, for the disk's sparkline ([`VmSession::vm_stats`]).
+/// - **A fifth of a desktop app's CPU and IO weight** ([`VM_WEIGHT`]), so a
+///   VM's work yields to the user's own under contention and takes the
+///   whole machine when nothing else wants it. At the default weight a
+///   VM's six busy vCPUs and its disk, a firmware build beside a sync of a
+///   hundred thousand files, competed as an equal with the desktop and
+///   lagged the whole machine (David, 2026-12-13: "ensure it doesn't
+///   consume all IO and CPU … Or deprioritize it"). A weight, not a quota:
+///   a cap would slow the build when the machine is idle, which is when it
+///   should be fastest.
 /// - **[`RECORD_ENV`]**, the record's path, so a running VM is attributed
 ///   to it by whichever install of the IDE asks ([`VmSession::running_memory`]).
 /// - **`--tpm=no`** — nothing in the guest seals anything — and
@@ -603,6 +616,10 @@ pub fn vmspawn_argv(record: &MachineRecord, record_path: &Path) -> Result<Vec<St
         "StandardError=inherit".into(),
         "-p".into(),
         "IOAccounting=yes".into(),
+        "-p".into(),
+        format!("CPUWeight={VM_WEIGHT}"),
+        "-p".into(),
+        format!("IOWeight={VM_WEIGHT}"),
         "-p".into(),
         format!("Environment=\"{RECORD_ENV}={}\"", record_path.display()),
         "-p".into(),
@@ -5285,6 +5302,9 @@ mod tests {
             // among them, in memory and gone with the unit.
             "TemporaryFileSystem=/var/tmp:mode=0700",
             "IOAccounting=yes",
+            // Yielding to the desktop under contention, never capped.
+            "CPUWeight=20",
+            "IOWeight=20",
             "Environment=\"TASTE_VM_RECORD=/d/ws.machine.json\"",
         ] {
             assert!(unit.iter().any(|a| a == want), "{want} missing from {unit:?}");

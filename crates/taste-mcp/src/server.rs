@@ -489,7 +489,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 39;
+pub const GUIDANCE_REVISION: u32 = 40;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -653,7 +653,13 @@ fn compose_guidance(env: &EnvironmentId, memory: Option<&str>) -> String {
              DEVCONTAINER. .devcontainer/ stays usable by VS Code and Codespaces, and \
              holds only what building and running the project needs, and nothing else \
              only an editor reads. Leave what is already there as it is, editor \
-             customizations included. ",
+             customizations included. Your container gets the memory its \
+             `hostRequirements` asks for (4 GiB when it asks for none) and one CPU for \
+             each GiB (`nproc` says how many). When work is killed for memory (exit \
+             137, `Killed`, `signal: 9, SIGKILL`) or is slow for want of cores, raise \
+             both there, `\"hostRequirements\": {\"cpus\": 16, \"memory\": \"16gb\"}`, and \
+             call devcontainer_reload; it needs nobody's approval, and the IDE says \
+             so if the machine cannot give that much. ",
         );
     text.push_str(taste_core::conventions::VS_CODE);
     text.push_str(
@@ -6851,8 +6857,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "b7f4843eb6885d27a65bed949c0e4e2c6107ea10cd989b497e795ace2a858f00";
-        const AT_REVISION: u32 = 39;
+            "b5c9bf2318ee8576d51e17652d17ab56fdbbc718f18426a7bc99f0cd5f890dcd";
+        const AT_REVISION: u32 = 40;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"

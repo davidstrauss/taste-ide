@@ -75,6 +75,28 @@ fn missing_workdir(stderr: &str) -> Option<String> {
     })
 }
 
+/// What a command killed by SIGKILL most likely met, and the way out, when
+/// its exit says it was: 137 (128 and the signal's 9) from the shell that
+/// ran it, a `Killed` line from a shell whose child was, or cargo's
+/// `signal: 9, SIGKILL` for a `rustc` it lost. In a container that is the
+/// kernel's out-of-memory killer nearly always, and an agent that is not
+/// told so reads it as a flaky build and runs it again into the same wall,
+/// where the answer is a bigger container (David, 2026-12-13: the agent
+/// "never seems to understand (unless I tell it) that it can use a bigger
+/// container if necessary").
+fn killed(exit_code: Option<i32>, stderr: &str) -> Option<String> {
+    let said = stderr
+        .lines()
+        .any(|line| line.trim() == "Killed" || line.contains("signal: 9, SIGKILL"));
+    (exit_code == Some(137) || said).then(|| {
+        "killed by SIGKILL, most likely for memory: the container has what \
+         `hostRequirements` in .devcontainer/devcontainer.json asks for (4 GiB when it \
+         asks for none). Raise its memory there, and cpus with it, then call \
+         devcontainer_reload"
+            .to_string()
+    })
+}
+
 /// A point-in-time view of a job, which is all a tool call can honestly
 /// report.
 #[derive(Debug)]
@@ -299,7 +321,11 @@ impl Jobs {
             let state = state.lock().unwrap();
             let stderr = state.stderr.render();
             Snapshot {
-                failure: state.failure.clone().or_else(|| missing_workdir(&stderr)),
+                failure: state
+                    .failure
+                    .clone()
+                    .or_else(|| missing_workdir(&stderr))
+                    .or_else(|| killed(state.exit_code, &stderr)),
                 stdout: state.stdout.render(),
                 stderr,
                 exit_code: state.exit_code,
@@ -410,6 +436,22 @@ mod tests {
         assert!(said.contains("devcontainer_reload"));
         assert_eq!(super::missing_workdir("sh: 1: lss: not found\n"), None);
         assert_eq!(super::missing_workdir(""), None);
+    }
+
+    /// A command killed by SIGKILL, as each layer reports it, is said to be
+    /// most likely out of memory, with the way to a bigger container; an
+    /// ordinary failure is not.
+    #[test]
+    fn a_command_killed_for_memory_says_how_to_get_more() {
+        let cargo = "error: could not compile `foo` (lib)\n\nCaused by:\n  process didn't \
+                     exit successfully: `rustc …` (signal: 9, SIGKILL: kill)\n";
+        for (code, stderr) in [(Some(137), ""), (Some(1), "Killed\n"), (Some(101), cargo)] {
+            let said = super::killed(code, stderr).unwrap();
+            assert!(said.contains("hostRequirements"), "{said}");
+            assert!(said.contains("devcontainer_reload"), "{said}");
+        }
+        assert_eq!(super::killed(Some(1), "error: tests failed\n"), None);
+        assert_eq!(super::killed(Some(0), ""), None);
     }
 
     use super::*;
