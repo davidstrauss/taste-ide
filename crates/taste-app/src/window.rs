@@ -307,6 +307,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     // the open (which seeds from it) and the tick (which appends from it),
     // so a line is never shown twice.
     let ide_log_cursor: Rc<std::cell::Cell<u64>> = Rc::new(std::cell::Cell::new(0));
+    // Where the Git-log follower has read to (`git_log::since`), kept as
+    // the IDE log's is.
+    let git_log_cursor: Rc<std::cell::Cell<u64>> = Rc::new(std::cell::Cell::new(0));
     // How much each log has been saying: the Logs rows' sparklines.
     let log_activity: Rc<crate::logview::LogActivity> =
         Rc::new(crate::logview::LogActivity::default());
@@ -319,6 +322,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         let editor = editor.clone();
         let environments = environments.clone();
         let ide_log_cursor = ide_log_cursor.clone();
+        let git_log_cursor = git_log_cursor.clone();
         Rc::new(move |env, kind| {
             // The log already on screen: a click steps through its hits.
             if editor.focused() == crate::editor::Focused::Log(env.clone(), kind)
@@ -341,6 +345,11 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         "{env} is not in a VM yet; the story starts when it is placed in one."
                     )],
                 },
+                crate::logview::LogKind::Git => {
+                    let (cursor, lines) = taste_core::git_log::since(0);
+                    git_log_cursor.set(cursor);
+                    lines
+                }
                 crate::logview::LogKind::Ide => {
                     let (cursor, lines) = taste_core::app_log::since(0);
                     ide_log_cursor.set(cursor);
@@ -2309,6 +2318,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             let environments = environments.clone();
             let port_facts = port_facts.clone();
             let ide_log_cursor = ide_log_cursor.clone();
+            let git_log_cursor = git_log_cursor.clone();
             let log_activity = log_activity.clone();
             let search_for_tick = search.clone();
             let task_runs_for_tick = task_runs.clone();
@@ -2334,6 +2344,22 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                     editor.append_log(
                         &taste_core::environment::EnvironmentId::primary(),
                         crate::logview::LogKind::Ide,
+                        &lines,
+                    );
+                }
+                // The Git log's the same way: its lines come from tokio
+                // tasks, which have no window to tell.
+                let (cursor, lines) = taste_core::git_log::since(git_log_cursor.get());
+                git_log_cursor.set(cursor);
+                if !lines.is_empty() {
+                    log_activity.record(
+                        &taste_core::environment::EnvironmentId::primary(),
+                        crate::logview::LogKind::Git,
+                        lines.len(),
+                    );
+                    editor.append_log(
+                        &taste_core::environment::EnvironmentId::primary(),
+                        crate::logview::LogKind::Git,
                         &lines,
                     );
                 }
@@ -2373,6 +2399,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                                     .vm_log_domain_for(&env)
                                     .map(|domain| count(environments.vm_log_tail(&domain, 5000)))
                                     .unwrap_or(0),
+                                crate::logview::LogKind::Git => {
+                                    count(taste_core::git_log::tail(2000))
+                                }
                                 crate::logview::LogKind::Ide => {
                                     count(taste_core::app_log::tail(2000))
                                 }
@@ -3045,6 +3074,28 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         // the column's leading glyphs and text can be measured on one line.
         if view == "dirty" {
             filetree.seed_dirty_view_for_probe();
+        }
+        // `TASTE_PROBE_GITLOG=1`: the Git log's tab open on a few lines of a
+        // clone, its progress bar drawn over itself as a terminal does, the
+        // way the banner's Show Log button opens it.
+        if std::env::var_os("TASTE_PROBE_GITLOG").is_some() {
+            taste_core::git_log::note(
+                "$ git submodule update --progress --init --recursive -- ext/lib (ext/lib)",
+            );
+            taste_core::git_log::push(&[
+                "Cloning into 'ext/lib'...".to_string(),
+                "remote: Enumerating objects: 2938, done.".to_string(),
+                "Receiving objects:  10% (294/2938)\r".to_string(),
+                "\rReceiving objects:  30% (882/2938)\r".to_string(),
+                "\rReceiving objects:  42% (1234/2938), 3.1 MiB | 2.2 MiB/s\r".to_string(),
+            ]);
+            let open_log = open_log.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
+                open_log(
+                    taste_core::environment::EnvironmentId::primary(),
+                    crate::logview::LogKind::Git,
+                );
+            });
         }
         // The Stashed filter with two rows checked: Unstash and the held
         // trash on the pane.
@@ -4529,11 +4580,16 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
             let mut pacer = crate::stall::Pacer::new();
             while let Ok(event) = events.recv().await {
                 pacer.breathe().await;
-                let _doing = crate::stall::doing(|| {
-                    format!(
+                let _doing = crate::stall::doing(|| match &event {
+                    // A set of files on their way can be every file of the
+                    // checkout, and even a capped Debug walks all of them.
+                    Event::SyncFiles(files) => {
+                        format!("the window's event SyncFiles({} files)", files.len())
+                    }
+                    event => format!(
                         "the window's event {}",
-                        crate::stall::short_debug(&event, 80)
-                    )
+                        crate::stall::short_debug(event, 80)
+                    ),
                 });
                 match event {
                     // The pad is read off evdev, which has no idea which

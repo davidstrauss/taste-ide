@@ -2686,6 +2686,31 @@ impl FileTree {
             });
         }
         {
+            // The Git log, as its row in the Logs section opens it: the
+            // log is the IDE's, so the primary's is the environment asked
+            // for, whichever one the panes are aimed at.
+            let weak = Rc::downgrade(&tree);
+            tree.submodule_bar.log_button.connect_clicked(move |_| {
+                let Some(tree) = weak.upgrade() else { return };
+                let hook = tree.on_open_log.borrow();
+                if let Some(hook) = hook.as_ref() {
+                    hook(
+                        taste_core::environment::EnvironmentId::primary(),
+                        crate::logview::LogKind::Git,
+                    );
+                }
+            });
+        }
+        // `TASTE_PROBE_SUBMODULE_PROGRESS`: the bar as a running setup
+        // draws it, with nothing run behind it.
+        if let Some((progress, line)) = crate::submodule_bar::posed_progress_for_probe() {
+            tree.submodule_busy.set(true);
+            button_busy(&tree.submodule_bar.button);
+            tree.submodule_bar.begin();
+            tree.submodule_bar.set_step(&progress);
+            tree.submodule_bar.set_line(&line);
+        }
+        {
             let weak = Rc::downgrade(&tree);
             init_button.connect_clicked(move |button| {
                 let Some(tree) = weak.upgrade() else { return };
@@ -3459,21 +3484,22 @@ impl FileTree {
     /// — and its file operations are the user's as Personal's are (David,
     /// 2026-10-26, of Push's "Read-only" card: "Don't restrict this. In
     /// fact, drop all the user restrictions for other envs"). Only the
-    /// IDE's own log differs: the same stream whichever checkout the panes
-    /// are aimed at, and offered beside another environment's logs it
+    /// IDE's own logs differ (its own and the git it runs here): the same
+    /// stream whichever checkout the panes are aimed at, and offered
+    /// beside another environment's logs it
     /// reads as that environment's. Greyed, not hidden, there (David,
     /// 2026-09-06: "Gray out the IDE logs option for the non-personal
     /// env").
     fn apply_view_permissions(&self) {
         let elsewhere = self.watching_other();
-        if let Some(index) = crate::logview::LogKind::ALL
-            .iter()
-            .position(|kind| *kind == crate::logview::LogKind::Ide)
-        {
+        for (index, kind) in crate::logview::LogKind::ALL.iter().enumerate() {
+            if kind.per_environment() {
+                continue;
+            }
             if let Some(row) = self.logs_list.row_at_index(index as i32) {
                 row.set_sensitive(!elsewhere);
                 row.set_tooltip_text(elsewhere.then_some(
-                    "The IDE's own log is the same for every environment; read it from Personal",
+                    "The IDE's own logs are the same for every environment; read them from Personal",
                 ));
             }
         }
@@ -9171,11 +9197,38 @@ impl FileTree {
             return;
         }
         button_busy(&self.submodule_bar.button);
+        self.submodule_bar.begin();
+        // What git last said, from the runtime to the banner. The banner
+        // reads it on a clock of its own, ten times a second at most, and
+        // only draws what changed: a clone's progress is written on every
+        // chunk it receives, and no widget is touched per chunk.
+        let (said, mut said_rx) = tokio::sync::watch::channel(String::new());
+        {
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                let Some(tree) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                // Over, or the sender gone with a run that has ended.
+                let Ok(changed) = said_rx.has_changed() else {
+                    return glib::ControlFlow::Break;
+                };
+                if !tree.submodule_busy.get() {
+                    return glib::ControlFlow::Break;
+                }
+                if changed {
+                    let text = said_rx.borrow_and_update().clone();
+                    tree.submodule_bar.set_line(&text);
+                }
+                glib::ControlFlow::Continue
+            });
+        }
         let root = self.refs_root();
         let events = self.workspace.events.clone();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let mut before = Vec::new();
+            let mut round = 0;
             loop {
                 let found = crate::runtime::runtime()
                     .spawn_blocking({
@@ -9203,35 +9256,59 @@ impl FileTree {
                     break;
                 }
                 before = now;
-                for (setup, (program, args)) in found {
+                let total = found.len();
+                for (index, (setup, (program, args))) in found.into_iter().enumerate() {
+                    // The first pass counts every submodule that needed
+                    // setting up; a later one is what that left to move
+                    // forward, counted among its own.
+                    if let Some(tree) = weak.upgrade() {
+                        tree.submodule_bar
+                            .set_step(&crate::submodule_bar::Progress {
+                                round,
+                                step: index + 1,
+                                total,
+                                path: setup.path.display().to_string(),
+                            });
+                    }
+                    taste_core::git_log::note(&format!(
+                        "$ {} ({})",
+                        crate::gitstream::describe(&program, &args),
+                        setup.path.display()
+                    ));
                     let envs = crate::ssh_agent::network_env(
                         root.clone(),
                         setup.url.iter().cloned().collect(),
                     )
                     .await;
-                    let handle = crate::runtime::runtime().spawn(run_git_step_within(
+                    let handle = crate::runtime::runtime().spawn(crate::gitstream::run(
                         program,
                         args,
                         envs,
                         SUBMODULE_SETUP_TIMEOUT,
+                        said.clone(),
                     ));
                     let failure = match handle.await {
-                        Ok(Ok(_)) => None,
+                        Ok(Ok(())) => None,
                         Ok(Err(reason)) => Some(reason),
                         Err(_) => Some("interrupted".to_string()),
                     };
                     if let Some(reason) = failure {
+                        taste_core::git_log::note(&format!("failed: {reason}"));
                         events.publish(Event::Toast(format!(
-                            "setting up the submodule {} failed: {reason}",
+                            "setting up the submodule {} failed: {reason} (see the Git log)",
                             setup.path.display()
                         )));
+                    } else {
+                        taste_core::git_log::note("done");
                     }
                 }
+                round += 1;
             }
             let Some(tree) = weak.upgrade() else { return };
             tree.submodule_busy.set(false);
             button_idle(&tree.submodule_bar.button);
             tree.submodule_bar.button.set_sensitive(true);
+            tree.submodule_bar.end(&tree.submodule_setup.borrow());
             tree.refresh_status();
         });
     }
@@ -11811,14 +11888,16 @@ impl FileTree {
         }
         let rows = self.rows.borrow();
         for (path, handle) in rows.iter() {
-            if handle.is_dir {
+            // A row the list recycled away keeps its handle until a prune,
+            // and its widgets with it: nothing to show it on.
+            if handle.is_dir || handle.badge.upgrade().is_none() {
                 continue;
             }
             let Some(rel) = self.repo_relative(path) else {
                 continue;
             };
             let (was, now) = (before.get(&rel), files.get(&rel));
-            if was.is_some() || now.is_some() {
+            if (was.is_some() || now.is_some()) && was != now {
                 let rest = self.status_at_rest(&rel, handle.state.get(), false);
                 handle.show_mark(now, rest.as_deref());
             }
@@ -11826,9 +11905,20 @@ impl FileTree {
         // ...and the changed files' lists, where the same files are rows.
         for (rel, row) in self.changed_rows.borrow().iter() {
             let (was, now) = (before.get(rel), files.get(rel));
-            if was.is_some() || now.is_some() {
+            if (was.is_some() || now.is_some()) && was != now {
                 row.mark.show(now, None);
             }
+        }
+        drop(rows);
+        // The set this one replaces is freed off the main thread when it is
+        // big: a sync of a checkout whose submodules hold a hundred thousand
+        // files publishes every one of them five times a second, and freeing
+        // each set's paths here held the main thread for one to two and a
+        // half seconds at a time, the window unusable until the sync ended
+        // (busybar-sidecar, 2026-12-13, sampled with perf: `free` most of
+        // the main thread's time).
+        if before.len() > 1000 {
+            crate::runtime::runtime().spawn_blocking(move || drop(before));
         }
     }
 

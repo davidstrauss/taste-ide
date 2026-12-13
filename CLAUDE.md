@@ -297,7 +297,15 @@ the tree and, with `TASTE_PROBE_VIEW=dirty`, in the changed files' lists;
 `TASTE_PROBE_SUBMODULES=tpl:clone,ext/lib:behind` poses the file tree's
 submodule banner (`submodule_bar.rs`) for those submodules (`clone`,
 `fetch`, or `behind`), since the folder a probe opens has none — with
-`TASTE_PROBE_VIEW=dirty` for the pane's geometry in the dump;
+`TASTE_PROBE_VIEW=dirty` for the pane's geometry in the dump, and
+`TASTE_PROBE_SUBMODULE_PROGRESS="3/16:ext/lib:Receiving objects:  42%
+(1234/2938), 3.1 MiB | 2.2 MiB/s"` poses that banner as a running setup
+draws it — its sentence "Setting up 3 of 16: ext/lib" over git's last
+line, dim and on one line, the Set Up button on its spinner and the Show
+Log button beside it (`again:` before the step poses a later pass,
+"Moving forward"), with nothing run behind it — and
+`TASTE_PROBE_GITLOG=1` opens the Git log's tab on a clone's few lines, its
+progress bar drawn over itself (`taste_core::git_log`);
 `TASTE_PROBE_MERGED=contained` (or `equivalent`, `gone`) poses the file
 tree's banner for a branch already in the default branch
 (`merged_bar.rs`, `taste_git::merged`), with its Switch to main, since the

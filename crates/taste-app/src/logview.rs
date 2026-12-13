@@ -43,6 +43,10 @@ pub enum LogKind {
     /// (`EnvironmentRegistry::vm_log_tail`). Per environment in name, per
     /// VM in fact — every environment in one VM shows the same story.
     Vm,
+    /// The git the IDE runs on this host with the user's keys: what a
+    /// submodule's setup says while it clones and fetches
+    /// (`taste_core::git_log`), which a banner's spinner never could.
+    Git,
     /// The IDE's own log: GLib/GTK warnings and the app's tracing, what
     /// `ide_app_log` serves to agents.
     Ide,
@@ -52,13 +56,16 @@ impl LogKind {
     /// Every log, in the order the tree lists them: from the deepest
     /// layer under the desktop running the IDE to the shallowest — what
     /// the container's own process writes, then the container's build and
-    /// lifecycle, then the VM the container is in, then the IDE itself
-    /// (David, 2026-09-21: "The order will be from deepest to shallowest
-    /// from the desktop system running the IDE").
-    pub const ALL: [LogKind; 4] = [
+    /// lifecycle, then the VM the container is in, then the git the IDE
+    /// runs on the host itself, then the IDE (David, 2026-09-21: "The
+    /// order will be from deepest to shallowest from the desktop system
+    /// running the IDE"). The git runs beside the IDE, on the host, and
+    /// is the IDE's to run, so it sits just before the IDE's own log.
+    pub const ALL: [LogKind; 5] = [
         LogKind::Container,
         LogKind::Environment,
         LogKind::Vm,
+        LogKind::Git,
         LogKind::Ide,
     ];
 
@@ -68,6 +75,7 @@ impl LogKind {
             LogKind::Environment => "Environment Build",
             LogKind::Container => "Environment Runtime",
             LogKind::Vm => "Virtual Machine",
+            LogKind::Git => "Git",
             LogKind::Ide => "Taste IDE",
         }
     }
@@ -78,6 +86,7 @@ impl LogKind {
             LogKind::Environment => "Container build and lifecycle",
             LogKind::Container => "What happens in the container",
             LogKind::Vm => "The VM's provisioning and boot console",
+            LogKind::Git => "Fetches and submodule setup in this folder, with your keys",
             LogKind::Ide => "The app's own warnings and tracing",
         }
     }
@@ -93,6 +102,7 @@ impl LogKind {
             LogKind::Environment => "taste-build-symbolic",
             LogKind::Container => "media-playback-start-symbolic",
             LogKind::Vm => "computer-symbolic",
+            LogKind::Git => "network-transmit-receive-symbolic",
             LogKind::Ide => "taste-ide-symbolic",
         }
     }
@@ -103,6 +113,7 @@ impl LogKind {
             LogKind::Environment => "environment",
             LogKind::Container => "container",
             LogKind::Vm => "vm",
+            LogKind::Git => "git",
             LogKind::Ide => "ide",
         }
     }
@@ -110,7 +121,7 @@ impl LogKind {
     /// Whether this log is one per environment (the tree shows the
     /// selected environment's) or one for the whole IDE.
     pub fn per_environment(self) -> bool {
-        !matches!(self, LogKind::Ide)
+        !matches!(self, LogKind::Git | LogKind::Ide)
     }
 }
 

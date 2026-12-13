@@ -14,7 +14,7 @@
 //! Just show it in the tooltip for the circle"). What it is told comes from
 //! `taste_devcontainer::transfers` through `taste_core::Event::SyncFiles`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::glib;
@@ -34,6 +34,13 @@ pub struct SyncMark {
     drawn: Rc<RefCell<Option<SyncFile>>>,
     /// The row the words must fit in beside everything else on it.
     row: Rc<RefCell<glib::WeakRef<gtk::Widget>>>,
+    /// The last answer to whether the words fit, and what it was for: the
+    /// row's width and the words' length. Measuring a row is a size request
+    /// of all of it, and a transfer's numbers change every tick for every
+    /// file it carries, so a measure per row per tick held the main thread
+    /// for seconds at a time under a sync of hundreds of files (2026-12-13).
+    /// The words are tabular figures, so the same length is the same width.
+    fit: Rc<Cell<Option<(i32, usize, bool)>>>,
 }
 
 impl SyncMark {
@@ -63,22 +70,24 @@ impl SyncMark {
         widget.append(&rest);
         let drawn: Rc<RefCell<Option<SyncFile>>> = Rc::default();
         let row: Rc<RefCell<glib::WeakRef<gtk::Widget>>> = Rc::default();
+        let fit: Rc<Cell<Option<(i32, usize, bool)>>> = Rc::default();
         {
             let drawn = drawn.clone();
-            let (row, text) = (row.clone(), text.clone());
+            let (row, text, fit) = (row.clone(), text.clone(), fit.clone());
             ring.set_draw_func(move |area, cr, width, height| {
                 let _doing = crate::stall::doing(|| "drawing a file's sync ring".into());
                 if let Some(file) = drawn.borrow().as_ref() {
                     draw(area, cr, width, height, file);
                 }
                 // A row resized since the words were placed: settled after
-                // this frame, never during it.
+                // this frame, never during it. Only a new width or a new
+                // length of words is measured again.
                 if let Some(row) = row.borrow().upgrade() {
-                    if words_fit(&row, &text) != Some(text.is_visible()) {
-                        let (row, text) = (row.downgrade(), text.clone());
+                    if fits_cached(&row, &text, &fit) != Some(text.is_visible()) {
+                        let (row, text, fit) = (row.downgrade(), text.clone(), fit.clone());
                         glib::idle_add_local_once(move || {
                             if let Some(row) = row.upgrade() {
-                                place_words(&row, &text);
+                                place_words(&row, &text, &fit);
                             }
                         });
                     }
@@ -92,6 +101,7 @@ impl SyncMark {
             text,
             drawn,
             row,
+            fit,
         }
     }
 
@@ -121,7 +131,7 @@ impl SyncMark {
                 self.widget.set_tooltip_text(None);
                 self.widget.set_visible(true);
                 match self.row.borrow().upgrade() {
-                    Some(row) => place_words(&row, &self.text),
+                    Some(row) => place_words(&row, &self.text, &self.fit),
                     None => self.text.set_visible(true),
                 }
             }
@@ -156,10 +166,29 @@ fn words_fit(row: &gtk::Widget, text: &gtk::Label) -> Option<bool> {
     Some(needed <= width)
 }
 
+/// [`words_fit`], measured again only when the row's width or the words'
+/// length has changed since the answer `fit` holds.
+fn fits_cached(
+    row: &gtk::Widget,
+    text: &gtk::Label,
+    fit: &Cell<Option<(i32, usize, bool)>>,
+) -> Option<bool> {
+    let width = row.width();
+    let length = text.label().chars().count();
+    if let Some((was_width, was_length, fits)) = fit.get() {
+        if was_width == width && was_length == length {
+            return Some(fits);
+        }
+    }
+    let fits = words_fit(row, text)?;
+    fit.set(Some((width, length, fits)));
+    Some(fits)
+}
+
 /// The words shown when they fit and dropped when they do not; shown until
 /// the row has a width to say.
-fn place_words(row: &gtk::Widget, text: &gtk::Label) {
-    let fits = words_fit(row, text).unwrap_or(true);
+fn place_words(row: &gtk::Widget, text: &gtk::Label, fit: &Cell<Option<(i32, usize, bool)>>) {
+    let fits = fits_cached(row, text, fit).unwrap_or(true);
     if text.is_visible() != fits {
         text.set_visible(fits);
     }

@@ -42,6 +42,7 @@ mod filetree;
 mod fleet;
 mod gadget;
 mod gauge;
+mod gitstream;
 mod glycin;
 #[cfg(test)]
 mod gtk_test;

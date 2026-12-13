@@ -528,6 +528,28 @@ folder replica go through `cli::Git` since (constrained, `flatpak-spawn`
 inside the Flatpak, confined when held). Keep any new host git on
 `cli::Git`.
 
+**For every stream, 2026-12-13:**
+- **VM priority.** Every VM unit runs at `CPUWeight=20` and `IOWeight=20`
+  (`provision::VM_WEIGHT`), against the 100 of the user's other units: a
+  weight, not a cap. David: "The IDE VMs should generally have lower
+  priority than my desktop."
+- **Container size.** Agents are now told a container's size is
+  `hostRequirements` (4 GiB and one CPU per GiB when it asks for none),
+  and to raise it and reload (`GUIDANCE_REVISION` 40). An `ide_exec` killed
+  by SIGKILL says so (`exec::killed`).
+- **Submodule setup** streams git through `gitstream.rs` into a new Git
+  log (`LogKind::Git`, `taste_core::git_log`), with progress on its banner.
+- **The merged-branch banner** stays quiet for a branch that began inside
+  the default branch and has nothing of its own
+  (`GitWorkspace::started_inside`, read from the reflogs).
+- **A sync of ~100k files** published every file five times a second, and
+  the file tree freed each old set on the main thread. It now frees it off
+  the thread and skips unchanged rows, and `SyncMark` caches its fit.
+- **The sync's own cost is being worked on next,** in two phases: from the
+  research at `docs/spikes/sync-cost.md` once it is written, then
+  skipping quiet submodules. Coordinate before touching peer.rs,
+  keeper.rs's `treeWatch`, or transfers.rs.
+
 **For every stream, 2026-12-12:** safe mode restricts no writes, the
 user's or the agent's: `policy::write_allowed(root, path)` takes no mode,
 `textfile::save`/`save_via` and `AgentClient::spawn` lost their

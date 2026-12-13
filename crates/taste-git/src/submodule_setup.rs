@@ -148,12 +148,24 @@ impl GitWorkspace {
         match setup.need {
             SubmoduleNeed::Clone => {
                 let mut args = self.align_args();
+                // `--progress` because git reports progress only to a terminal
+                // unless told to, and this runs with its stderr piped: the
+                // banner and the Git log read the clone's progress from it.
                 args.extend(
-                    ["submodule", "update", "--init", "--recursive", "--", path].map(String::from),
+                    [
+                        "submodule",
+                        "update",
+                        "--progress",
+                        "--init",
+                        "--recursive",
+                        "--",
+                        path,
+                    ]
+                    .map(String::from),
                 );
                 Some(self.git_command_owned(args))
             }
-            SubmoduleNeed::Fetch => self.submodule_fetch_command(&setup.path),
+            SubmoduleNeed::Fetch => self.submodule_fetch_args(&setup.path, true),
             SubmoduleNeed::Advance => {
                 let inner = GitWorkspace::open_at(&self.workdir.join(path))?;
                 let pin = setup.pin.to_string();
@@ -174,9 +186,20 @@ impl GitWorkspace {
     /// parent's host is reached in the parent's scheme ([`crate::transport`]).
     /// `None` when it is not cloned.
     pub fn submodule_fetch_command(&self, path: &Path) -> Option<(String, Vec<String>)> {
+        self.submodule_fetch_args(path, false)
+    }
+
+    /// [`Self::submodule_fetch_command`], asking for git's progress when
+    /// `progress`: the setup's, whose output is read as it comes. The
+    /// background fetches keep their quiet stderr.
+    fn submodule_fetch_args(&self, path: &Path, progress: bool) -> Option<(String, Vec<String>)> {
         let inner = GitWorkspace::open_at(&self.workdir.join(path))?;
         let mut args = self.align_args();
-        args.extend(["fetch", "--all", "--prune"].map(String::from));
+        args.push("fetch".to_string());
+        if progress {
+            args.push("--progress".to_string());
+        }
+        args.extend(["--all", "--prune"].map(String::from));
         Some(inner.git_command_owned(args))
     }
 }
@@ -339,6 +362,32 @@ mod tests {
             let (_, fetch) = folder.fetch_all_command();
             assert!(fetch.contains(&rewrite), "{fetch:?}");
         }
+    }
+
+    /// Git reports progress only to a terminal unless asked, and the setup
+    /// runs with its output piped to the banner and the Git log, so its
+    /// clone and its fetch ask; the background fetches, whose output nobody
+    /// reads as it comes, do not.
+    #[test]
+    fn the_setups_clone_and_fetch_ask_for_progress_and_the_background_fetch_does_not() {
+        let format = crate::cli::fixtures::FORMATS[0];
+        let dir = tempfile::tempdir().unwrap();
+        cloned_without_submodules(dir.path(), format);
+        let folder_dir = dir.path().join("folder");
+        let folder = GitWorkspace::discover(&folder_dir).unwrap();
+        let needs = folder.submodules_to_set_up();
+        assert_eq!(needs[0].need, SubmoduleNeed::Clone);
+        let (_, clone) = folder.submodule_setup_command(&needs[0]).unwrap();
+        assert!(clone.contains(&"--progress".to_string()), "{clone:?}");
+        run((String::from("git"), clone));
+        let fetch_need = SubmoduleSetup {
+            need: SubmoduleNeed::Fetch,
+            ..needs[0].clone()
+        };
+        let (_, fetch) = folder.submodule_setup_command(&fetch_need).unwrap();
+        assert!(fetch.contains(&"--progress".to_string()), "{fetch:?}");
+        let (_, quiet) = folder.submodule_fetch_command(&needs[0].path).unwrap();
+        assert!(!quiet.contains(&"--progress".to_string()), "{quiet:?}");
     }
 
     #[test]

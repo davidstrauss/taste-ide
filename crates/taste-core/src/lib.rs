@@ -21,6 +21,7 @@ pub mod environment;
 pub mod event;
 pub mod exec;
 pub mod files;
+pub mod git_log;
 pub mod ide_state;
 pub mod imageless;
 pub mod instance;
