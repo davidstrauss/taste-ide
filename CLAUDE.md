@@ -680,6 +680,13 @@ to.
   if possible before making new commits"). A rebase that would disturb
   someone's uncommitted work in the same tree waits until it is
   committed.
+  **When the user is waiting on a fix to relaunch with, the binary comes
+  before the gate.** Keep the batch small, run the touched crates' tests,
+  build `taste-app`, and say it is ready; the full gate (and the sync's
+  seeded simulation, where the sync is touched) runs after the relaunch,
+  and the commit waits for it. A large batch gated whole before anything
+  is usable is the wrong order (David, 2026-12-13: "Can you not figure
+  this out with a much smaller batch?" … "much better").
   **Other agents are working on other machines**, and `docs/WORKING.md` is
   the only way you see them. Read it after every rebase. Keep your stream's
   section current in the same commits as the work, especially where your

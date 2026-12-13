@@ -328,10 +328,41 @@ fn git_streaming(
         bail!(
             "git {}: {}",
             args.first().map(String::as_str).unwrap_or_default(),
-            said.join("\n")
+            git_reason(&said)
         );
     }
     Ok(())
+}
+
+/// What a failed transfer said that is the reason, from what it printed
+/// that was not progress: the refusals, the errors, and the rejected refs,
+/// each once, without git's account of what it packed and of every ref
+/// that did go. A push of a few hundred remote-tracking refs into a partial
+/// clone printed its "Delta compression" and "Total" first and its reason
+/// four lines and a screen of `[new reference]` after, and the log's first
+/// line was the chatter (2026-12-13). All of it, when nothing else is left.
+fn git_reason(said: &[String]) -> String {
+    let chatter = |line: &str| {
+        let line = line.trim_start();
+        line.starts_with("Delta compression")
+            || line.starts_with("Total ")
+            || line.starts_with("To ")
+            || line.contains("[new reference]")
+            || line.contains("[new branch]")
+            || line.contains("[new tag]")
+            || line.contains("[up to date]")
+            || (line.contains("..") && line.contains(" -> ") && !line.contains('!'))
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    for line in said.iter().map(String::as_str) {
+        if !chatter(line) && !kept.contains(&line) {
+            kept.push(line);
+        }
+    }
+    if kept.is_empty() {
+        return said.join("\n");
+    }
+    kept.join("\n")
 }
 
 /// Fetch the checkout's refs at `path` in `vm` into the peer. The peer's
@@ -487,6 +518,11 @@ fn fetch_within_floor_reporting(
         })
     });
     let mut stopped = None;
+    // The disk is looked at every quarter second, but the fetch's end is
+    // waited on rather than polled for: a sleep between polls made every
+    // fetch take a quarter second at least, and a pass of a parent with
+    // 26 submodules made 53 of them (2026-12-13, docs/spikes/sync-cost.md).
+    let exited = ExitWatch::new(&child);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -507,7 +543,7 @@ fn fetch_within_floor_reporting(
         {
             let _ = child.kill();
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        exited.wait(std::time::Duration::from_millis(250));
     };
     let stderr = stderr
         .and_then(|reader| reader.join().ok())
@@ -522,6 +558,44 @@ fn fetch_within_floor_reporting(
         bail!("git fetch: {}", stderr.trim());
     }
     Ok(())
+}
+
+/// A child's exit, waited on with a timeout: its pidfd polled, which wakes
+/// the moment it exits, or — on a kernel without pidfds — a plain sleep
+/// of the timeout. It never reaps the child, so `try_wait` after it is
+/// still the one that does, and a pid reused after that is never touched.
+struct ExitWatch(Option<std::os::fd::OwnedFd>);
+
+impl ExitWatch {
+    fn new(child: &std::process::Child) -> Self {
+        use std::os::fd::FromRawFd;
+        // SAFETY: pidfd_open takes a pid and flags and returns a new file
+        // descriptor or -1; the child is ours and not yet reaped.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
+        // SAFETY: a non-negative return is a descriptor this process owns
+        // and nothing else holds.
+        Self((fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) }))
+    }
+
+    /// Until the child exits or `timeout` passes, whichever is first.
+    fn wait(&self, timeout: std::time::Duration) {
+        use std::os::fd::AsRawFd;
+        let Some(fd) = &self.0 else {
+            std::thread::sleep(timeout);
+            return;
+        };
+        let mut poll = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, valid for the call.
+        let ready = unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as i32) };
+        if ready < 0 {
+            // Interrupted, or refused: fall back on the sleep, never a spin.
+            std::thread::sleep(timeout);
+        }
+    }
 }
 
 /// The packs a stopped fetch was receiving (`objects/pack/tmp_pack_*`)
@@ -2048,25 +2122,18 @@ fn checkout_git_dir(files: &Files, path: &Path) -> PathBuf {
 /// Pushed only when they have changed since the last push, which a mark in
 /// the clone's own git directory remembers, so a sync that moves no ref
 /// opens no connection for it.
+///
+/// A push that failed is remembered by the same mark, against the same
+/// refs, and not tried again until they change: into a copy of Personal's
+/// that is a partial clone, git sends no object the copy says it can
+/// reach, the copy finds it lacks them and cannot fetch them from inside
+/// the push's quarantine, and four nested submodules' pushes were packed,
+/// sent, and refused on every pass, minutes of each (2026-12-13,
+/// docs/spikes/sync-cost.md). Said once, with git's reason, when it fails.
 fn share_submodule_remotes(clone: &Path, vm: &Vm, keys: &Keys, there: &Path) -> Result<()> {
     use std::hash::{Hash, Hasher};
-    let git = |args: &[&str]| -> Result<String> {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(clone)
-            .args(args)
-            .output()
-            .context("running git")?;
-        if !out.status.success() {
-            bail!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    let refs = git(&[
+    let git = taste_git::cli::Git::exactly(clone, None);
+    let refs = git.text(&[
         "for-each-ref",
         "--format=%(objectname) %(refname)",
         "refs/remotes",
@@ -2077,17 +2144,39 @@ fn share_submodule_remotes(clone: &Path, vm: &Vm, keys: &Keys, there: &Path) -> 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (refs.as_str(), there).hash(&mut hasher);
     let print = format!("{:016x}", hasher.finish());
+    let failed = format!("failed {print}");
     let mark =
-        PathBuf::from(git(&["rev-parse", "--absolute-git-dir"])?).join("taste/remotes-shared");
-    if std::fs::read_to_string(&mark).ok().as_deref() == Some(print.as_str()) {
-        return Ok(());
+        PathBuf::from(git.text(&["rev-parse", "--absolute-git-dir"])?).join("taste/remotes-shared");
+    match std::fs::read_to_string(&mark).ok() {
+        Some(last) if last == print => return Ok(()),
+        Some(last) if last == failed => {
+            tracing::debug!(
+                "{}'s fetched refs went nowhere last time and have not moved since",
+                clone.display()
+            );
+            return Ok(());
+        }
+        _ => {}
     }
-    push_to_guest(clone, vm, keys, there, &[REMOTES_REFSPEC])?;
+    let pushed = push_to_guest(clone, vm, keys, there, &[REMOTES_REFSPEC]);
     if let Some(dir) = mark.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&mark, print);
-    Ok(())
+    let _ = std::fs::write(&mark, if pushed.is_ok() { &print } else { &failed });
+    pushed.map_err(|e| {
+        let said = format!("{e:#}");
+        if ["promisor", "quarantine", "missing necessary objects"]
+            .iter()
+            .any(|word| said.contains(word))
+        {
+            e.context(
+                "Personal's copy looks like a partial clone, which takes no ref whose history \
+                 it says it has without the objects it lacks; tried again when these refs move",
+            )
+        } else {
+            e.context("tried again when these refs move")
+        }
+    })
 }
 
 /// [`share_submodule_remotes`] for every submodule checked out on both
@@ -5317,5 +5406,291 @@ mod tests {
         assert!(PEER_REFSPECS.iter().all(|r| r.starts_with('+')));
         assert!(PEER_REFSPECS.iter().any(|r| r.contains("refs/taste/*")));
         assert!(PEER_REFSPECS.iter().any(|r| r.contains("refs/heads/*")));
+    }
+
+    /// The files service as a test sees it: this machine's files, each
+    /// call counted as the round trip to the keeper it would be, and every
+    /// program it runs marked as the VM's (`TASTE_PERF_SIDE=vm`), so a
+    /// `git` on the PATH that logs itself can tell the two sides apart.
+    #[derive(Debug, Default)]
+    struct CountingFiles {
+        calls: tracing_mutex::stdsync::Mutex<std::collections::BTreeMap<&'static str, usize>>,
+    }
+
+    impl CountingFiles {
+        fn count(&self, op: &'static str) {
+            *self.calls.lock().unwrap().entry(op).or_default() += 1;
+        }
+
+        fn taken(&self) -> std::collections::BTreeMap<&'static str, usize> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+
+    impl taste_core::files::RemoteFiles for CountingFiles {
+        fn describe(&self) -> String {
+            "this machine, counted".into()
+        }
+        fn stat(&self, path: &Path) -> std::io::Result<taste_core::files::Stat> {
+            self.count("stat");
+            Files::Local.stat(path)
+        }
+        fn list(&self, path: &Path) -> std::io::Result<Vec<taste_core::files::Entry>> {
+            self.count("list");
+            Files::Local.list(path)
+        }
+        fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+            self.count("read");
+            Files::Local.read(path)
+        }
+        fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.count("write");
+            Files::Local.write(path, bytes)
+        }
+        fn mkdir_all(&self, path: &Path) -> std::io::Result<()> {
+            self.count("mkdir");
+            Files::Local.mkdir_all(path)
+        }
+        fn remove(&self, path: &Path, recursive: bool) -> std::io::Result<()> {
+            self.count("remove");
+            Files::Local.remove(path, recursive)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.count("rename");
+            Files::Local.rename(from, to)
+        }
+        fn exec(
+            &self,
+            cwd: &Path,
+            argv: &[String],
+        ) -> std::io::Result<taste_core::files::ExecOutput> {
+            self.count("exec");
+            let (program, args) = argv.split_first().expect("a program");
+            let output = std::process::Command::new(program)
+                .args(args)
+                .current_dir(cwd)
+                .env("TASTE_PERF_SIDE", "vm")
+                .stdin(std::process::Stdio::null())
+                .output()?;
+            Ok(taste_core::files::ExecOutput {
+                status: output.status.code().unwrap_or(-1),
+                stdout: output.stdout,
+                stderr: output.stderr,
+            })
+        }
+    }
+
+    /// What one pass of a quiet pair costs, counted: the host's git
+    /// processes by subcommand, the VM's, the ssh connections (a fetch or a
+    /// push each), and the files service's round trips by kind. A folder
+    /// with three submodules, one of them nested in another, and Personal
+    /// holding all three, settled first, so the pass measured is one with
+    /// nothing to do — the steady state every watcher event pays for
+    /// (docs/spikes/sync-cost.md).
+    ///
+    /// `cargo test -p taste-devcontainer perf_ -- --ignored --nocapture
+    /// --test-threads=1`: it puts a logging `git` first on this process's
+    /// PATH, which no other test may share.
+    #[test]
+    #[ignore]
+    fn perf_a_quiet_pass_with_nested_submodules() {
+        let pair = Pair::new("perfpass");
+        let log = pair.dir.join("spawns.log");
+        // A `git` that says which side ran it and what it ran, then runs
+        // the real one; and an ssh that says what it carried.
+        let bin = pair.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let real = String::from_utf8(
+            std::process::Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let exe = |path: &Path, text: String| {
+            std::fs::write(path, text).unwrap();
+            std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        };
+        exe(
+            &bin.join("git"),
+            format!(
+                "#!/bin/sh\nprintf '%s git %s\\n' \"${{TASTE_PERF_SIDE:-host}}\" \"$*\" >> '{}'\n\
+                 exec '{real}' \"$@\"\n",
+                log.display()
+            ),
+        );
+        let ssh = pair.dir.join("ssh");
+        exe(
+            &ssh,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\nprintf 'ssh %s\\n' \"$last\" >> '{}'\n\
+                 TASTE_PERF_SIDE=vm exec sh -c \"$last\"\n",
+                log.display()
+            ),
+        );
+        // The three submodules' own repositories; `deep` inside `tpl`.
+        for name in ["ext", "tpl", "deep"] {
+            pair.git(".", &["init", "-q", "-b", "main", name]);
+            for n in 0..20 {
+                pair.write(name, &format!("f{n}.txt"), &format!("{name} {n}\n"));
+            }
+            pair.git(name, &["add", "-A"]);
+            pair.commit(name, name);
+        }
+        let deep = pair.dir.join("deep").display().to_string();
+        pair.git(
+            "tpl",
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &deep,
+                "deep",
+            ],
+        );
+        pair.commit("tpl", "add deep");
+        for name in ["ext", "tpl"] {
+            let url = pair.dir.join(name).display().to_string();
+            pair.git(
+                "folder",
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    &url,
+                    name,
+                ],
+            );
+        }
+        for n in 0..50 {
+            pair.write("folder", &format!("p{n}.txt"), &format!("parent {n}\n"));
+        }
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "add the submodules");
+        let recursive = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "-q",
+            "--init",
+            "--recursive",
+        ];
+        pair.git("folder", &recursive);
+        pair.git("checkout", &["pull", "-q"]);
+        pair.git("checkout", &recursive);
+        for side in [
+            "checkout",
+            "checkout/ext",
+            "checkout/tpl",
+            "checkout/tpl/deep",
+        ] {
+            pair.git(
+                side,
+                &["config", "receive.denyCurrentBranch", "updateInstead"],
+            );
+        }
+        let keys = Keys::at(pair.dir.join("keys")).with_ssh_for_tests(&ssh);
+        let vm = Vm {
+            domain: "test".into(),
+            ssh: crate::provision::SshAddr::Loopback(22),
+            workspace_root: pair.dir.join("folder"),
+            state: crate::provision::VmState::Running,
+            cloud: None,
+        };
+        let counting = std::sync::Arc::new(CountingFiles::default());
+        let files = Files::Remote(counting.clone());
+        let folder = pair.dir.join("folder");
+        let checkout = pair.dir.join("checkout");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::set_var(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        );
+        let pass = |step: &str| {
+            sync_primary_peer_with(
+                &folder,
+                &vm,
+                &keys,
+                &files,
+                &checkout,
+                None,
+                &|_, _, _| {},
+                &|_| {},
+            )
+            .unwrap_or_else(|e| panic!("{step}: {e:#}"))
+        };
+        let mut settled_after = None;
+        for n in 1..=8 {
+            let sync = pass(&format!("settling, pass {n}"));
+            if sync.sent == 0 && sync.received == 0 && sync.missed == 0 && !sync.pushed {
+                settled_after = Some(n);
+                break;
+            }
+        }
+        // Two quiet passes more, so whatever a first meeting records is
+        // recorded, then the one measured.
+        pass("quiet 1");
+        pass("quiet 2");
+        let _ = std::fs::remove_file(&log);
+        counting.taken();
+        let began = std::time::Instant::now();
+        let measured = pass("measured");
+        let took = began.elapsed();
+        std::env::set_var("PATH", path);
+        let calls = counting.taken();
+        let lines = std::fs::read_to_string(&log).unwrap_or_default();
+        // The subcommand: the first word after git's own options.
+        let mut by_side: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, usize>,
+        > = Default::default();
+        let mut ssh_carried: std::collections::BTreeMap<String, usize> = Default::default();
+        for line in lines.lines() {
+            if let Some(rest) = line.strip_prefix("ssh ") {
+                let verb = rest.split_whitespace().next().unwrap_or("?").to_string();
+                *ssh_carried.entry(verb).or_default() += 1;
+                continue;
+            }
+            let mut words = line.split_whitespace();
+            let side = words.next().unwrap_or("?").to_string();
+            words.next();
+            let mut verb = "?".to_string();
+            while let Some(word) = words.next() {
+                match word {
+                    "-c" | "-C" | "--git-dir" | "--work-tree" => {
+                        words.next();
+                    }
+                    w if w.starts_with('-') => {}
+                    w => {
+                        verb = w.to_string();
+                        break;
+                    }
+                }
+            }
+            *by_side.entry(side).or_default().entry(verb).or_default() += 1;
+        }
+        eprintln!("settled after {settled_after:?} pass(es); the measured pass: {measured:?}");
+        eprintln!("took {:.0} ms", took.as_secs_f64() * 1000.0);
+        for (side, verbs) in &by_side {
+            let total: usize = verbs.values().sum();
+            eprintln!("{side} git processes: {total} {verbs:?}");
+        }
+        eprintln!(
+            "ssh connections: {} {ssh_carried:?}",
+            ssh_carried.values().sum::<usize>()
+        );
+        eprintln!(
+            "files service round trips: {} {calls:?}",
+            calls.values().sum::<usize>()
+        );
     }
 }

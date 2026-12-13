@@ -133,14 +133,28 @@ impl GitWorkspace {
     /// this one is listed as one) is not a path of its own here. Renames
     /// are not detected, so a rename is the old path gone and the new one
     /// there.
-    fn snap_status_paths(&self) -> Result<Vec<PathBuf>> {
-        let out = self.git().run(&[
+    ///
+    /// With `quiet_submodules`, a submodule whose own working tree has
+    /// changes is not looked inside (`--ignore-submodules=dirty`): a
+    /// snapshot's tree keeps every submodule's entry as HEAD's whatever the
+    /// status says of it ([`Self::worktree_tree`]), so the walk through
+    /// each submodule's files bought nothing, and in a parent of 26
+    /// submodules and 107,000 files it was most of every pass
+    /// (2026-12-13, docs/spikes/sync-cost.md). A restore still asks
+    /// without it, since its "changes of its own" are the user's to hear
+    /// about wherever they are.
+    fn snap_status_paths(&self, quiet_submodules: bool) -> Result<Vec<PathBuf>> {
+        let mut args = vec![
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
             "--no-renames",
-        ])?;
+        ];
+        if quiet_submodules {
+            args.push("--ignore-submodules=dirty");
+        }
+        let out = self.git().run(&args)?;
         let mut paths = Vec::new();
         for record in out.split(|b| *b == 0).filter(|r| r.len() >= 4) {
             let (code, path) = record.split_at(3);
@@ -229,7 +243,7 @@ impl GitWorkspace {
         let base = self.snap_verified("HEAD^{tree}")?;
 
         let mut paths = self
-            .snap_status_paths()
+            .snap_status_paths(true)
             .context("reading status for a snapshot")?;
         // And what is ignored but syncs anyway (`crate::sync_ignored`).
         paths.extend(self.synced_ignored_files(&self.sync_rules()));
@@ -840,7 +854,7 @@ impl GitWorkspace {
         let tree = Oid::parse(&tree)?;
 
         let dirty = self
-            .snap_status_paths()
+            .snap_status_paths(false)
             .context("checking the working tree first")?;
         if mode == RestoreMode::OnlyIfClean && !dirty.is_empty() {
             bail!(
@@ -966,7 +980,7 @@ impl GitWorkspace {
             written.with_context(|| format!("writing {} from {name}", rel.display()))?;
         }
         let uncommitted = self
-            .snap_status_paths()
+            .snap_status_paths(false)
             .map(|s| s.len())
             .unwrap_or_default();
         Ok(Restored {

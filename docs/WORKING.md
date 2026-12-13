@@ -545,10 +545,17 @@ inside the Flatpak, confined when held). Keep any new host git on
 - **A sync of ~100k files** published every file five times a second, and
   the file tree freed each old set on the main thread. It now frees it off
   the thread and skips unchanged rows, and `SyncMark` caches its fit.
-- **The sync's own cost is being worked on next,** in two phases: from the
+- **The sync's own cost is being worked on,** in small batches: from the
   research at `docs/spikes/sync-cost.md` once it is written, then
   skipping quiet submodules. Coordinate before touching peer.rs,
-  keeper.rs's `treeWatch`, or transfers.rs.
+  keeper.rs's `treeWatch`, or transfers.rs. The first batch: `treeWatch`'s
+  `drop` returns at once for an unwatched path, the snapshot's status
+  ignores what is dirty inside submodules (`snap_status_paths`'
+  `quiet_submodules`), a fetch's wait ends when git exits (`ExitWatch`, a
+  pidfd), and a failed `share_submodule_remotes` is remembered against
+  its refs and said with git's real reason.
+  `peer::tests::perf_a_quiet_pass_with_nested_submodules` counts one quiet
+  pass's cost.
 
 **For every stream, 2026-12-12:** safe mode restricts no writes, the
 user's or the agent's: `policy::write_allowed(root, path)` takes no mode,

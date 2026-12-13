@@ -153,10 +153,18 @@ const pushFrom=(id,kind,src)=>{src.on('data',d=>{for(let i=0;i<d.length;i+=CHUNK
 // directory's watch names its children whatever happens to them. A
 // directory that appears is watched and its contents announced, since they
 // may have been made before its watch was; one that goes is let go.
+//
+// A directory is watched only once its parent is (`add` walks down from the
+// root, and `drop` lets a directory's whole subtree go with it), so a path
+// that is not watched itself has nothing watched beneath it: `drop` answers
+// such a path at once. It is asked about every file a `rename` event names
+// — every file made, removed, or renamed — and once scanned every watched
+// directory for each, which a build writing in a tree of 17,000 directories
+// made a core's work (2026-12-13, docs/spikes/sync-cost.md).
 function treeWatch(root,emit,onError){
   const dirs=new Map();
   const under=(rel,name)=>rel?rel+'/'+name:name;
-  const drop=(rel)=>{for(const [k,v] of dirs){if(k===rel||k.startsWith(rel+'/')){v.w.close();dirs.delete(k)}}};
+  const drop=(rel)=>{if(!dirs.has(rel))return;for(const [k,v] of dirs){if(k===rel||k.startsWith(rel+'/')){v.w.close();dirs.delete(k)}}};
   const add=(rel,announce)=>{
     const abs=rel?path.join(root,rel):root;
     let st;try{st=fs.lstatSync(abs)}catch(e){if(!rel)throw e;return}
