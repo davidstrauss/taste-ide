@@ -7156,14 +7156,6 @@ fn carry_stashes_in(files: &Files, path: &Path, bundle: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Where a checkout is built before it takes its place: `<path>.placing`,
-/// renamed over `path` only once it is whole ([`put_in_place`]). Built in
-/// place, a placement cut off midway — the IDE closed, the host lost
-/// power — left a repository there that every later start took for the
-/// checkout: the primary's synced with an empty Personal for good, and an
-/// agent environment's was refused as "already exists" at every retry
-/// (2026-10-22's audit).
-
 /// How the placement left the folder and the checkout
 /// ([`EnvironmentRegistry::place_primary_with`]).
 enum Landing {
@@ -7175,6 +7167,13 @@ enum Landing {
     Seeded,
 }
 
+/// Where a checkout is built before it takes its place: `<path>.placing`,
+/// renamed over `path` only once it is whole ([`put_in_place`]). Built in
+/// place, a placement cut off midway — the IDE closed, the host lost
+/// power — left a repository there that every later start took for the
+/// checkout: the primary's synced with an empty Personal for good, and an
+/// agent environment's was refused as "already exists" at every retry
+/// (2026-10-22's audit).
 fn staging_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".placing");

@@ -2441,7 +2441,7 @@ impl Supervisor {
                 while running.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                     ticks += 1;
-                    if ticks % 4 == 0 && running.load(Ordering::SeqCst) {
+                    if ticks.is_multiple_of(4) && running.load(Ordering::SeqCst) {
                         self.publish_catch_up();
                     }
                 }
