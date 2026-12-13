@@ -46,9 +46,9 @@ struct JobState {
 }
 
 struct Job {
-    /// The resolved command line, echoed back so the agent can see what
-    /// actually ran — `podman exec …` and all.
-    command: String,
+    /// The line as the agent wrote it, which is how a roster names the job
+    /// to the agent that started it ([`Jobs::running`]).
+    display: String,
     state: Arc<Mutex<JobState>>,
     /// Fires on completion; `ide_exec` waits on it instead of polling.
     done: Arc<tokio::sync::Notify>,
@@ -79,7 +79,6 @@ fn missing_workdir(stderr: &str) -> Option<String> {
 /// report.
 #[derive(Debug)]
 pub struct Snapshot {
-    pub command: String,
     pub stdout: String,
     pub stderr: String,
     pub exit_code: Option<i32>,
@@ -132,10 +131,6 @@ impl Jobs {
                  agent commands never run unconfined on the host"
             );
         }
-        let command = std::iter::once(spec.program.clone())
-            .chain(spec.args.iter().cloned())
-            .collect::<Vec<_>>()
-            .join(" ");
         let mut child = tokio::process::Command::new(&spec.program)
             .args(&spec.args)
             .stdin(std::process::Stdio::null())
@@ -157,9 +152,8 @@ impl Jobs {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
 
         // The console's mirror of this job. It gets the command the AGENT
-        // asked for, not the `podman exec --env …` wrapper in `command`
-        // above: that string exists so the agent can see what really ran,
-        // and it is noise in a tab title.
+        // asked for, not the `podman exec --env …` wrapper in `spec`: that
+        // line is noise in a tab title, and in an agent's result.
         let shell = self.mirror.as_ref().map(|(roster, env)| {
             let control: Arc<dyn ShellControl> = Arc::new({
                 let kill = kill.clone();
@@ -234,7 +228,7 @@ impl Jobs {
         self.inner.lock().unwrap().insert(
             id,
             Job {
-                command,
+                display: display.to_string(),
                 state,
                 done,
                 kill,
@@ -242,6 +236,27 @@ impl Jobs {
             },
         );
         Ok(id)
+    }
+
+    /// The handles still running, each with the line the agent ran, in
+    /// handle order: what `wait` offers an agent that named one that is not
+    /// there. Takes the registry's lock and then each job's one at a time,
+    /// never both together (see [`Self::finished`]).
+    pub fn running(&self) -> Vec<(u64, String)> {
+        let live: Vec<(u64, String, Arc<Mutex<JobState>>)> = self
+            .inner
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, job)| (*id, job.display.clone(), job.state.clone()))
+            .collect();
+        let mut running: Vec<(u64, String)> = live
+            .into_iter()
+            .filter(|(_, _, state)| state.lock().unwrap().exit_code.is_none())
+            .map(|(id, display, _)| (id, display))
+            .collect();
+        running.sort_by_key(|(id, _)| *id);
+        running
     }
 
     /// Whether the job has exited, without collecting it; an error for a
@@ -269,10 +284,10 @@ impl Jobs {
     /// way. A finished job is dropped from the registry on the way out —
     /// its output is in the snapshot, and nothing else will ever read it.
     pub async fn wait(&self, id: u64, timeout: std::time::Duration) -> Result<Snapshot> {
-        let (state, done, command) = {
+        let (state, done) = {
             let jobs = self.inner.lock().unwrap();
             let job = jobs.get(&id).with_context(|| unknown_handle(id, &jobs))?;
-            (job.state.clone(), job.done.clone(), job.command.clone())
+            (job.state.clone(), job.done.clone())
         };
         // Register interest BEFORE checking, or a job that finishes in
         // between leaves this waiting for a notification already sent.
@@ -284,7 +299,6 @@ impl Jobs {
             let state = state.lock().unwrap();
             let stderr = state.stderr.render();
             Snapshot {
-                command,
                 failure: state.failure.clone().or_else(|| missing_workdir(&stderr)),
                 stdout: state.stdout.render(),
                 stderr,

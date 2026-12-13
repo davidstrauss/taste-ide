@@ -1156,6 +1156,25 @@ impl TaskBoard {
             .map(|adhoc| adhoc.description().to_string())
     }
 
+    /// What is running in `env` now, by name, with the agent's description
+    /// for an ad hoc run: the list `wait` offers an agent that named a task
+    /// that is not there. Sorted by name.
+    pub fn running(&self, env: &EnvironmentId) -> Vec<(String, Option<String>)> {
+        let runs = self.runs.lock().unwrap();
+        let mut found: Vec<(String, Option<String>)> = runs
+            .iter()
+            .filter(|((at, _), run)| at == env && run.state == RunState::Running)
+            .map(|((_, name), run)| {
+                (
+                    name.clone(),
+                    run.adhoc.as_ref().map(|a| a.description().to_string()),
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
     /// `env`'s ad hoc runs, the newest first.
     pub fn adhoc_runs(&self, env: &EnvironmentId) -> Vec<AdhocRun> {
         let runs = self.runs.lock().unwrap();

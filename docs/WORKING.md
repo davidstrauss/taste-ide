@@ -443,6 +443,34 @@ found". Three changes:
   a build, with both paths named, and the baseline follows.
 - `ide_exec` says what crun's `chdir` error means (`exec::missing_workdir`).
 
+A sixth, 2026-12-12, from the bandit project's agent's list of what
+slowed it down:
+- `ide_exec`'s results no longer carry the resolved `podman exec` line,
+  a kilobyte of wrapper in every result (`Snapshot.command` and
+  `Job.command` are gone).
+- `ide_exec` runs a command line in bash when the container has it, sh
+  otherwise, decided in the container: the foreground's `sh -c` prelude
+  ends in `exec bash -c "$1"`, and the task wrapper's `--taste-run` and
+  `--taste-watch` spawn bash when they find it. Its ide_exec description
+  says so.
+- `ide_search` takes `include` and `exclude` globs, `.gitignore`-style
+  (`taste_core::search::PathFilter`), on both the host's walk and the
+  VM's `rg` output.
+- `wait` and `task_output` take a running task's exact description as
+  well as its id, and a refusal lists what is running now (`running_now`,
+  `TaskBoard::running`, `Jobs::running`). Its "waits don't survive an IDE
+  update" was not that: both refusals in its record came from `wait`
+  called in the same batch as the `ide_exec` that would return the id,
+  with an id it had made up. `wait`'s description and the guidance's
+  WAITING paragraph now say to wait after that answer arrives
+  (`GUIDANCE_REVISION` 38).
+- `ide_open_file` says it plays audio and video, ignored files included,
+  and `ide_read_file` that a spectrogram rendered in the container can be
+  looked at.
+- Its "poll this URL" task is a proposal, docs/spikes/polled-tasks.md:
+  `task_monitor` already polls with a shell loop, and what is missing is
+  the row's latest line and an `until` that ends a watch.
+
 **For the others:** what the IDE reads from an agent is still v1, and stays
 so: under v2 the host's bridge makes it. A v2 message the bridge has no
 mapping for is dropped there. If you add a match on a new v1 update in the

@@ -748,8 +748,73 @@ pub fn search_via_until(
     max_hits: usize,
     stop: &dyn Fn() -> bool,
 ) -> Vec<SearchHit> {
+    search_via_filtered(files, root, query, max_hits, &PathFilter::default(), stop)
+}
+
+/// Which checkout-relative paths a search may report: an `include` glob a
+/// path must match and an `exclude` glob it must not, both in `.gitignore`
+/// syntax, which is what `rg --glob` and every agent's habit already speak
+/// (`src/**/*.rs` is anchored to the checkout, `Cargo.lock` matches at any
+/// depth, a trailing `/` names a folder). It is applied where the paths are
+/// known and BEFORE hits are counted against a page, so a filtered search
+/// is a page of what was asked for, not a page of everything with some
+/// removed: in [`search`]'s walk on this host, and in [`parse_rg_hits`]
+/// over `rg`'s output beside a remote checkout, which one rule serves
+/// identically on both sides.
+#[derive(Default)]
+pub struct PathFilter {
+    include: Option<ignore::gitignore::Gitignore>,
+    exclude: Option<ignore::gitignore::Gitignore>,
+}
+
+impl PathFilter {
+    /// A filter from the two globs; blank ones are no filter. A glob that
+    /// does not parse is an error saying which, for the agent to read.
+    pub fn new(include: Option<&str>, exclude: Option<&str>) -> Result<Self, String> {
+        let build = |name: &str, glob: Option<&str>| {
+            let Some(glob) = glob.map(str::trim).filter(|g| !g.is_empty()) else {
+                return Ok(None);
+            };
+            let mut builder = ignore::gitignore::GitignoreBuilder::new("");
+            builder
+                .add_line(None, glob)
+                .map_err(|e| format!("`{name}` is not a glob ({glob}): {e}"))?;
+            builder
+                .build()
+                .map(Some)
+                .map_err(|e| format!("`{name}` is not a glob ({glob}): {e}"))
+        };
+        Ok(Self {
+            include: build("include", include)?,
+            exclude: build("exclude", exclude)?,
+        })
+    }
+
+    /// Whether a hit in `relative` (a path inside the checkout) is wanted.
+    pub fn allows(&self, relative: &Path) -> bool {
+        let hit = |glob: &ignore::gitignore::Gitignore| {
+            glob.matched_path_or_any_parents(relative, false)
+                .is_ignore()
+        };
+        self.include.as_ref().is_none_or(hit) && !self.exclude.as_ref().is_some_and(hit)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.include.is_none() && self.exclude.is_none()
+    }
+}
+
+/// [`search_via_until`] through a [`PathFilter`].
+pub fn search_via_filtered(
+    files: &crate::files::Files,
+    root: &Path,
+    query: &str,
+    max_hits: usize,
+    filter: &PathFilter,
+    stop: &dyn Fn() -> bool,
+) -> Vec<SearchHit> {
     if files.is_local() {
-        return search(root, query, max_hits);
+        return search_filtered(root, query, max_hits, filter);
     }
     if query.is_empty() {
         return Vec::new();
@@ -775,13 +840,23 @@ pub fn search_via_until(
     .map(str::to_string)
     .collect();
     match files.exec_until(root, &argv, stop) {
-        Ok(out) => parse_rg_hits(root, &out.stdout_utf8(), max_hits),
+        Ok(out) => parse_rg_hits_filtered(root, &out.stdout_utf8(), max_hits, filter),
         Err(_) => Vec::new(),
     }
 }
 
 /// `rg --no-heading --line-number` output, as hits: `./path:line:text`.
 pub fn parse_rg_hits(root: &Path, stdout: &str, max_hits: usize) -> Vec<SearchHit> {
+    parse_rg_hits_filtered(root, stdout, max_hits, &PathFilter::default())
+}
+
+/// [`parse_rg_hits`], keeping only the paths `filter` allows.
+pub fn parse_rg_hits_filtered(
+    root: &Path,
+    stdout: &str,
+    max_hits: usize,
+    filter: &PathFilter,
+) -> Vec<SearchHit> {
     let mut hits = Vec::new();
     for line in stdout.lines() {
         let Some((path, rest)) = line.split_once(':') else {
@@ -793,6 +868,10 @@ pub fn parse_rg_hits(root: &Path, stdout: &str, max_hits: usize) -> Vec<SearchHi
         let Ok(number) = number.parse::<u32>() else {
             continue;
         };
+        if !filter.is_empty() && !filter.allows(Path::new(path.strip_prefix("./").unwrap_or(path)))
+        {
+            continue;
+        }
         let mut display: String = text.trim().chars().take(MAX_LINE_DISPLAY).collect();
         if text.trim().chars().count() > MAX_LINE_DISPLAY {
             display.push('…');
@@ -918,6 +997,16 @@ pub fn group_rg_matches(root: &Path, stdout: &str, per_file: usize) -> Vec<FileM
 
 /// Search the workspace by walking it. Returns at most `max_hits` hits.
 pub fn search(root: &Path, query: &str, max_hits: usize) -> Vec<SearchHit> {
+    search_filtered(root, query, max_hits, &PathFilter::default())
+}
+
+/// [`search`], keeping only the paths `filter` allows.
+pub fn search_filtered(
+    root: &Path,
+    query: &str,
+    max_hits: usize,
+    filter: &PathFilter,
+) -> Vec<SearchHit> {
     let query = query.to_lowercase();
     if query.is_empty() {
         return Vec::new();
@@ -935,6 +1024,13 @@ pub fn search(root: &Path, query: &str, max_hits: usize) -> Vec<SearchHit> {
             .unwrap_or(false)
         {
             continue;
+        }
+        if !filter.is_empty() {
+            if let Ok(relative) = path.strip_prefix(root) {
+                if !filter.allows(relative) {
+                    continue;
+                }
+            }
         }
         if !match_file(path, &query, &mut hits, max_hits) {
             break;
@@ -987,6 +1083,57 @@ pub fn search_files(files: &[PathBuf], query: &str, max_hits: usize) -> Vec<Sear
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `include` and `exclude` narrow a search in `.gitignore` syntax,
+    /// before hits are counted: a page of one is the first MATCHING hit,
+    /// and `rg`'s output beside a remote checkout is cut by the same rule.
+    #[test]
+    fn a_path_filter_narrows_a_search_on_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("src/a/lib.rs", "needle"),
+            ("src/main.rs", "needle"),
+            ("notes.txt", "needle"),
+            ("Cargo.lock", "needle"),
+            ("deep/Cargo.lock", "needle"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let found = |include: Option<&str>, exclude: Option<&str>| {
+            let filter = PathFilter::new(include, exclude).unwrap();
+            let mut names: Vec<String> = search_filtered(dir.path(), "needle", 50, &filter)
+                .into_iter()
+                .map(|h| {
+                    h.path
+                        .strip_prefix(dir.path())
+                        .unwrap()
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(found(None, None).len(), 5);
+        assert_eq!(
+            found(Some("src/**/*.rs"), None),
+            ["src/a/lib.rs", "src/main.rs"]
+        );
+        assert_eq!(found(None, Some("Cargo.lock")).len(), 3);
+        assert_eq!(found(Some("*.rs"), Some("src/a/")), ["src/main.rs"]);
+        // A page of one holds the first match, not the first hit.
+        let filter = PathFilter::new(Some("*.txt"), None).unwrap();
+        assert_eq!(search_filtered(dir.path(), "needle", 1, &filter).len(), 1);
+
+        let rg = "./src/a/lib.rs:1:needle\n./Cargo.lock:1:needle\n./deep/Cargo.lock:1:needle\n";
+        let filter = PathFilter::new(None, Some("Cargo.lock")).unwrap();
+        let hits = parse_rg_hits_filtered(dir.path(), rg, 10, &filter);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].path.ends_with("src/a/lib.rs"));
+        assert_eq!(parse_rg_hits(dir.path(), rg, 10).len(), 3);
+    }
 
     /// `rg`'s lines, grouped the way the tree's rows read them: every
     /// match counted, only the first few kept, files in the order they

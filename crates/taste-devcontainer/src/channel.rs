@@ -1581,8 +1581,8 @@ if (args[0] === '--taste-forget') {
 // `--taste-run ID DESCRIPTION COMMAND` and `--taste-watch ID DESCRIPTION
 // OUTPUT [WAIT]`: a run that is no task of the Taskfile's, put on the user's
 // Tasks list by an agent (`taste_core::tasks::Adhoc`), shaped as Claude
-// Code's background commands and Monitor are. The first runs COMMAND in sh
-// as the run. The second watches work already going: OUTPUT's stdout and
+// Code's background commands and Monitor are. The first runs COMMAND in bash
+// (sh where the container has none) as the run. The second watches work already going: OUTPUT's stdout and
 // stderr are the run's output, and its exit ends the run — or, given WAIT,
 // WAIT exiting does, with its exit status, and OUTPUT is ended a second
 // after, since a log's `tail -f` never ends on its own. Both are journaled,
@@ -1750,14 +1750,18 @@ const input = adhoc ? 'ignore' : 'inherit';
 // A watch's OUTPUT, in a process group of its own so its end reaches
 // whatever its shell started (`tail -f` under `sh -c`).
 let feed = null;
+// An agent's command line runs in bash when the container has it, as
+// ide_exec's foreground lines do, so `${PIPESTATUS[@]}` means the same in
+// either; sh otherwise.
+const shell = adhoc ? (find('bash') || 'sh') : null;
 if (adhoc && adhoc.command) {
-  child = spawn('sh', ['-c', adhoc.command], { stdio: [input, 'pipe', 'pipe'], env });
+  child = spawn(shell, ['-c', adhoc.command], { stdio: [input, 'pipe', 'pipe'], env });
 } else if (adhoc && adhoc.wait) {
-  feed = spawn('sh', ['-c', adhoc.output], { stdio: ['ignore', 'pipe', 'pipe'], env, detached: true });
+  feed = spawn(shell, ['-c', adhoc.output], { stdio: ['ignore', 'pipe', 'pipe'], env, detached: true });
   feed.on('error', () => {});
-  child = spawn('sh', ['-c', adhoc.wait], { stdio: ['ignore', 'pipe', 'pipe'], env });
+  child = spawn(shell, ['-c', adhoc.wait], { stdio: ['ignore', 'pipe', 'pipe'], env });
 } else if (adhoc) {
-  child = spawn('sh', ['-c', adhoc.output], { stdio: ['ignore', 'pipe', 'pipe'], env });
+  child = spawn(shell, ['-c', adhoc.output], { stdio: ['ignore', 'pipe', 'pipe'], env });
 } else {
   child = spawn(real, args, { stdio: [input, 'pipe', 'pipe'], env });
 }
@@ -2836,6 +2840,22 @@ mod tests {
         assert_eq!(all.last().unwrap()["code"], 3);
         assert_eq!(run.wait().unwrap().code(), Some(3));
 
+        // A background line runs in bash where there is one, as a
+        // foreground ide_exec line does, so a pipe's stages are readable.
+        let mut piped = wrapper(&[
+            "--taste-run",
+            "p1",
+            "Pipe it",
+            "false | true; echo \"pipe ${PIPESTATUS[*]}\"",
+        ])
+        .spawn()
+        .unwrap();
+        let all = events(&mut accept());
+        if std::path::Path::new("/usr/bin/bash").exists() {
+            assert!(said(&all).contains("pipe 1 0"), "{all:?}");
+        }
+        assert!(piped.wait().unwrap().success());
+
         // The watch: a log followed for good, and the work's end a second on.
         let started = std::time::Instant::now();
         let follow = format!("tail -n +1 -f {}", log.display());
@@ -2887,18 +2907,20 @@ mod tests {
         std::fs::write(task.join("exit"), r#"{"code":0}"#).unwrap();
         let mut announce = wrapper(&["--taste-announce"]).spawn().unwrap();
         let mut told = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             let mut conn = accept();
             let mut line = String::new();
             conn.read_line(&mut line).unwrap();
             told.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
         }
         assert!(announce.wait().unwrap().success());
-        // One per name: the newer b1 (the ad hoc one) and the watch.
+        // One per name: the newer b1 (the ad hoc one), the piped run, and
+        // the watches.
         let deploy = told.iter().find(|t| t["name"] == "w1").unwrap();
         assert_eq!(deploy["adhoc"]["wait"], "sleep 1; exit 0", "{told:?}");
         let build = told.iter().find(|t| t["name"] == "b1").unwrap();
         assert_eq!(build["adhoc"]["command"], "echo built; exit 3", "{told:?}");
+        assert!(told.iter().any(|t| t["name"] == "p1"), "{told:?}");
 
         let journaled = |name: &str, adhoc: bool| {
             std::fs::read_dir(&journal)

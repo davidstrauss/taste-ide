@@ -489,7 +489,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 37;
+pub const GUIDANCE_REVISION: u32 = 38;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -640,7 +640,8 @@ fn compose_guidance(env: &EnvironmentId, memory: Option<&str>) -> String {
              let wait tell you when it ends.\n\n\
              WAITING. To wait for something, call wait, never sleep: name the tasks \
              (`tasks`) or ide_exec handles (`commands`) to wait for, and `seconds` as the \
-             longest to wait. It returns as soon as one of them finishes, when the time is \
+             longest to wait. A task_id is the one ide_exec or task_monitor returned: wait \
+             after that answer arrives, never beside the call in the same turn. It returns as soon as one of them finishes, when the time is \
              up, or at once when the user sends you a message — a sleep hears none of \
              these. To check on something every few minutes, call wait again with the \
              same set: each return says where everything it watched stands. Your \
@@ -1825,6 +1826,29 @@ impl McpServer {
                     .collect()
             })
             .unwrap_or_default();
+        // What the agent remembers of a task, resolved to its id, or an
+        // answer that says what is running so it can pick.
+        let jobs = self
+            .services(env)
+            .ok()
+            .map(|services| services.jobs.clone());
+        let tasks: Vec<String> = tasks
+            .iter()
+            .map(|given| {
+                resolve_task(&self.workspace.tasks, env, given).map_err(|_| {
+                    // An ad hoc id is made when ide_exec or task_monitor
+                    // answers, so one that is not here was guessed or
+                    // called too early: no `task_run` advice, which is
+                    // for a Taskfile's tasks.
+                    anyhow::anyhow!(
+                        "{given} has no run here: a Taskfile task starts with task_run, and \
+                         a task_id is the one ide_exec or task_monitor returned, so wait \
+                         after that answer arrives. {}",
+                        running_now(&self.workspace.tasks, env, jobs.as_ref())
+                    )
+                })
+            })
+            .collect::<Result<_>>()?;
         let commands: Vec<u64> = args["commands"]
             .as_array()
             .map(|items| items.iter().filter_map(Value::as_u64).collect())
@@ -1832,11 +1856,6 @@ impl McpServer {
         let asked = args["seconds"].as_u64();
         let seconds = wait_seconds(asked, !(tasks.is_empty() && commands.is_empty()));
         let board = &self.workspace.tasks;
-        for name in &tasks {
-            if board.state(env, name) == RunState::Idle {
-                anyhow::bail!("{name} has not been run here; task_run starts it");
-            }
-        }
         let services = if commands.is_empty() {
             None
         } else {
@@ -1844,7 +1863,13 @@ impl McpServer {
         };
         if let Some(services) = &services {
             for handle in &commands {
-                services.jobs.finished(*handle)?;
+                if services.jobs.finished(*handle).is_err() {
+                    anyhow::bail!(
+                        "no command with handle {handle}: it exited and was collected, or \
+                         never existed. {}",
+                        running_now(board, env, jobs.as_ref())
+                    );
+                }
             }
         }
         // One background wait per set (`background_waits`). A timer, which
@@ -2060,7 +2085,8 @@ impl McpServer {
                  it is open there (unsaved edits included), else from disk. At most \
                  40000 characters a read; a longer line comes back in parts, and the \
                  last line says the offset and column to read on from. Images come \
-                 back as images; a PDF as each page's text and picture. Use this \
+                 back as images, so you can look at a spectrogram or plot rendered \
+                 in the container; a PDF as each page's text and picture. Use this \
                  before ide_edit_file.",
                 json!({
                     "type": "object",
@@ -2184,8 +2210,9 @@ impl McpServer {
                  ide_exec_output. With `run_in_background`, it returns a `task_id` at once \
                  and the command runs on the user's Tasks list under `description`, with \
                  its output: use it for builds, test suites, servers, and anything else \
-                 that takes long. Use it to build, test, and run git; read files with \
-                 your file tools, not with cat or grep here.",
+                 that takes long. Runs in bash when the image has it, else sh. Use it to \
+                 build, test, and run git; read files with your file tools, not with cat \
+                 or grep here.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2275,7 +2302,11 @@ impl McpServer {
                  honoured, binaries skipped). Returns absolute paths with line numbers. \
                  Pages with `limit` and `offset`; `next_offset` says where the rest starts.",
                 paged(
-                    json!({ "query": { "type": "string", "description": "substring to find" } }),
+                    json!({
+                        "query": { "type": "string", "description": "substring to find" },
+                        "include": { "type": "string", "description": "optional: only files whose workspace-relative path matches this glob, e.g. \"src/**/*.rs\"; without a slash it matches at any depth" },
+                        "exclude": { "type": "string", "description": "optional: skip files whose path matches this glob, e.g. \"Cargo.lock\"" }
+                    }),
                     &["query"],
                 ),
             ),
@@ -2426,7 +2457,9 @@ impl McpServer {
                 tool(
                     "ide_open_file",
                     "Show a file in the user's editor, optionally at a line, or a PDF at \
-                     a page. Changes nothing on disk.",
+                     a page. Plays audio and video for the user, as it shows images: any \
+                     file in the checkout, ignored ones such as target/ included. Changes \
+                     nothing on disk.",
                     json!({
                         "type": "object",
                         "properties": {
@@ -2588,11 +2621,13 @@ impl McpServer {
              from the user, which ends a wait you are held in at once. Returns which it \
              was and where each task and command stands. Use it instead of sleep. A wait \
              that runs in the background reports when it ends; do not start another on \
-             the same set meanwhile.",
+             the same set meanwhile. A task_id is the one ide_exec or task_monitor \
+             returned: call wait after that answer arrives, never beside the call in the \
+             same turn.",
             json!({
                 "type": "object",
                 "properties": {
-                    "tasks": { "type": "array", "items": { "type": "string" }, "description": "tasks to wait for, as task_list names them" },
+                    "tasks": { "type": "array", "items": { "type": "string" }, "description": "tasks to wait for, as task_list names them, or a running task's task_id or its exact description" },
                     "commands": { "type": "array", "items": { "type": "integer" }, "description": "ide_exec handles to wait for" },
                     "seconds": { "type": "integer", "description": "the longest to wait (default and most 120); a wait on tasks or commands that moves to the background waits for them to end instead" }
                 }
@@ -3333,22 +3368,15 @@ impl McpServer {
                     // shell would. The directory is the probe's answer, a
                     // path the IDE mounted, and is used only when it is
                     // nothing but path characters.
-                    let script = match supervisor.agent_task_dir().filter(|dir| {
+                    let task_dir = supervisor.agent_task_dir().filter(|dir| {
                         dir.chars()
                             .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
-                    }) {
-                        Some(dir) => format!("PATH=\"$PATH:{dir}\"; export PATH; {command}"),
-                        None => command.to_string(),
-                    };
+                    });
                     // And the channel's `task` wrapper first, so a run of a
                     // task here is shown in the Tasks section as the user's
                     // are; it finds the real Task as the line would have.
                     let wrapper = taste_core::environment::container_task_wrapper_dir(env);
-                    let script = format!(
-                        "[ -x \"{w}/task\" ] && PATH=\"{w}:$PATH\" && export PATH; {script}",
-                        w = wrapper.display()
-                    );
-                    ("sh", vec!["-c".to_string(), script])
+                    shell_line_argv(&wrapper.display().to_string(), task_dir.as_deref(), command)
                 } else if command == "task" {
                     // `task` as a program with its arguments: through the
                     // wrapper too, when the channel has written it.
@@ -3837,6 +3865,11 @@ impl McpServer {
                     )?
                     .to_string();
                 let (offset, limit) = paging(&args, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT);
+                let filter = taste_core::search::PathFilter::new(
+                    args["include"].as_str(),
+                    args["exclude"].as_str(),
+                )
+                .map_err(anyhow::Error::msg)?;
                 let root = self.checkout_path(env)?;
                 let files = self.supervisor(env)?.files();
                 // One past the page: how "more" is known without a full count.
@@ -3844,11 +3877,12 @@ impl McpServer {
                 let ended = FlagOnDrop::default();
                 let stop = ended.flag();
                 let hits = tokio::task::spawn_blocking(move || {
-                    taste_core::search::search_via_until(
+                    taste_core::search::search_via_filtered(
                         &files,
                         &root,
                         &query,
                         offset + limit + 1,
+                        &filter,
                         &|| stop.load(std::sync::atomic::Ordering::Relaxed),
                     )
                 })
@@ -4327,20 +4361,30 @@ impl McpServer {
                 self.start_background(env, adhoc, 3).await
             }
             "task_output" => {
-                let name = args["task_id"]
+                let given = args["task_id"]
                     .as_str()
                     .or(args["name"].as_str())
                     .context("task_output needs `name` (a task) or `task_id`")?;
+                // A description the agent remembers stands for its task.
+                let name = resolve_task(&self.workspace.tasks, env, given)
+                    .unwrap_or_else(|_| given.to_string());
+                let name = name.as_str();
                 // `lines`, the field before `tail`, is still its default.
                 let lines = lines_arg(&args).clamp(1, 1000);
                 let filter = ReadFilter::from_args(&args, Some(lines))?;
-                Ok(task_report(
+                let mut report = task_report(
                     &self.workspace.tasks,
                     env,
                     name,
                     &filter,
                     ReadFilter::asked(&args),
-                ))
+                );
+                if self.workspace.tasks.state(env, name) == taste_core::tasks::RunState::Idle {
+                    let jobs = self.services(env).ok().map(|s| s.jobs.clone());
+                    report["running_now"] =
+                        json!(running_now(&self.workspace.tasks, env, jobs.as_ref()));
+                }
+                Ok(report)
             }
             "task_stop" => {
                 let name = args["task_id"]
@@ -5936,6 +5980,77 @@ impl Drop for BackgroundWait<'_> {
     }
 }
 
+/// A task as an agent names it: its id or name when the board has a run of
+/// it, else the one running ad hoc task whose description is exactly what
+/// was given (case and surrounding space aside). `Err` when neither, or
+/// when more than one running task answers to the description, which is
+/// not a name to guess at.
+fn resolve_task(
+    board: &taste_core::tasks::TaskBoard,
+    env: &EnvironmentId,
+    given: &str,
+) -> std::result::Result<String, ()> {
+    if board.state(env, given) != taste_core::tasks::RunState::Idle {
+        return Ok(given.to_string());
+    }
+    let wanted = given.trim().to_lowercase();
+    let mut matches = board
+        .running(env)
+        .into_iter()
+        .filter(|(_, description)| {
+            description
+                .as_ref()
+                .is_some_and(|d| d.trim().to_lowercase() == wanted)
+        })
+        .map(|(name, _)| name);
+    match (matches.next(), matches.next()) {
+        (Some(only), None) => Ok(only),
+        _ => Err(()),
+    }
+}
+
+/// What is running now, as one short answer an agent can pick from: each
+/// task by its id with the description it gave, each `ide_exec` command by
+/// its handle with the line it ran.
+fn running_now(
+    board: &taste_core::tasks::TaskBoard,
+    env: &EnvironmentId,
+    jobs: Option<&crate::exec::Jobs>,
+) -> String {
+    let head = |text: &str| -> String {
+        let text = text.lines().next().unwrap_or_default();
+        let cut: String = text.chars().take(60).collect();
+        if text.chars().count() > 60 {
+            format!("{cut}…")
+        } else {
+            cut
+        }
+    };
+    let mut rows: Vec<String> = board
+        .running(env)
+        .into_iter()
+        .map(|(name, description)| match description {
+            Some(description) => format!("task_id {name} ({}, running)", head(&description)),
+            None => format!("task {name} (running)"),
+        })
+        .collect();
+    if let Some(jobs) = jobs {
+        rows.extend(
+            jobs.running()
+                .into_iter()
+                .map(|(handle, line)| format!("handle {handle} ({}, running)", head(&line))),
+        );
+    }
+    if rows.is_empty() {
+        "Nothing is running.".to_string()
+    } else {
+        format!(
+            "Running now: {}. Pass a task id, or a handle in `commands`.",
+            rows.join("; ")
+        )
+    }
+}
+
 fn task_report(
     board: &taste_core::tasks::TaskBoard,
     env: &EnvironmentId,
@@ -6263,6 +6378,33 @@ const MAX_REPLY_CHARS: usize = 120;
 /// And the sentence under one, which says what choosing it does.
 const MAX_REPLY_DESCRIPTION_CHARS: usize = 240;
 
+/// The argv an `ide_exec` shell line runs under: `sh -c PRELUDE sh LINE`.
+///
+/// The prelude puts the channel's `task` wrapper and the IDE's Task on the
+/// PATH, then hands the line to bash when the container has it and to `sh`
+/// when it does not, decided in the container at run time because the IDE
+/// cannot know the image (agents write `${PIPESTATUS[@]}`, `[[ ]]`, and
+/// process substitution as a matter of course, and a dash `sh` fails each
+/// of them). The line travels as `$1`, an argument, and is never quoted into
+/// the script, so nothing in it can break the prelude and the prelude
+/// cannot change what it says. `exec` keeps one process between podman and
+/// the command, which is what a kill reaches.
+fn shell_line_argv(
+    wrapper: &str,
+    task_dir: Option<&str>,
+    line: &str,
+) -> (&'static str, Vec<String>) {
+    let task_path = match task_dir {
+        Some(dir) => format!("PATH=\"$PATH:{dir}\"; export PATH; "),
+        None => String::new(),
+    };
+    let script = format!(
+        "[ -x \"{wrapper}/task\" ] && PATH=\"{wrapper}:$PATH\" && export PATH; {task_path}\
+         if command -v bash >/dev/null 2>&1; then exec bash -c \"$1\"; else exec sh -c \"$1\"; fi"
+    );
+    ("sh", vec!["-c".into(), script, "sh".into(), line.into()])
+}
+
 /// One job snapshot as a tool result. A command still running comes back
 /// as a handle rather than a result, and says so in the shape of the
 /// answer: an agent that sees `exit_code` has a finished command, and
@@ -6270,7 +6412,10 @@ const MAX_REPLY_DESCRIPTION_CHARS: usize = 240;
 fn exec_result(handle: u64, snapshot: crate::exec::Snapshot, filter: &ReadFilter) -> Value {
     // What the agent reads of each stream, and, when it narrowed them, how
     // many lines there were (`crate::readfilter`). Unnarrowed, a stream is
-    // given as the command printed it, byte for byte.
+    // given as the command printed it, byte for byte. The resolved command
+    // line (`snapshot.command`, the whole `podman exec` argv with its
+    // environment) is not sent: the agent knows what it ran, and the line
+    // is a kilobyte of wrapper in every result.
     let (stdout, stderr, filtered) = if filter.is_empty() {
         (snapshot.stdout.clone(), snapshot.stderr.clone(), None)
     } else {
@@ -6289,7 +6434,6 @@ fn exec_result(handle: u64, snapshot: crate::exec::Snapshot, filter: &ReadFilter
                 .iter()
                 .any(|out| out.contains("Author identity unknown"));
             let mut result = json!({
-                "command": snapshot.command,
                 "exit_code": exit_code,
                 "stdout": stdout,
                 "stderr": stderr,
@@ -6302,7 +6446,6 @@ fn exec_result(handle: u64, snapshot: crate::exec::Snapshot, filter: &ReadFilter
             result
         }
         None => json!({
-            "command": snapshot.command,
             "running": true,
             "handle": handle,
             "stdout_so_far": stdout,
@@ -6524,12 +6667,111 @@ mod tests {
 
     use super::*;
 
+    /// The resolved `podman exec …` line is not sent to the agent, in the
+    /// finished form or the still-running one: a kilobyte of wrapper that
+    /// repeats in every result.
+    #[test]
+    fn a_result_does_not_repeat_the_resolved_command_line() {
+        let snapshot = |exit_code| crate::exec::Snapshot {
+            stdout: "out".into(),
+            stderr: String::new(),
+            exit_code,
+            failure: None,
+            truncated: false,
+        };
+        for exit_code in [Some(0), None] {
+            let result = exec_result(1, snapshot(exit_code), &ReadFilter::default());
+            assert!(result.get("command").is_none(), "{result}");
+            assert!(!result.to_string().contains("podman exec"), "{result}");
+        }
+    }
+
+    /// A shell line runs under bash when the container has it and under sh
+    /// when it does not, the line an argument rather than part of the
+    /// script, and the PATH prelude ahead of both.
+    #[test]
+    fn a_shell_line_runs_under_bash_when_there_is_one() {
+        let (program, argv) = shell_line_argv("/w", Some("/t"), "echo 'it''s' \"$HOME\"");
+        assert_eq!(program, "sh");
+        assert_eq!(argv[0], "-c");
+        assert_eq!(argv[2], "sh");
+        // Never quoted into the script.
+        assert_eq!(argv[3], "echo 'it''s' \"$HOME\"");
+        assert!(!argv[1].contains("HOME"), "{}", argv[1]);
+        assert!(argv[1].contains("PATH=\"/w:$PATH\""), "{}", argv[1]);
+        assert!(argv[1].contains("PATH=\"$PATH:/t\""), "{}", argv[1]);
+        assert!(
+            argv[1].contains("command -v bash")
+                && argv[1].contains("exec bash -c \"$1\"")
+                && argv[1].contains("exec sh -c \"$1\""),
+            "{}",
+            argv[1]
+        );
+        let (_, argv) = shell_line_argv("/w", None, "true");
+        assert!(!argv[1].contains("$PATH:"), "{}", argv[1]);
+
+        // Run for real: the line reaches the shell whole, and where bash
+        // exists `${PIPESTATUS[@]}` reads every stage's status.
+        let run = |line: &str| {
+            let (program, argv) = shell_line_argv("/nonexistent", None, line);
+            let out = std::process::Command::new(program)
+                .args(argv)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(run("printf '%s' \"a b\" '$x'"), "a b$x");
+        let has_bash = std::process::Command::new("sh")
+            .args(["-c", "command -v bash"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if has_bash {
+            assert_eq!(run("false | true | false; echo ${PIPESTATUS[@]}"), "1 0 1");
+        }
+    }
+
+    /// A task is named by its id, or by the description it was started
+    /// under when exactly one running task has it; a name that is none of
+    /// those is answered with what is running.
+    #[test]
+    fn a_task_is_found_by_id_or_by_its_exact_description() {
+        let board = taste_core::tasks::TaskBoard::new(taste_core::EventBus::new());
+        let env = EnvironmentId::primary();
+        let adhoc = |description: &str| {
+            Some(taste_core::tasks::Adhoc::Command {
+                command: "cargo build".into(),
+                description: description.into(),
+            })
+        };
+        board.begin_external(&env, "run-1", "h".into(), adhoc("Build the workspace"));
+        board.begin_external(&env, "run-2", "h".into(), adhoc("Run the tests"));
+        board.begin_external(&env, "run-3", "h".into(), adhoc("Run the tests"));
+        assert_eq!(resolve_task(&board, &env, "run-2"), Ok("run-2".into()));
+        assert_eq!(
+            resolve_task(&board, &env, " build the workspace "),
+            Ok("run-1".into())
+        );
+        // Two answer to it, and one is not a name.
+        assert_eq!(resolve_task(&board, &env, "Run the tests"), Err(()));
+        assert_eq!(resolve_task(&board, &env, "nope"), Err(()));
+        let said = running_now(&board, &env, None);
+        assert!(
+            said.contains("task_id run-1 (Build the workspace, running)")
+                && said.contains("task_id run-3 (Run the tests, running)"),
+            "{said}"
+        );
+        board.end_external(&env, "run-1", Some(0));
+        board.end_external(&env, "run-2", Some(0));
+        board.end_external(&env, "run-3", Some(0));
+        assert_eq!(running_now(&board, &env, None), "Nothing is running.");
+    }
+
     /// Git's refusal to commit without an author comes back with what the
     /// project needs said beside it, and nothing else does.
     #[test]
     fn a_commit_refused_for_want_of_an_author_says_what_to_do() {
         let snapshot = |stderr: &str| crate::exec::Snapshot {
-            command: "git commit -m x".into(),
             stdout: String::new(),
             stderr: stderr.into(),
             exit_code: Some(128),
@@ -6585,8 +6827,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "1dbbf4acf1e15b3a93f9339f81d8f5d4b4521e86d2ee65202cec47e3c29a844f";
-        const AT_REVISION: u32 = 37;
+            "ad9787659b7ff2f57aa531450d1f64b2f35fe70f5b22a588fe919b6390a29675";
+        const AT_REVISION: u32 = 38;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"
@@ -8223,10 +8465,7 @@ mod tests {
         workspace.nudges.withdraw(&EnvironmentId::primary());
 
         let refused = call_tool_raw(&mut stream, "wait", json!({"tasks": ["build"]})).await;
-        assert!(
-            refused.to_string().contains("has not been run here"),
-            "{refused}"
-        );
+        assert!(refused.to_string().contains("has no run here"), "{refused}");
     }
 
     /// A wait running in the background is not ended by a message, which
