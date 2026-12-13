@@ -7866,10 +7866,11 @@ fn moves_a_ref(inside: &str, remotes: bool) -> bool {
 }
 
 /// A pass of Personal's sync that took over five seconds, said in the log
-/// with how long each of its phases took (`say`'s words, merged where a
-/// phase repeats them as its progress), so what a slow close waited on is
-/// on record rather than guessed at: php-src's pass took eighteen seconds
-/// and the log said nothing of where (2026-10-26).
+/// with how long each repository took and, within it, each of its phases
+/// (`say`'s words, merged where a phase repeats them as its progress), so
+/// what a slow close waited on is on record rather than guessed at:
+/// php-src's pass took eighteen seconds and the log said nothing of where
+/// (2026-10-26).
 fn log_slow_pass(started: std::time::Instant, phases: &[(String, std::time::Instant)]) {
     let total = started.elapsed();
     if total < std::time::Duration::from_secs(5) {
@@ -7882,41 +7883,103 @@ fn log_slow_pass(started: std::time::Instant, phases: &[(String, std::time::Inst
     );
 }
 
-/// [`log_slow_pass`]'s phases, each as `words N.N s`, in order: a phase's
-/// time runs to the next one's start, or to `end`, and a phase said again
-/// at once — git's progress through one transfer — is one phase.
+/// [`log_slow_pass`]'s words: each repository the pass reached, in the
+/// order it reached them, as `name N.N s (phase N.N s, …)`. A phase's time
+/// runs to the next one's start, or to `end`; a phase said again — git's
+/// progress through one transfer, or the same words later in the pass — is
+/// added to its first mention; and one under a twentieth of a second is
+/// left out of the parentheses, though not out of its repository's sum.
+///
+/// A submodule's pass says its lines as `path: words`, nested ones as
+/// `path: path: words`, and the parent says `syncing the submodule path`
+/// as it starts each, which is the submodule's first phase (what it does
+/// before its own first line, which is finding the pair). A prefix is taken for a repository only once that line has
+/// named it, so words of a phase's own with a colon in them stay the
+/// phase's. Cutting every line at its first colon, as this once did,
+/// folded each submodule's phases into one: lib/simplicity_sdk's 428.9 s
+/// said nothing of where they went (2026-12-13, docs/spikes/sync-cost.md).
 fn slow_pass_words(
     started: std::time::Instant,
     phases: &[(String, std::time::Instant)],
     end: std::time::Instant,
 ) -> String {
+    const PARENT: &str = "the parent";
+    const STARTING: &str = "syncing the submodule ";
     // Its first few words: a progress line says the phase, then how far.
     let name = |line: &str| -> String {
         let cut = line.find(|c: char| c.is_ascii_digit() || c == '(' || c == ':');
         line[..cut.unwrap_or(line.len())].trim().to_string()
     };
-    let mut merged: Vec<(String, std::time::Instant)> = Vec::new();
-    for (line, at) in phases {
-        let line = name(line);
-        if merged.last().is_none_or(|(last, _)| *last != line) {
-            merged.push((line, *at));
+    let mut known: std::collections::HashSet<String> = Default::default();
+    // Each repository in the order reached: its name, its sum, and its
+    // phases in the order said, with their sums.
+    type Phases = Vec<(String, f64)>;
+    let mut repos: Vec<(String, f64, Phases)> = Vec::new();
+    for (i, (line, at)) in phases.iter().enumerate() {
+        let until = phases.get(i + 1).map_or(end, |(_, next)| *next);
+        let took = until.duration_since(*at).as_secs_f64();
+        let mut repo = String::new();
+        let mut rest = line.as_str();
+        while let Some((head, tail)) = rest.split_once(": ") {
+            let inside = if repo.is_empty() {
+                head.to_string()
+            } else {
+                format!("{repo}/{head}")
+            };
+            if !known.contains(&inside) {
+                break;
+            }
+            repo = inside;
+            rest = tail;
+        }
+        let (repo, phase) = match rest.strip_prefix(STARTING) {
+            Some(sub) => {
+                let sub = name(sub);
+                let sub = if repo.is_empty() {
+                    sub
+                } else {
+                    format!("{repo}/{sub}")
+                };
+                known.insert(sub.clone());
+                (sub, "starting".to_string())
+            }
+            None if repo.is_empty() => (PARENT.to_string(), name(rest)),
+            None => (repo, name(rest)),
+        };
+        let at = match repos.iter().position(|(r, _, _)| *r == repo) {
+            Some(at) => at,
+            None => {
+                repos.push((repo, 0.0, Vec::new()));
+                repos.len() - 1
+            }
+        };
+        let (_, sum, said) = &mut repos[at];
+        *sum += took;
+        match said.iter_mut().find(|(p, _)| *p == phase) {
+            Some((_, t)) => *t += took,
+            None => said.push((phase, took)),
         }
     }
     let mut words = Vec::new();
-    if let Some((_, first)) = merged.first() {
+    if let Some((_, first)) = phases.first() {
         let before = first.duration_since(started).as_secs_f64();
         if before >= 0.1 {
             words.push(format!("starting {before:.1} s"));
         }
     }
-    for (i, (line, at)) in merged.iter().enumerate() {
-        let until = merged.get(i + 1).map_or(end, |(_, next)| *next);
-        words.push(format!(
-            "{line} {:.1} s",
-            until.duration_since(*at).as_secs_f64()
-        ));
+    for (repo, sum, said) in &repos {
+        let inner: Vec<String> = said
+            .iter()
+            .filter(|(_, t)| *t >= 0.05)
+            .map(|(p, t)| format!("{p} {t:.1} s"))
+            .collect();
+        words.push(if inner.is_empty() {
+            format!("{repo} {sum:.1} s")
+        } else {
+            format!("{repo} {sum:.1} s ({})", inner.join(", "))
+        });
     }
-    words.join(", ")
+    words.join("; ")
 }
 
 /// Whether a change in Personal's working tree, or the folder's, is one
@@ -8336,8 +8399,45 @@ mod tests {
         ];
         assert_eq!(
             super::slow_pass_words(start, &phases, at(18000)),
-            "looking at Personal's working copy 2.0 s, fetching Personal's branches and \
-             working copy 0.5 s, receiving objects 9.5 s, comparing the working copies 6.0 s"
+            "the parent 18.0 s (looking at Personal's working copy 2.0 s, fetching Personal's \
+             branches and working copy 0.5 s, receiving objects 9.5 s, comparing the working \
+             copies 6.0 s)"
+        );
+    }
+
+    /// A submodule's phases stay its own, under its name, and a nested
+    /// one's under both, each repository with its sum: cut at the first
+    /// colon, every phase of a submodule was one, said with its name
+    /// (2026-12-13).
+    #[test]
+    fn a_slow_pass_says_each_repositorys_phases() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let phases: Vec<(String, Instant)> = [
+            ("looking at Personal's working copy", 0),
+            ("syncing the submodule lib/sdk (1 of 2)", 1000),
+            ("lib/sdk: looking at Personal's working copy", 1500),
+            (
+                "lib/sdk: fetching Personal's branches and working copy",
+                5500,
+            ),
+            ("lib/sdk: syncing the submodule deep", 6000),
+            ("lib/sdk: deep: looking at Personal's working copy", 6200),
+            ("lib/sdk: deep: waiting: a rebase", 7000),
+            ("syncing the submodule tiny (2 of 2)", 8000),
+            ("tiny: looking at Personal's working copy", 8010),
+        ]
+        .into_iter()
+        .map(|(line, ms)| (line.to_string(), at(ms)))
+        .collect();
+        assert_eq!(
+            super::slow_pass_words(start, &phases, at(9000)),
+            "the parent 1.0 s (looking at Personal's working copy 1.0 s); lib/sdk 5.0 s \
+             (starting 0.5 s, looking at Personal's working copy 4.0 s, fetching Personal's \
+             branches and working copy 0.5 s); lib/sdk/deep 2.0 s (starting 0.2 s, looking at \
+             Personal's working copy 0.8 s, waiting 1.0 s); tiny 1.0 s (looking at Personal's \
+             working copy 1.0 s)"
         );
     }
 

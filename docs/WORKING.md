@@ -587,6 +587,21 @@ inside the Flatpak, confined when held). Keep any new host git on
   until its own conclusion. The page's fit now runs at `HIGH_IDLE`: at
   idle priority, under the stripes' animation on a slow renderer, it
   never ran.
+- **Measured, and the second batch (2026-12-13).**
+  `sync_cost::perf_a_real_repository` runs real passes between two copies
+  of a real folder, with a stand-in latency per round trip.
+  docs/spikes/sync-cost.md has the numbers.
+  - Each repository's pass now starts with one exec in the checkout
+    (`peer::LOOK_SCRIPT`). It replaces the busy checks, the snapshot, the
+    HEAD read, the pin, and the submodules' presence and checks.
+  - A fetch that would bring nothing is not made (`Look::fetch_needed`).
+  - adopt_tags lists the folder's tags once.
+  - On busybar, at 100 ms a trip, a quiet pass went from 95.8 s to 41.4 s:
+    430 round trips became 29, and 57 fetches none.
+  - The say lines keep their words, plus one new one: "comparing the two,
+    with nothing to fetch". A pass said "fetching …" every time before.
+  - The slow-pass log line (`supervisor::slow_pass_words`) names each
+    repository with its own phases, no longer one line per submodule.
 
 **For every stream, 2026-12-12:** safe mode restricts no writes, the
 user's or the agent's: `policy::write_allowed(root, path)` takes no mode,

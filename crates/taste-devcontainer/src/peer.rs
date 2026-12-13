@@ -980,6 +980,7 @@ fn share_submodules(
     path: &Path,
     say: Say,
     held: &std::collections::BTreeSet<PathBuf>,
+    present: &std::collections::HashMap<PathBuf, bool>,
 ) -> Result<()> {
     let mut failed = Vec::new();
     let submodules = git.submodules();
@@ -995,7 +996,11 @@ fn share_submodules(
         let of = (index + 1, count);
         let staging = staging_root.join(format!("{}.git", staging_name(&name)));
         // One submodule's failure is its own: the rest still go.
-        let shared = share_submodule(&name, &sub, of, &staging, peer, vm, keys, files, path, say);
+        // There as the check asks, by the pass's look: no check to run.
+        let there = present.get(&sub).copied().unwrap_or(false);
+        let shared = share_submodule(
+            &name, &sub, of, &staging, peer, vm, keys, files, path, say, there,
+        );
         if let Err(e) = shared {
             failed.push(format!("{}: {e:#}", sub.display()));
         }
@@ -1239,6 +1244,7 @@ fn share_submodule(
     files: &Files,
     path: &Path,
     say: Say,
+    there_already: bool,
 ) -> Result<()> {
     let clone = peer.join(sub);
     if !clone.join(".git").exists() {
@@ -1273,7 +1279,11 @@ fn share_submodule(
     // before the pair existed was put at the parent's recorded
     // commit, detached, and the mirror would otherwise follow THAT
     // and take the folder's clone off its branch.
-    let checked = script("check")?.status;
+    let checked = if there_already {
+        0
+    } else {
+        script("check")?.status
+    };
     if checked == 7 {
         // Staged in the folder, and its .gitmodules entry not yet in
         // Personal's: the mirror, later in this pass, brings it.
@@ -1296,16 +1306,22 @@ fn share_submodule(
     // folder's clone, whatever else is due ([`SUBMODULE_SCRIPT`]).
     let incomplete = checked == 8;
     let present = checked == 0 || incomplete;
+    // Moved, at the two's first meeting — before the submodule's mirror
+    // has recorded anything — when Personal's copy is not where the
+    // folder's clone is; Personal's HEAD there read only then, where it
+    // was read on every pass, two round trips a submodule for nothing.
     let meet = present && {
         let first_meeting = folder_git
             .as_ref()
             .is_some_and(|g| matches!(g.read_ref(taste_git::mirror::MIRROR_REF), Ok(None)));
         let here = folder_git.as_ref().and_then(|g| g.checked_out());
-        let there = files
-            .read_to_string(&checkout_git_dir(files, &path.join(sub)).join("HEAD"))
-            .ok()
-            .and_then(|h| taste_git::mirror::Head::parse(&h));
-        first_meeting && here.is_some() && here != there
+        first_meeting && here.is_some() && {
+            let there = files
+                .read_to_string(&checkout_git_dir(files, &path.join(sub)).join("HEAD"))
+                .ok()
+                .and_then(|h| taste_git::mirror::Head::parse(&h));
+            here != there
+        }
     };
     if present && !incomplete && !meet {
         return Ok(());
@@ -1625,93 +1641,74 @@ fn sync_primary_peer_pass(
     // the folder stayed detached, its branch at the old commit and the
     // rebased files over it as uncommitted work (2026-10-27). The pass
     // stands down; the next, once it is over, finds where it ended.
-    let checkout_git = checkout_git_dir(files, path);
-    let folder_git = taste_git::GitWorkspace::discover(peer).map(|git| git.git_dir().to_path_buf());
-    let busy = operation_in_progress(|name| files.exists(&checkout_git.join(name)))
+    let git = taste_git::GitWorkspace::discover(peer)
+        .with_context(|| format!("{} is not a git working tree", peer.display()))?;
+    let folder_busy = operation_in_progress(|name| git.git_dir().join(name).exists());
+    // The checkout observed by this pass, now — not by whatever last took
+    // a snapshot of it, seconds or minutes ago: a pass that decided on an
+    // older picture took an agent's edit since for no change at all, and
+    // sent the folder's over it (docs/SYNC.md → "The design as built").
+    // With everything else the pass needs to know of the checkout before
+    // it fetches, in one round trip ([`LOOK_SCRIPT`]).
+    if folder_busy.is_none() {
+        say("looking at Personal's working copy");
+    }
+    let submodules: Vec<PathBuf> = git.submodules().into_iter().map(|(_, sub)| sub).collect();
+    let look = look_in_checkout(
+        files,
+        path,
+        git.snapshot_written_over()?,
+        folder_busy.is_none(),
+        &submodules,
+    )?;
+    let busy = look
+        .busy
         .map(|op| format!("Personal is partway through {op}"))
-        .or_else(|| {
-            folder_git.as_ref().and_then(|dir| {
-                operation_in_progress(|name| dir.join(name).exists())
-                    .map(|op| format!("this folder is partway through {op}"))
-            })
-        });
+        .or_else(|| folder_busy.map(|op| format!("this folder is partway through {op}")));
     if let Some(busy) = busy {
         say(&format!("waiting: {busy}"));
-        let git = taste_git::GitWorkspace::discover(peer)
-            .with_context(|| format!("{} is not a git working tree", peer.display()))?;
         return Ok(PeerSync {
             branch: git.branch_name(),
             note: Some(format!("{busy}; the two are compared once it is over")),
             ..PeerSync::default()
         });
     }
-    // The checkout observed by this pass, now — not by whatever last took
-    // a snapshot of it, seconds or minutes ago: a pass that decided on an
-    // older picture took an agent's edit since for no change at all, and
-    // sent the folder's over it (docs/SYNC.md → "The design as built").
-    say("looking at Personal's working copy");
-    let written_over = taste_git::GitWorkspace::discover(peer)
-        .map(|git| git.snapshot_written_over())
-        .transpose()?
-        .flatten();
-    snapshot_in_checkout_avoiding(files, path, written_over)?;
-    // What Personal's HEAD names, from its own file. A detached one is
-    // pinned to a ref first, so the fetch brings its commit: a commit no
-    // branch holds is otherwise one the folder never receives.
-    let checkout_head = files
-        .read_to_string(&checkout_git.join("HEAD"))
-        .ok()
-        .and_then(|head| Head::parse(&head));
+    // What Personal's HEAD names, from its own file. A detached one was
+    // pinned to a ref by the look, so the fetch brings its commit: a commit
+    // no branch holds is otherwise one the folder never receives.
+    let checkout_head = look.head.clone();
     let detached = matches!(checkout_head, Some(Head::Commit(_)));
-    if detached {
-        let pinned = files.exec(
-            path,
-            &[
-                "git".into(),
-                "update-ref".into(),
-                CHECKOUT_HEAD_PIN.into(),
-                "HEAD".into(),
-            ],
-        )?;
-        if !pinned.success() {
-            bail!(
-                "pinning Personal's detached HEAD: {}",
-                pinned.stderr_utf8().trim()
-            );
+    // A fetch that would bring nothing is not made: every ref it would
+    // fetch is already where the folder keeps it, which the look's list
+    // says without a connection.
+    let refspecs = Look::refspecs(detached);
+    let refspecs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
+    if look.fetch_needed(&git, detached)? {
+        say("fetching Personal's branches and working copy");
+        match transfers {
+            // Its progress, for the files coming down: git says how far
+            // through the pack, and how much has crossed.
+            Some(transfers) => {
+                // What is coming down, sized in the checkout first: git
+                // says how far through its pack it is, never how big the
+                // files are.
+                transfers.size_down(|rel| files.stat(&path.join(rel)).ok().map(|stat| stat.size));
+                let transfers = transfers.clone();
+                let progress: FetchProgress = std::sync::Arc::new(move |p: &GitProgress| {
+                    if !p.remote && p.phase == "Receiving objects" {
+                        transfers.fetching(
+                            p.percent,
+                            p.bytes.as_deref().and_then(crate::transfers::git_bytes),
+                        );
+                    }
+                });
+                fetch_from_guest_reporting(peer, vm, keys, path, &refspecs, progress)?
+            }
+            None => fetch_from_guest(peer, vm, keys, path, &refspecs)?,
         }
+    } else {
+        say("comparing the two, with nothing to fetch");
     }
-    say("fetching Personal's branches and working copy");
-    match transfers {
-        // Its progress, for the files coming down: git says how far through
-        // the pack, and how much has crossed.
-        Some(transfers) => {
-            // What is coming down, sized in the checkout first: git says
-            // how far through its pack it is, never how big the files are.
-            transfers.size_down(|rel| files.stat(&path.join(rel)).ok().map(|stat| stat.size));
-            let transfers = transfers.clone();
-            let progress: FetchProgress = std::sync::Arc::new(move |p: &GitProgress| {
-                if !p.remote && p.phase == "Receiving objects" {
-                    transfers.fetching(
-                        p.percent,
-                        p.bytes.as_deref().and_then(crate::transfers::git_bytes),
-                    );
-                }
-            });
-            fetch_from_guest_reporting(peer, vm, keys, path, &PRIMARY_SYNC_REFSPECS, progress)?
-        }
-        None => fetch_from_guest(peer, vm, keys, path, &PRIMARY_SYNC_REFSPECS)?,
-    }
-    if detached {
-        fetch_from_guest(
-            peer,
-            vm,
-            keys,
-            path,
-            &[&format!("+{CHECKOUT_HEAD_PIN}:{VM_HEAD}")],
-        )?;
-    }
-    let git = taste_git::GitWorkspace::discover(peer)
-        .with_context(|| format!("{} is not a git working tree", peer.display()))?;
     // A folder whose branch has no commit yet is still on that branch: the
     // name HEAD gives it is the one to follow, or its first commit is taken
     // for a branch checked out elsewhere and only the ref moves.
@@ -1728,7 +1725,11 @@ fn sync_primary_peer_pass(
     // Whether commits moved between the two this pass, or could not: the
     // mirror waits for a pass where the branches agree.
     let mut commits_unsettled = false;
-    let clean = git.status().map(|s| s.is_empty()).unwrap_or(false);
+    // Whether the folder has no uncommitted work, asked only where a
+    // branch is to be fast-forwarded without the mirror: a whole status of
+    // the folder, which every pass paid for and almost none read
+    // (docs/spikes/sync-cost.md).
+    let clean = || git.status().map(|s| s.is_empty()).unwrap_or(false);
     for (name, oid) in git.refs_under(VM_BRANCH_NAMESPACE)? {
         let branch = &name[VM_BRANCH_NAMESPACE.len()..];
         let local = format!("refs/heads/{branch}");
@@ -1815,7 +1816,7 @@ fn sync_primary_peer_pass(
             // working tree together, when the checkout is on it.
             (0, behind) if behind > 0 && checkout_branch.is_some() => {}
             (0, behind) if behind > 0 => {
-                if clean {
+                if clean() {
                     git.fast_forward_branch(&name)
                         .with_context(|| format!("fast-forwarding {branch}"))?;
                     sync.fast_forwarded = true;
@@ -2036,7 +2037,7 @@ fn sync_primary_peer_pass(
             Default::default()
         }
     };
-    if let Err(e) = share_submodules(&git, peer, vm, keys, files, path, say, &held) {
+    if let Err(e) = share_submodules(&git, peer, vm, keys, files, path, say, &held, &look.subs) {
         tracing::warn!("submodules not given to Personal: {e:#}");
         sync.note
             .get_or_insert_with(|| format!("submodules not given to Personal: {e:#}"));
@@ -2074,7 +2075,7 @@ fn sync_primary_peer_pass(
     // pass (2026-10-06: "I shouldn't see this error while the env
     // builds").
     sync_submodules(
-        &git, peer, vm, keys, files, path, resolve, on_send, say, transfers, &mut sync,
+        &git, peer, vm, keys, files, path, resolve, on_send, say, transfers, &look.subs, &mut sync,
     );
     Ok(sync)
 }
@@ -2099,6 +2100,7 @@ fn sync_submodules(
     on_send: OnSend,
     say: Say,
     transfers: Option<&crate::transfers::Transfers>,
+    present: &std::collections::HashMap<PathBuf, bool>,
     sync: &mut PeerSync,
 ) {
     // Which one of how many, said with each: the startup page draws the
@@ -2108,7 +2110,11 @@ fn sync_submodules(
     for (index, (_, sub)) in submodules.into_iter().enumerate() {
         let clone = peer.join(&sub);
         let there = path.join(&sub);
-        if !clone.join(".git").exists() || !files.exists(&there.join(".git")) {
+        // In Personal by the pass's look, or — one it did not see, which
+        // this pass may have placed — by asking.
+        if !clone.join(".git").exists()
+            || !(present.contains_key(&sub) || files.exists(&there.join(".git")))
+        {
             continue;
         }
         // What the folder's clone fetched, given to Personal's copy, as the
@@ -2317,6 +2323,7 @@ fn snapshot_in_checkout(files: &Files, path: &Path) -> Result<()> {
 
 /// [`snapshot_in_checkout`], never `avoid`
 /// ([`taste_git::snapshot::script_avoiding`]).
+#[cfg(test)]
 fn snapshot_in_checkout_avoiding(
     files: &Files,
     path: &Path,
@@ -2334,6 +2341,208 @@ fn snapshot_in_checkout_avoiding(
     Ok(())
 }
 
+/// What a pass learns of Personal's checkout in one round trip, before it
+/// does anything else: whether git is partway through an operation there,
+/// the checkout's snapshot, taken, its HEAD (a detached one pinned to
+/// [`CHECKOUT_HEAD_PIN`] first), the refs a fetch would bring, and which of
+/// the submodules the folder names are there. Each was a round trip of its
+/// own — a read of `.git`, seven `exists`, the snapshot, a read of HEAD,
+/// the pin, and an `exists` and a check script per submodule — a dozen and
+/// more a repository, every pass, each into the VM and back (2026-12-13,
+/// docs/spikes/sync-cost.md).
+///
+/// Arguments: the snapshot script, then `look`, or `busy` to ask only
+/// whether git is partway through something (the folder is, so nothing is
+/// taken), then the operations' names in the order they are asked about
+/// ([`IN_PROGRESS`]) up to a `--`, then the submodules' paths. Each line it
+/// prints is a word and the rest: `busy <name>`, `snapshot <what the
+/// snapshot script said>`, `head <HEAD's first line>`, `ref <oid> <name>`,
+/// and `sub <ok|there|none> <path>` — `ok` what [`SUBMODULE_SCRIPT`]'s
+/// check calls there and whole (the index's pointer, a `.git`, a HEAD, and
+/// neither a shallow nor a partial clone, which the check completes),
+/// `there` the `.git` alone. A failure says itself on stderr and exits non-zero:
+/// 3 the snapshot, 4 the pin.
+const LOOK_SCRIPT: &str = r#"set -u
+snap="$1"; mode="$2"; shift 2
+gd=$(git rev-parse --absolute-git-dir) || exit 1
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+  if [ -e "$gd/$1" ]; then echo "busy $1"; exit 0; fi
+  shift
+done
+[ "$#" -gt 0 ] && shift
+[ "$mode" = look ] || exit 0
+out=$(sh -c "$snap") || exit 3
+echo "snapshot $out"
+IFS= read -r head < "$gd/HEAD" || exit 1
+echo "head $head"
+case "$head" in
+  "ref: "*) ;;
+  *) git update-ref refs/taste/head HEAD || exit 4 ;;
+esac
+git for-each-ref --format='ref %(objectname) %(refname)' refs/heads refs/tags refs/taste/snapshot refs/taste/head || exit 1
+promised='^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$'
+for p in "$@"; do
+  if [ -e "$p/.git" ]; then
+    if git ls-files --stage -- "$p" | grep -q '^160000 ' && git -C "$p" rev-parse -q --verify HEAD >/dev/null 2>&1 \
+       && [ "$(git -C "$p" rev-parse --is-shallow-repository)" = false ] \
+       && ! git -C "$p" config --local --name-only --get-regexp "$promised" >/dev/null 2>&1; then
+      echo "sub ok $p"
+    else
+      echo "sub there $p"
+    fi
+  else
+    echo "sub none $p"
+  fi
+done
+"#;
+
+/// What [`LOOK_SCRIPT`] saw of a checkout.
+#[derive(Debug, Default, Clone)]
+struct Look {
+    /// The operation git is partway through there.
+    busy: Option<&'static str>,
+    head: Option<taste_git::mirror::Head>,
+    /// Its refs a fetch would bring — branches, tags, snapshots, and the
+    /// pin — by name, with what each names.
+    refs: Vec<(String, String)>,
+    /// Each submodule asked about that has a `.git` there: `true` when it
+    /// is everything [`SUBMODULE_SCRIPT`]'s check asks for.
+    subs: std::collections::HashMap<PathBuf, bool>,
+}
+
+impl Look {
+    /// The refspecs a pass fetches, the pin's among them when Personal's
+    /// HEAD is detached: one fetch, where the pin once had one of its own.
+    fn refspecs(detached: bool) -> Vec<String> {
+        let mut specs: Vec<String> = PRIMARY_SYNC_REFSPECS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if detached {
+            specs.push(format!("+{CHECKOUT_HEAD_PIN}:{VM_HEAD}"));
+        }
+        specs
+    }
+
+    /// Where the fetch puts a ref of the checkout's in the folder, or
+    /// `None` for one it does not bring.
+    fn fetched_as(name: &str, detached: bool) -> Option<String> {
+        if let Some(rest) = name.strip_prefix("refs/heads/") {
+            return Some(format!("{VM_BRANCH_NAMESPACE}{rest}"));
+        }
+        if let Some(rest) = name.strip_prefix("refs/tags/") {
+            return Some(format!("{VM_TAG_NAMESPACE}{rest}"));
+        }
+        if let Some(rest) = name.strip_prefix("refs/taste/snapshot/") {
+            return Some(format!("{VM_SNAPSHOT_NAMESPACE}{rest}"));
+        }
+        (name == CHECKOUT_HEAD_PIN && detached).then(|| VM_HEAD.to_string())
+    }
+
+    /// Whether the fetch would bring anything: a ref of the checkout's the
+    /// folder does not hold where the fetch would put it, at the same
+    /// commit. One the checkout has deleted is not counted, since the
+    /// fetch does not prune; nor is anything when the look listed nothing,
+    /// which a checkout with no commit and no snapshot lists, and which a
+    /// fetch is then left to say.
+    fn fetch_needed(&self, git: &taste_git::GitWorkspace, detached: bool) -> Result<bool> {
+        if self.refs.is_empty() {
+            return Ok(true);
+        }
+        let held = git.git().text(&[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            VM_BRANCH_NAMESPACE.trim_end_matches('/'),
+            VM_TAG_NAMESPACE.trim_end_matches('/'),
+            VM_SNAPSHOT_NAMESPACE.trim_end_matches('/'),
+            VM_HEAD,
+        ])?;
+        let held: std::collections::HashMap<&str, &str> = held
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(oid, name)| (name, oid))
+            .collect();
+        Ok(self.refs.iter().any(|(name, oid)| {
+            Self::fetched_as(name, detached)
+                .is_some_and(|there| held.get(there.as_str()) != Some(&oid.as_str()))
+        }))
+    }
+}
+
+/// [`LOOK_SCRIPT`] run in the checkout at `path`: with `snapshot`, the
+/// snapshot taken (never `avoid`, [`taste_git::snapshot::script_avoiding`])
+/// and the rest seen; without, only whether git is partway through
+/// something there.
+fn look_in_checkout(
+    files: &Files,
+    path: &Path,
+    avoid: Option<taste_git::Oid>,
+    snapshot: bool,
+    submodules: &[PathBuf],
+) -> Result<Look> {
+    let script = taste_git::snapshot::script_avoiding(&taste_git::snapshot_ref("primary"), avoid)?;
+    let mut argv: Vec<String> = vec![
+        "sh".into(),
+        "-c".into(),
+        LOOK_SCRIPT.into(),
+        "taste-look".into(),
+        script,
+        if snapshot { "look" } else { "busy" }.into(),
+    ];
+    argv.extend(IN_PROGRESS.iter().map(|(name, _)| name.to_string()));
+    argv.push("--".into());
+    argv.extend(submodules.iter().map(|sub| sub.display().to_string()));
+    let out = files.exec(path, &argv)?;
+    match out.status {
+        0 => {}
+        3 => bail!(
+            "snapshotting {}: {}",
+            path.display(),
+            out.stderr_utf8().trim()
+        ),
+        4 => bail!(
+            "pinning Personal's detached HEAD: {}",
+            out.stderr_utf8().trim()
+        ),
+        _ => bail!(
+            "looking at Personal's checkout at {}: {}",
+            path.display(),
+            out.stderr_utf8().trim()
+        ),
+    }
+    let mut look = Look::default();
+    for line in out.stdout_utf8().lines() {
+        let Some((word, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        match word {
+            "busy" => {
+                look.busy = IN_PROGRESS
+                    .iter()
+                    .find(|(name, _)| *name == rest)
+                    .map(|(_, op)| *op)
+            }
+            "head" => look.head = taste_git::mirror::Head::parse(rest),
+            "ref" => {
+                if let Some((oid, name)) = rest.split_once(' ') {
+                    look.refs.push((name.to_string(), oid.to_string()));
+                }
+            }
+            "sub" => match rest.split_once(' ') {
+                Some(("ok", sub)) => {
+                    look.subs.insert(PathBuf::from(sub), true);
+                }
+                Some(("there", sub)) => {
+                    look.subs.insert(PathBuf::from(sub), false);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(look)
+}
+
 /// Personal's snapshot, from where the fetch put it to where the mirror
 /// reads it; every other snapshot the checkout holds stays where it landed.
 fn adopt_snapshot(git: &taste_git::GitWorkspace) -> Result<()> {
@@ -2349,10 +2558,25 @@ fn adopt_snapshot(git: &taste_git::GitWorkspace) -> Result<()> {
 
 /// The checkout's tags the folder does not have, made in the folder; one
 /// it has already is left as the folder has it, whatever the checkout says.
+///
+/// The folder's tags are listed once, not read one by one: a git a tag was
+/// 831 of every quiet pass's 2,765 over busybar's 27 repositories, whose
+/// mbedtls and FreeRTOS carry hundreds (2026-12-13,
+/// docs/spikes/sync-cost.md). One the list does not show — a symbolic
+/// one, which it leaves out — is read as before.
 fn adopt_tags(git: &taste_git::GitWorkspace) -> Result<()> {
-    for (name, oid) in git.refs_under(VM_TAG_NAMESPACE)? {
+    let fetched = git.refs_under(VM_TAG_NAMESPACE)?;
+    if fetched.is_empty() {
+        return Ok(());
+    }
+    let held: std::collections::HashSet<String> = git
+        .refs_under("refs/tags/")?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    for (name, oid) in fetched {
         let tag = format!("refs/tags/{}", &name[VM_TAG_NAMESPACE.len()..]);
-        if git.read_ref(&tag)?.is_none() {
+        if !held.contains(&tag) && git.read_ref(&tag)?.is_none() {
             git.set_ref(&tag, oid)?;
         }
     }

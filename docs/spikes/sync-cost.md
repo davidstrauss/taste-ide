@@ -1,0 +1,124 @@
+# What a sync pass costs, measured
+
+**Status:** in progress, 2026-12-13. The cost map came first, as research
+read off the code and the logs; this page records what a pass actually
+costs on the repository that took minutes, and each cut made against it.
+
+## The repository and the complaint
+
+busybar-sidecar is a parent with 26 submodules, nested ones included, 28
+repositories in all, and about 107,000 tracked files. lib/simplicity_sdk
+alone has 61,000 of them, lib/matter_ext 18,000, and the rest are small:
+lib/microtar has 9.
+
+The primary's catch-up pass at launch, from "syncing it with the folder"
+to "checkout and folder in step", with nothing changed between launches:
+
+- 6.5 min at 19:44Z;
+- 5.5 min at 20:08Z, after the first cuts (6f493f15);
+- 13 min at 20:38Z, about 8 of them a one-time repair of partial clones.
+
+A steady-state pass had taken 1,195 s before that, with the keeper burning
+a core and a half and four pushes failing on every pass.
+
+## How it is measured
+
+`crates/taste-devcontainer/src/sync_cost.rs`, `perf_a_real_repository`
+(ignored; the module's comment says how to run it). It runs whole passes of
+the real sync (`peer::sync_primary_peer_with`) between two reflink copies
+of the repository under the worktree's `target/`: one as the folder, one
+as Personal's checkout. The VM's side is this machine: the files service is
+the local filesystem, metered, and the ssh runs git's far end here. Each
+pass prints:
+
+- its wall time;
+- its phases, by repository, from what the pass says;
+- every process, by side and verb, with the time spent inside it;
+- host git, by repository;
+- the slowest processes;
+- the files service's round trips, by kind, and the execs by script.
+
+The first pass in the process is the launch's; the passes after it are the
+steady state. Run it a second time on the same copies for a launch with
+nothing changed since the last, which is what the user's launches were.
+
+Since the VM is not far away here, `TASTE_PERF_RTT_MS` and
+`TASTE_PERF_SSH_MS` add a latency to each round trip and each ssh
+connection. The real one crosses ssh over vsock into a VM that is building
+and indexing at the same time, so 100 ms each is the stand-in used below.
+`TASTE_PERF_PLAIN=1` leaves out the logging `git` and ssh, for wall time
+alone.
+
+All numbers are a debug build in the devcontainer, as the IDE itself runs.
+
+## Before any cut (6f493f15)
+
+| pass | latency 0 | latency 100 ms |
+| --- | --- | --- |
+| launch, warm snapshot caches | 63.9 s | 109.9 s |
+| quiet, steady state | 47.1 s | 95.8 s |
+| first ever, Personal's snapshot cache cold | 151.6 s | — |
+
+One quiet pass, with nothing changed on either side:
+
+- 2,765 host git processes, 17.6 s inside git;
+- 430 files-service round trips: 85 execs, 114 reads, and 231 stats;
+- 57 ssh fetches, two per repository;
+- 28 checks, one script per submodule (`SUBMODULE_SCRIPT`'s `check`);
+- 29 snapshots in the checkout.
+
+Where it goes:
+
+1. **Round trips.** About fifteen per repository: a read of `.git`, seven
+   `exists` for an operation in progress, the snapshot, a read of HEAD, an
+   `update-ref` pin, and per submodule an `exists`, a check script, and two
+   reads of its HEAD. At 100 ms each they are 43 s of the 110 s.
+2. **Fetches.** Two per repository, the pin's own included, every pass,
+   though a quiet pass's fetch brings nothing.
+3. **adopt_tags** read each fetched tag with its own `rev-parse`: 831 of
+   the 2,765 host gits. mbedtls, FreeRTOS, and nanopb carry hundreds of
+   tags.
+4. **Per-repository bookkeeping.** The mirror's record read 260 times
+   (about nine a repository), the snapshot ref 116, `symbolic-ref HEAD`
+   and `HEAD^{commit}` 143 each, and the repository found anew 115 times.
+5. **Each host git costs about 13 ms outside git itself.** Of the 68 s
+   of an instrumented quiet pass, 47 s pass with no process running, in
+   uniform gaps of 10–40 ms between one git and the next, even between two
+   consecutive `rev-parse`s in adopt_tags's loop.
+6. **The launch's first pass** costs about 17 s over a steady one: the
+   mirror decides every path in its first pass in a process (`RulesSeen`).
+   That is 197 `ls-tree`, and a `check-ignore` of every path.
+7. **The first snapshot without a cache** rehashes every file in the VM.
+   simplicity_sdk's `git add -A` took 34 s of the cold pass's 58 s.
+
+Ruled out:
+
+- `GitWorkspace::status` for `clean`: about 2.4 s of a pass, on this
+  machine. It is now asked only when it is read.
+- The host's status walks: the parent's recursive status is 0.85 s warm.
+  The 70 s a cold one takes is a copy's stale stat data, which the real
+  folder does not have.
+
+## The cuts
+
+### One look per repository, and no fetch that brings nothing
+
+`peer::LOOK_SCRIPT`, one exec per repository before anything else. It
+says whether git is partway through an operation there, takes the
+snapshot, reads HEAD (pinning a detached one), lists the refs a fetch
+would bring, and says which of the folder's submodules the checkout holds.
+`Look::fetch_needed` compares that list with the folder's
+`refs/taste/vm*`. The fetch is made only when a ref differs, and the pin's
+refspec rides in the same fetch. The submodule share's check script is
+not run for a submodule the look found whole, and Personal's HEAD there
+is read only at a first meeting.
+
+| pass, latency 100 ms | before | after |
+| --- | --- | --- |
+| launch | 109.9 s | 58.2 s |
+| quiet | 95.8 s | 41.4 s |
+| round trips | 430 | 29 |
+| ssh fetches | 57 | 0 |
+
+Host gits went from 2,765 to 1,671 in the quiet pass, with adopt_tags
+listing the folder's tags once.

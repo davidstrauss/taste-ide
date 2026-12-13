@@ -46,6 +46,8 @@ pub mod stall;
 pub mod substrate;
 pub mod supervisor;
 #[cfg(test)]
+mod sync_cost;
+#[cfg(test)]
 mod sync_sim;
 pub mod timings;
 pub mod transfers;
