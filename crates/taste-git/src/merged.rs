@@ -104,6 +104,9 @@ impl GitWorkspace {
         let (ahead, behind) = self.ahead_behind(tip.as_str(), theirs.as_str()).ok()?;
         let gone = self.upstream_gone(branch);
         let how = if ahead == 0 && (behind > 0 || gone) {
+            if self.started_inside(branch, tip, &default_branch, &tracking_ref) {
+                return None;
+            }
             Merged::Contained
         } else if ahead > 0 && self.merges_to_nothing(theirs, tip) {
             Merged::Equivalent
@@ -121,6 +124,65 @@ impl GitWorkspace {
                 .unwrap_or(&tracking_ref)
                 .to_string(),
             how,
+        })
+    }
+
+    /// Whether `branch` is in the default branch only because it began
+    /// there: its tip is still the commit it was made at, and that commit
+    /// was already in the default branch when it was made. A branch just
+    /// made from main, before a commit of its own, falls behind as main
+    /// moves on, and that is not a branch whose work has landed (David,
+    /// 2026-12-13: it "should only fire if the branch has come to match by
+    /// a change on the dev side"). What a branch was made at, and when, is
+    /// its reflog's oldest entry; what the default branch held then is its
+    /// remote-tracking ref's reflog, or the local default branch's, at that
+    /// time. A branch made from a feature branch that has since been merged
+    /// began outside, so it is still said; a branch with no reflog, or a
+    /// default branch with none, is said as before, since nothing here can
+    /// tell the two directions apart.
+    fn started_inside(
+        &self,
+        branch: &str,
+        tip: Oid,
+        default_branch: &str,
+        tracking_ref: &str,
+    ) -> bool {
+        // `log -g` walks a reflog newest first: each entry's new value and
+        // its time.
+        let entries = |reference: &str| -> Vec<(String, i64)> {
+            self.git()
+                .text(&["log", "-g", "--format=%H %ct", reference, "--"])
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| {
+                    let (oid, at) = line.split_once(' ')?;
+                    Some((oid.to_string(), at.trim().parse().ok()?))
+                })
+                .collect()
+        };
+        let Some((made_at, made_when)) = entries(&format!("refs/heads/{branch}")).pop() else {
+            return false;
+        };
+        if made_at != tip.as_str() {
+            return false;
+        }
+        [
+            tracking_ref.to_string(),
+            format!("refs/heads/{default_branch}"),
+        ]
+        .into_iter()
+        .any(|reference| {
+            let log = entries(&reference);
+            // What the ref held when the branch was made: the newest
+            // entry no later than that. A reflog that begins after says
+            // nothing about then, and the branch is said as before.
+            log.iter()
+                .find(|(_, at)| *at <= made_when)
+                .is_some_and(|(held, _)| {
+                    self.git()
+                        .output(&["merge-base", "--is-ancestor", &made_at, held], None)
+                        .is_ok_and(|out| out.status.success())
+                })
         })
     }
 
@@ -271,6 +333,45 @@ mod tests {
             assert_eq!(
                 ws.default_branch(),
                 Some(("main".into(), "refs/remotes/origin/main".into()))
+            );
+        }
+    }
+
+    /// A branch made from main and given nothing of its own is not said
+    /// to be merged when main moves on past it; one made from a feature
+    /// branch is, once that feature branch lands, though its tip never
+    /// moved here, since what moved it into main happened on its side.
+    #[test]
+    fn only_a_branch_whose_work_landed_is_said_to_be_merged() {
+        for format in FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mine = cloned(root, format);
+            let theirs = root.join("theirs");
+            // The feature branch, on the remote before either branch here
+            // is made.
+            git(&theirs, &["switch", "-q", "-c", "feature"]);
+            std::fs::write(theirs.join("f.txt"), "f\n").unwrap();
+            git(&theirs, &["add", "-A"]);
+            git(&theirs, &["commit", "-q", "-m", "f"]);
+            git(&theirs, &["push", "-q", "origin", "feature"]);
+            git(&mine, &["fetch", "-q"]);
+            git(&mine, &["branch", "-q", "fresh", "origin/main"]);
+            git(&mine, &["branch", "-q", "follows", "origin/feature"]);
+            // Reflogs keep seconds: what lands next must be after.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            git(&theirs, &["switch", "-q", "main"]);
+            git(
+                &theirs,
+                &["merge", "-q", "--no-ff", "-m", "merge", "feature"],
+            );
+            git(&theirs, &["push", "-q", "origin", "HEAD:main"]);
+            git(&mine, &["fetch", "-q"]);
+            assert_eq!(merged(&mine, "fresh"), None, "{format}");
+            assert_eq!(
+                merged(&mine, "follows"),
+                Some(Merged::Contained),
+                "{format}"
             );
         }
     }
