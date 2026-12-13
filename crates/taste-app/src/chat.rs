@@ -9856,6 +9856,12 @@ impl ChatPane {
 
     fn set_busy(&self, busy: bool) {
         self.busy.set(busy);
+        // The environment's rebuild waits for a turn to end before it
+        // replaces the container this agent lives in
+        // (`Supervisor::set_turn_running`).
+        if let Some(supervisor) = self.environments.get(&self.environment) {
+            supervisor.set_turn_running(busy);
+        }
         if busy {
             // A new turn answers whatever the last one asked: its replies
             // go. Offered DURING this one, they are kept for its end.

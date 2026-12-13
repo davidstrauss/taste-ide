@@ -4566,23 +4566,38 @@ questions.
 5. **The environment starts itself.** The window, on the primary's
    `ConfigDetected` or `NoConfig` (never on `Preparing`), calls
    `reload_baseline`, which is the one automatic start. It runs the
-   **project's** environment when the project's image is already on the
-   substrate — built by an earlier Rebuild, which is the act that applied
-   the config — and the **baseline** when the config has never been
-   built, with the banner offering the Rebuild; the build itself stays
-   the user's Rebuild or the agent's approved `devcontainer_reload`. It
-   returns at once when a container is already running. (On this host a
-   container of the last session was still there to adopt; in a VM the
-   containers stop with the window, and the built image is what carries
-   the user's yes across launches.)
+   **project's** environment at once when the project's image is already
+   on the substrate. When the config has never been built here, the
+   **baseline comes up first**, in seconds, and the project's image builds
+   beside it (step 6); the agent works in the baseline meanwhile, told so
+   in its news (`Supervisor::post_news`, `NEWS_ENVIRONMENT`: "You are in
+   the IDE's baseline environment while the project's devcontainer builds
+   (step 3 of 9)"), and moves into the project's container at the end of a
+   turn. A build that fails leaves the agent in the baseline, told why,
+   with the banner on the failure. A Compose project builds as it starts,
+   so it is built before anything runs, as before. A config with no
+   devcontainer at all gets the baseline alone. It returns at once when
+   the project's container is already running.
 6. **Every start** (`reload_locked_with`) logs its first line as what
    asked for it and what state it found, so a container replaced under
    its agent is attributable. Then, in order: a substrate still pending
    → the environment waits in `Preparing`; a checkout the substrate
    cannot host → placed first when there is a placer (the primary's),
    refused with the reason otherwise; the config resolved and validated
-   where the files are; the previous container torn down; the grant and
-   the primary's priority applied; the container run.
+   where the files are; **the image built or pulled, with nothing running
+   touched** (`prepare_image`; docs/spikes/async-bringup.md, part two, 2);
+   then, if a container was running through that, the **swap** waits for
+   a quiet point — the agent's turn over, as its chat says
+   (`Supervisor::set_turn_running`), or five minutes (`SWAP_DEADLINE`) —
+   with the agent told it moves when its turn ends; the previous container
+   torn down (the state says `Building` from here, so the chat reads the
+   agent's death as a rebuild's); the grant and the primary's priority
+   applied; the container run; and the agent told where it has landed. A
+   build beside a running container that fails replaces nothing: the
+   container runs on, the failure is remembered for the banner, and the
+   agent is told — where once the baseline replaced the project's
+   container. With nothing running, the order changes nothing but when the
+   state says `Building`.
 
 What may start the primary, exhaustively: the window's automatic
 baseline (step 5); the banner's Start or Rebuild and the row's Rebuild

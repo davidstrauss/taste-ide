@@ -2225,9 +2225,11 @@ impl McpServer {
                  in its VM; nobody is asked, and the user is told how it ended. \
                  Call it for config changes YOU made, once they are complete; a change \
                  you did not make may be the user's, unfinished, so leave it to them. \
-                 Editor buffers and chats survive it. Returns at once unless \
-                 `wait_seconds` is set; a full build can take minutes, so call \
-                 environment to follow it.",
+                 Editor buffers and chats survive it. A running container keeps running \
+                 while the new image builds, and you move into the new one when your \
+                 turn ends, so waiting for that within the turn does not help. Returns at \
+                 once unless `wait_seconds` is set; a full build can take minutes, so \
+                 call environment to follow it.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2958,6 +2960,9 @@ impl McpServer {
                     "authority": authority_word,
                     "note": if settled {
                         format!("the reload finished: {}", phase_word(&supervisor.state()))
+                    } else if supervisor.building_beside() == Some(true) {
+                        "built; you move into the new container when this turn ends"
+                            .to_string()
                     } else if wait > 0 {
                         format!(
                             "the reload is still running after {wait}s; a cold image build \

@@ -180,9 +180,13 @@ ENVIRONMENTS.md → "The substrate".
 `NoConfig` is therefore no longer a dead state: a repo with no devcontainer
 gets the baseline, so one environment is always usable. The IDE opens in
 safe mode and enters container mode only on a successful start from the
-project's config. A failed start drops back to safe mode with the build log
-in the console — exactly the state in which the chat agent (which can read
-that log, edit that config, and now run commands) is most useful.
+project's config — built, the first time, beside the baseline that runs
+meanwhile, the agent moved across at the end of a turn (ENVIRONMENTS →
+"Startup, step by step", 5 and 6). A failed start drops back to safe mode
+with the build log in the console — exactly the state in which the chat
+agent (which can read that log, edit that config, and now run commands) is
+most useful. A failed REbuild of a running container drops nowhere: the
+image is built beside it, and a build that fails replaces nothing.
 
 The agent *process* relocates into the baseline too: the chat's relocation
 gate asks `has_exec_target()`, so safe mode puts the agent beside the files

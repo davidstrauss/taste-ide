@@ -621,10 +621,29 @@ carried by the first pass ("sent 2"); what fails is later, both sides
 taking `tpl` out around a stash of the checkout's — the edit only moved
 the seed onto that schedule. The other 199 of 1000 to 1199 pass.
 
-**For the others:** a rebuild will stop removing the running container
-before it builds. Code that assumes an environment is down for the whole
-of a build (a reload's `Building` state meaning "no container") will be
-wrong once batch 2 lands, and is to be named here when found.
+**Batch 2, prepare beside and swap: in progress on David's main machine,
+2026-12-13.** In the tree so far: `reload_locked_with` builds or pulls
+the image (`prepare_image`) before it touches anything running; with a
+container running, the swap waits for the agent's turn to end
+(`Supervisor::set_turn_running`, said by the chat's `set_busy`) or for
+`SWAP_DEADLINE` (five minutes), and a build that fails beside it replaces
+nothing — no baseline stands in for a container that still runs. On top
+of it, a project config never built here starts on the baseline first and
+builds beside it (`reload_baseline`). The agent hears each stage through
+the environment's news (`NEWS_ENVIRONMENT`): where it is while the image
+builds, with the build's step; that it is built and moves when its turn
+ends; that it failed, and why; and where it has landed. Not yet: the
+staging container with onCreate and updateContent run in it before the
+swap, Switch Now on the startup tab, a quiet point that also waits for a
+foreground terminal command, the way back after a failed start once the
+old container is gone (a project rebuild still falls to the baseline
+there), and the build's envelope. A Compose project still tears down
+first.
+
+**For the others:** a rebuild no longer removes the running container
+before it builds: through a build beside, the state stays `Running`, and
+says `Building` only from the teardown on. Code that assumes an environment
+is down for the whole of a build is to be named here when found.
 
 ## Proposed, not approved
 

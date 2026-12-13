@@ -397,6 +397,72 @@ pub const CATCH_UP_DONE: &str = "The sync from the user's machine is done: this 
     now has all their changes. Read a file again before editing it if you read it before \
     this note.";
 
+/// The kind of news ([`Supervisor::post_news`]) a build beside a running
+/// container posts: where the agent is while it builds, that it is built,
+/// that it failed, and that the agent has moved.
+pub const NEWS_ENVIRONMENT: &str = "environment";
+
+/// The longest a built image waits for the agent's turn to end before the
+/// swap goes ahead anyway (docs/spikes/async-bringup.md, part four, 1:
+/// "a five-minute deadline").
+pub const SWAP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A build under way beside a running container ([`Supervisor::reload`]):
+/// whether what runs is the baseline, and the build's step, for the news.
+#[derive(Debug, Clone, Copy, Default)]
+struct Beside {
+    from_baseline: bool,
+    step: Option<(u32, u32)>,
+    /// Built, and waiting for the agent's turn to end.
+    built: bool,
+}
+
+impl Beside {
+    /// What the agent is told while the build runs.
+    fn words(&self) -> String {
+        let step = self
+            .step
+            .map(|(at, of)| format!(" (step {at} of {of})"))
+            .unwrap_or_default();
+        if self.from_baseline {
+            format!(
+                "You are in the IDE's baseline environment while the project's devcontainer \
+                 builds{step}. Work here meanwhile. When it is built, the IDE moves you into it \
+                 at the end of a turn, and this conversation continues there."
+            )
+        } else {
+            format!(
+                "Your container is being rebuilt{step}. You keep working in the current \
+                 container meanwhile. When it is built, the IDE moves you into the new one at \
+                 the end of a turn, and this conversation continues there."
+            )
+        }
+    }
+}
+
+/// "STEP 3/9: RUN …" read as (3, 9).
+fn build_step(line: &str) -> Option<(u32, u32)> {
+    let rest = line.trim_start().strip_prefix("STEP ")?;
+    let (counts, _) = rest.split_once(':')?;
+    let (at, of) = counts.split_once('/')?;
+    Some((at.trim().parse().ok()?, of.trim().parse().ok()?))
+}
+
+/// A build's failure in a line an agent reads: its last line, cut short.
+fn beside_reason(error: &str) -> String {
+    let line = error
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    if line.chars().count() > 300 {
+        format!("{}…", line.chars().take(300).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
 /// A few paths, and how many more: "lib/a, lib/b, and 3 more".
 fn some_paths(paths: &[PathBuf]) -> String {
     const NAMED: usize = 5;
@@ -898,6 +964,13 @@ pub struct Supervisor {
     /// word: taken by whichever reaches the agent first, its next prompt or
     /// its next tool result ([`Self::post_news`], [`Self::take_news`]).
     news: Mutex<Vec<(&'static str, String)>>,
+    /// A build under way beside the running container, before the swap
+    /// ([`Self::reload`]); `None` otherwise.
+    beside: Mutex<Option<Beside>>,
+    /// Whether the agent of this environment is in a turn, as its chat
+    /// says ([`Self::set_turn_running`]): a built image waits for it to
+    /// end before the container it lives in is replaced.
+    turn: tokio::sync::watch::Sender<bool>,
     /// When the checkout's git was last tidied of what its replaced
     /// snapshots left (`taste_git::snapshot::TIDY_SCRIPT`).
     last_tidy: Mutex<Option<std::time::Instant>>,
@@ -1281,6 +1354,8 @@ impl Supervisor {
             catch_up: Mutex::new(None),
             catch_up_told: AtomicBool::new(false),
             news: Mutex::new(Vec::new()),
+            beside: Mutex::new(None),
+            turn: tokio::sync::watch::channel(false).0,
             last_tidy: Mutex::new(None),
             last_build: Mutex::new(None),
             agent_node: Mutex::new(None),
@@ -2516,6 +2591,135 @@ impl Supervisor {
             .into_iter()
             .map(|(_, text)| text)
             .collect()
+    }
+
+    /// Whether this environment's agent is in a turn, said by its chat as
+    /// each turn starts and ends. A rebuilt image waits for a turn to end
+    /// before it replaces the container the agent lives in, so a reload an
+    /// agent asks for mid-turn does not cut that turn off (David,
+    /// 2026-12-11: "The swap happens by itself at the agent's next quiet
+    /// point"). Nobody saying, as with no window open, is no turn.
+    pub fn set_turn_running(&self, running: bool) {
+        self.turn.send_replace(running);
+    }
+
+    /// Whether a build is under way beside the running container, and
+    /// whether it is built and waiting for the agent's turn to end.
+    pub fn building_beside(&self) -> Option<bool> {
+        self.beside.lock().unwrap().as_ref().map(|b| b.built)
+    }
+
+    /// A build begun beside the running container: the agent told where
+    /// it is meanwhile.
+    fn begin_beside(&self, from_baseline: bool) {
+        let beside = Beside {
+            from_baseline,
+            step: None,
+            built: false,
+        };
+        self.log(if from_baseline {
+            "building the project's environment beside the baseline, which keeps running until \
+             it is built"
+        } else {
+            "building beside the running container, which keeps running until the new image is \
+             built"
+        });
+        self.post_news(NEWS_ENVIRONMENT, beside.words());
+        *self.beside.lock().unwrap() = Some(beside);
+    }
+
+    /// A line of a build beside: its step, said in the agent's news.
+    fn beside_line(&self, line: &str) {
+        let Some(step) = build_step(line) else {
+            return;
+        };
+        let words = {
+            let mut beside = self.beside.lock().unwrap();
+            let Some(beside) = beside.as_mut() else {
+                return;
+            };
+            beside.step = Some(step);
+            beside.words()
+        };
+        self.post_news(NEWS_ENVIRONMENT, words);
+    }
+
+    /// A build beside that failed: nothing running was touched, and the
+    /// agent is told it stays where it is, and why.
+    fn beside_failed(&self, error: &anyhow::Error) {
+        let Some(beside) = self.beside.lock().unwrap().take() else {
+            return;
+        };
+        let reason = beside_reason(&format!("{error:#}"));
+        self.post_news(
+            NEWS_ENVIRONMENT,
+            if beside.from_baseline {
+                format!(
+                    "The project's devcontainer did not build or start, so you are in the \
+                     IDE's baseline environment: {reason}. Call environment for the log's end; fix \
+                     .devcontainer/ and call devcontainer_reload to try again."
+                )
+            } else {
+                format!(
+                    "The new container did not build or start: {reason}. Call environment for \
+                     where you are now and the log's end."
+                )
+            },
+        );
+    }
+
+    /// A build beside that succeeded: the agent told it moves at the end of
+    /// its turn, and the swap waits for that, or for [`SWAP_DEADLINE`].
+    async fn wait_for_quiet(&self) {
+        let from_baseline = {
+            let mut beside = self.beside.lock().unwrap();
+            if let Some(beside) = beside.as_mut() {
+                beside.built = true;
+            }
+            beside.as_ref().is_some_and(|b| b.from_baseline)
+        };
+        let mut turn = self.turn.subscribe();
+        if !*turn.borrow_and_update() {
+            self.log("built; the agent is between turns, so the switch is now");
+            return;
+        }
+        self.post_news(
+            NEWS_ENVIRONMENT,
+            if from_baseline {
+                "The project's devcontainer is built. The IDE moves you into it when your \
+                 current turn ends; this conversation continues there."
+            } else {
+                "The new container is built. The IDE moves you into it when your current \
+                 turn ends; this conversation continues there."
+            },
+        );
+        self.log(format!(
+            "built; waiting for the agent's turn to end before switching (at most {} min)",
+            SWAP_DEADLINE.as_secs() / 60
+        ));
+        if tokio::time::timeout(SWAP_DEADLINE, turn.wait_for(|running| !running))
+            .await
+            .is_err()
+        {
+            self.log("the agent's turn ran past the deadline; switching now");
+        }
+    }
+
+    /// The swap after a build beside is done: the agent told it has moved.
+    fn beside_landed(&self) {
+        let Some(beside) = self.beside.lock().unwrap().take() else {
+            return;
+        };
+        self.post_news(
+            NEWS_ENVIRONMENT,
+            if beside.from_baseline {
+                "You are now in the project's devcontainer. The files are as you left them; \
+                 anything you started in the baseline has stopped."
+            } else {
+                "You are now in the rebuilt container. The files are as you left them; \
+                 anything you started in the old container has stopped."
+            },
+        );
     }
 
     /// What the agent is told while the folder's changes are on their way
@@ -4851,6 +5055,7 @@ impl Supervisor {
                         if let Some(note) = progress.saw(&l) {
                             self.log(note);
                         }
+                        self.beside_line(&l);
                         self.log(l);
                     }
                     None => out_done = true,
@@ -5076,7 +5281,11 @@ impl Supervisor {
                         wait.as_secs(),
                         NETWORK_RETRY_WAITS.len()
                     ));
-                    self.set_state(SupervisorState::Building);
+                    // A build beside a running container leaves it running
+                    // through the wait as through the build.
+                    if !matches!(self.state(), SupervisorState::Running { .. }) {
+                        self.set_state(SupervisorState::Building);
+                    }
                     // Forgotten, so the next try builds the project's own
                     // config rather than passing it over as failed.
                     self.build_failed.lock().unwrap().take();
@@ -5093,7 +5302,18 @@ impl Supervisor {
             // the project's build follows the network back.
             self.watch_for_network();
         }
-        if result.is_err() && failed_after.is_some() && failed_after != failed_before {
+        // A build beside a container that runs on replaced nothing, and
+        // nothing stands in for it: the container that ran still does.
+        let still_running = matches!(self.state(), SupervisorState::Running { .. });
+        if let Err(e) = &result {
+            // Said to the agent if a build beside it got this far.
+            self.beside_failed(e);
+        }
+        if result.is_err()
+            && failed_after.is_some()
+            && failed_after != failed_before
+            && !still_running
+        {
             // The project's image would not build or pull. Nothing running
             // is the one outcome that helps nobody — the agent that could
             // repair the config lands outside any container, on a stand-in
@@ -5141,15 +5361,33 @@ impl Supervisor {
         if self.inside {
             bail!("the IDE is running inside this devcontainer; nothing to bring up from here");
         }
-        let project = matches!(
-            self.resolve_config().map(|r| r.authority),
-            Ok(ConfigAuthority::Project)
-        );
+        let resolved = self.resolve_config().ok();
+        let project = resolved
+            .as_ref()
+            .is_some_and(|r| r.authority == ConfigAuthority::Project);
         if project {
-            if matches!(self.state(), SupervisorState::Running { .. })
-                && self.config_authority() == ConfigAuthority::Project
-            {
+            let running = matches!(self.state(), SupervisorState::Running { .. });
+            if running && self.config_authority() == ConfigAuthority::Project {
                 return Ok(());
+            }
+            // **The baseline first, and the project's build beside it**
+            // (David, 2026-12-13, through the coordinator: the agent in the
+            // baseline "while the project's devcontainer builds"). A config
+            // this VM has never built is minutes of build before anything
+            // runs; the baseline is up in seconds, its agent works there
+            // meanwhile, told so (`NEWS_ENVIRONMENT`), and the reload below
+            // builds the project's image beside it and moves the agent at
+            // the end of a turn. A Compose project builds as it starts, so
+            // it is built as before.
+            let config = resolved.as_ref().map(|r| &r.config);
+            if !running
+                && config.is_some_and(|c| !c.is_compose())
+                && !self.project_image_built(config).await
+            {
+                let _lifecycle = self.lifecycle.lock().await;
+                if !matches!(self.state(), SupervisorState::Running { .. }) {
+                    self.reload_locked_with(true).await?;
+                }
             }
             return self.reload_reporting(false).await;
         }
@@ -5162,8 +5400,20 @@ impl Supervisor {
         self.reload_locked_with(true).await
     }
 
-    /// One reload, under the lifecycle lock: resolve, tear down, build or
-    /// pull, start. A project image that fails to build or pull is
+    /// Whether the image a project config runs is on the substrate already.
+    async fn project_image_built(&self, config: Option<&DevcontainerConfig>) -> bool {
+        match config.and_then(|c| self.project_image_ref(c)) {
+            Some(reference) => self
+                .run_captured(vec!["image".into(), "exists".into(), reference])
+                .await
+                .is_ok(),
+            None => false,
+        }
+    }
+
+    /// One reload, under the lifecycle lock: resolve, build or pull beside
+    /// whatever runs, wait for a quiet point if something does, tear down,
+    /// start. A project image that fails to build or pull is
     /// remembered (`remember_build_failure`) and the error returned; the
     /// caller decides whether the baseline follows. With `baseline_only`
     /// a project config that resolved is set aside for the baseline — not
@@ -5306,7 +5556,8 @@ impl Supervisor {
                     config: crate::baseline::ensure_baseline_config()?,
                     authority: ConfigAuthority::Baseline,
                     reason: Some(
-                        "the project's configuration has not been built yet; Rebuild builds it"
+                        "the project's configuration has not been built yet; it builds beside \
+                         this one"
                             .to_string(),
                     ),
                 }
@@ -5343,6 +5594,46 @@ impl Supervisor {
             .and_then(|tag| crate::timings::last_build(&self.env.workspace_root, tag));
         let building_since = std::time::Instant::now();
 
+        // Prepare beside what runs (docs/spikes/async-bringup.md, part two,
+        // 2): the image is built or pulled BEFORE anything running is
+        // touched, so a running container keeps its agent, its shell, its
+        // tasks, and its ports through the build, and a build that fails
+        // replaces nothing — where it once replaced the project's
+        // container with the baseline. The swap that follows waits for the
+        // agent's turn to end ([`Self::wait_for_quiet`]). With nothing
+        // running there is nothing to keep, and the order changes nothing
+        // but when the state says `Building`. A Compose project builds as
+        // it starts, so it is torn down first, as before.
+        let compose = config.is_compose() && authority == ConfigAuthority::Project;
+        let beside = !compose && matches!(self.state(), SupervisorState::Running { .. });
+        let image = if compose {
+            None
+        } else {
+            if beside {
+                // Out of the baseline into the project's own, or a rebuild
+                // of what runs: the agent is told which.
+                self.begin_beside(
+                    self.config_authority() == ConfigAuthority::Baseline
+                        && authority == ConfigAuthority::Project,
+                );
+            } else {
+                self.set_state(SupervisorState::Building);
+            }
+            match self
+                .prepare_image(&config, authority, &name, building_since, beside)
+                .await
+            {
+                Ok(image) => Some(image),
+                Err(e) => {
+                    self.beside_failed(&e);
+                    return Err(e);
+                }
+            }
+        };
+        if beside {
+            self.wait_for_quiet().await;
+        }
+
         // In transition BEFORE the teardown, not after it: a relocated
         // agent lives in the container being removed, and it dies during
         // the `rm` below. Its chat reads this state to tell a rebuild's
@@ -5350,8 +5641,9 @@ impl Supervisor {
         // rather than respawn into the gap with no exec target; reading
         // `Running` there showed the dying exec's error as a failure and
         // raced a respawn outside the container (2026-10-02).
-        self.set_state(SupervisorState::Building);
-
+        if beside || compose {
+            self.set_state(SupervisorState::Building);
+        }
         // Tear down any previous instance (ignore "no such container").
         // Each step of the teardown and the staging is said as it starts:
         // the page's step reads "Build environment image" from here, and
@@ -5383,85 +5675,8 @@ impl Supervisor {
         let container_id = if config.is_compose() && authority == ConfigAuthority::Project {
             self.start_compose(&config, authority, &hash, &name).await?
         } else {
-            // Build or pull the image.
-            let image = if let Some(dockerfile) = config.dockerfile_path() {
-                let tag = self.image_tag(&config)?;
-                // Build from a STAGED copy, never from the live directory.
-                // Validation alone cannot hold here: the config scope is the
-                // one thing an agent may write in either mode, so a directory
-                // checked at parse can be a symlink by the time podman reads
-                // it. Staging closes that window by construction — walk it
-                // once, refuse symlinks on the way, build from bytes already
-                // ours.
-                self.log(format!(
-                    "copying the build files from {}",
-                    config.build_context().display()
-                ));
-                let staged = stage_build_context(&config.build_context(), &name)?;
-                let staged_dockerfile = dockerfile
-                    .file_name()
-                    .map(|f| staged.join(f))
-                    .unwrap_or_else(|| staged.join("Containerfile"));
-                // The argument list is `crate::image::build_args`, shared with
-                // the keeper's build of the baseline in a VM: the decisions in
-                // it — what a build is denied, the memory ceiling, the label —
-                // live in one place and this is not it.
-                let mut args = crate::image::build_args(
-                    &config,
-                    &tag,
-                    &staged_dockerfile,
-                    &staged,
-                    &self.workspace_key(),
-                );
-                let reuse = self.reuse_image.swap(false, Ordering::SeqCst)
-                    && self
-                        .run_captured(vec!["image".into(), "exists".into(), tag.clone()])
-                        .await
-                        .is_ok();
-                if reuse {
-                    self.log(format!(
-                        "starting on {tag} as it stands: another environment rebuilt it with \
-                         updated packages today"
-                    ));
-                    args.clear();
-                } else if self.fresh_build.swap(false, Ordering::SeqCst) {
-                    self.log("building from nothing: the base image pulled, no layer cached, so every package is current".to_string());
-                    args.splice(1..1, ["--no-cache".to_string(), "--pull=newer".to_string()]);
-                }
-                let built = if args.is_empty() {
-                    Ok(())
-                } else {
-                    let built = self.run_logged(args).await;
-                    // A build that ran, kept as this image's last time: the
-                    // teardown and the staging with it, as the page's step
-                    // counts them.
-                    if built.is_ok() {
-                        crate::timings::record_build(
-                            &self.env.workspace_root,
-                            &tag,
-                            building_since.elapsed(),
-                        );
-                    }
-                    built
-                };
-                built.inspect_err(|e| {
-                    if authority == ConfigAuthority::Project {
-                        self.remember_build_failure(&config, e);
-                    }
-                    self.say_build_failed(e);
-                })?;
-                tag
-            } else {
-                let image = config.image.clone().unwrap();
-                self.run_logged(vec!["pull".into(), image.clone()])
-                    .await
-                    .inspect_err(|e| {
-                        if authority == ConfigAuthority::Project {
-                            self.remember_build_failure(&config, e);
-                        }
-                        self.say_build_failed(e);
-                    })?;
-                image
+            let Some(image) = image else {
+                bail!("no image was prepared for {name}");
             };
 
             // Start the container.
@@ -5765,7 +5980,106 @@ impl Supervisor {
         self.log("asking the container for the agent's node and the IDE's Task");
         self.probe_container().await;
         self.set_state(SupervisorState::Running { container_id });
+        // Moved, after a build beside: the agent is told where it is now.
+        self.beside_landed();
         Ok(())
+    }
+
+    /// The image a start runs, built or pulled, with nothing running
+    /// touched ([`Self::reload_locked_with`]). A failure is remembered
+    /// against a project config, and said as the environment's state
+    /// unless it was `beside` a container that runs on.
+    async fn prepare_image(
+        &self,
+        config: &DevcontainerConfig,
+        authority: ConfigAuthority,
+        name: &str,
+        building_since: std::time::Instant,
+        beside: bool,
+    ) -> Result<String> {
+        let image = if let Some(dockerfile) = config.dockerfile_path() {
+            let tag = self.image_tag(config)?;
+            // Build from a STAGED copy, never from the live directory.
+            // Validation alone cannot hold here: the config scope is the
+            // one thing an agent may write in either mode, so a directory
+            // checked at parse can be a symlink by the time podman reads
+            // it. Staging closes that window by construction — walk it
+            // once, refuse symlinks on the way, build from bytes already
+            // ours.
+            self.log(format!(
+                "copying the build files from {}",
+                config.build_context().display()
+            ));
+            let staged = stage_build_context(&config.build_context(), name)?;
+            let staged_dockerfile = dockerfile
+                .file_name()
+                .map(|f| staged.join(f))
+                .unwrap_or_else(|| staged.join("Containerfile"));
+            // The argument list is `crate::image::build_args`, shared with
+            // the keeper's build of the baseline in a VM: the decisions in
+            // it — what a build is denied, the memory ceiling, the label —
+            // live in one place and this is not it.
+            let mut args = crate::image::build_args(
+                config,
+                &tag,
+                &staged_dockerfile,
+                &staged,
+                &self.workspace_key(),
+            );
+            let reuse = self.reuse_image.swap(false, Ordering::SeqCst)
+                && self
+                    .run_captured(vec!["image".into(), "exists".into(), tag.clone()])
+                    .await
+                    .is_ok();
+            if reuse {
+                self.log(format!(
+                    "starting on {tag} as it stands: another environment rebuilt it with \
+                     updated packages today"
+                ));
+                args.clear();
+            } else if self.fresh_build.swap(false, Ordering::SeqCst) {
+                self.log("building from nothing: the base image pulled, no layer cached, so every package is current".to_string());
+                args.splice(1..1, ["--no-cache".to_string(), "--pull=newer".to_string()]);
+            }
+            let built = if args.is_empty() {
+                Ok(())
+            } else {
+                let built = self.run_logged(args).await;
+                // A build that ran, kept as this image's last time, the
+                // staging with it, as the page's step counts them.
+                if built.is_ok() {
+                    crate::timings::record_build(
+                        &self.env.workspace_root,
+                        &tag,
+                        building_since.elapsed(),
+                    );
+                }
+                built
+            };
+            built.inspect_err(|e| {
+                if authority == ConfigAuthority::Project {
+                    self.remember_build_failure(config, e);
+                }
+                if !beside {
+                    self.say_build_failed(e);
+                }
+            })?;
+            tag
+        } else {
+            let image = config.image.clone().unwrap();
+            self.run_logged(vec!["pull".into(), image.clone()])
+                .await
+                .inspect_err(|e| {
+                    if authority == ConfigAuthority::Project {
+                        self.remember_build_failure(config, e);
+                    }
+                    if !beside {
+                        self.say_build_failed(e);
+                    }
+                })?;
+            image
+        };
+        Ok(image)
     }
 
     /// Ask the started container for what the project will need of it,
@@ -8727,6 +9041,88 @@ mod tests {
     /// so, a file tool touching what has not landed gets a note, and the
     /// agent that was told is owed the word that it is done — once, and
     /// not at all by one that never heard.
+    #[test]
+    fn a_build_step_is_read_and_other_lines_are_not() {
+        assert_eq!(build_step("STEP 3/9: RUN dnf install -y gcc"), Some((3, 9)));
+        assert_eq!(build_step("[1/2] STEP 1/4: FROM x"), None);
+        assert_eq!(build_step("--> Using cache 4c1d"), None);
+        assert_eq!(
+            beside_reason("podman build failed\n\nError: exit 1\n"),
+            "Error: exit 1"
+        );
+    }
+
+    #[test]
+    fn the_agent_hears_of_a_build_beside_it_and_where_it_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = make_env(
+            dir.path(),
+            EnvironmentIdentity::cloned(dir.path(), env("calm-1")),
+        );
+        assert_eq!(supervisor.building_beside(), None);
+        supervisor.begin_beside(true);
+        supervisor.beside_line("STEP 2/6: RUN dnf install -y gcc");
+        supervisor.beside_line("Installing gcc");
+        let said = supervisor.take_news();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("baseline environment") && said[0].contains("(step 2 of 6)"),
+            "{}",
+            said[0]
+        );
+        // Between turns, the switch is at once, and nothing more is said
+        // until the agent has moved.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(supervisor.wait_for_quiet());
+        assert!(supervisor.take_news().is_empty());
+        assert_eq!(supervisor.building_beside(), Some(true));
+        supervisor.beside_landed();
+        let said = supervisor.take_news();
+        assert!(said[0].starts_with("You are now in the project's devcontainer"));
+        assert_eq!(supervisor.building_beside(), None);
+
+        // A build that fails says so, and why, once.
+        supervisor.begin_beside(false);
+        supervisor.beside_failed(&anyhow::anyhow!("podman build failed\nError: no such file"));
+        supervisor.beside_failed(&anyhow::anyhow!("again"));
+        let said = supervisor.take_news();
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("Error: no such file"), "{}", said[0]);
+    }
+
+    #[test]
+    fn a_built_image_waits_for_the_turn_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = make_env(
+            dir.path(),
+            EnvironmentIdentity::cloned(dir.path(), env("calm-1")),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            supervisor.begin_beside(false);
+            supervisor.set_turn_running(true);
+            let waiting = {
+                let supervisor = supervisor.clone();
+                tokio::spawn(async move { supervisor.wait_for_quiet().await })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(!waiting.is_finished(), "switched in the middle of a turn");
+            let said = supervisor.take_news();
+            assert!(said.last().unwrap().contains("when your current turn ends"));
+            supervisor.set_turn_running(false);
+            tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+                .await
+                .expect("the end of the turn did not release the switch")
+                .unwrap();
+        });
+    }
+
     #[test]
     fn the_agent_hears_of_the_catch_up_and_its_end() {
         let dir = tempfile::tempdir().unwrap();
