@@ -122,3 +122,38 @@ is read only at a first meeting.
 
 Host gits went from 2,765 to 1,671 in the quiet pass, with adopt_tags
 listing the folder's tags once.
+
+### No fork for a host git
+
+Most of the real launch's 5.5 minutes turned out not to be the VM at all.
+std's `Command` spawns with posix_spawn only when it can: a command whose
+environment sets PATH and whose program is a bare name falls back to fork
+and exec, so that the child searches the new PATH. `cli::Git` clears the
+environment, sets PATH, and runs `git`, so every host git forked. Fork
+copies the parent's page tables. That costs little in a test binary, but
+in the IDE, a process of gigabytes, it cost about 110 ms a spawn. Fork
+also holds the mmap lock while it copies, which stalls the main thread's
+page faults, so the sync lagged the UI as well.
+
+`perf_a_spawn` measures it, spawning `git --version` with and without a
+gigabyte of touched heap:
+
+| spawn | small heap | 1 GiB heap |
+| --- | --- | --- |
+| `cli::Git`, before | 2.84 ms | 112.97 ms |
+| `git`, env cleared, PATH set | 3.03 ms | 106.56 ms |
+| `git`, env kept | 2.89 ms | 1.68 ms |
+| `/usr/bin/git`, env cleared | 2.42 ms | 2.05 ms |
+| `cli::Git`, after | 2.99 ms | 2.97 ms |
+
+`Git::command` now resolves `git` on the PATH it sets (`cli::on_path`),
+so std takes posix_spawn. The busybar passes make 1,700 to 2,700 host gits
+each, which accounts for 3 to 5 minutes of fork in the IDE.
+
+| pass, latency 100 ms | after the look | after this |
+| --- | --- | --- |
+| launch | 58.2 s | 47.8 s |
+| quiet | 41.4 s | 22.6 s |
+
+The harness's own process is small, so this understates what the IDE
+gains.

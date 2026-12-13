@@ -602,6 +602,14 @@ inside the Flatpak, confined when held). Keep any new host git on
     with nothing to fetch". A pass said "fetching …" every time before.
   - The slow-pass log line (`supervisor::slow_pass_words`) names each
     repository with its own phases, no longer one line per submodule.
+  - Every host git spawn cost about 110 ms in a process the IDE's size,
+    because std forked rather than used posix_spawn. It forks when the
+    command's environment sets PATH and the program is a bare name,
+    which is what `taste_git::cli::Git` did. `Git::command` now resolves
+    `git` on the PATH it sets (`cli::on_path`): about 3 ms a spawn at any
+    heap size. This touches the git stream's `cli.rs`. Any other
+    `Command` that clears its environment, sets PATH, and runs a bare
+    name pays the same fork; give it an absolute path.
 
 **For every stream, 2026-12-12:** safe mode restricts no writes, the
 user's or the agent's: `policy::write_allowed(root, path)` takes no mode,

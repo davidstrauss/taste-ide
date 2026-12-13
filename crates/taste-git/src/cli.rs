@@ -62,6 +62,36 @@ const CONSTRAINTS: &[&str] = &[
     "init.defaultBranch=main",
 ];
 
+/// `program` as the first directory on this process's `PATH` that has it
+/// names it, or as it is when none does — which the spawn then fails on
+/// as it would have.
+///
+/// Named by its path, because a command whose environment sets `PATH` and
+/// whose program is a bare name cannot be started with `posix_spawn` —
+/// the C library would search the parent's `PATH`, not the child's — so
+/// Rust's standard library forks the whole process instead. A fork copies
+/// the page tables of every byte the process has touched: in a process
+/// with a gigabyte of heap, as a window's is, it took 107 ms where
+/// `posix_spawn` took 2, every git, and a quiet pass of busybar's sync
+/// runs 2,765 of them (2026-12-13, docs/spikes/sync-cost.md,
+/// `sync_cost::perf_a_spawn`). Looked up afresh each time, which is a few
+/// `stat`s, so a `PATH` changed since is honoured as it was.
+fn on_path(program: &str) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(program))
+                .find(|candidate| {
+                    std::fs::metadata(candidate)
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                })
+        })
+        .map(PathBuf::into_os_string)
+        .unwrap_or_else(|| program.into())
+}
+
 /// The environment every command runs with.
 fn constraint_env() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -189,7 +219,7 @@ impl Git {
             command.arg("git").args(&argv);
             command
         } else {
-            let mut command = Command::new("git");
+            let mut command = Command::new(on_path("git"));
             command.args(&argv).env_clear();
             // What finding git and its helpers needs, and nothing else of
             // the IDE's environment.
