@@ -489,7 +489,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 38;
+pub const GUIDANCE_REVISION: u32 = 39;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -634,10 +634,12 @@ fn compose_guidance(env: &EnvironmentId, memory: Option<&str>) -> String {
              each answer carries the command's real `exit_code`. Do not run such work in the foreground or in \
              your own shell: the user cannot see what is busy there. When the user asks \
              about work already running that is on no list (a process started earlier, a \
-             job, a deploy), call task_monitor to put it on their list before you answer: \
-             `command` prints its log (`tail -n +1 -f build.log`), `wait_command` exits \
-             when it ends (`tail --pid=PID -f /dev/null`). Then answer from task_output, and \
-             let wait tell you when it ends.\n\n\
+             job, a deploy, a job the app runs), call task_monitor to put it on their list \
+             before you answer: `command` prints its log (`tail -n +1 -f build.log`), \
+             `wait_command` exits when it ends (`tail --pid=PID -f /dev/null`). A job the \
+             app runs is watched by polling it: `command` loops over curl, and `until` \
+             and `failed_if` are the regular expressions for its done and failed lines. \
+             Then answer from task_output, and let wait tell you when it ends.\n\n\
              WAITING. To wait for something, call wait, never sleep: name the tasks \
              (`tasks`) or ide_exec handles (`commands`) to wait for, and `seconds` as the \
              longest to wait. A task_id is the one ide_exec or task_monitor returned: wait \
@@ -2601,15 +2603,19 @@ impl McpServer {
              to watch: a process started earlier, a job, a deploy. `command`'s output \
              is the row's output and its exit ends the watch (`tail -n +1 -f build.log \
              --pid=1234`). With `wait_command`, that exiting ends it instead, its exit \
-             status the row's (`while kill -0 1234; do sleep 2; done`). Returns a \
-             task_id and the first seconds of output. task_stop ends the watching, \
-             not the work.",
+             status the row's (`while kill -0 1234; do sleep 2; done`). To watch a job \
+             the app runs, poll it and end on its line: `command` \
+             `while sleep 5; do curl -fsS localhost:3000/jobs/42; done` with `until` \
+             `\"state\":\"done\"`. Returns a task_id and the first seconds of output. \
+             task_stop ends the watching, not the work.",
             json!({
                 "type": "object",
                 "properties": {
                     "description": { "type": "string", "description": "what is being watched, in a few words, as the user's Tasks list shows it" },
                     "command": { "type": "string", "description": "a shell command line that prints the work's output, and may follow it" },
-                    "wait_command": { "type": "string", "description": "optional: a shell command line that exits when the work ends" }
+                    "wait_command": { "type": "string", "description": "optional: a shell command line that exits when the work ends" },
+                    "until": { "type": "string", "description": "optional: a JavaScript regular expression matched against each line of `command`'s output; the first match ends the watch as finished (exit code 0)" },
+                    "failed_if": { "type": "string", "description": "optional: a JavaScript regular expression matched against each line; the first match ends the watch as failed (exit code 1). Checked before `until` on a line both match" }
                 },
                 "required": ["description", "command"]
             }),
@@ -4353,10 +4359,28 @@ impl McpServer {
                         .filter(|v| !v.is_empty())
                         .map(str::to_string)
                 };
+                // The patterns are JavaScript's and the wrapper in the
+                // container is what compiles them, so a pattern it cannot
+                // read comes back as a failed run whose output says why;
+                // checking them here with Rust's `regex` would refuse
+                // patterns JavaScript accepts (lookahead, named groups) and
+                // accept ones it does not. What is checked here is only what
+                // no pattern may be: one line, and short.
+                let rule = |key: &str| -> anyhow::Result<Option<String>> {
+                    let Some(pattern) = args[key].as_str().filter(|p| !p.is_empty()) else {
+                        return Ok(None);
+                    };
+                    if pattern.contains(['\n', '\r']) || pattern.chars().count() > 500 {
+                        anyhow::bail!("`{key}` is one line of at most 500 characters");
+                    }
+                    Ok(Some(pattern.to_string()))
+                };
                 let adhoc = taste_core::tasks::Adhoc::Watch {
                     output: text("command").context("task_monitor needs `command`")?,
                     wait: text("wait_command"),
                     description: text("description").context("task_monitor needs `description`")?,
+                    until: rule("until")?,
+                    failed_if: rule("failed_if")?,
                 };
                 self.start_background(env, adhoc, 3).await
             }
@@ -6827,8 +6851,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "ad9787659b7ff2f57aa531450d1f64b2f35fe70f5b22a588fe919b6390a29675";
-        const AT_REVISION: u32 = 38;
+            "b7f4843eb6885d27a65bed949c0e4e2c6107ea10cd989b497e795ace2a858f00";
+        const AT_REVISION: u32 = 39;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"

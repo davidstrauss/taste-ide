@@ -467,9 +467,15 @@ slowed it down:
 - `ide_open_file` says it plays audio and video, ignored files included,
   and `ide_read_file` that a spectrogram rendered in the container can be
   looked at.
-- Its "poll this URL" task is a proposal, docs/spikes/polled-tasks.md:
-  `task_monitor` already polls with a shell loop, and what is missing is
-  the row's latest line and an `until` that ends a watch.
+- Its "poll this URL" task is docs/spikes/polled-tasks.md, built
+  2026-12-13: `task_monitor` polls with a shell loop, takes `until` and
+  `failed_if` (JavaScript regexes, enforced by the wrapper's
+  `--taste-watch` in the container), and an ad hoc run's row shows its
+  latest line (`TaskBoard::last_line`) rather than its command
+  (`GUIDANCE_REVISION` 39). **For the others:** the wrapper test
+  `an_adhoc_run_and_a_watch_are_reported_as_themselves` ends with an
+  announce that accepts one connection per journaled ad hoc name (7 now);
+  a run added to it raises that count, or the test hangs.
 
 **For the others:** what the IDE reads from an agent is still v1, and stays
 so: under v2 the host's bridge makes it. A v2 message the bridge has no

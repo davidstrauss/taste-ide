@@ -3297,6 +3297,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 output: "tail -n +1 -f /var/log/deploy.log".into(),
                 wait: Some("tail --pid=4120 -f /dev/null".into()),
                 description: "Watch the staging deploy".into(),
+                until: None,
+                failed_if: None,
             };
             board.begin_external(&primary, "b7c41e09", deploy.header(), Some(deploy));
             board.external_lines(&primary, "b7c41e09", &["deploy: rolled out 3/3".into()]);
@@ -3311,7 +3313,19 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 description: "Build the release".into(),
             };
             board.begin_external(&primary, "b3f9a2c1", build.header(), Some(build));
-            board.external_lines(&primary, "b3f9a2c1", &["   Compiling taste-core".into()]);
+            // Colour and a progress line, as cargo prints them: the row says
+            // what the build last said, plain, and never wraps it.
+            board.external_lines(
+                &primary,
+                "b3f9a2c1",
+                &[
+                    "   Compiling taste-core v0.1.0 (/workspaces/taste-ide/crates/taste-core)".into(),
+                    "\u{1b}[1;32m   Compiling\u{1b}[0m taste-app v0.1.0 (/workspaces/taste-ide/crates/taste-app) \
+                     with a path long enough to need an ellipsis at the row's width"
+                        .into(),
+                    "".into(),
+                ],
+            );
             // Ages a real afternoon has: the watch took three minutes and
             // ended a while ago, the build has been at it for twelve.
             let min = |m: u64| std::time::Duration::from_secs(m * 60);
@@ -4509,6 +4523,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         let sync_status_for_events = sync_status.clone();
         let cloud_form_for_events = cloud_form.clone();
         let window_for_pad = window.downgrade();
+        // Whether an ad hoc row's redraw for new output is already waiting.
+        let adhoc_redraw = Rc::new(std::cell::Cell::new(false));
         glib::spawn_future_local(async move {
             let mut pacer = crate::stall::Pacer::new();
             while let Ok(event) = events.recv().await {
@@ -4982,6 +4998,29 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                     Event::TaskOutput { env, name, lines } => {
                         log_activity.record_task(&env, &name, lines.len());
                         editor.append_task(&env, &name, &lines);
+                        // An ad hoc run's row shows its latest line, so new
+                        // output redraws it, but never per batch: one
+                        // redraw a second at most, scheduled by the first
+                        // batch after the last, reading the board when it
+                        // fires. What is done here per batch is one name
+                        // lookup and a flag.
+                        if !adhoc_redraw.get()
+                            && filetree.aimed_environment() == env
+                            && filetree.has_adhoc_task(&name)
+                        {
+                            adhoc_redraw.set(true);
+                            let filetree = filetree.clone();
+                            let board = workspace.tasks.clone();
+                            let pending = adhoc_redraw.clone();
+                            glib::timeout_add_local_once(
+                                std::time::Duration::from_secs(1),
+                                move || {
+                                    pending.set(false);
+                                    let env = filetree.aimed_environment();
+                                    filetree.set_adhoc_tasks(board.adhoc_runs(&env));
+                                },
+                            );
+                        }
                     }
                     Event::TaskState { env, name } => {
                         // The kernel's task: its environment's notebooks

@@ -1588,12 +1588,34 @@ if (args[0] === '--taste-forget') {
 // after, since a log's `tail -f` never ends on its own. Both are journaled,
 // reported, kept awake, and stopped as a task's run is; a watch's stop
 // ends the watching, not the work.
+//
+// A watch may also say when it is over by what OUTPUT prints: `--until=RE`
+// ends it finished (exit 0) at the first line matching the JavaScript
+// regular expression RE, and `--failed-if=RE` ends it failed (exit 1), that
+// one checked first on a line both match. They are FLAGS between
+// `--taste-watch` and the id, taken off before the positionals are counted,
+// rather than more positionals (an optional WAIT already makes the count
+// vary, so a third and fourth optional would be guessed at from the count)
+// or environment variables (the board starts the wrapper through an exec
+// that carries arguments and no environment of its own). An id never starts
+// with `-` (`taste_core::tasks::adhoc_name_ok`), so a flag cannot be
+// mistaken for one, and the id comes first among the positionals, so
+// nothing a description or a command says can be mistaken for a flag.
+const watchFlags = {};
+if (args[0] === '--taste-watch') {
+  let m;
+  while ((m = /^--(until|failed-if)=([^]*)$/.exec(args[1] || ''))) {
+    watchFlags[m[1] === 'until' ? 'until' : 'failed_if'] = m[2];
+    args.splice(1, 1);
+  }
+}
 let adhoc = null;
 if (args[0] === '--taste-run' && args.length === 4) {
   adhoc = { command: args[3], description: args[2] };
 } else if (args[0] === '--taste-watch' && (args.length === 4 || args.length === 5)) {
   adhoc = { output: args[3], description: args[2] };
   if (args.length === 5) adhoc.wait = args[4];
+  Object.assign(adhoc, watchFlags);
 } else if (args[0] === '--taste-run' || args[0] === '--taste-watch') {
   process.stderr.write('task: ' + args[0] + ' takes an id, a description, and ' +
     (args[0] === '--taste-run' ? 'a command' : 'one or two commands') + '\n');
@@ -1750,25 +1772,82 @@ const input = adhoc ? 'ignore' : 'inherit';
 // A watch's OUTPUT, in a process group of its own so its end reaches
 // whatever its shell started (`tail -f` under `sh -c`).
 let feed = null;
+// A pattern that is not a regular expression is no reason to run the watch:
+// the run is made to fail at once with the engine's own message as its
+// output, which the agent reads as it reads any run's (`task_output`). The
+// IDE does not check them first, because it would be checking a JavaScript
+// pattern with Rust's engine, whose syntax differs (lookahead, named
+// groups) and would refuse patterns this one accepts.
+const rx = {};
+let badPattern = null;
+if (adhoc && adhoc.output) {
+  for (const key of ['until', 'failed_if']) {
+    if (adhoc[key] === undefined) continue;
+    try { rx[key] = new RegExp(adhoc[key]); } catch (e) {
+      badPattern = 'task: ' + (key === 'until' ? 'until' : 'failed_if') + ' is not a regular expression: ' + e.message;
+    }
+  }
+}
+const ruled = !!(rx.until || rx.failed_if);
+// The code a matching line ended the watch with, once one has.
+let verdict = null;
 // An agent's command line runs in bash when the container has it, as
 // ide_exec's foreground lines do, so `${PIPESTATUS[@]}` means the same in
 // either; sh otherwise.
 const shell = adhoc ? (find('bash') || 'sh') : null;
-if (adhoc && adhoc.command) {
+if (badPattern) {
+  child = spawn(shell, ['-c', 'echo "$1" >&2; exit 2', 'sh', badPattern], { stdio: ['ignore', 'pipe', 'pipe'], env });
+} else if (adhoc && adhoc.command) {
   child = spawn(shell, ['-c', adhoc.command], { stdio: [input, 'pipe', 'pipe'], env });
 } else if (adhoc && adhoc.wait) {
   feed = spawn(shell, ['-c', adhoc.output], { stdio: ['ignore', 'pipe', 'pipe'], env, detached: true });
   feed.on('error', () => {});
   child = spawn(shell, ['-c', adhoc.wait], { stdio: ['ignore', 'pipe', 'pipe'], env });
 } else if (adhoc) {
-  child = spawn(shell, ['-c', adhoc.output], { stdio: ['ignore', 'pipe', 'pipe'], env });
+  // In a group of its own when a line may end it, so that end reaches what
+  // its shell started, as the WAIT form's does.
+  child = spawn(shell, ['-c', adhoc.output], { stdio: ['ignore', 'pipe', 'pipe'], env, detached: ruled });
 } else {
   child = spawn(real, args, { stdio: [input, 'pipe', 'pipe'], env });
 }
+// The process whose lines `until` and `failed_if` read: the watched work's
+// output, which is `feed` when a WAIT command ends the run and the command
+// itself otherwise.
+const watched = ruled ? (feed || child) : null;
+const ansi = /\x1b(?:\[[0-9;?]*[ -\/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
+// A line read: the run ends at the first one a rule matches, the process
+// group of the watched output ended and the run's exit the rule's. Held
+// here, in the wrapper, so it holds while no IDE is listening.
+const judge = (line) => {
+  if (verdict !== null) return;
+  const plain = line.replace(ansi, '').replace(/\r$/, '');
+  if (rx.failed_if && rx.failed_if.test(plain)) verdict = 1;
+  else if (rx.until && rx.until.test(plain)) verdict = 0;
+  else return;
+  const end = (sig) => { try { process.kill(-watched.pid, sig); } catch (e) {} };
+  end('SIGTERM');
+  setTimeout(() => end('SIGKILL'), 3000).unref();
+  // With a WAIT command, it is what the run is waiting on: ended too.
+  if (watched !== child) child.kill('SIGTERM');
+};
 for (const p of feed ? [feed, child] : [child]) {
   for (const [from, to] of [[p.stdout, process.stdout], [p.stderr, process.stderr]]) {
     const text = new StringDecoder('utf8');
-    from.on('data', (d) => { to.write(d); keep(d); send({ ev: 'out', text: text.write(d) }); });
+    let partial = '';
+    const lines = (chunk, last) => {
+      if (p !== watched) return;
+      partial += chunk;
+      const parts = partial.split('\n');
+      partial = last ? '' : parts.pop();
+      for (const line of last ? parts.filter((l) => l !== '') : parts) judge(line);
+    };
+    from.on('data', (d) => {
+      to.write(d); keep(d);
+      const t = text.write(d);
+      send({ ev: 'out', text: t });
+      lines(t, false);
+    });
+    from.on('end', () => lines(text.end(), true));
   }
 }
 // The watched work over: OUTPUT is given a second for its last lines, then
@@ -1797,6 +1876,7 @@ child.on('error', (e) => {
   process.exit(127);
 });
 child.on('close', (code, signal) => quiet(() => {
+  if (verdict !== null) { code = verdict; signal = null; }
   finish(code == null ? null : code);
   const done = () => process.exit(code == null ? 128 + (require('os').constants.signals[signal] || 1) : code);
   if (conn) conn.end(done); else done();
@@ -2896,6 +2976,77 @@ mod tests {
         assert_eq!(all.last().unwrap()["code"], 4);
         assert_eq!(follow_only.wait().unwrap().code(), Some(4));
 
+        // A line that ends the watch, while its command would run for ever:
+        // `--until` ends it finished at `step 3`, `--failed-if` failed, and
+        // the one checked first wins a line both match. Each is bounded, so
+        // a rule that never fired fails the test rather than hanging it.
+        let reap = |child: &mut std::process::Child| -> Option<i32> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return status.code();
+                }
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    panic!("the watch did not end on its line");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        let forever = r#"i=0; while true; do i=$((i+1)); echo "step $i"; sleep 0.2; done"#;
+        let mut until = wrapper(&[
+            "--taste-watch",
+            "--until=step 3",
+            "u1",
+            "Count to three",
+            forever,
+        ])
+        .spawn()
+        .unwrap();
+        let all = events(&mut accept());
+        assert_eq!(all[0]["adhoc"]["until"], "step 3", "{all:?}");
+        assert!(all[0]["adhoc"]["failed_if"].is_null(), "{all:?}");
+        assert_eq!(all[0]["adhoc"]["output"], forever, "{all:?}");
+        assert!(said(&all).contains("step 3"), "{all:?}");
+        assert_eq!(all.last().unwrap()["ev"], "exit", "{all:?}");
+        assert_eq!(all.last().unwrap()["code"], 0, "{all:?}");
+        assert_eq!(reap(&mut until), Some(0));
+        let loops = std::process::Command::new("pgrep")
+            .args(["-f", "step \\$i"])
+            .output();
+        if let Ok(loops) = loops {
+            assert!(loops.stdout.is_empty(), "its loop was left running");
+        }
+
+        let mut failed = wrapper(&[
+            "--taste-watch",
+            "--until=step 5",
+            "--failed-if=step [23]$",
+            "f1",
+            "Fail at two",
+            forever,
+        ])
+        .spawn()
+        .unwrap();
+        let all = events(&mut accept());
+        assert_eq!(all[0]["adhoc"]["failed_if"], "step [23]$", "{all:?}");
+        assert_eq!(all.last().unwrap()["code"], 1, "{all:?}");
+        assert!(!said(&all).contains("step 4"), "{all:?}");
+        assert_eq!(reap(&mut failed), Some(1));
+
+        // A pattern JavaScript cannot read is a run that failed at once,
+        // saying so, with nothing started.
+        let mut bad = wrapper(&["--taste-watch", "--until=(", "x1", "Bad rule", forever])
+            .spawn()
+            .unwrap();
+        let all = events(&mut accept());
+        assert!(
+            said(&all).contains("until is not a regular expression"),
+            "{all:?}"
+        );
+        assert_eq!(all.last().unwrap()["code"], 2, "{all:?}");
+        assert_eq!(reap(&mut bad), Some(2));
+
         // A task's run beside them, ended, for --taste-forget to leave.
         let task = journal.join("999999-2");
         std::fs::create_dir_all(&task).unwrap();
@@ -2907,7 +3058,7 @@ mod tests {
         std::fs::write(task.join("exit"), r#"{"code":0}"#).unwrap();
         let mut announce = wrapper(&["--taste-announce"]).spawn().unwrap();
         let mut told = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..7 {
             let mut conn = accept();
             let mut line = String::new();
             conn.read_line(&mut line).unwrap();
@@ -2915,12 +3066,18 @@ mod tests {
         }
         assert!(announce.wait().unwrap().success());
         // One per name: the newer b1 (the ad hoc one), the piped run, and
-        // the watches.
+        // the watches, the ruled ones and the one that failed to start among
+        // them.
         let deploy = told.iter().find(|t| t["name"] == "w1").unwrap();
         assert_eq!(deploy["adhoc"]["wait"], "sleep 1; exit 0", "{told:?}");
         let build = told.iter().find(|t| t["name"] == "b1").unwrap();
         assert_eq!(build["adhoc"]["command"], "echo built; exit 3", "{told:?}");
         assert!(told.iter().any(|t| t["name"] == "p1"), "{told:?}");
+        for name in ["u1", "f1", "x1"] {
+            assert!(told.iter().any(|t| t["name"] == name), "{name}: {told:?}");
+        }
+        let counted = told.iter().find(|t| t["name"] == "u1").unwrap();
+        assert_eq!(counted["adhoc"]["until"], "step 3", "{told:?}");
 
         let journaled = |name: &str, adhoc: bool| {
             std::fs::read_dir(&journal)

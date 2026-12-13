@@ -4070,16 +4070,27 @@ impl FileTree {
         }));
         let mut total = total;
         for run in &adhoc {
+            // What the run last said, once it has said anything, else what
+            // it runs: a poll's or a build's latest line says more about it
+            // than the command that started it does, which its tooltip
+            // keeps whole. A search counts both, since the command is still
+            // what the row was found by.
             let summary = run.adhoc.summary();
+            let shown = run.last_line.clone().unwrap_or_else(|| summary.clone());
             let hits = if query.is_empty() {
                 0
             } else {
                 query.ranges(&run.name).len()
                     + query.ranges(&summary).len()
+                    + if shown == summary {
+                        0
+                    } else {
+                        query.ranges(&shown).len()
+                    }
                     + self.task_hits.borrow().get(&run.name).copied().unwrap_or(0)
             };
             total += hits;
-            let item = self.adhoc_row(run, &summary, hits);
+            let item = self.adhoc_row(run, &shown, hits);
             if let Some(child) = item.child() {
                 child.set_margin_start(ROW_INSET);
             }

@@ -1,6 +1,17 @@
 # A job inside the app, on the Tasks list
 
-Status: proposal, 2026-12-12. Nothing here is built.
+Status: built, 2026-12-13 (David: "Build both"), as proposed below, with
+these choices made in the building:
+- The rules reach the wrapper as flags before the id
+  (`--taste-watch --until=RE --failed-if=RE ID DESCRIPTION OUTPUT [WAIT]`),
+  since WAIT already makes the positional count vary.
+- The IDE checks only that a pattern is one line of at most 500
+  characters. JavaScript compiles it in the wrapper, and a pattern it
+  cannot read is a failed run (exit 2) whose output says why, since Rust's
+  `regex` would refuse patterns JavaScript takes and take ones it refuses.
+- The row's latest line skips the run's own header and the board's end
+  line, and a run's output redraws the Tasks section at most once a second
+  (`window.rs`, on `Event::TaskOutput`).
 
 ## What was asked
 

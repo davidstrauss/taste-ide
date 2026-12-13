@@ -264,10 +264,19 @@ pub enum Adhoc {
     /// output and its exit ends the watch; with `wait`, `wait` exiting ends
     /// it instead, its exit status the run's, and `output` is ended. A stop
     /// ends the watching, never the work, since nothing here knows how.
+    ///
+    /// `until` and `failed_if` are JavaScript regular expressions the
+    /// wrapper matches against each line of `output`: the first line that
+    /// matches `failed_if` ends the watch failed (exit 1), and one that
+    /// matches `until` ends it finished (exit 0), `failed_if` taken first
+    /// on a line both match. They are the wrapper's to hold, so they hold
+    /// while no IDE is listening.
     Watch {
         output: String,
         wait: Option<String>,
         description: String,
+        until: Option<String>,
+        failed_if: Option<String>,
     },
 }
 
@@ -288,13 +297,17 @@ impl Adhoc {
                 output,
                 wait,
                 description,
+                until,
+                failed_if,
             } => {
-                let mut args = vec![
-                    "--taste-watch".into(),
-                    name.into(),
-                    description.clone(),
-                    output.clone(),
-                ];
+                // The rules ride as flags right after `--taste-watch`, ahead
+                // of the positionals, so the optional WAIT's place in them
+                // never depends on how many rules there are (the wrapper's
+                // comment at `--taste-watch` says why).
+                let mut args = vec!["--taste-watch".into()];
+                args.extend(until.iter().map(|re| format!("--until={re}")));
+                args.extend(failed_if.iter().map(|re| format!("--failed-if={re}")));
+                args.extend([name.into(), description.clone(), output.clone()]);
                 args.extend(wait.clone());
                 args
             }
@@ -302,7 +315,7 @@ impl Adhoc {
     }
 
     /// As the wrapper's report carries it: `{"command", "description"}` or
-    /// `{"output", "wait"?, "description"}`.
+    /// `{"output", "wait"?, "until"?, "failed_if"?, "description"}`.
     pub fn from_report(value: &serde_json::Value) -> Option<Self> {
         let text = |key: &str| value[key].as_str().map(str::to_string);
         let description = text("description").unwrap_or_default();
@@ -315,6 +328,8 @@ impl Adhoc {
                 output,
                 wait,
                 description,
+                until: text("until"),
+                failed_if: text("failed_if"),
             }),
             _ => None,
         }
@@ -328,8 +343,30 @@ impl Adhoc {
                 output,
                 wait: Some(wait),
                 ..
-            } => format!("$ {output} — watched until `{wait}` exits"),
-            Adhoc::Watch { output, .. } => format!("$ {output} — watched until it exits"),
+            } => format!("$ {output} — watched until `{wait}` exits{}", self.rules()),
+            Adhoc::Watch { output, .. } => {
+                format!("$ {output} — watched until it exits{}", self.rules())
+            }
+        }
+    }
+
+    /// A watch's rules as its header says them: ", or until /…/, or failed
+    /// if /…/", empty for a run with none.
+    fn rules(&self) -> String {
+        match self {
+            Adhoc::Watch {
+                until, failed_if, ..
+            } => {
+                let mut said = String::new();
+                if let Some(re) = until {
+                    said.push_str(&format!(" — until /{re}/"));
+                }
+                if let Some(re) = failed_if {
+                    said.push_str(&format!(" — failed if /{re}/"));
+                }
+                said
+            }
+            Adhoc::Command { .. } => String::new(),
         }
     }
 
@@ -380,6 +417,9 @@ pub struct AdhocRun {
     pub adhoc: Adhoc,
     pub state: RunState,
     pub times: Option<RunTimes>,
+    /// What it last said ([`TaskBoard::last_line`]), for its row's subtitle.
+    /// Part of the run so that a new line is a change the list sees.
+    pub last_line: Option<String>,
 }
 
 /// Whether `name` will do for an ad hoc run: what a task's name is made
@@ -789,6 +829,25 @@ struct Run {
 }
 
 impl Run {
+    /// The last line of its output with something in it, plain and
+    /// trimmed, leaving out the header the board put first ([`Adhoc::header`])
+    /// and the board's own line at its end;
+    /// `None` while it has said nothing. Read from the end, so a run that
+    /// has said a great deal costs what its last lines do.
+    fn last_line(&self) -> Option<String> {
+        let header = self.adhoc.as_ref().map(Adhoc::header);
+        self.lines.iter().rev().find_map(|line| {
+            let line = plain_line(line);
+            let line = line.trim();
+            // The board's own words at a run's end ("— done —"): the row's
+            // caption already says how it ended, and what the run said
+            // last is the line before.
+            let ending = line.starts_with("— ") && line.ends_with(" —");
+            (!line.is_empty() && !ending && header.as_deref() != Some(line))
+                .then(|| line.to_string())
+        })
+    }
+
     fn times(&self) -> Option<RunTimes> {
         Some(RunTimes {
             started: self.started?,
@@ -840,6 +899,18 @@ impl TaskBoard {
             .get(&(env.clone(), name.to_string()))
             .map(|run| run.lines.clone())
             .unwrap_or_default()
+    }
+
+    /// The last thing the ad hoc run `name` printed, as a row shows it, or
+    /// `None` while it has printed nothing. Asked rather than copying every
+    /// line to the window, which would copy a chatty run's whole record for
+    /// one row's words.
+    pub fn last_line(&self, env: &EnvironmentId, name: &str) -> Option<String> {
+        self.runs
+            .lock()
+            .unwrap()
+            .get(&(env.clone(), name.to_string()))
+            .and_then(Run::last_line)
     }
 
     /// Stop a running task: the process running it killed.
@@ -1189,6 +1260,7 @@ impl TaskBoard {
                         adhoc: run.adhoc.clone()?,
                         state: run.state,
                         times: run.times(),
+                        last_line: run.last_line(),
                     },
                 ))
             })
@@ -1870,6 +1942,8 @@ mod tests {
             output: "tail -f deploy.log".into(),
             wait: Some("tail --pid=7 -f /dev/null".into()),
             description: "Watch the deploy".into(),
+            until: None,
+            failed_if: None,
         };
         board.begin_external(&env, "build", build.header(), Some(build.clone()));
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1907,6 +1981,45 @@ mod tests {
         assert_eq!(board.exit_code(&env, "build"), Some(1));
     }
 
+    /// A row's words are what the run last said: plain, trimmed, never its
+    /// own header, and nothing while it has said nothing.
+    #[test]
+    fn an_adhoc_runs_last_line_is_what_it_last_said() {
+        let board = TaskBoard::new(EventBus::new());
+        let env = EnvironmentId::primary();
+        let build = Adhoc::Command {
+            command: "cargo build".into(),
+            description: "Build".into(),
+        };
+        board.begin_external(&env, "build", build.header(), Some(build));
+        assert_eq!(board.last_line(&env, "build"), None, "only its header");
+        board.external_lines(
+            &env,
+            "build",
+            &[
+                "\u{1b}[1;32m   Compiling\u{1b}[0m foo v0.1  ".into(),
+                "   ".into(),
+                "".into(),
+            ],
+        );
+        assert_eq!(
+            board.last_line(&env, "build").as_deref(),
+            Some("Compiling foo v0.1"),
+            "blank lines and escapes are not what it said"
+        );
+        assert_eq!(
+            board.adhoc_runs(&env)[0].last_line.as_deref(),
+            Some("Compiling foo v0.1")
+        );
+        board.end_external(&env, "build", Some(0));
+        assert_eq!(
+            board.last_line(&env, "build").as_deref(),
+            Some("Compiling foo v0.1"),
+            "the board's \"— done —\" is the caption's to say"
+        );
+        assert_eq!(board.last_line(&env, "nothing"), None);
+    }
+
     /// The wrapper's report and the tools' names, as the two sides read them.
     #[test]
     fn an_adhoc_run_reads_back_from_its_report() {
@@ -1918,11 +2031,15 @@ mod tests {
             output: "journalctl -fu x".into(),
             wait: Some("sleep 1".into()),
             description: "Watch x".into(),
+            until: None,
+            failed_if: None,
         };
         let follow = Adhoc::Watch {
             output: "tail -f --pid=9 x.log".into(),
             wait: None,
             description: "Follow x".into(),
+            until: None,
+            failed_if: None,
         };
         assert_eq!(
             Adhoc::from_report(
@@ -1949,6 +2066,37 @@ mod tests {
         );
         assert_eq!(watch.wrapper_args("w").len(), 5);
         assert_eq!(follow.wrapper_args("w").len(), 4);
+        // Rules ride as flags ahead of the id, whether or not a WAIT follows.
+        let polled = Adhoc::Watch {
+            output: "while sleep 5; do curl -fsS localhost:3000/jobs/42; done".into(),
+            wait: None,
+            description: "Job 42".into(),
+            until: Some("\"state\":\"done\"".into()),
+            failed_if: Some("^failed".into()),
+        };
+        let args = polled.wrapper_args("j");
+        assert_eq!(
+            args[..4],
+            [
+                "--taste-watch",
+                "--until=\"state\":\"done\"",
+                "--failed-if=^failed",
+                "j"
+            ]
+        );
+        assert_eq!(args.len(), 6);
+        assert_eq!(
+            Adhoc::from_report(&serde_json::json!({
+                "output": "while sleep 5; do curl -fsS localhost:3000/jobs/42; done",
+                "description": "Job 42",
+                "until": "\"state\":\"done\"",
+                "failed_if": "^failed",
+            })),
+            Some(polled.clone())
+        );
+        assert!(polled.header().contains("until /\"state\":\"done\"/"));
+        assert!(polled.header().contains("failed if /^failed/"));
+        assert!(!follow.header().contains("until /"));
         assert!(adhoc_description_ok("Run the test suite"));
         assert!(!adhoc_description_ok("  ") && !adhoc_description_ok("two\nlines"));
         for good in ["build", "e2e-tests", "v1.2_rc"] {
