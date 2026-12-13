@@ -792,9 +792,36 @@ pub fn share_personal(
 }
 
 /// Where a submodule's repository is handed to Personal's checkout:
-/// inside its `.git`, so it is no part of the working tree, by the
-/// submodule's name.
-const SUBMODULE_STAGING: &str = ".git/taste/submodules";
+/// inside its git directory, so it is no part of the working tree, by the
+/// submodule's name ([`submodule_staging`]).
+const SUBMODULE_STAGING: &str = "taste/submodules";
+
+/// [`SUBMODULE_STAGING`] in the checkout at `path`: under the git
+/// directory its `.git` resolves to, never under `<path>/.git` itself. In a
+/// submodule's own checkout — where the submodules nested in it are
+/// shared from — `.git` is a file sending git to the parent's
+/// `.git/modules/`, and a directory made beneath it was refused ("cannot
+/// mkdir … File exists"), so no nested submodule was ever given to
+/// Personal (2026-12-13, busybar's lib/mbedtls/framework among four).
+/// Without its `..`s, since it is said in the log and kept as the
+/// submodule's URL in Personal's config; a submodule's path is never
+/// beneath a symbolic link, which git refuses, so the two name one place.
+fn submodule_staging(files: &Files, path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in checkout_git_dir(files, path)
+        .join(SUBMODULE_STAGING)
+        .components()
+    {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
 
 /// Run in Personal's checkout for one submodule (name, path, staging,
 /// mode, head), once the folder's clone of it has been pushed to the
@@ -810,9 +837,46 @@ const SUBMODULE_STAGING: &str = ".git/taste/submodules";
 /// own (exit 4 when it does); after that, where it stands is the mirror's
 /// to follow. One cloned and never checked out is not there yet. With
 /// `check` as the mode, it only asks: 0 when the submodule is there, 1 when
-/// it is not — which is how a sync that changes nothing pushes nothing.
+/// it is not — which is how a sync that changes nothing pushes nothing —
+/// and 8 when it is there holding less than its history: a partial or a
+/// shallow clone, which the project's own tooling makes when it clones a
+/// submodule in Personal before the IDE has given it (busybar's `fbt`
+/// runs `git submodule update --init --recursive`, with a filter when
+/// asked). Such a copy takes no push: git sends it packs thin against
+/// objects its history names and it never fetched, and it cannot fetch
+/// them from inside the push (2026-12-13: "could not fetch … from
+/// promisor remote"). So the other modes complete it first, from the
+/// staging repository — every object the folder's clone holds, which
+/// came whole from its remote — and only when that leaves nothing its
+/// refs, its index, and its history reach missing do they unmark it as
+/// partial or shallow. One that still lacks something (a ref of its own
+/// the folder has never had) stays as it was, exit 9, and is said. Lazy
+/// fetching is off throughout: nothing here reaches for the network.
 pub const SUBMODULE_SCRIPT: &str = r#"set -e
 name="$1"; path="$2"; staging="$3"; mode="$4"; head="$5"; staged="$6"; committed="$7"
+export GIT_NO_LAZY_FETCH=1
+promised='^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$'
+incomplete() {
+  [ "$(git -C "$path" rev-parse --is-shallow-repository)" = true ] && return 0
+  git -C "$path" config --local --name-only --get-regexp "$promised" >/dev/null 2>&1
+}
+complete() {
+  gd=$(git -C "$path" rev-parse --absolute-git-dir) || return 1
+  git --git-dir="$staging" pack-objects -q --revs --all "$gd/objects/pack/pack" \
+    </dev/null >/dev/null || return 1
+  [ ! -f "$gd/shallow" ] || mv "$gd/shallow" "$gd/shallow.taste-held"
+  if git -C "$path" rev-list --objects --all --indexed-objects --missing=print \
+       >"$gd/taste-objects" && ! grep -q '^?' "$gd/taste-objects"; then
+    rm -f "$gd/taste-objects" "$gd/shallow.taste-held"
+    git -C "$path" config --local --name-only --get-regexp "$promised" | while read -r key; do
+      git -C "$path" config --local --unset-all "$key"
+    done
+    return 0
+  fi
+  rm -f "$gd/taste-objects"
+  [ ! -f "$gd/shallow.taste-held" ] || mv "$gd/shallow.taste-held" "$gd/shallow"
+  return 1
+}
 # Not yet: Personal's own commit does not record the submodule — the
 # parent's commit that adds it has not arrived — so nothing is made
 # here, and a later pass, once it has, does the work. Cloning first left a
@@ -839,6 +903,10 @@ if ! git ls-files --stage -- "$path" | grep -q '^160000 '; then
 fi
 if [ -e "$path/.git" ]; then
   if git -C "$path" rev-parse -q --verify HEAD >/dev/null; then
+    if incomplete; then
+      [ "$mode" = check ] && exit 8
+      complete || exit 9
+    fi
     [ "$mode" = meet ] || exit 0
     [ -z "$(git -C "$path" status --porcelain)" ] || exit 4
   else
@@ -915,14 +983,20 @@ fn share_submodules(
 ) -> Result<()> {
     let mut failed = Vec::new();
     let submodules = git.submodules();
+    if submodules.is_empty() {
+        return Ok(());
+    }
     let count = submodules.len();
+    let staging_root = submodule_staging(files, path);
     for (index, (name, sub)) in submodules.into_iter().enumerate() {
         if held.contains(&sub) {
             continue;
         }
         let of = (index + 1, count);
+        let staging = staging_root.join(format!("{}.git", staging_name(&name)));
         // One submodule's failure is its own: the rest still go.
-        if let Err(e) = share_submodule(&name, &sub, of, peer, vm, keys, files, path, say) {
+        let shared = share_submodule(&name, &sub, of, &staging, peer, vm, keys, files, path, say);
+        if let Err(e) = shared {
             failed.push(format!("{}: {e:#}", sub.display()));
         }
     }
@@ -1025,9 +1099,7 @@ fn settle_presence(
             sub.display()
         ));
         let name = name_of(sub);
-        let staging = path
-            .join(SUBMODULE_STAGING)
-            .join(format!("{}.git", staging_name(&name)));
+        let staging = submodule_staging(files, path).join(format!("{}.git", staging_name(&name)));
         let out = files.exec(
             path,
             &[
@@ -1160,6 +1232,7 @@ fn share_submodule(
     name: &str,
     sub: &Path,
     (index, count): (usize, usize),
+    staging: &Path,
     peer: &Path,
     vm: &Vm,
     keys: &Keys,
@@ -1171,9 +1244,6 @@ fn share_submodule(
     if !clone.join(".git").exists() {
         return Ok(());
     }
-    let staging = path
-        .join(SUBMODULE_STAGING)
-        .join(format!("{}.git", staging_name(name)));
     let folder_git = taste_git::GitWorkspace::discover(&clone);
     let head = submodule_head_arg(folder_git.as_ref());
     let (staged, committed) = index_pointer(peer, sub)
@@ -1222,8 +1292,11 @@ fn share_submodule(
         ));
         return Ok(());
     }
-    let present = checked == 0;
-    if present {
+    // There, and holding less than its history: completed from the
+    // folder's clone, whatever else is due ([`SUBMODULE_SCRIPT`]).
+    let incomplete = checked == 8;
+    let present = checked == 0 || incomplete;
+    let meet = present && {
         let first_meeting = folder_git
             .as_ref()
             .is_some_and(|g| matches!(g.read_ref(taste_git::mirror::MIRROR_REF), Ok(None)));
@@ -1232,9 +1305,10 @@ fn share_submodule(
             .read_to_string(&checkout_git_dir(files, &path.join(sub)).join("HEAD"))
             .ok()
             .and_then(|h| taste_git::mirror::Head::parse(&h));
-        if !first_meeting || here.is_none() || here == there {
-            return Ok(());
-        }
+        first_meeting && here.is_some() && here != there
+    };
+    if present && !incomplete && !meet {
+        return Ok(());
     }
     // In the clone's own object format: git refuses a push between
     // repositories of two.
@@ -1267,7 +1341,7 @@ fn share_submodule(
         "push",
         "--force",
         "--progress",
-        &guest_url(vm, &staging),
+        &guest_url(vm, staging),
         "+refs/heads/*:refs/heads/*",
         "+refs/remotes/origin/*:refs/heads/origin/*",
         "+refs/tags/*:refs/tags/*",
@@ -1289,11 +1363,17 @@ fn share_submodule(
         }
     })
     .with_context(|| format!("pushing the folder's {} to Personal", sub.display()))?;
-    let out = script(if present { "meet" } else { "update" })?;
+    let out = script(if meet { "meet" } else { "update" })?;
     match out.status {
         0 => {}
         4 => tracing::info!(
             "Personal's {} has uncommitted work; it stays where it is",
+            sub.display()
+        ),
+        9 => bail!(
+            "Personal's copy of {} is a partial or shallow clone made in the VM, and it holds \
+             history this folder's clone does not have, so it cannot be completed from here; \
+             it stays as it is, and takes none of this folder's fetched refs",
             sub.display()
         ),
         _ => bail!(
@@ -1301,6 +1381,20 @@ fn share_submodule(
             sub.display(),
             out.stderr_utf8().trim()
         ),
+    }
+    if incomplete {
+        tracing::info!(
+            "Personal's copy of {} was a partial or shallow clone; it holds this folder's \
+             objects now",
+            sub.display()
+        );
+        // A push of the folder's fetched refs that the incomplete copy
+        // refused is remembered, and not tried again until the refs move
+        // ([`share_submodule_remotes`]); the copy that refused it is gone,
+        // so the next pass tries now.
+        if let Ok(mark) = remotes_mark(&clone) {
+            let _ = std::fs::remove_file(mark);
+        }
     }
     Ok(())
 }
@@ -2007,7 +2101,11 @@ fn sync_submodules(
     transfers: Option<&crate::transfers::Transfers>,
     sync: &mut PeerSync,
 ) {
-    for (_, sub) in git.submodules() {
+    // Which one of how many, said with each: the startup page draws the
+    // pass's progress and its time left from it (`crate::catch_up`).
+    let submodules = git.submodules();
+    let total = submodules.len();
+    for (index, (_, sub)) in submodules.into_iter().enumerate() {
         let clone = peer.join(&sub);
         let there = path.join(&sub);
         if !clone.join(".git").exists() || !files.exists(&there.join(".git")) {
@@ -2023,7 +2121,11 @@ fn sync_submodules(
         }
         let prefixed = |done: usize, of: usize, p: &Path| on_send(done, of, &sub.join(p));
         let within = |line: &str| say(&format!("{}: {line}", sub.display()));
-        say(&format!("syncing the submodule {}", sub.display()));
+        say(&format!(
+            "syncing the submodule {} ({} of {total})",
+            sub.display(),
+            index + 1
+        ));
         // The answer's paths inside this submodule, as its own pair names
         // them.
         let inner_resolve = resolve.map(|r| Resolve {
@@ -2114,6 +2216,14 @@ fn checkout_git_dir(files: &Files, path: &Path) -> PathBuf {
     }
 }
 
+/// Where [`share_submodule_remotes`] remembers what it last pushed from the
+/// folder's clone at `clone`, and whether that went: in the clone's own git
+/// directory.
+fn remotes_mark(clone: &Path) -> Result<PathBuf> {
+    let git = taste_git::cli::Git::exactly(clone, None);
+    Ok(PathBuf::from(git.text(&["rev-parse", "--absolute-git-dir"])?).join("taste/remotes-shared"))
+}
+
 /// The folder's clone of a submodule's remote-tracking refs — what a
 /// fetch there brought — pushed into Personal's copy at `there`, as
 /// [`REMOTES_REFSPEC`] gives the parent's; nothing in the VM can fetch,
@@ -2145,8 +2255,7 @@ fn share_submodule_remotes(clone: &Path, vm: &Vm, keys: &Keys, there: &Path) -> 
     (refs.as_str(), there).hash(&mut hasher);
     let print = format!("{:016x}", hasher.finish());
     let failed = format!("failed {print}");
-    let mark =
-        PathBuf::from(git.text(&["rev-parse", "--absolute-git-dir"])?).join("taste/remotes-shared");
+    let mark = remotes_mark(clone)?;
     match std::fs::read_to_string(&mark).ok() {
         Some(last) if last == print => return Ok(()),
         Some(last) if last == failed => {
@@ -4545,6 +4654,277 @@ mod tests {
         assert_eq!(run("check").status.code(), Some(0), "now nothing to do");
     }
 
+    fn long_text() -> String {
+        (1..=3000).map(|n| format!("line {n}\n")).collect()
+    }
+
+    /// A stand-in for the VM, for a pass run whole on this machine: an ssh
+    /// that runs git's far end here, and the keys that name it.
+    fn loopback_vm(pair: &Pair) -> (Vm, Keys) {
+        let ssh = pair.dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let keys = Keys::at(pair.dir.join("keys")).with_ssh_for_tests(&ssh);
+        let vm = Vm {
+            domain: "test".into(),
+            ssh: crate::provision::SshAddr::Loopback(22),
+            workspace_root: pair.dir.join("folder"),
+            state: crate::provision::VmState::Running,
+            cloud: None,
+        };
+        (vm, keys)
+    }
+
+    /// A submodule within a submodule — `tpl`, recording `deep` — cloned
+    /// whole in the folder, as `git submodule update --init --recursive`
+    /// leaves it, with the parent's commit that records `tpl` in Personal.
+    /// `deep`'s URL is `deep_url`, given the path of its repository.
+    fn nested_pair(name: &str, deep_url: impl Fn(&Path) -> String) -> Pair {
+        let pair = Pair::new(name);
+        pair.git(".", &["init", "-q", "-b", "main", "inner"]);
+        // Two commits, the first's file long enough that git sends a later
+        // version of it as a delta against it.
+        pair.write("inner", "deep.txt", &long_text());
+        pair.git("inner", &["add", "-A"]);
+        pair.commit("inner", "the deep one, long");
+        pair.write("inner", "deep.txt", "deep\n");
+        pair.git("inner", &["commit", "-q", "-am", "the deep one"]);
+        pair.git(".", &["init", "-q", "-b", "main", "sub"]);
+        pair.write("sub", "lib.txt", "template\n");
+        let url = deep_url(&pair.dir.join("inner"));
+        pair.git(
+            "sub",
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &url,
+                "deep",
+            ],
+        );
+        pair.git("sub", &["add", "-A"]);
+        pair.commit("sub", "the template, and the deep one in it");
+        let sub = pair.dir.join("sub").display().to_string();
+        pair.git(
+            "folder",
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &sub,
+                "tpl",
+            ],
+        );
+        pair.git(
+            "folder",
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "-q",
+                "--init",
+                "--recursive",
+            ],
+        );
+        pair.commit("folder", "add the template");
+        pair.git("checkout", &["pull", "-q"]);
+        pair
+    }
+
+    /// A submodule within a submodule, cloned in the folder, reaches
+    /// Personal as the parent's own submodules do: the inner one's
+    /// `.git` is a file in Personal's copy of the outer one, so the
+    /// staging repository is made in the git directory it points to,
+    /// never beside it, which git refused ("cannot mkdir … File exists",
+    /// 2026-12-13), and the nested submodule was never given at all.
+    #[test]
+    fn a_nested_submodule_cloned_in_the_folder_is_checked_out_in_personal() {
+        let pair = nested_pair("subnested", |inner| inner.display().to_string());
+        let (vm, keys) = loopback_vm(&pair);
+        let folder = pair.dir.join("folder");
+        let checkout = pair.dir.join("checkout");
+        let said = std::cell::RefCell::new(Vec::<String>::new());
+        for n in 0..3 {
+            if pair.dir.join("checkout/tpl/deep/deep.txt").exists() {
+                break;
+            }
+            sync_primary_peer_with(
+                &folder,
+                &vm,
+                &keys,
+                &Files::Local,
+                &checkout,
+                None,
+                &|_, _, _| {},
+                &|line| said.borrow_mut().push(line.to_string()),
+            )
+            .unwrap_or_else(|e| panic!("pass {n}: {e:#}"));
+        }
+        let said = said.into_inner();
+        assert_eq!(
+            std::fs::read_to_string(pair.dir.join("checkout/tpl/deep/deep.txt"))
+                .unwrap_or_default(),
+            "deep\n",
+            "{said:#?}"
+        );
+        assert!(
+            said.iter()
+                .any(|l| l == "tpl: giving Personal the submodule deep (1 of 1)"),
+            "{said:#?}"
+        );
+        assert_eq!(
+            pair.git("checkout/tpl/deep", &["rev-parse", "HEAD"]),
+            pair.git("folder/tpl/deep", &["rev-parse", "HEAD"])
+        );
+        // Absorbed where git keeps a nested submodule's history, with
+        // git's own relative path, and staged inside the outer one's git
+        // directory.
+        let gitfile = std::fs::read_to_string(pair.dir.join("checkout/tpl/deep/.git")).unwrap();
+        assert!(gitfile.trim().starts_with("gitdir: ../"), "{gitfile}");
+        assert!(pair
+            .dir
+            .join("checkout/.git/modules/tpl/modules/deep/HEAD")
+            .exists());
+        assert!(pair
+            .dir
+            .join("checkout/.git/modules/tpl/taste/submodules/deep.git/HEAD")
+            .exists());
+    }
+
+    /// A nested submodule the project's own tooling cloned in Personal
+    /// before the IDE could give it — `git submodule update --init
+    /// --recursive` with a filter, as busybar's `fbt` does — is a partial
+    /// clone whose promisor is out of reach, and takes no push of the
+    /// folder's fetched refs: git sends it a pack thin against objects its
+    /// history names and it never fetched, and it cannot fetch them inside
+    /// the push (2026-12-13: "could not fetch … from promisor remote").
+    /// The share completes it from the folder, whose objects are whole,
+    /// and the push goes through; nothing reaches for the network.
+    #[test]
+    fn a_partial_clone_in_personal_is_completed_from_the_folder() {
+        let pair = nested_pair("subpartial", |inner| format!("file://{}", inner.display()));
+        pair.git("inner", &["config", "uploadpack.allowFilter", "true"]);
+        // Personal's copies, as the project's tooling made them: the outer
+        // one whole, the inner one without its history's file contents,
+        // and its promisor gone, as GitHub is from a push's quarantine.
+        pair.git(
+            "checkout",
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "-q",
+                "--init",
+                "tpl",
+            ],
+        );
+        pair.git(
+            "checkout/tpl",
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "-q",
+                "--init",
+                "--filter=blob:none",
+                "deep",
+            ],
+        );
+        pair.git(
+            "checkout/tpl/deep",
+            &["config", "remote.origin.url", "/nonexistent/remote"],
+        );
+        let missing = |side: &str| {
+            pair.git(side, &["rev-list", "--objects", "--all", "--missing=print"])
+                .lines()
+                .filter(|l| l.starts_with('?'))
+                .count()
+        };
+        let promised = || {
+            std::process::Command::new("git")
+                .current_dir(pair.dir.join("checkout/tpl/deep"))
+                .args(["config", "--local", "--get-regexp", "promisor"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(missing("checkout/tpl/deep") > 0, "a partial clone");
+        assert!(promised());
+        // The folder fetched a branch that starts in the history Personal's
+        // copy holds no file contents of.
+        let recorded = pair.git("folder/tpl/deep", &["rev-parse", "HEAD"]);
+        pair.git("folder/tpl/deep", &["checkout", "-q", "--detach", "HEAD~1"]);
+        pair.write(
+            "folder/tpl/deep",
+            "deep.txt",
+            &format!("{}more\n", long_text()),
+        );
+        pair.git("folder/tpl/deep", &["commit", "-q", "-am", "more"]);
+        let feature = pair.git("folder/tpl/deep", &["rev-parse", "HEAD"]);
+        pair.git(
+            "folder/tpl/deep",
+            &["checkout", "-q", "--detach", &recorded],
+        );
+        pair.git(
+            "folder/tpl/deep",
+            &["update-ref", "refs/remotes/origin/feature", &feature],
+        );
+        let (vm, keys) = loopback_vm(&pair);
+        let clone = pair.dir.join("folder/tpl/deep");
+        let there = pair.dir.join("checkout/tpl/deep");
+        // As it went before the share completed anything, remembered as a
+        // failure against these refs.
+        let refused = share_submodule_remotes(&clone, &vm, &keys, &there);
+        assert!(refused.is_err(), "the push into the partial clone");
+
+        let folder = pair.dir.join("folder");
+        let checkout = pair.dir.join("checkout");
+        for n in 0..2 {
+            sync_primary_peer_with(
+                &folder,
+                &vm,
+                &keys,
+                &Files::Local,
+                &checkout,
+                None,
+                &|_, _, _| {},
+                &|_| {},
+            )
+            .unwrap_or_else(|e| panic!("pass {n}: {e:#}"));
+        }
+        assert_eq!(missing("checkout/tpl/deep"), 0, "whole now");
+        assert!(!promised(), "and no longer promised anything");
+        assert_eq!(
+            pair.git(
+                "checkout/tpl/deep",
+                &["rev-parse", "refs/remotes/origin/feature"]
+            ),
+            feature,
+            "the folder's fetched refs went across"
+        );
+        assert_eq!(
+            pair.git("checkout/tpl/deep", &["rev-parse", "HEAD"]),
+            recorded
+        );
+        assert_eq!(
+            std::fs::read_to_string(there.join("deep.txt")).unwrap(),
+            "deep\n"
+        );
+    }
+
     /// Changes inside a submodule travel as the parent's do: one made in
     /// Personal's copy reaches the folder's clone, one made in the folder's
     /// clone reaches Personal's, and so does a commit — the whole sync, run
@@ -4866,7 +5246,7 @@ mod tests {
         for phase in [
             "fetching Personal's branches and working copy",
             "giving Personal the submodule tpl (1 of 1)",
-            "syncing the submodule tpl",
+            "syncing the submodule tpl (1 of 1)",
             "tpl: fetching Personal's branches and working copy",
         ] {
             assert!(

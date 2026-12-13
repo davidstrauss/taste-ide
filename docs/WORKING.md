@@ -556,6 +556,16 @@ inside the Flatpak, confined when held). Keep any new host git on
   its refs and said with git's real reason.
   `peer::tests::perf_a_quiet_pass_with_nested_submodules` counts one quiet
   pass's cost.
+- **Nested submodules reach Personal.** A nested submodule's staging
+  repository is under its own git directory
+  (`peer::submodule_staging`, `.git/modules/<outer>/taste/submodules`),
+  where it once assumed `<outer>/.git` was a directory and every nested
+  share failed. busybar's `./fbt` then cloned them in the VM from GitHub as
+  partial clones, which refuse a push's thin pack: `SUBMODULE_SCRIPT`'s
+  check exits 8 for a shallow or partial copy, and the share completes it
+  from the folder's objects, with no network (`GIT_NO_LAZY_FETCH`), before
+  dropping its promisor settings — or leaves it untouched and exits 9
+  when the copy holds a ref the folder lacks.
 
 **For every stream, 2026-12-12:** safe mode restricts no writes, the
 user's or the agent's: `policy::write_allowed(root, path)` takes no mode,
