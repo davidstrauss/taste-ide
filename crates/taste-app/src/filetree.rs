@@ -11883,33 +11883,68 @@ impl FileTree {
         let _doing =
             crate::stall::doing(|| format!("the tree's sync marks, {} files", files.len()));
         let before = std::mem::replace(&mut *self.moving.borrow_mut(), files.clone());
-        if before.is_empty() && files.is_empty() {
+        if std::sync::Arc::ptr_eq(&before, &files) || (before.is_empty() && files.is_empty()) {
             return;
         }
+        // Only the paths whose entry changed are looked at, found by
+        // walking the two sorted sets side by side. Every row the tree had
+        // ever made was walked before, a path made for each, on every set:
+        // with forty thousand files waiting on a pass and a set five times
+        // a second, a quarter of a second of the main thread each time,
+        // and a window that lagged under a chat streaming beside it
+        // (busybar-sidecar, 2026-12-13). A set differs from the last by a
+        // file or a few, so the walk costs a comparison a path and the
+        // work is the change's.
+        let root = self.worktree_root();
         let rows = self.rows.borrow();
-        for (path, handle) in rows.iter() {
-            // A row the list recycled away keeps its handle until a prune,
-            // and its widgets with it: nothing to show it on.
-            if handle.is_dir || handle.badge.upgrade().is_none() {
-                continue;
+        let changed_rows = self.changed_rows.borrow();
+        let mark = |rel: &Path, now: Option<&taste_core::SyncFile>| {
+            if let Some(handle) = root.as_ref().and_then(|root| rows.get(&root.join(rel))) {
+                // A row the list recycled away keeps its handle until a
+                // prune, and its widgets with it: nothing to show it on.
+                if !handle.is_dir && handle.badge.upgrade().is_some() {
+                    let rest = self.status_at_rest(rel, handle.state.get(), false);
+                    handle.show_mark(now, rest.as_deref());
+                }
             }
-            let Some(rel) = self.repo_relative(path) else {
-                continue;
-            };
-            let (was, now) = (before.get(&rel), files.get(&rel));
-            if (was.is_some() || now.is_some()) && was != now {
-                let rest = self.status_at_rest(&rel, handle.state.get(), false);
-                handle.show_mark(now, rest.as_deref());
-            }
-        }
-        // ...and the changed files' lists, where the same files are rows.
-        for (rel, row) in self.changed_rows.borrow().iter() {
-            let (was, now) = (before.get(rel), files.get(rel));
-            if (was.is_some() || now.is_some()) && was != now {
+            // ...and the changed files' lists, where the same files are rows.
+            if let Some(row) = changed_rows.get(rel) {
                 row.mark.show(now, None);
+            }
+        };
+        let (mut was, mut now) = (before.iter().peekable(), files.iter().peekable());
+        loop {
+            match (was.peek().copied(), now.peek().copied()) {
+                (None, None) => break,
+                (Some((gone, _)), None) => {
+                    mark(gone, None);
+                    was.next();
+                }
+                (None, Some((came, file))) => {
+                    mark(came, Some(file));
+                    now.next();
+                }
+                (Some((old, then)), Some((new, file))) => match old.cmp(new) {
+                    std::cmp::Ordering::Less => {
+                        mark(old, None);
+                        was.next();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        mark(new, Some(file));
+                        now.next();
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if then != file {
+                            mark(new, Some(file));
+                        }
+                        was.next();
+                        now.next();
+                    }
+                },
             }
         }
         drop(rows);
+        drop(changed_rows);
         // The set this one replaces is freed off the main thread when it is
         // big: a sync of a checkout whose submodules hold a hundred thousand
         // files publishes every one of them five times a second, and freeing

@@ -47,6 +47,14 @@ const ECHO: Duration = Duration::from_secs(5);
 /// queued, and a window that stopped answering (2026-10-24).
 const PACE: Duration = Duration::from_millis(200);
 
+/// The pace once the set is big: each publish is the whole set, and a set
+/// of forty thousand files waiting on a pass, sent five times a second,
+/// kept the window's main thread busy enough to lag under a chat streaming
+/// beside it (busybar-sidecar, 2026-12-13). Past [`LARGE`] files a ring's
+/// fifth of a second says nothing a second does not.
+const PACE_LARGE: Duration = Duration::from_secs(1);
+const LARGE: usize = 2000;
+
 #[derive(Debug, Clone)]
 struct Moving {
     up: bool,
@@ -256,11 +264,16 @@ impl Transfers {
     }
 
     fn publish(&self, inner: &mut Inner) {
-        if let Some(at) = inner.published.filter(|at| at.elapsed() < PACE) {
+        let pace = if inner.files.len() > LARGE {
+            PACE_LARGE
+        } else {
+            PACE
+        };
+        if let Some(at) = inner.published.filter(|at| at.elapsed() < pace) {
             if !inner.owed {
                 inner.owed = true;
                 let this = self.clone();
-                let wait = PACE.saturating_sub(at.elapsed());
+                let wait = pace.saturating_sub(at.elapsed());
                 std::thread::spawn(move || {
                     std::thread::sleep(wait);
                     let mut inner = this.inner.lock().unwrap();
@@ -362,7 +375,8 @@ mod tests {
             transfers.changed(&PathBuf::from(format!("vendor/{n}.php")), false);
         }
         let paces = (began.elapsed().as_millis() / PACE.as_millis()) as usize;
-        std::thread::sleep(PACE * 2);
+        // Past LARGE the pace is longer, so the last set can be that far off.
+        std::thread::sleep(PACE_LARGE * 2);
         let sets: Vec<usize> = std::iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|event| match event {
                 Event::SyncFiles(files) => Some(files.len()),
