@@ -2429,6 +2429,179 @@ impl Supervisor {
         Ok(())
     }
 
+    /// `paths` (from the checkout's root) brought into agreement between the
+    /// folder and Personal's checkout ahead of everything else, waiting at
+    /// most `wait` for it: an agent's `ide_sync_wait`. Each round is a pass
+    /// of its own, one at a time with the rest, that goes into only the
+    /// submodules on the way to the paths ([`crate::peer::focusing`]); what
+    /// each path came to is read from both sides' snapshots once the pass
+    /// is over ([`crate::peer::sides_at`]). A pass under way is waited out
+    /// first, within `wait`. Never on the main thread: minutes, at worst.
+    pub fn sync_paths_blocking(
+        self: &Arc<Self>,
+        paths: &[PathBuf],
+        wait: std::time::Duration,
+    ) -> Result<Vec<(PathBuf, PathSync)>> {
+        if !self.env.id.is_primary() {
+            bail!(
+                "only Personal's files are synced with the user's folder; this environment's \
+                 checkout has no folder"
+            );
+        }
+        let Checkout::Remote { path, .. } = self.checkout() else {
+            bail!("Personal's checkout is the folder itself here, so there is nothing to sync");
+        };
+        for rel in paths {
+            let plain = rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !plain || rel.as_os_str().is_empty() {
+                bail!(
+                    "{}: give a path relative to the checkout's root, without `..`",
+                    rel.display()
+                );
+            }
+            if rel.starts_with(".git") {
+                bail!("{}: git's own directory is not synced", rel.display());
+            }
+        }
+        let deadline = std::time::Instant::now() + wait;
+        let held: Vec<(PathBuf, PathBuf)> = paths
+            .iter()
+            .map(|rel| crate::peer::holder_of(&self.env.peer, rel))
+            .collect();
+        // A side that could not be read is no answer: two empty lists would
+        // read as a path on neither side.
+        let sides = |n: usize| {
+            crate::peer::sides_at(&held[n].0, &held[n].1)
+                .inspect_err(|e| {
+                    tracing::warn!("{}: reading both sides: {e:#}", paths[n].display())
+                })
+                .ok()
+        };
+        let before: Vec<Option<(String, String)>> = (0..paths.len()).map(sides).collect();
+        let focus: Vec<PathBuf> = paths.iter().map(|rel| self.env.peer.join(rel)).collect();
+        let mut found: Vec<Option<PathSync>> = vec![None; paths.len()];
+        let mut quiet = 0;
+        let mut note = None;
+        while found.iter().any(Option::is_none) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            // The pass on a thread of its own, so the wait holds however long
+            // it runs; one that outlasts it finishes in the background.
+            let (done, finished) = std::sync::mpsc::channel();
+            let me = self.clone();
+            let focus = focus.clone();
+            std::thread::spawn(move || {
+                let _ = done.send(me.focused_pass(focus));
+            });
+            let sync = match finished.recv_timeout(left) {
+                Ok(sync) => sync?,
+                Err(_) => break,
+            };
+            for (n, rel) in paths.iter().enumerate() {
+                if found[n].is_some() {
+                    continue;
+                }
+                let crossing = |c: &PathBuf| c.starts_with(rel) || rel.starts_with(c);
+                if sync.conflicts.iter().any(crossing) {
+                    found[n] = Some(PathSync::Conflict);
+                    continue;
+                }
+                let Some((here, there)) = sides(n) else {
+                    continue;
+                };
+                if here != there {
+                    continue;
+                }
+                found[n] = Some(if !here.is_empty() {
+                    // Agreed already: the same, and alike, before the first
+                    // pass as after it.
+                    let was = before[n].as_ref();
+                    if was.is_some_and(|(h, t)| *h == here && *t == there) {
+                        PathSync::Agreed
+                    } else {
+                        PathSync::Arrived
+                    }
+                } else {
+                    let (repo, inner) = &held[n];
+                    let in_folder = std::fs::symlink_metadata(repo.join(inner));
+                    let in_checkout = self.files().stat(&path.join(rel)).is_ok();
+                    match (&in_folder, in_checkout) {
+                        (Err(_), false) => PathSync::Absent,
+                        _ => {
+                            let is_dir = in_folder.as_ref().is_ok_and(|m| m.is_dir());
+                            let repo_rel = repo
+                                .strip_prefix(&self.env.peer)
+                                .map(Path::to_path_buf)
+                                .unwrap_or_default();
+                            PathSync::Ignored {
+                                rule: crate::peer::ignoring_rule(repo, inner),
+                                attribute: taste_git::sync_ignored::path_line(inner, is_dir),
+                                attributes_file: repo_rel.join(".gitattributes"),
+                            }
+                        }
+                    }
+                });
+            }
+            let moved = sync.sent > 0 || sync.received > 0 || sync.pushed;
+            note = sync.note.clone();
+            quiet = if moved { 0 } else { quiet + 1 };
+            // Two passes that moved nothing, and still apart: nothing a third
+            // would do differently.
+            if quiet >= 2 {
+                break;
+            }
+        }
+        Ok(paths
+            .iter()
+            .zip(found)
+            .map(|(rel, found)| {
+                let found = found.unwrap_or_else(|| {
+                    let (files, moved, total) = self.transfers.progress(rel);
+                    if quiet >= 2 {
+                        PathSync::Held {
+                            reason: note.clone().unwrap_or_else(|| {
+                                "the two sides differ and a pass moved nothing; the sync's \
+                                 state is on the title bar's cloud"
+                                    .into()
+                            }),
+                        }
+                    } else {
+                        PathSync::InTransit {
+                            files,
+                            moved,
+                            total,
+                        }
+                    }
+                });
+                (rel.clone(), found)
+            })
+            .collect())
+    }
+
+    /// A pass of Personal's for [`Self::sync_paths_blocking`], into only the
+    /// submodules on the way to `focus`, one at a time with every other.
+    /// It settles nothing for the whole folder (`folder_settled`), since it
+    /// did not look at all of it.
+    fn focused_pass(&self, focus: Vec<PathBuf>) -> Result<crate::peer::PeerSync> {
+        let Checkout::Remote { vm, path } = self.checkout() else {
+            bail!("the checkout is not in a VM");
+        };
+        let vm_info = self
+            .substrate()
+            .vm_details()
+            .cloned()
+            .with_context(|| format!("{}'s substrate is not its VM {vm}", self.env.id))?;
+        let keys = crate::keys::Keys::for_workspace(&self.env.workspace_root);
+        let _one = self.folder_sync.lock().unwrap_or_else(|e| e.into_inner());
+        crate::peer::focusing(focus, || {
+            self.sync_primary_blocking(&vm_info, &keys, &path, None, 0, None)
+        })
+    }
+
     /// One of Personal's passes, one at a time, with what it settles: the
     /// folder's changes it saw, and the checkout's upstreams. `also` is
     /// told each phase besides the title bar's sync.
@@ -2933,7 +3106,9 @@ impl Supervisor {
             .note
             .as_deref()
             .is_some_and(|note| note.contains(" is partway through "));
-        if sync.missed == 0 && !sync.pushed && !held {
+        // A focused pass (`ide_sync_wait`) passed over the submodules it
+        // was not asked about, so it cannot say the folder is all there.
+        if sync.missed == 0 && !sync.pushed && !held && !crate::peer::focused() {
             self.land_catch_up();
         }
         Ok(sync)
@@ -7772,6 +7947,37 @@ pub fn plain_failure(lead: Option<&str>, error: &anyhow::Error) -> String {
         Some(lead) => format!("{lead}: {why}"),
         None => why,
     }
+}
+
+/// What became of one path an agent asked to have synced
+/// ([`Supervisor::sync_paths_blocking`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathSync {
+    /// The two differed, and now agree.
+    Arrived,
+    /// The two agreed already.
+    Agreed,
+    /// Neither side has it.
+    Absent,
+    /// It is there, and ignored, so it does not sync: the rule that ignores
+    /// it (`source:line:pattern`, when git names one), and the line that
+    /// would sync it, for `attributes_file`.
+    Ignored {
+        rule: Option<String>,
+        attribute: String,
+        attributes_file: PathBuf,
+    },
+    /// Changed on both sides; the user chooses which to keep.
+    Conflict,
+    /// Still on its way at the deadline: how many files, and how many of
+    /// their bytes have moved, of how many.
+    InTransit {
+        files: usize,
+        moved: u64,
+        total: Option<u64>,
+    },
+    /// Apart, and passes move nothing: why, as the sync said it.
+    Held { reason: String },
 }
 
 fn folder_sync_summary(sync: &crate::peer::PeerSync) -> Option<String> {

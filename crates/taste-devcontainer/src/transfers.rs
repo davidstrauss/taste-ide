@@ -244,6 +244,26 @@ impl Transfers {
         }
     }
 
+    /// What is on its way under `under` (from the root): how many files,
+    /// the bytes of theirs that have moved, and of how many, when every one
+    /// of their sizes is known.
+    pub fn progress(&self, under: &Path) -> (usize, u64, Option<u64>) {
+        let inner = self.inner.lock().unwrap();
+        let mut files = 0;
+        let mut moved = 0;
+        let mut total = Some(0u64);
+        for (_, moving) in inner
+            .files
+            .iter()
+            .filter(|(path, _)| path.starts_with(under))
+        {
+            files += 1;
+            moved += moving.done;
+            total = total.zip(moving.total).map(|(a, b)| a + b);
+        }
+        (files, moved, total.filter(|_| files > 0))
+    }
+
     /// A pass ended: what came down has landed, and anything still waiting
     /// had nothing to move. Only what is under this handle's scope: a
     /// submodule's pass settles its own files as it ends, the next

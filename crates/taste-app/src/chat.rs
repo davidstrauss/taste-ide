@@ -17661,6 +17661,18 @@ fn tool_headline(title: &str, input: Option<&serde_json::Value>) -> Option<Strin
         "ide_open_files" => "Look at what is open".into(),
         "ide_selection" => "Read what the user has selected".into(),
         "ide_git_status" => "Read the working tree's git state".into(),
+        "ide_sync_wait" => {
+            let paths: Vec<&str> = input
+                .and_then(|v| v.get("paths"))
+                .and_then(serde_json::Value::as_array)
+                .map(|paths| paths.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            match paths.as_slice() {
+                [one] => format!("Sync {} with the folder", single_line(one, 120)),
+                [] => "Sync paths with the folder".into(),
+                many => format!("Sync {} paths with the folder", many.len()),
+            }
+        }
         // The command line itself, as a shell step's title is: "Run sh"
         // named the interpreter and hid everything it was asked to do.
         "ide_exec" => match command_input_line(&name, input) {

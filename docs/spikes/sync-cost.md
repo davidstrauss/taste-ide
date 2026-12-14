@@ -236,3 +236,27 @@ and each submodule, its own submodules with it, when its pass returns.
 The whole pass's settle stays at the end, for anything that changed
 meanwhile, and a repository's settle that takes nothing out publishes
 nothing, so a quiet pass sends no more sets than before.
+
+### A rule that crosses, and paths an agent asks for first
+
+On 2026-12-13 an agent in Personal added a `taste-sync` line for an
+ignored file the user had made in the folder. It polled for the file for
+100 s and gave up. Nothing was lost: the folder's `.gitattributes` was
+rewritten at 07:59:23Z, and the file reached Personal one pass later. But
+a pass took 40 to 76 s on busybar, and the file needed two of them. The
+first carries the line across, and the folder lists an ignored file in
+its tree only once its own rules sync it, which is the next look. The
+same holds the other way round, for a file made in Personal and a line
+added in the folder.
+
+The mirror now says when a `.gitignore` or a `.gitattributes` landed on
+either side (`Pass::rules_moved`), and the supervisor goes again at once,
+as for a missed write. `peer::tests::an_ignored_file_crosses_once_an_attribute_syncs_it`
+holds all eight cases: the file made on either side, the line added on
+either side, and the file made before the line or after it. It fails
+without the go-again.
+
+An agent that needs certain files across can now ask for them by name
+with `ide_sync_wait`, instead of polling. A pass for it goes only into
+the submodules that hold the paths named (`peer::focusing`). On busybar
+that is the parent's 10 to 25 s rather than a whole pass's 40 to 76 s.

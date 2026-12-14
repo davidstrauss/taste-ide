@@ -12,6 +12,7 @@
 //! Tools split into two kinds, and the split is not arbitrary:
 //!
 //! - **Environment-facing** — `ide_exec*`, `devcontainer_*`, `ide_git_status`,
+//!   `ide_sync_wait`,
 //!   `ide_list_files`, `ide_search`, `ide_write_policy`, `ide_conventions`,
 //!   `ide_references`. These describe a world with a checkout, a container
 //!   and a mode, so they route on the accept environment.
@@ -135,6 +136,12 @@ const RELOAD_WAIT_MAX_SECS: u64 = 120;
 /// came back as the watchdog's error instead of its answer (2026-10-25).
 const WAIT_MAX_SECS: u64 = 120;
 
+/// How long `ide_sync_wait` waits when it is not told, and the most it may.
+const SYNC_WAIT_DEFAULT_SECS: u64 = 60;
+
+/// The most paths one `ide_sync_wait` names.
+const SYNC_WAIT_MAX_PATHS: usize = 50;
+
 /// How long `wait` waits: `asked`, bounded by [`WAIT_MAX_SECS`] in a call
 /// that holds the agent. In the background (an MCP task) a wait that
 /// watches something waits for it to end, whatever `seconds` said: the
@@ -152,6 +159,41 @@ fn wait_seconds(asked: Option<u64>, watching: bool) -> u64 {
     };
     tasks::wait_secs(asked, WAIT_MAX_SECS, WAIT_MAX_SECS).max(1)
 }
+/// One path's line of `ide_sync_wait`'s answer.
+fn sync_wait_row(path: &Path, found: &taste_devcontainer::PathSync) -> Value {
+    use taste_devcontainer::PathSync;
+    let path = path.display().to_string();
+    match found {
+        PathSync::Arrived => json!({ "path": path, "state": "arrived" }),
+        PathSync::Agreed => json!({ "path": path, "state": "agreed" }),
+        PathSync::Absent => json!({ "path": path, "state": "absent" }),
+        PathSync::Ignored {
+            rule,
+            attribute,
+            attributes_file,
+        } => json!({
+            "path": path,
+            "state": "ignored",
+            "ignored_by": rule,
+            "sync_line": attribute,
+            "add_line_to": attributes_file.display().to_string(),
+        }),
+        PathSync::Conflict => json!({ "path": path, "state": "conflict" }),
+        PathSync::InTransit {
+            files,
+            moved,
+            total,
+        } => json!({
+            "path": path,
+            "state": "in_transit",
+            "files_moving": files,
+            "bytes_moved": moved,
+            "bytes_total": total,
+        }),
+        PathSync::Held { reason } => json!({ "path": path, "state": "held", "reason": reason }),
+    }
+}
+
 /// The long-lived, per-environment state behind the environment-facing
 /// tools. Created on first use for an environment and dropped when that
 /// environment is destroyed.
@@ -521,7 +563,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 40;
+pub const GUIDANCE_REVISION: u32 = 41;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -721,7 +763,8 @@ fn compose_guidance(env: &EnvironmentId, memory: Option<&str>) -> String {
              and the IDE writes them, creating .gitattributes when there is none. So an \
              untracked .gitattributes holding only those lines is the IDE's, not stray \
              work: leave the lines as they are, and do not commit or delete the file \
-             unless the user asks.\n\n\
+             unless the user asks. In Personal, to sync paths ahead of the rest and wait \
+             until both sides match, call ide_sync_wait.\n\n\
              COMMITS. The commits and pull requests you write are the user's: the \
              message says what the change does and nothing else. Add no Co-Authored-By \
              or other trailer, no \"Generated with\" line, and no attribution or \
@@ -2430,6 +2473,31 @@ impl McpServer {
             // photographing an IDE built from someone else's checkout.
             tools.extend([
                 tool(
+                    "ide_sync_wait",
+                    "Sync these paths between the user's folder and Personal's checkout before \
+                     anything else, and wait until each is the same on both sides. Each path \
+                     comes back with a `state`: arrived, agreed (it already was), absent (on \
+                     neither side), ignored (with the rule that ignores it, and the line that \
+                     makes it sync and the file it goes in), conflict (changed on both sides; \
+                     the user picks), held (the sync moves nothing, and why), or in_transit \
+                     (still moving at the timeout, and how far).",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "paths": {
+                                "type": "array", "minItems": 1, "maxItems": SYNC_WAIT_MAX_PATHS,
+                                "items": { "type": "string" },
+                                "description": "files or folders, relative to the checkout's root"
+                            },
+                            "timeout_seconds": {
+                                "type": "integer", "minimum": 1, "maximum": WAIT_MAX_SECS,
+                                "description": format!("how long to wait (default {SYNC_WAIT_DEFAULT_SECS}, max {WAIT_MAX_SECS})")
+                            }
+                        },
+                        "required": ["paths"]
+                    }),
+                ),
+                tool(
                     "ide_open_files",
                     "The files open in the user's editor: which one is focused, and \
                      which have unsaved changes.",
@@ -4043,6 +4111,35 @@ impl McpServer {
                     "files": files,
                     "total": total,
                     "next_offset": next_offset,
+                }))
+            }
+            "ide_sync_wait" => {
+                let paths: Vec<PathBuf> = args["paths"]
+                    .as_array()
+                    .context("ide_sync_wait needs `paths`: files or folders, relative to the checkout's root")?
+                    .iter()
+                    .map(|p| p.as_str().map(PathBuf::from))
+                    .collect::<Option<_>>()
+                    .context("each of `paths` is a string")?;
+                if paths.is_empty() || paths.len() > SYNC_WAIT_MAX_PATHS {
+                    anyhow::bail!("`paths` names 1 to {SYNC_WAIT_MAX_PATHS} paths");
+                }
+                let secs = tasks::wait_secs(
+                    args["timeout_seconds"].as_u64(),
+                    SYNC_WAIT_DEFAULT_SECS,
+                    WAIT_MAX_SECS,
+                )
+                .max(1);
+                let supervisor = self.supervisor(env)?;
+                let started = std::time::Instant::now();
+                let found = tokio::task::spawn_blocking(move || {
+                    supervisor.sync_paths_blocking(&paths, std::time::Duration::from_secs(secs))
+                })
+                .await
+                .context("the sync's task panicked")??;
+                Ok(json!({
+                    "paths": found.iter().map(|(path, found)| sync_wait_row(path, found)).collect::<Vec<_>>(),
+                    "waited_seconds": started.elapsed().as_secs(),
                 }))
             }
             "ide_git_status" => {
@@ -6892,12 +6989,52 @@ mod tests {
         assert_eq!(sh_quote("$HOME"), "'$HOME'");
     }
 
+    /// `ide_sync_wait`'s rows: a `state` for each, and the evidence an
+    /// ignored path and one still moving carry with them.
+    #[test]
+    fn a_sync_wait_row_says_its_state_and_why() {
+        use taste_devcontainer::PathSync;
+        let row = |found: PathSync| sync_wait_row(Path::new("lib/a.inc"), &found);
+        assert_eq!(
+            row(PathSync::Arrived),
+            json!({ "path": "lib/a.inc", "state": "arrived" })
+        );
+        assert_eq!(
+            row(PathSync::Ignored {
+                rule: Some(".gitignore:3:/lib/a.inc".into()),
+                attribute: "/lib/a.inc taste-sync".into(),
+                attributes_file: PathBuf::from(".gitattributes"),
+            }),
+            json!({
+                "path": "lib/a.inc",
+                "state": "ignored",
+                "ignored_by": ".gitignore:3:/lib/a.inc",
+                "sync_line": "/lib/a.inc taste-sync",
+                "add_line_to": ".gitattributes",
+            })
+        );
+        assert_eq!(
+            row(PathSync::InTransit {
+                files: 2,
+                moved: 10,
+                total: None
+            })["bytes_total"],
+            Value::Null
+        );
+        assert_eq!(
+            row(PathSync::Held {
+                reason: "this folder is partway through a rebase".into()
+            })["state"],
+            "held"
+        );
+    }
+
     #[test]
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "b5c9bf2318ee8576d51e17652d17ab56fdbbc718f18426a7bc99f0cd5f890dcd";
-        const AT_REVISION: u32 = 40;
+            "88f0e2a5e45c03c1075dcc83d55b460650c1849023d446c1cc99503252ca32dd";
+        const AT_REVISION: u32 = 41;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"

@@ -2162,6 +2162,10 @@ fn sync_submodules(
     for (index, (_, sub)) in submodules.into_iter().enumerate() {
         let clone = peer.join(&sub);
         let there = path.join(&sub);
+        // A focused pass (`focusing`) goes only where it was asked to.
+        if out_of_focus(&clone) {
+            continue;
+        }
         // In Personal by the pass's look, or — one it did not see, which
         // this pass may have placed — by asking.
         if !clone.join(".git").exists()
@@ -2453,6 +2457,115 @@ for p in "$@"; do
   fi
 done
 "#;
+
+thread_local! {
+    /// Set while [`focusing`] runs: the paths in the folder its pass is for.
+    static FOCUS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `f`, its passes going into only the submodules that hold one of `paths`
+/// (in the folder, absolute) or lie under one: the pass an agent's
+/// `ide_sync_wait` asks for, which reaches the files it names without
+/// waiting on every other repository of the project. The parent's own pair
+/// is passed as ever. Put back however `f` ends.
+pub(crate) fn focusing<T>(paths: Vec<PathBuf>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Vec<PathBuf>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let was = self.0.take();
+            FOCUS.with(|focus| *focus.borrow_mut() = was);
+        }
+    }
+    let _restore = Restore(FOCUS.with(|focus| focus.borrow_mut().replace(paths)));
+    f()
+}
+
+/// Whether this thread's pass is a focused one ([`focusing`]).
+pub(crate) fn focused() -> bool {
+    FOCUS.with(|focus| focus.borrow().is_some())
+}
+
+/// Whether a focused pass ([`focusing`]) leaves the submodule cloned at
+/// `clone` alone: no path it is for is in it, and it is under none of them.
+fn out_of_focus(clone: &Path) -> bool {
+    FOCUS.with(|focus| {
+        focus.borrow().as_ref().is_some_and(|paths| {
+            !paths
+                .iter()
+                .any(|p| p.starts_with(clone) || clone.starts_with(p))
+        })
+    })
+}
+
+/// The folder repository a path (from the folder's root) is in — the
+/// innermost submodule cloned there that holds it — and the path within it.
+/// A submodule's own path is its whole working tree, the empty path.
+pub(crate) fn holder_of(peer: &Path, rel: &Path) -> (PathBuf, PathBuf) {
+    let mut repo = peer.to_path_buf();
+    let mut inner = rel.to_path_buf();
+    while let Some(git) = taste_git::GitWorkspace::discover(&repo) {
+        let next = git
+            .submodules()
+            .into_iter()
+            .map(|(_, sub)| sub)
+            .find(|sub| inner.starts_with(sub) && repo.join(sub).join(".git").exists());
+        let Some(sub) = next else {
+            break;
+        };
+        repo = repo.join(&sub);
+        inner = inner
+            .strip_prefix(&sub)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+    }
+    (repo, inner)
+}
+
+/// What each side of the pair at `repo` holds at `inner`, as `ls-tree -r`
+/// lists it: the folder's working tree, made a tree as its snapshot makes
+/// it ([`taste_git::GitWorkspace::worktree_tree`]), and Personal's, as the
+/// snapshot the last pass brought here. Both hold what syncs and nothing
+/// else, ignored files that sync included, so two equal lists are a path
+/// the sync has nothing left to do for — and two empty ones, a path it
+/// does not carry. Personal's is as of that pass's look: asked after a
+/// pass, never before one.
+pub(crate) fn sides_at(repo: &Path, inner: &Path) -> Result<(String, String)> {
+    let git = taste_git::GitWorkspace::discover(repo)
+        .with_context(|| format!("{} is not a git working tree", repo.display()))?;
+    let here = git.worktree_tree()?;
+    let there = git.read_ref(&format!("{VM_SNAPSHOT_NAMESPACE}primary"))?;
+    let at = inner.to_string_lossy().to_string();
+    let list = |tree: &str| -> Result<String> {
+        let mut args = vec!["ls-tree", "-r", "--full-tree", tree];
+        if !at.is_empty() {
+            args.extend(["--", at.as_str()]);
+        }
+        git.git().text(&args)
+    };
+    let here = list(here.as_str())?;
+    let there = match there {
+        Some(there) => list(there.as_str())?,
+        None => String::new(),
+    };
+    Ok((here, there))
+}
+
+/// The rule that ignores `inner` in the folder repository at `repo`, as
+/// git names it (`source:line:pattern`), if one does.
+pub(crate) fn ignoring_rule(repo: &Path, inner: &Path) -> Option<String> {
+    let git = taste_git::GitWorkspace::discover(repo)?;
+    let at = inner.to_string_lossy().to_string();
+    let out = git
+        .git()
+        .output(
+            &["check-ignore", "-v", "--no-index", "--", at.as_str()],
+            None,
+        )
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let rule = text.lines().next()?.split('\t').next()?.trim().to_string();
+    (!rule.is_empty()).then_some(rule)
+}
 
 /// Where a repository's quiet mark is kept, in its git directory: `seen
 /// <print>` after one pass that changed nothing over a folder and a
@@ -5369,6 +5482,81 @@ mod tests {
             std::fs::read_to_string(checkout.join("tpl/lib.txt")).unwrap(),
             "the user's\n"
         );
+    }
+
+    /// What `ide_sync_wait` reads of a pair (`Supervisor::sync_paths_blocking`):
+    /// a focused pass leaves a submodule no path is in alone and passes
+    /// the one a path is in; a path in a submodule is that submodule's;
+    /// both sides list a file the same once it has crossed, and an ignored
+    /// file on neither, with the rule that ignores it named.
+    #[test]
+    fn a_focused_pass_and_what_each_side_holds_at_a_path() {
+        let pair = nested_pair("focus", |inner| inner.display().to_string());
+        let (vm, keys) = loopback_vm(&pair);
+        let folder = pair.dir.join("folder");
+        let checkout = pair.dir.join("checkout");
+        let pass = || {
+            let said = std::cell::RefCell::new(Vec::<String>::new());
+            sync_primary_peer_with(
+                &folder,
+                &vm,
+                &keys,
+                &Files::Local,
+                &checkout,
+                None,
+                &|_, _, _| {},
+                &|line| said.borrow_mut().push(line.to_string()),
+            )
+            .unwrap();
+            said.into_inner()
+        };
+        for _ in 0..3 {
+            pass();
+        }
+        let into_tpl = |said: &[String]| {
+            said.iter()
+                .any(|l| l.starts_with("syncing the submodule tpl"))
+        };
+        let said = focusing(vec![folder.join("a.txt")], pass);
+        assert!(!into_tpl(&said), "{said:#?}");
+        assert!(into_tpl(&focusing(vec![folder.join("tpl/lib.txt")], pass)));
+        assert!(
+            into_tpl(&focusing(vec![folder.clone()], pass)),
+            "a path over it"
+        );
+
+        let (repo, inner) = holder_of(&folder, Path::new("tpl/lib.txt"));
+        assert_eq!(
+            (repo.as_path(), inner.as_path()),
+            (folder.join("tpl").as_path(), Path::new("lib.txt"))
+        );
+        let (here, there) = sides_at(&repo, &inner).unwrap();
+        assert!(
+            here.contains("lib.txt") && here == there,
+            "{here:?} {there:?}"
+        );
+
+        pair.write("folder", "tpl/new.txt", "new\n");
+        let (here, there) = sides_at(&repo, Path::new("new.txt")).unwrap();
+        assert_ne!(here, there, "not crossed yet");
+        focusing(vec![folder.join("tpl/new.txt")], pass);
+        focusing(vec![folder.join("tpl/new.txt")], pass);
+        let (here, there) = sides_at(&repo, Path::new("new.txt")).unwrap();
+        assert!(!here.is_empty() && here == there, "{here:?} {there:?}");
+
+        pair.write("folder", ".gitignore", "/secret.txt\n");
+        pair.write("folder", "secret.txt", "s\n");
+        pass();
+        pass();
+        assert_eq!(
+            sides_at(&folder, Path::new("secret.txt")).unwrap(),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            ignoring_rule(&folder, Path::new("secret.txt")).as_deref(),
+            Some(".gitignore:1:/secret.txt")
+        );
+        assert_eq!(ignoring_rule(&folder, Path::new("a.txt")), None);
     }
 
     /// A nested submodule the project's own tooling cloned in Personal

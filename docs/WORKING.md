@@ -636,6 +636,31 @@ inside the Flatpak, confined when held). Keep any new host git on
     passes, and each submodule's as its pass returns, rather than all at
     the end of the whole pass. A scoped settle that takes nothing out
     publishes nothing.
+- **A rule that crosses sends the pass again (2026-12-14).** Adding a
+  `taste-sync` line on the side the file is not on took two passes. The
+  first carries the line across, and the file's side lists the file only
+  from its next look. Nothing started that second pass at once: on
+  busybar an agent waited 100 s for a file that came about 2 minutes
+  after its edit. The mirror's `Pass` now has `rules_moved`, and
+  `PeerSync` carries it up from every repository. It is set when a
+  `.gitignore` or a `.gitattributes` landed on either side.
+  `Supervisor::sync_primary_blocking` goes again for it, as for a missed
+  write or a push.
+- **`ide_sync_wait` (Personal only, `GUIDANCE_REVISION` 41).** An agent
+  names paths, and they are synced ahead of the rest; the call returns
+  when each matches on both sides, or at its timeout (60 s by default,
+  120 s at most). The work is `Supervisor::sync_paths_blocking`.
+  - It runs focused passes, one at a time with every other pass
+    (`peer::focusing`). A focused pass goes only into the submodules on
+    the way to the paths named.
+  - It reads each path's two sides with `peer::sides_at`: `ls-tree` of
+    the folder's `worktree_tree` and of the fetched VM snapshot.
+  - Each path comes back as `PathSync`: arrived, agreed, absent,
+    ignored (the rule, the line, and the file), conflict, held, or in
+    transit.
+  - A focused pass does not land the catch-up (`peer::focused`), since
+    it passed over the other submodules.
+  - It is `Reach::Window`: no keeper runs the folder's sync.
 
 **For every stream, 2026-12-12:** safe mode restricts no writes, the
 user's or the agent's: `policy::write_allowed(root, path)` takes no mode,

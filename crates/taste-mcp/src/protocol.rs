@@ -150,6 +150,9 @@ pub fn effect(tool: &str) -> Effect {
         | "flatpak_status"
         | "flatpak_logs"
         | "ide_git_status"
+        // Hurries the sync that would run anyway, and reports: nothing it
+        // moves is the caller's choice of what to write.
+        | "ide_sync_wait"
         | "ide_open_files"
         | "ide_selection"
         | "ide_find"
@@ -297,6 +300,8 @@ pub fn reach_named(tool: &str) -> Option<Reach> {
         | "ide_app_log"
         | "ide_permission_log"
         | "ide_port_check"
+        // The folder's sync is the window's: no keeper runs it.
+        | "ide_sync_wait"
         | "suggest_replies"
         // The user's keys, and a touch they may be asked for.
         | "git_fetch" => Reach::Window,

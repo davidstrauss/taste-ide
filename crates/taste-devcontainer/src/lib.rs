@@ -67,7 +67,7 @@ pub use registry::{
 };
 pub use substrate::{Provider, Substrate};
 pub use supervisor::{
-    AgentHosting, CheckoutWalk, DiskSample, DiskUsage, EnvironmentIdentity, ResolvedConfig,
-    ResourceInfo, ResourceKind, Supervisor, SupervisorState,
+    AgentHosting, CheckoutWalk, DiskSample, DiskUsage, EnvironmentIdentity, PathSync,
+    ResolvedConfig, ResourceInfo, ResourceKind, Supervisor, SupervisorState,
 };
 pub use worktree::Worktree;
