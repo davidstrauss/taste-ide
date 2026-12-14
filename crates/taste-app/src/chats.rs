@@ -128,6 +128,9 @@ pub struct Chats {
     /// Who brings the grafted Chat tab to the front, for a subagent's
     /// "Show in Transcript".
     on_show_transcript: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Who brings the grafted Subagents tab to the front, for a launch's
+    /// line in the transcript.
+    on_show_agents: RefCell<Option<Rc<dyn Fn()>>>,
     /// Who is told that what a send would meet may have changed — the
     /// chat on screen connected, lost its agent, or had its credential
     /// saved, or another environment came on screen — so the composer
@@ -247,6 +250,7 @@ impl Chats {
             on_link_state: RefCell::new(None),
             on_agents_badge: RefCell::new(None),
             on_show_transcript: RefCell::new(None),
+            on_show_agents: RefCell::new(None),
             on_readiness: RefCell::new(None),
             on_open_document: RefCell::new(None),
             on_focus_composer: RefCell::new(None),
@@ -806,6 +810,11 @@ impl Chats {
         *self.on_show_transcript.borrow_mut() = Some(Rc::new(hook));
     }
 
+    /// Who brings the grafted Subagents tab to the front.
+    pub fn set_on_show_agents(&self, hook: impl Fn() + 'static) {
+        *self.on_show_agents.borrow_mut() = Some(Rc::new(hook));
+    }
+
     /// Who opens the whole of a clipped prompt, response, command or edit
     /// in the editor — set once, forwarded from every pane with its
     /// environment, so the tab lands in that environment's set.
@@ -925,6 +934,16 @@ impl Chats {
                 pane.set_on_show_transcript(move || {
                     let Some(chats) = weak.upgrade() else { return };
                     let hook = chats.on_show_transcript.borrow().clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                });
+            }
+            {
+                let weak = Rc::downgrade(self);
+                pane.set_on_show_agents(move || {
+                    let Some(chats) = weak.upgrade() else { return };
+                    let hook = chats.on_show_agents.borrow().clone();
                     if let Some(hook) = hook {
                         hook();
                     }

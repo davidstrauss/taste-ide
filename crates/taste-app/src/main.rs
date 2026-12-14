@@ -860,6 +860,10 @@ fn main() -> glib::ExitCode {
                  button.open-more { padding: 0 4px; min-height: 0; \
                    margin-left: -4px; font-size: 0.8182em; \
                    font-weight: normal; }\n\
+                 /* A subagent's line runs the width of its step and \
+                    ellipsizes there: its text ends on the column's edge, \
+                    as it starts on it. */\n\
+                 button.subagent-line { margin-right: -4px; }\n\
                  button.open-whole { min-width: 20px; min-height: 20px; \
                    padding: 0; margin: 0; }\n\
                  /* IN / OUT tags and a hunk head, top-aligned to the first \

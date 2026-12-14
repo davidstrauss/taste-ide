@@ -380,6 +380,17 @@ code in `crates/taste-core/src/tasks.rs`, and the Subagents tab's model in
 - A conversation begun on v1 comes back on v2, checked live: the last
   check the plan asked for before v2 goes on by default.
 
+- A subagent's own steps are not rows of the transcript (2026-12-14): a
+  background one's half hour of `ide_exec` steps, drawn among the user's
+  messages, read as the main agent ignoring him. A call whose
+  `parentToolUseId` names a launch is kept beside the rows
+  (`Model::child_step`), and the launch's row says the subagent on one dim
+  line — background or not, how many steps, the one it is on — said in
+  place once a frame as steps come (`rows::LaunchLine`), with its light the
+  subagent's rather than the launch call's. The line opens its page in the
+  Subagents tab, which lists every step and opens each in the editor.
+  Pose `subagent-busy`; the roundtrip counts stray steps.
+
 **In flight:** nothing. Whether `TASTE_ACP_V2` goes on by default is
 David's call; what v2 still loses is in docs/spikes/acp-v2.md, "What is
 lost under v2, for now".

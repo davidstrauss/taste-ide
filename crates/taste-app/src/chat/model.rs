@@ -29,7 +29,7 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, Plan, PlanEntryStatus, SessionUpdate, ToolCallContent, ToolCallStatus, ToolKind,
 };
 
-use super::subagents::{Seen, Subagents};
+use super::subagents::{Seen, State, Subagent, Subagents};
 use super::{
     act_kind, act_output_json, briefing_notes, call_key, content_text, edit_title, ide_edit_shape,
     is_ide_edit_title, mcp_tool_name, replayed_attachment, step_title, task_notifications,
@@ -200,6 +200,73 @@ pub(super) struct Step {
     pub answered: Option<Answered>,
     /// Opened onto its content.
     pub expanded: bool,
+    /// The subagent this call launched, as its row says it: a subagent's
+    /// own calls are not rows of the transcript, and its launch stands for
+    /// them (David, 2026-12-14, of a background subagent's half hour of
+    /// steps drawn among his messages: "why are you doing more paxos
+    /// nonsense in THIS CHAT RIGHT NOW?").
+    pub launch: Option<Launch>,
+}
+
+/// A subagent, as its launch's row draws it: what it is, how it stands,
+/// how many steps it has taken, and the one it is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Launch {
+    pub background: bool,
+    pub state: State,
+    pub steps: usize,
+    /// Its latest step's line, while it runs.
+    pub doing: Option<String>,
+    /// What it handed back, once it has.
+    pub report: Option<String>,
+}
+
+impl Launch {
+    fn of(agent: &Subagent) -> Launch {
+        Launch {
+            background: agent.background,
+            state: agent.state,
+            steps: agent.steps.len(),
+            doing: agent
+                .doing()
+                .filter(|line| !line.trim().is_empty())
+                .map(str::to_string),
+            report: agent.report.clone(),
+        }
+    }
+
+    /// Its one dim line: "Background subagent · 37 steps · cargo test",
+    /// "Subagent · Finished · 12 steps".
+    pub fn caption(&self) -> String {
+        let mut parts = vec![if self.background {
+            "Background subagent".to_string()
+        } else {
+            "Subagent".to_string()
+        }];
+        if self.state != State::Running {
+            parts.push(self.state.word().to_string());
+        }
+        match self.steps {
+            0 if self.state == State::Running => parts.push("starting".to_string()),
+            // One that ended before a step — a launch refused — says how.
+            0 => {}
+            1 => parts.push("1 step".to_string()),
+            n => parts.push(format!("{n} steps")),
+        }
+        if let Some(doing) = &self.doing {
+            parts.push(super::single_line(doing, 200));
+        }
+        parts.join(" · ")
+    }
+
+    /// Whether `other` differs from this only in its progress — the steps
+    /// it has taken and the one it is on — which a drawn row says again in
+    /// place rather than being built again.
+    pub fn same_but_progress(&self, other: &Launch) -> bool {
+        self.background == other.background
+            && self.state == other.state
+            && self.report == other.report
+    }
 }
 
 /// A question put to the user — the agent's suggested replies, or a field
@@ -459,9 +526,41 @@ impl Answered {
 }
 
 impl Step {
+    fn new(call: &str) -> Step {
+        Step {
+            call: call.to_string(),
+            title: String::new(),
+            name: None,
+            status: None,
+            kind: ToolKind::Other,
+            content: None,
+            input: None,
+            output: None,
+            terminal: None,
+            act: None,
+            act_output: None,
+            running: false,
+            stoppable: false,
+            tone: "live",
+            rebuild_took_the_agent: false,
+            waiting: false,
+            permission: None,
+            answered: None,
+            expanded: false,
+            launch: None,
+        }
+    }
+
     /// What this call is told apart by (`call_key`).
     pub fn key(&self) -> &str {
         call_key(self.name.as_deref(), &self.title)
+    }
+
+    /// Its line, as text: the call worded in English, or the agent's own
+    /// title.
+    pub fn text(&self) -> String {
+        step_title(self.key(), self.input.as_ref(), self.output.as_ref())
+            .unwrap_or_else(|| self.title.clone())
     }
 }
 
@@ -526,8 +625,7 @@ impl Row {
             Kind::User(user) => user.text.clone(),
             Kind::Answer(answer) => answer.text.clone(),
             Kind::Thought(thought) => thought.text.clone(),
-            Kind::Step(step) => step_title(step.key(), step.input.as_ref(), step.output.as_ref())
-                .unwrap_or_else(|| step.title.clone()),
+            Kind::Step(step) => step.text(),
             Kind::Task(task) => task.title.clone(),
             Kind::Plan(plan) => plan
                 .entries
@@ -599,6 +697,9 @@ pub(super) struct Model {
     /// The cards of requests kept while no IDE was attached, by their
     /// queue number.
     kept: HashMap<u64, RowId>,
+    /// The subagents' own calls, by id: not rows, since the launch's row
+    /// stands for them, but kept whole for the Subagents tab to open.
+    children: HashMap<String, Box<Step>>,
 }
 
 impl Model {
@@ -658,6 +759,22 @@ impl Model {
     /// The row a call's step is, if it has one.
     pub fn step_row(&self, call: &str) -> Option<RowId> {
         self.steps.get(call).copied()
+    }
+
+    /// One of a subagent's own calls.
+    pub fn child_step(&self, call: &str) -> Option<&Step> {
+        self.children.get(call).map(Box::as_ref)
+    }
+
+    /// A call, whether a step of the transcript or a subagent's own.
+    pub fn any_step(&self, call: &str) -> Option<&Step> {
+        match self.step_row(call).and_then(|id| self.row(id)) {
+            Some(Row {
+                kind: Kind::Step(step),
+                ..
+            }) => Some(step),
+            _ => self.child_step(call),
+        }
     }
 
     /// Whether any step is still running.
@@ -1023,10 +1140,15 @@ impl Model {
             SessionUpdate::ToolCall(mut call) => {
                 let id = call.tool_call_id.to_string();
                 let key = call_key(call.name.as_deref(), &call.title).to_string();
+                // A subagent's own call is none of the turn's business: no
+                // row, no break in the answer, no line in the mirror.
+                let child = self.subagents.launch_of(&id, call.meta.as_ref()).is_some();
                 // A step of work: what was said before it is not the answer
                 // the replies, if any, will be about. Offering them is not
                 // work.
-                if mcp_tool_name(&key).as_deref() == Some("suggest_replies") {
+                if child {
+                    // Neither.
+                } else if mcp_tool_name(&key).as_deref() == Some("suggest_replies") {
                     self.last_offer = Some(id.clone());
                 } else {
                     self.turn_answers.clear();
@@ -1041,12 +1163,15 @@ impl Model {
                     }
                 }
                 // Narration after this call starts a new block below it.
-                self.finalize();
+                if !child {
+                    self.finalize();
+                }
                 self.note_terminal(&id, call.meta.as_ref());
                 let name = call.name.clone();
                 let input = call.raw_input.clone();
                 let content = call.content.clone();
                 self.upsert_step(
+                    child,
                     id.clone(),
                     Some(call.title.clone()),
                     call.name,
@@ -1096,6 +1221,10 @@ impl Model {
                     }
                 }
                 self.note_terminal(&id, update.meta.as_ref());
+                let child = self
+                    .subagents
+                    .launch_of(&id, update.meta.as_ref())
+                    .is_some();
                 let stoppable = stoppable_from(update.meta.as_ref());
                 let title = update.fields.title.clone();
                 let name = update.fields.name.clone();
@@ -1103,6 +1232,7 @@ impl Model {
                 let content = update.fields.content.clone();
                 let status = update.fields.status;
                 self.upsert_step(
+                    child,
                     id.clone(),
                     update.fields.title,
                     update.fields.name,
@@ -1150,11 +1280,7 @@ impl Model {
     ) {
         let row = self.steps.get(call).copied();
         // The line is a subagent's own step's, and worded only for one.
-        let line = self
-            .subagents
-            .may_be_child(call, meta)
-            .then(|| row.and_then(|id| self.row(id)).map(Row::text))
-            .flatten();
+        let line = self.children.get(call).map(|step| step.text());
         self.subagents.tool(Seen {
             call,
             name,
@@ -1166,6 +1292,34 @@ impl Model {
             line,
             row,
         });
+        self.sync_launches();
+    }
+
+    /// The launch rows of the subagents that changed, said again: a step
+    /// taken, the one it is on, how it ended.
+    fn sync_launches(&mut self) {
+        for at in self.subagents.take_touched() {
+            let Some(agent) = self.subagents.get(at) else {
+                continue;
+            };
+            let Some(id) = agent.row else {
+                continue;
+            };
+            let launch = Launch::of(agent);
+            let moved = match self.row_mut(id) {
+                Some(Row {
+                    kind: Kind::Step(step),
+                    ..
+                }) if step.launch.as_ref() != Some(&launch) => {
+                    step.launch = Some(launch);
+                    true
+                }
+                _ => false,
+            };
+            if moved {
+                self.changed(id);
+            }
+        }
     }
 
     /// Whether step `call`'s command can be stopped, as an update said.
@@ -1207,6 +1361,7 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     fn upsert_step(
         &mut self,
+        child: bool,
         call: String,
         title: Option<String>,
         name: Option<String>,
@@ -1217,122 +1372,52 @@ impl Model {
         output: Option<serde_json::Value>,
         in_transition: bool,
     ) {
+        let fields = Fields {
+            terminal: self.terminals.get(&call).cloned(),
+            mark: self.marks.remove(&call),
+            answered: self.answers.remove(&call),
+            title,
+            name,
+            status,
+            kind,
+            content,
+            input,
+            output,
+            in_transition,
+        };
+        // A subagent's own call: kept, and drawn by its launch's row.
+        if child {
+            let step = self
+                .children
+                .entry(call.clone())
+                .or_insert_with(|| Box::new(Step::new(&call)));
+            fields.fill(step);
+            return;
+        }
         self.finalize();
         let id = match self.steps.get(&call) {
             Some(id) => *id,
             None => {
-                if let Some(title) = &title {
+                if let Some(title) = &fields.title {
                     let line = step_title(
-                        call_key(name.as_deref(), title),
-                        input.as_ref(),
-                        output.as_ref(),
+                        call_key(fields.name.as_deref(), title),
+                        fields.input.as_ref(),
+                        fields.output.as_ref(),
                     )
                     .unwrap_or_else(|| title.clone());
                     self.lines.push(("tool", line));
                 }
-                let id = self.push_step(
-                    Kind::Step(Box::new(Step {
-                        call: call.clone(),
-                        title: String::new(),
-                        name: None,
-                        status: None,
-                        kind: ToolKind::Other,
-                        content: None,
-                        input: None,
-                        output: None,
-                        terminal: None,
-                        act: None,
-                        act_output: None,
-                        running: false,
-                        stoppable: false,
-                        tone: "live",
-                        rebuild_took_the_agent: false,
-                        waiting: false,
-                        permission: None,
-                        answered: None,
-                        expanded: false,
-                    })),
-                    Dot::Plain,
-                );
+                let id = self.push_step(Kind::Step(Box::new(Step::new(&call))), Dot::Plain);
                 self.steps.insert(call.clone(), id);
                 id
             }
         };
-        let terminal = self.terminals.get(&call).cloned();
-        let mark = self.marks.remove(&call);
-        let answered = self.answers.remove(&call);
         if let Some(Row {
             kind: Kind::Step(step),
             ..
         }) = self.row_mut(id)
         {
-            if name.is_some() {
-                step.name = name;
-            }
-            if let Some(title) = title {
-                step.title = title;
-            }
-            if step.act.is_none() {
-                step.act = act_kind(step.key());
-            }
-            if let Some(kind) = kind {
-                step.kind = kind;
-            }
-            if let Some(input) = input {
-                step.input = Some(input);
-            }
-            if let Some(output) = output {
-                if step.act.is_some() {
-                    if let Some(parsed) = act_output_json(&output) {
-                        step.act_output = Some(parsed);
-                    }
-                }
-                step.output = Some(output);
-            }
-            if let Some(content) = content {
-                // An MCP result reaches the card as content text before —
-                // or instead of — a raw output; an act reads its answer
-                // from there too.
-                if step.act.is_some() && step.act_output.is_none() {
-                    step.act_output = content.iter().find_map(|item| match item {
-                        ToolCallContent::Content(block) => content_text(&block.content)
-                            .and_then(|text| act_output_json(&serde_json::Value::String(text))),
-                        _ => None,
-                    });
-                }
-                step.content = Some(content);
-            }
-            if terminal.is_some() {
-                step.terminal = terminal;
-            }
-            if let Some(status) = status {
-                step.running =
-                    matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress);
-                step.status = Some(status);
-                // A rebuild the agent asked for stops the container the
-                // agent lives in, and its call goes with it: "Connection
-                // closed" is that rebuild under way, not a failure of it.
-                step.rebuild_took_the_agent = status == ToolCallStatus::Failed
-                    && mcp_tool_name(step.key()).as_deref() == Some("devcontainer_reload")
-                    && (in_transition
-                        || step.output.as_ref().is_some_and(|out| {
-                            out.to_string()
-                                .to_ascii_lowercase()
-                                .contains("connection closed")
-                        }));
-                step.tone = match status {
-                    ToolCallStatus::Completed => "ok",
-                    ToolCallStatus::Failed if step.rebuild_took_the_agent => "ok",
-                    ToolCallStatus::Failed => "fail",
-                    _ => "live",
-                };
-            }
-            if let Some(mark) = mark {
-                step.permission = Some(mark);
-            }
-            if answered.is_some() {
-                step.answered = answered;
-            }
+            fields.fill(step);
         }
         self.changed(id);
     }
@@ -1376,6 +1461,7 @@ impl Model {
         // was stopped with it.
         if text == STOPPED_NOTE {
             self.subagents.stopped();
+            self.sync_launches();
         }
         self.push_step(Kind::Note(text.to_string()), Dot::Note)
     }
@@ -1781,6 +1867,7 @@ impl Model {
                     note.status.as_deref(),
                     note.report.as_deref(),
                 );
+                self.sync_launches();
                 self.lines.push(("note", note.title()));
                 let dot = note.tone().map_or(Dot::Plain, Dot::Tone);
                 self.push_step(
@@ -1889,6 +1976,13 @@ impl Model {
     /// or the history it came from is over, and the agent never said.
     pub fn settle_running(&mut self) {
         self.subagents.settle();
+        self.sync_launches();
+        for step in self.children.values_mut() {
+            if step.running {
+                step.running = false;
+                step.tone = "cut";
+            }
+        }
         let ids: Vec<RowId> = self.steps.values().copied().collect();
         for id in ids {
             let settled = match self.row_mut(id) {
@@ -2132,6 +2226,106 @@ impl Model {
         model.changes.clear();
         model.subagents.forget_changes();
         model
+    }
+}
+
+/// What one update of a call says of it, to fill its step with.
+struct Fields {
+    title: Option<String>,
+    name: Option<String>,
+    status: Option<ToolCallStatus>,
+    kind: Option<ToolKind>,
+    content: Option<Vec<ToolCallContent>>,
+    input: Option<serde_json::Value>,
+    output: Option<serde_json::Value>,
+    terminal: Option<String>,
+    mark: Option<(String, String)>,
+    answered: Option<Answered>,
+    in_transition: bool,
+}
+
+impl Fields {
+    fn fill(self, step: &mut Step) {
+        let Fields {
+            title,
+            name,
+            status,
+            kind,
+            content,
+            input,
+            output,
+            terminal,
+            mark,
+            answered,
+            in_transition,
+        } = self;
+
+        if name.is_some() {
+            step.name = name;
+        }
+        if let Some(title) = title {
+            step.title = title;
+        }
+        if step.act.is_none() {
+            step.act = act_kind(step.key());
+        }
+        if let Some(kind) = kind {
+            step.kind = kind;
+        }
+        if let Some(input) = input {
+            step.input = Some(input);
+        }
+        if let Some(output) = output {
+            if step.act.is_some() {
+                if let Some(parsed) = act_output_json(&output) {
+                    step.act_output = Some(parsed);
+                }
+            }
+            step.output = Some(output);
+        }
+        if let Some(content) = content {
+            // An MCP result reaches the card as content text before —
+            // or instead of — a raw output; an act reads its answer
+            // from there too.
+            if step.act.is_some() && step.act_output.is_none() {
+                step.act_output = content.iter().find_map(|item| match item {
+                    ToolCallContent::Content(block) => content_text(&block.content)
+                        .and_then(|text| act_output_json(&serde_json::Value::String(text))),
+                    _ => None,
+                });
+            }
+            step.content = Some(content);
+        }
+        if terminal.is_some() {
+            step.terminal = terminal;
+        }
+        if let Some(status) = status {
+            step.running = matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress);
+            step.status = Some(status);
+            // A rebuild the agent asked for stops the container the
+            // agent lives in, and its call goes with it: "Connection
+            // closed" is that rebuild under way, not a failure of it.
+            step.rebuild_took_the_agent = status == ToolCallStatus::Failed
+                && mcp_tool_name(step.key()).as_deref() == Some("devcontainer_reload")
+                && (in_transition
+                    || step.output.as_ref().is_some_and(|out| {
+                        out.to_string()
+                            .to_ascii_lowercase()
+                            .contains("connection closed")
+                    }));
+            step.tone = match status {
+                ToolCallStatus::Completed => "ok",
+                ToolCallStatus::Failed if step.rebuild_took_the_agent => "ok",
+                ToolCallStatus::Failed => "fail",
+                _ => "live",
+            };
+        }
+        if let Some(mark) = mark {
+            step.permission = Some(mark);
+        }
+        if answered.is_some() {
+            step.answered = answered;
+        }
     }
 }
 
@@ -2666,8 +2860,186 @@ mod tests {
             restored.subagents().list()[3].why.as_deref(),
             Some("Agent type 'Nonesuch' not found.")
         );
-        // A subagent's steps are the transcript's steps too, not only its.
-        assert!(restored.step_row("bg-1").is_some());
+        // A subagent's steps are its own, not the transcript's: kept, but
+        // no row of theirs.
+        assert!(restored.step_row("bg-1").is_none());
+        assert_eq!(
+            restored.child_step("bg-1").map(Step::text).as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(strip_at(live.rows()), strip_at(restored.rows()));
+    }
+
+    fn strip_at(rows: &[Row]) -> Vec<Row> {
+        rows.iter()
+            .cloned()
+            .map(|mut row| {
+                row.at = 0;
+                row
+            })
+            .collect()
+    }
+
+    /// A background subagent's half hour of steps, the user talking to
+    /// the agent meanwhile: as the pinned adapter sends it, every step
+    /// stamped with its launch.
+    fn background_subagent_with_talk(steps: usize) -> Vec<Record> {
+        let update = |value: serde_json::Value| {
+            Record::update(serde_json::from_value::<SessionUpdate>(value).expect("an update"))
+        };
+        let meta = serde_json::json!({ "claudeCode": {
+            "toolName": "Bash", "parentToolUseId": "paxos" } });
+        let mut record = vec![
+            Record::update(SessionUpdate::UserMessageChunk(text(
+                "Move the Paxos proof to a background subagent; I want to talk about \
+                 the release.",
+            ))),
+            update(serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "paxos", "title": "Prove Paxos",
+                "kind": "think", "status": "pending", "name": "Agent",
+                "rawInput": { "description": "Prove Paxos", "subagent_type": "general-purpose",
+                              "prompt": "Finish the proof.", "run_in_background": true },
+            })),
+            update(serde_json::json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "paxos",
+                "status": "completed",
+                "_meta": { "claudeCode": { "toolName": "Agent", "toolResponse": {
+                    "isAsync": true, "status": "async_launched" } } },
+            })),
+            Record::update(SessionUpdate::AgentMessageChunk(text(
+                "It runs in the background. The release?",
+            ))),
+        ];
+        for n in 0..steps {
+            let call = format!("paxos-{n}");
+            record.push(update(serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": call,
+                "title": format!("cargo test -p paxos case_{n}"),
+                "kind": "execute", "status": "in_progress", "name": "Bash", "_meta": meta,
+            })));
+            record.push(update(serde_json::json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": call,
+                "status": "completed", "_meta": meta,
+            })));
+            if n == steps / 3 {
+                record.push(Record::update(SessionUpdate::UserMessageChunk(text(
+                    "What is left before the release?",
+                ))));
+                record.push(Record::update(SessionUpdate::AgentMessageChunk(text(
+                    "The changelog.",
+                ))));
+            }
+            if n == 2 * steps / 3 {
+                record.push(Record::update(SessionUpdate::UserMessageChunk(text(
+                    "Write it.",
+                ))));
+                record.push(Record::update(SessionUpdate::AgentMessageChunk(text(
+                    "Written.",
+                ))));
+            }
+        }
+        // Its last step, still running.
+        record.push(update(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "paxos-last",
+            "title": "cargo test -p paxos liveness",
+            "kind": "execute", "status": "in_progress", "name": "Bash", "_meta": meta,
+        })));
+        record
+    }
+
+    /// No step of a subagent's is a row of the transcript, however many
+    /// it takes and whatever the user says meanwhile: its launch's row
+    /// counts them and says the one it is on, and a restore draws what
+    /// the live conversation drew.
+    #[test]
+    fn a_subagents_steps_are_its_launchs_not_the_conversations() {
+        let record = background_subagent_with_talk(300);
+        let mut live = Model::default();
+        for entry in record.clone() {
+            match entry {
+                Record::Update(update) => live.apply(*update, false),
+                other => live.read(other),
+            }
+        }
+        let shape = |model: &Model| -> Vec<String> {
+            model
+                .rows()
+                .iter()
+                .map(|row| match &row.kind {
+                    Kind::User(user) => format!("user {}", user.text),
+                    Kind::Answer(answer) => format!("answer {}", answer.text),
+                    Kind::Step(step) => format!("step {}", step.call),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            shape(&live),
+            vec![
+                "user Move the Paxos proof to a background subagent; I want to talk about \
+                 the release."
+                    .to_string(),
+                "step paxos".to_string(),
+                "answer It runs in the background. The release?".to_string(),
+                "user What is left before the release?".to_string(),
+                "answer The changelog.".to_string(),
+                "user Write it.".to_string(),
+                "answer Written.".to_string(),
+            ]
+        );
+        let launch = |model: &Model| -> Option<Launch> {
+            let id = model.step_row("paxos")?;
+            match &model.row(id)?.kind {
+                Kind::Step(step) => step.launch.clone(),
+                _ => None,
+            }
+        };
+        let running = launch(&live).expect("the launch's row says its subagent");
+        assert!(running.background);
+        assert_eq!(running.state, State::Running);
+        assert_eq!(running.steps, 301);
+        assert_eq!(
+            running.caption(),
+            "Background subagent · 301 steps · cargo test -p paxos liveness"
+        );
+        assert!(live.child_step("paxos-150").is_some());
+        // The turn's end, live, is what a restore's settling is.
+        live.finalize();
+        live.settle_running();
+        let restored = Model::of_record(0, record);
+        assert_eq!(strip_at(live.rows()), strip_at(restored.rows()));
+        assert_eq!(live.subagents().list(), restored.subagents().list());
+        assert_eq!(
+            launch(&restored).map(|launch| launch.caption()).as_deref(),
+            Some("Background subagent · Ended · 301 steps")
+        );
+    }
+
+    /// A row drawn for a launch is patched in place while only its
+    /// progress moves: a step taken changes the launch's row and nothing
+    /// else, and never adds one.
+    #[test]
+    fn a_subagents_step_changes_only_its_launchs_row() {
+        let mut model = Model::default();
+        for entry in background_subagent_with_talk(3) {
+            match entry {
+                Record::Update(update) => model.apply(*update, false),
+                other => model.read(other),
+            }
+        }
+        model.take_changes();
+        let launch = model.step_row("paxos").expect("the launch's row");
+        model.apply(
+            serde_json::from_value(serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "paxos-more",
+                "title": "cargo test -p paxos safety", "kind": "execute",
+                "status": "in_progress", "name": "Bash",
+                "_meta": { "claudeCode": { "toolName": "Bash", "parentToolUseId": "paxos" } },
+            }))
+            .expect("an update"),
+            false,
+        );
+        assert_eq!(model.take_changes(), vec![Change::Changed(launch)]);
     }
 
     /// The line: a step's runs up to the one before and down to the one

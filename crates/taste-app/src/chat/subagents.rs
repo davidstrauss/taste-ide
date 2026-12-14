@@ -109,16 +109,17 @@ impl State {
     }
 }
 
-/// One of a subagent's own tool calls.
+/// One of a subagent's own tool calls. Not a row of the transcript: the
+/// launch's row stands for all of them (`super::model::Launch`), and the
+/// call itself is kept beside the rows (`Model::child_step`), which is
+/// where the Subagents tab opens it from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Child {
     pub call: String,
-    /// Its line in the transcript (`Row::text`).
+    /// Its line, worded as a step's title is (`model::Step::text`).
     pub line: String,
     /// `live`, `ok`, `fail`, or `cut`.
     pub tone: &'static str,
-    /// Its row in the transcript.
-    pub row: Option<RowId>,
 }
 
 /// One subagent, as reported so far.
@@ -195,8 +196,9 @@ pub(super) struct Seen<'a> {
     pub input: Option<&'a Value>,
     pub content: Option<&'a [ToolCallContent]>,
     pub meta: Option<&'a serde_json::Map<String, Value>>,
-    /// Its line in the transcript, and its row there.
+    /// Its line, for one of a subagent's own calls.
     pub line: Option<String>,
+    /// Its row in the transcript, for a launch.
     pub row: Option<RowId>,
 }
 
@@ -218,6 +220,9 @@ pub(super) struct Subagents {
     /// "stopped" note that follows says how they ended.
     settled: Vec<usize>,
     changed: Vec<usize>,
+    /// The same, for the model: what its launch rows have to say again
+    /// ([`Subagents::take_touched`]), apart from what the tab has drawn.
+    touched: Vec<usize>,
 }
 
 /// The launch's tool, by the name the adapter sends.
@@ -292,20 +297,37 @@ impl Subagents {
         std::mem::take(&mut self.changed)
     }
 
+    /// The ones that changed since the model last asked, each once.
+    pub fn take_touched(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.touched)
+    }
+
     fn changed(&mut self, at: usize) {
         if !self.changed.contains(&at) {
             self.changed.push(at);
         }
+        if !self.touched.contains(&at) {
+            self.touched.push(at);
+        }
     }
 
-    /// Whether call `call` can be one of a subagent's own: one already is,
-    /// or its update names a parent.
-    pub fn may_be_child(&self, call: &str, meta: Option<&serde_json::Map<String, Value>>) -> bool {
-        self.child_of.contains_key(call)
-            || meta
-                .and_then(|meta| meta.get("claudeCode"))
-                .and_then(|claude| claude.get("parentToolUseId"))
-                .is_some()
+    /// The subagent call `call` is one of the own calls of: one it already
+    /// is, or one whose update names a launch this conversation has seen.
+    /// A call naming a launch never seen — its record trimmed away — is
+    /// nobody's, and stands in the transcript as any other.
+    pub fn launch_of(
+        &self,
+        call: &str,
+        meta: Option<&serde_json::Map<String, Value>>,
+    ) -> Option<usize> {
+        if let Some(&(at, _)) = self.child_of.get(call) {
+            return Some(at);
+        }
+        meta.and_then(|meta| meta.get("claudeCode"))
+            .and_then(|claude| claude.get("parentToolUseId"))
+            .and_then(Value::as_str)
+            .and_then(|parent| self.by_call.get(parent))
+            .copied()
     }
 
     /// A tool call's update: a launch, a subagent's own call, or neither.
@@ -348,7 +370,6 @@ impl Subagents {
                     call: seen.call.to_string(),
                     line: String::new(),
                     tone: "live",
-                    row: None,
                 });
                 self.child_of.insert(seen.call.to_string(), (at, step));
                 (at, step)
@@ -359,9 +380,6 @@ impl Subagents {
             let child = &mut self.list[at].steps[step];
             if let Some(line) = seen.line.filter(|line| !line.trim().is_empty()) {
                 child.line = line;
-            }
-            if seen.row.is_some() {
-                child.row = seen.row;
             }
             if let Some(status) = seen.status {
                 child.tone = tone_of(status);
@@ -572,6 +590,7 @@ impl Subagents {
     /// What changed was all of it: the view is drawn from the list whole.
     pub fn forget_changes(&mut self) {
         self.changed.clear();
+        self.touched.clear();
     }
 }
 

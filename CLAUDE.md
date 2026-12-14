@@ -176,12 +176,18 @@ answered on the card, the first with words of the user's own and both of the
 second's boxes ticked, and AskUserQuestion's step keeping them, options and
 picks, once the card is gone —, `rebuild` — the agent's own rebuild call coming back as the connection closing, drawn finished rather than failed, the IDE's note under it —, `task` — two background subagents reporting back into a turn, one
 finished with its report one click away and one failed, which is what
-Claude Code's `<task-notification>` messages are drawn as —, `subagents` — a
+Claude Code's `<task-notification>` messages are drawn as —, `subagent-busy` —
+a background subagent 140 steps in and two messages the user sent after its
+launch, answered meanwhile: none of its steps a row, its launch's dim line
+counting them and naming the one it is on, a click away from its page in the
+Subagents tab, where its steps are (`Launch`, `chat/model.rs`), and
+`subagent-busy-detail` that page open —, `subagents` — a
 turn that started three subagents, a foreground one finished, a background one
 still at work, and one whose launch failed, with the chat header's Subagents
 tab open over them (`chat/agents_tab.rs`; the list is the model's,
 `chat/subagents.rs`), `subagents-detail` with the running one's page open,
-`subagents-report` the finished one's, its report drawn, and `subagents-empty`
+`subagents-report` the finished one's, its report drawn, `subagents-transcript`
+the tab shut on the launches' rows, and `subagents-empty`
 the tab over a conversation that started none —, `acts` — the coordinator's transcript, its
 created/merged/destroyed/prompted/reinstantiated cards —, `permission`,
 `permission-edit`, `permission-standing`, `standing`,

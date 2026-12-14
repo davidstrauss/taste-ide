@@ -18,6 +18,7 @@ use super::model::{
     Answer, Answered, Asked, Delivery, Dot, KeptCard, Kind, PlanCard, Rail, Row, RowId, Step, Task,
     Thought, User,
 };
+use super::subagents::State;
 use super::*;
 
 /// A row's widgets, and what a change to its row can patch in place
@@ -31,6 +32,40 @@ pub(super) struct RowView {
     /// An answer's document, which every change to the answer — its text
     /// growing, its end, its being shown whole — is drawn into in place.
     answer: Option<Rc<AnswerView>>,
+    /// A subagent's launch's line, which its progress is said into in
+    /// place.
+    launch: Option<Rc<LaunchLine>>,
+}
+
+/// The one dim line a subagent's launch wears: what it is, how many steps
+/// it has taken, and the one it is on. A subagent at work changes it with
+/// every step, hundreds of them, so a change is said into the same label
+/// and drawn once a frame, never by building the row again.
+pub(super) struct LaunchLine {
+    label: gtk::Label,
+    pending: RefCell<Option<String>>,
+    queued: Cell<bool>,
+}
+
+impl LaunchLine {
+    fn say(self: &Rc<Self>, text: String) {
+        *self.pending.borrow_mut() = Some(text);
+        if self.queued.replace(true) {
+            return;
+        }
+        let line = Rc::downgrade(self);
+        self.label.add_tick_callback(move |_, _| {
+            if let Some(line) = line.upgrade() {
+                line.queued.set(false);
+                if let Some(text) = line.pending.borrow_mut().take() {
+                    if line.label.label() != text {
+                        line.label.set_label(&text);
+                    }
+                }
+            }
+            glib::ControlFlow::Break
+        });
+    }
 }
 
 /// An answer's drawing: its Markdown, drawn as it streams without what is
@@ -69,6 +104,7 @@ impl ChatPane {
     /// `row`'s widgets.
     pub(super) fn build_row(&self, row: &Row) -> RowView {
         let mut answer_view = None;
+        let mut launch_line = None;
         let (inner, railed): (gtk::Widget, Option<Railed>) = match &row.kind {
             Kind::User(user) if user.within_turn => (
                 self.on_rail_line(&self.user_widget(row.id, user), user.through),
@@ -81,7 +117,11 @@ impl ChatPane {
                 (railed.row.clone().upcast(), Some(railed))
             }
             Kind::Thought(thought) => self.railed(self.thought_widget(row, thought)),
-            Kind::Step(step) => self.railed(self.step_widget(row, step)),
+            Kind::Step(step) => {
+                let (railed, line) = self.step_widget(row, step);
+                launch_line = line;
+                self.railed(railed)
+            }
             Kind::Task(task) => self.railed(self.task_widget(row, task)),
             Kind::Plan(plan) => self.railed(self.plan_widget(row, plan)),
             Kind::Note(text) => self.railed(self.note_widget(row, text)),
@@ -107,6 +147,7 @@ impl ChatPane {
             shown: row.clone(),
             lines: railed.map(|railed| railed.rail),
             answer: answer_view,
+            launch: launch_line,
         }
     }
 
@@ -128,6 +169,23 @@ impl ChatPane {
                         self.fill_answer(answer, row.id, is);
                     }
                     true
+                }
+                // A subagent's launch whose progress is all that moved:
+                // its line says the new count and step in place.
+                (Kind::Step(was), Kind::Step(is), _) if was != is => {
+                    match (&was.launch, &is.launch, &view.launch) {
+                        (Some(had), Some(has), Some(line))
+                            if had.same_but_progress(has) && {
+                                let mut was = (**was).clone();
+                                was.launch = is.launch.clone();
+                                was == **is
+                            } =>
+                        {
+                            line.say(has.caption());
+                            true
+                        }
+                        _ => false,
+                    }
                 }
                 (was, is, _) => was == is,
             };
@@ -971,7 +1029,7 @@ impl ChatPane {
     /// One tool call on the timeline, Claude Code's shape: the dot says how
     /// it went, the title what it was, a dim line under it what came of it;
     /// opened, what it did.
-    fn step_widget(&self, row: &Row, step: &Step) -> Railed {
+    fn step_widget(&self, row: &Row, step: &Step) -> (Railed, Option<Rc<LaunchLine>>) {
         let shown = Self::step_shown_title(step);
         let title_label = gtk::Label::builder()
             .xalign(0.0)
@@ -1065,9 +1123,11 @@ impl ChatPane {
         head.append(&header);
         // An answered question's options say more than "2 fields": they
         // stand in for the summary, under the header.
+        // A subagent's launch says the subagent instead, on a line of its
+        // own below.
         if let Some(text) = self
             .step_summary(step)
-            .filter(|_| !step.expanded && step.answered.is_none())
+            .filter(|_| !step.expanded && step.answered.is_none() && step.launch.is_none())
         {
             let summary = gtk::Label::builder()
                 .xalign(0.0)
@@ -1121,6 +1181,10 @@ impl ChatPane {
         } else {
             body.append(&toggle);
         }
+        let launch_line = step
+            .launch
+            .as_ref()
+            .map(|launch| self.launch_lines(row, step, launch, &body));
         // The question it asked, as answered: shown open or closed, and
         // not part of the toggle, since it is read rather than clicked.
         if let Some(answered) = &step.answered {
@@ -1140,13 +1204,28 @@ impl ChatPane {
         // The traffic light: green finished, red failed, the question's
         // amber while one is open, the spinner while it runs.
         let rail = &railed.rail;
-        rail.set_mark(match (step.waiting, step.tone) {
+        // A launch's light is its subagent's: a background one's call
+        // completes as it starts, and the subagent runs on.
+        let (tone, running) = match &step.launch {
+            Some(launch) => (launch.state.tone(), launch.state == State::Running),
+            None => (step.tone, step.running),
+        };
+        rail.set_mark(match (step.waiting, tone) {
             (true, _) => super::rail::Mark::Tone("wait"),
             (false, "cut") => super::rail::Mark::Cut,
             (false, tone) => super::rail::Mark::Tone(tone),
         });
-        rail.set_running(step.running);
-        if step.tone == "cut" {
+        rail.set_running(running);
+        if let Some(launch) = &step.launch {
+            match launch.state {
+                State::Ended => rail.set_tooltip_text(Some(
+                    "Its turn ended without its report reaching the chat, so how it ended is \
+                     not known",
+                )),
+                State::Stopped => rail.set_tooltip_text(Some("Stopped with its turn")),
+                _ => {}
+            }
+        } else if tone == "cut" {
             rail.set_tooltip_text(Some("Never reported finishing: its turn ended first"));
         } else if step.rebuild_took_the_agent {
             rail.set_tooltip_text(Some(
@@ -1155,7 +1234,105 @@ impl ChatPane {
                  finishes.",
             ));
         }
-        railed
+        (railed, launch_line)
+    }
+
+    /// A subagent's launch's lines, under its title in `body`: the
+    /// subagent, how far it has got, and the step it is on — the click
+    /// that opens its page in the Subagents tab, where its steps are —
+    /// and, once it has handed one back, its report.
+    fn launch_lines(
+        &self,
+        row: &Row,
+        step: &Step,
+        launch: &super::model::Launch,
+        body: &gtk::Box,
+    ) -> Rc<LaunchLine> {
+        let glyph = gtk::Image::from_icon_name(super::agents_tab::AGENTS_ICON);
+        glyph.set_pixel_size(12);
+        glyph.set_valign(gtk::Align::Center);
+        glyph.add_css_class("dim-label");
+        let label = gtk::Label::builder()
+            .label(launch.caption())
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["dim-label"])
+            .build()
+            .full_text_on_hover();
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        content.append(&glyph);
+        content.append(&label);
+        let button = gtk::Button::builder()
+            .child(&content)
+            .tooltip_text("Show this subagent and its steps in the Subagents tab")
+            .css_classes(["flat", "open-more", "subagent-line"])
+            // Across the step, as its header is: the line is the click,
+            // and its text ellipsizes on the column's edge.
+            .halign(gtk::Align::Fill)
+            .build();
+        {
+            let weak = self.weak_self.borrow().clone();
+            let call = step.call.clone();
+            button.connect_clicked(move |_| {
+                if let Some(pane) = weak.upgrade() {
+                    pane.show_subagent(&call);
+                }
+            });
+        }
+        body.append(&button);
+        if let Some(report) = &launch.report {
+            let lines = report.lines().count();
+            body.append(&self.open_line(
+                &self.row_doc(row.id, "subagent-report"),
+                &format!(
+                    "report · {lines} line{} · open in the editor",
+                    if lines == 1 { "" } else { "s" }
+                ),
+                "Open the subagent's report in the editor",
+                Document::Text {
+                    title: format!(
+                        "{} · report",
+                        single_line(&Self::step_shown_title(step), 60)
+                    ),
+                    body: report.clone(),
+                    markdown: true,
+                    role: crate::chatdoc::TextRole::Response,
+                },
+            ));
+        }
+        Rc::new(LaunchLine {
+            label,
+            pending: RefCell::new(None),
+            queued: Cell::new(false),
+        })
+    }
+
+    /// What a step opens onto, whole, as one document: a command and all
+    /// it printed, an edit, or its result's text. None while it has
+    /// nothing to show. A subagent's own steps, which are not rows to open
+    /// in place, open this from the Subagents tab.
+    pub(super) fn step_document(step: &Step) -> Option<Document> {
+        let content = step.content.as_ref()?;
+        if is_command_call(step.kind, step.key()) {
+            let command = mcp_tool_name(step.key())
+                .filter(|name| is_ide_command_tool(name))
+                .and_then(|name| command_input_line(&name, step.input.as_ref()))
+                .unwrap_or_else(|| step.title.clone());
+            let output = step_command_output(step, content);
+            return Some(Document::Command { command, output });
+        }
+        content.iter().find_map(|item| match item {
+            ToolCallContent::Diff(diff) => Some(Document::Edit(edit_from(diff))),
+            ToolCallContent::Content(block) => {
+                content_text(&block.content).map(|text| Document::Text {
+                    title: single_line(&Self::step_shown_title(step), 60),
+                    body: text,
+                    markdown: false,
+                    role: crate::chatdoc::TextRole::Result,
+                })
+            }
+            _ => None,
+        })
     }
 
     /// The step's one dim line while it is closed: the last line the
@@ -1520,7 +1697,7 @@ fn step_command_output(step: &Step, content: &[ToolCallContent]) -> String {
 }
 
 /// Whether a step has anything to open onto.
-fn step_has_content(step: &Step) -> bool {
+pub(super) fn step_has_content(step: &Step) -> bool {
     let Some(content) = step.content.as_ref() else {
         return false;
     };

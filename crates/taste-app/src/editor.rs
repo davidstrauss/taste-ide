@@ -1700,7 +1700,13 @@ impl Editor {
     /// is the user asking for the conversation: otherwise the tab is
     /// selected when it arrives and the user owns it after that.
     pub fn select_chat_tab(&self) -> bool {
-        let Some(page) = self.pages_of(Family::Chat).first().cloned() else {
+        self.select_chat_tab_at(0)
+    }
+
+    /// Bring the grafted chat family's tab at `offset` to the front: the
+    /// conversation's own first, then its Subagents tab.
+    pub fn select_chat_tab_at(&self, offset: usize) -> bool {
+        let Some(page) = self.pages_of(Family::Chat).get(offset).cloned() else {
             return false;
         };
         self.tabs().set_selected_page(&page);

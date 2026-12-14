@@ -879,6 +879,12 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         chats.set_on_show_transcript(move || {
             editor_for_transcript.select_chat_tab();
         });
+        // A subagent's line in the transcript, there: the Subagents tab,
+        // the family's second, brought to the front.
+        let editor_for_agents = editor.clone();
+        chats.set_on_show_agents(move || {
+            editor_for_agents.select_chat_tab_at(1);
+        });
     }
     {
         // A step the transcript showed in brief, opened whole — a prompt,

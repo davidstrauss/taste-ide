@@ -1229,12 +1229,13 @@ pub struct ChatPane {
     /// glyph tells its own.
     on_link_state: RefCell<Option<UsageSeverityHook>>,
     /// The Subagents tab (`agents_tab`): its toggle, its face, and who
-    /// wears its badge and brings the transcript on screen once the toggle
-    /// is not.
+    /// wears its badge and brings the transcript, or the tab itself, on
+    /// screen once the toggle is not.
     agents_tab: gtk::ToggleButton,
     agents: agents_tab::AgentsTab,
     on_agents_badge: RefCell<Option<UsageSeverityHook>>,
     on_show_transcript: RefCell<Option<Rc<dyn Fn()>>>,
+    on_show_agents: RefCell<Option<Rc<dyn Fn()>>>,
     /// Names the conversation: the agent, and the environment it works in.
     identity_label: gtk::Label,
     /// The orchestrator mark beside it.
@@ -4186,6 +4187,7 @@ impl ChatPane {
             agents,
             on_agents_badge: RefCell::new(None),
             on_show_transcript: RefCell::new(None),
+            on_show_agents: RefCell::new(None),
             identity_label: identity_label.clone(),
             identity_glyph: identity_glyph.clone(),
             permission_bar,
@@ -13916,6 +13918,14 @@ impl ChatPane {
             self.probe_roundtrip();
             return;
         }
+        // `TASTE_PROBE_CHAT=subagent-busy` is a background subagent at
+        // work, and the user talking to the agent meanwhile.
+        if let Ok(variant) = std::env::var("TASTE_PROBE_CHAT") {
+            if variant.starts_with("subagent-busy") {
+                self.seed_subagent_busy_for_probe(&variant);
+                return;
+            }
+        }
         // `TASTE_PROBE_CHAT=subagents` is a turn that started three: the
         // Subagents tab open over them (`agents_tab`), `subagents-detail`
         // with the running one's page, `subagents-empty` over none.
@@ -15043,6 +15053,29 @@ impl ChatPane {
         }
         end_turn(self);
         self.meta_row(model::STOPPED_NOTE);
+        // Turn 2¾: a background subagent's 140 steps, the user talking to
+        // the agent meanwhile — none of its steps a row.
+        send(
+            self,
+            "Move the proof to the background; let's talk about the release.",
+        );
+        let mut said = 0;
+        for update in agents_tab::probe_busy_subagent_updates("rt-paxos", 140, &[]) {
+            let step = match &update {
+                SessionUpdate::ToolCall(call) => call.tool_call_id.to_string(),
+                _ => String::new(),
+            };
+            live(self, update);
+            for (at, words, answer) in agents_tab::PROBE_TALK {
+                if step == format!("rt-paxos-{at}") {
+                    send(self, words);
+                    live(self, SessionUpdate::AgentMessageChunk(text(answer)));
+                    said += 1;
+                }
+            }
+        }
+        assert_eq!(said, agents_tab::PROBE_TALK.len());
+        end_turn(self);
         // Turn 3: a step running across several that settle.
         send(self, "Now run the whole suite and fix what fails.");
         for n in 0..7 {
@@ -15296,9 +15329,6 @@ impl ChatPane {
                     .cloned()
                     .map(|mut agent| {
                         agent.row = agent.row.map(|_| 0);
-                        for step in &mut agent.steps {
-                            step.row = step.row.map(|_| 0);
-                        }
                         agent
                     })
                     .collect()
@@ -15364,9 +15394,29 @@ impl ChatPane {
                     }
                 }
             }
+            // A subagent's own steps are its launch's, never rows.
+            let stray = |rows: &[model::Row], agents: &[subagents::Subagent]| -> usize {
+                rows.iter()
+                    .filter(|row| match &row.kind {
+                        model::Kind::Step(step) => agents
+                            .iter()
+                            .any(|agent| agent.steps.iter().any(|child| child.call == step.call)),
+                        _ => false,
+                    })
+                    .count()
+            };
+            let stray_live = stray(
+                pane.model.borrow().rows(),
+                pane.model.borrow().subagents().list(),
+            );
+            let stray_drawn = stray(restored.rows(), restored.subagents().list());
+            println!(
+                "probe roundtrip: subagent steps drawn as rows: {stray_live} live, \
+                 {stray_drawn} drawn back"
+            );
             println!(
                 "probe roundtrip: the same: {}",
-                live == drawn && agents_same
+                live == drawn && agents_same && stray_live == 0 && stray_drawn == 0
             );
             // The live turn goes on where it was.
             let mut fields = ToolCallUpdateFields::new();
@@ -16319,13 +16369,8 @@ impl ChatPane {
         if request.tool_call.fields.name.is_none() {
             let call = request.tool_call.tool_call_id.to_string();
             let model = self.model.borrow();
-            request.tool_call.fields.name = model
-                .step_row(&call)
-                .and_then(|id| model.row(id))
-                .and_then(|row| match &row.kind {
-                    model::Kind::Step(step) => step.name.clone(),
-                    _ => None,
-                });
+            request.tool_call.fields.name =
+                model.any_step(&call).and_then(|step| step.name.clone());
         }
         // An edit through the IDE's tools asks as an edit does: "Edit a
         // file?", with the file. Its title stays the tool's, which is what

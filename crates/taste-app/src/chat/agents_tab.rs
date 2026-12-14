@@ -9,8 +9,10 @@
 //! one row, when it stops running — once a frame, and while the tab is not
 //! on screen nothing is drawn at all: the list is put in order when it is
 //! next opened. Activating a row opens its detail on a page of its own:
-//! its prompt, its report, its own steps, and the way to its place in the
-//! transcript.
+//! its prompt, its report, its own steps — listed here and nowhere else,
+//! since they are not rows of the transcript, each opening in the editor —
+//! and the way to its launch's place in the transcript, whose line opens
+//! this page in turn.
 //!
 //! What the adapter does not report is not drawn, and nothing here offers
 //! to stop one subagent: ACP has no request for that, and Stop cancels the
@@ -19,12 +21,13 @@
 use std::collections::HashMap;
 
 use super::model::RowId;
-use super::subagents::{ran_for, State, Subagent};
+use super::subagents::{ran_for, Child, State, Subagent};
 use super::*;
 
-/// The newest of a subagent's steps its page lists; the rest are in the
-/// transcript, which the page says.
-const STEPS_SHOWN: usize = 60;
+/// The newest of a subagent's steps its page lists until Show All is
+/// clicked: its steps are not rows of the transcript, so this page is
+/// where every one of them is.
+const STEPS_SHOWN: usize = 100;
 
 /// The tab's glyph, plain and with the busy mark — a green dot, the
 /// environment rows' "up", the way the gear wears the link's.
@@ -73,9 +76,76 @@ struct Detail {
     status: Option<adw::ActionRow>,
     show: gtk::Button,
     body: gtk::Box,
-    /// What the rows and the body were drawn from, so a change that
-    /// leaves them alone — the clock — draws nothing but the clock.
+    /// What the rows and the body were drawn from, its steps aside, so a
+    /// change that leaves them alone — the clock, a step — draws nothing
+    /// but the clock and the steps.
     shown: Option<Subagent>,
+    steps: StepsView,
+}
+
+/// A page's list of its subagent's steps, kept rather than built again: a
+/// subagent at work takes a step every few seconds, hundreds in all, and
+/// each is a row added, or a row whose light or line moved said again.
+struct StepsView {
+    root: gtk::Box,
+    heading: gtk::Label,
+    /// "N earlier steps", and Show All.
+    earlier: gtk::Box,
+    earlier_label: gtk::Label,
+    show_all: gtk::Button,
+    list: gtk::ListBox,
+    /// "None reported yet."
+    none: gtk::Label,
+    /// The place in the subagent's steps of the first row listed.
+    first: usize,
+    /// What each listed row was drawn from: its light, its line, and
+    /// whether it opens.
+    shown: Vec<(&'static str, String, bool)>,
+    /// Show All was clicked.
+    all: bool,
+}
+
+impl StepsView {
+    fn new() -> StepsView {
+        let heading = heading("Steps", false);
+        let earlier_label = gtk::Label::builder()
+            .xalign(0.0)
+            .css_classes(["caption", "dim-label"])
+            .build();
+        let show_all = gtk::Button::builder()
+            .label("Show All")
+            .css_classes(["flat", "open-more"])
+            .build();
+        let earlier = gtk::Box::builder()
+            .spacing(6)
+            .margin_bottom(4)
+            .visible(false)
+            .build();
+        earlier.append(&earlier_label);
+        earlier.append(&show_all);
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .css_classes(["boxed-list"])
+            .build();
+        let none = plain("None reported yet.");
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&heading);
+        root.append(&earlier);
+        root.append(&list);
+        root.append(&none);
+        StepsView {
+            root,
+            heading,
+            earlier,
+            earlier_label,
+            show_all,
+            list,
+            none,
+            first: 0,
+            shown: Vec::new(),
+            all: false,
+        }
+    }
 }
 
 /// A section's heading, as the Utilization tab's are.
@@ -653,7 +723,24 @@ impl ChatPane {
         column.append(&top);
         column.append(&props);
         column.append(&show);
-        column.append(&body);
+        // The steps under the other sections, kept apart from them so a
+        // step taken is drawn into the list rather than the page built
+        // again.
+        let steps = StepsView::new();
+        let sections = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        sections.append(&body);
+        sections.append(&steps.root);
+        column.append(&sections);
+        {
+            let weak = Rc::downgrade(self);
+            steps.show_all.connect_clicked(move |_| {
+                let Some(pane) = weak.upgrade() else { return };
+                if let Some(detail) = pane.agents.detail.borrow_mut().as_mut() {
+                    detail.steps.all = true;
+                }
+                pane.refresh_agent_detail();
+            });
+        }
         let scroller = gtk::ScrolledWindow::builder()
             .child(&column)
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -673,6 +760,7 @@ impl ChatPane {
             show,
             body,
             shown: None,
+            steps,
         });
         self.refresh_agent_detail();
         // One page deep, always: another subagent's replaces it.
@@ -699,10 +787,16 @@ impl ChatPane {
         detail.title.set_label(&agent.title());
         detail.page.set_title(&agent.title());
         detail.show.set_sensitive(agent.row.is_some());
-        if detail.shown.as_ref() == Some(&agent) {
+        let bare = Subagent {
+            steps: Vec::new(),
+            ..agent.clone()
+        };
+        if detail.shown.as_ref() == Some(&bare) {
             if let Some(status) = &detail.status {
                 status.set_subtitle(&standing(&agent, since));
             }
+            drop(guard);
+            self.sync_agent_steps(&agent);
             return;
         }
         // Its facts, each as reported.
@@ -732,16 +826,90 @@ impl ChatPane {
             detail.props.append(&property("Used", &spent));
         }
         let body = detail.body.clone();
-        detail.shown = Some(agent.clone());
+        detail.shown = Some(bare);
         drop(guard);
         while let Some(child) = body.first_child() {
             body.remove(&child);
         }
         self.fill_agent_body(&body, &agent);
+        self.sync_agent_steps(&agent);
     }
 
-    /// A page's sections: what it handed back (or why it failed), what it
-    /// was asked, and its own steps.
+    /// The open page's steps, brought up to `agent`'s: rows added for the
+    /// steps taken since, and a row whose light or line moved drawn again —
+    /// the newest [`STEPS_SHOWN`] of them, or every one once Show All was
+    /// clicked.
+    fn sync_agent_steps(&self, agent: &Subagent) {
+        let mut guard = self.agents.detail.borrow_mut();
+        let Some(detail) = guard.as_mut() else {
+            return;
+        };
+        let under_body = detail.body.first_child().is_some();
+        let view = &mut detail.steps;
+        view.heading.set_margin_top(if under_body { 18 } else { 0 });
+        let count = agent.steps.len();
+        view.root
+            .set_visible(count > 0 || agent.state == State::Running);
+        view.none.set_visible(count == 0);
+        view.list.set_visible(count > 0);
+        view.heading.set_label(&if count == 0 {
+            "Steps".to_string()
+        } else {
+            format!("Steps · {count}")
+        });
+        let first = if view.all {
+            0
+        } else {
+            count.saturating_sub(STEPS_SHOWN)
+        };
+        // Show All reaches back past what is listed: listed again whole.
+        if first < view.first {
+            view.list.remove_all();
+            view.shown.clear();
+        }
+        if view.shown.is_empty() {
+            view.first = first;
+        }
+        while view.first < first && !view.shown.is_empty() {
+            if let Some(row) = view.list.row_at_index(0) {
+                view.list.remove(&row);
+            }
+            view.shown.remove(0);
+            view.first += 1;
+        }
+        view.first = first;
+        view.earlier.set_visible(first > 0);
+        if first > 0 {
+            view.earlier_label.set_label(&format!(
+                "{first} earlier step{}",
+                if first == 1 { "" } else { "s" }
+            ));
+        }
+        let model = self.model.borrow();
+        for (index, child) in agent.steps[first..].iter().enumerate() {
+            let opens = model
+                .child_step(&child.call)
+                .is_some_and(super::rows::step_has_content);
+            let said = (child.tone, child.line.clone(), opens);
+            if view.shown.get(index) == Some(&said) {
+                continue;
+            }
+            let row = self.agent_step_row(&agent.call, child, opens);
+            if index < view.shown.len() {
+                if let Some(old) = view.list.row_at_index(index as i32) {
+                    view.list.remove(&old);
+                }
+                view.list.insert(&row, index as i32);
+                view.shown[index] = said;
+            } else {
+                view.list.append(&row);
+                view.shown.push(said);
+            }
+        }
+    }
+
+    /// A page's sections: what it handed back (or why it failed), and what
+    /// it was asked. Its steps are listed under them (`sync_agent_steps`).
     fn fill_agent_body(&self, body: &gtk::Box, agent: &Subagent) {
         // Keyed by the launch's call, as a step's own documents are, so the
         // launch's step in the transcript wears the blue while one is the
@@ -824,45 +992,18 @@ impl ChatPane {
                 ));
             }
         }
-        if !agent.steps.is_empty() {
-            let count = agent.steps.len();
-            section(&format!("Steps · {count}"));
-            let earlier = count.saturating_sub(STEPS_SHOWN);
-            if earlier > 0 {
-                body.append(
-                    &gtk::Label::builder()
-                        .label(format!(
-                            "{earlier} earlier step{} — in the transcript",
-                            if earlier == 1 { "" } else { "s" }
-                        ))
-                        .xalign(0.0)
-                        .css_classes(["caption", "dim-label"])
-                        .margin_bottom(4)
-                        .build(),
-                );
-            }
-            let steps = gtk::ListBox::builder()
-                .selection_mode(gtk::SelectionMode::None)
-                .css_classes(["boxed-list"])
-                .build();
-            for step in &agent.steps[earlier..] {
-                steps.append(&self.agent_step_row(step.line.as_str(), step.tone, step.row));
-            }
-            body.append(&steps);
-        } else if agent.state == State::Running {
-            section("Steps");
-            body.append(&plain("None reported yet."));
-        }
     }
 
-    /// One of a subagent's steps: its line, its light, and a click to its
-    /// place in the transcript.
-    fn agent_step_row(&self, line: &str, tone: &str, row: Option<RowId>) -> gtk::ListBoxRow {
+    /// One of a subagent's steps: its line, its light, and, once it has
+    /// something to show, a click that opens it whole in the editor — a
+    /// command with what it printed, an edit, a result — since it is not a
+    /// row of the transcript to open in place.
+    fn agent_step_row(&self, launch: &str, child: &Child, opens: bool) -> gtk::ListBoxRow {
         let mark = mark_slot();
         mark.set_valign(gtk::Align::Center);
-        fill_mark(&mark, tone);
+        fill_mark(&mark, child.tone);
         let label = gtk::Label::builder()
-            .label(single_line(line, 300))
+            .label(single_line(&child.line, 300))
             .xalign(0.0)
             .hexpand(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -880,21 +1021,51 @@ impl ChatPane {
             .build();
         content.append(&mark);
         content.append(&label);
-        let item = gtk::ListBoxRow::builder().child(&content).build();
-        match row {
-            Some(row) => {
-                item.set_activatable(true);
-                item.set_tooltip_text(Some("Show this step in the transcript"));
-                let weak = self.weak_self.borrow().clone();
-                item.connect_activate(move |_| {
-                    if let Some(pane) = weak.upgrade() {
-                        pane.show_in_transcript(row);
-                    }
-                });
-            }
-            None => item.set_activatable(false),
+        let item = gtk::ListBoxRow::builder()
+            .child(&content)
+            .activatable(opens)
+            .build();
+        if opens {
+            item.set_tooltip_text(Some("Open this step in the editor"));
+            let weak = self.weak_self.borrow().clone();
+            // Keyed under the launch's call, so the launch's row wears the
+            // blue while the step is the tab in front (`highlight_document`).
+            let key = format!("{launch}/subagent-step-{}", child.call);
+            let call = child.call.clone();
+            item.connect_activate(move |_| {
+                let Some(pane) = weak.upgrade() else { return };
+                let doc = pane
+                    .model
+                    .borrow()
+                    .child_step(&call)
+                    .and_then(ChatPane::step_document);
+                if let Some(doc) = doc {
+                    pane.opener(&key, doc)();
+                }
+            });
         }
         item
+    }
+
+    /// Subagent `call`'s page in front: the Subagents tab, wherever it is
+    /// — the chat's own shade, or a tab of the window's strip — open on it.
+    /// What its launch's row in the transcript opens, since its steps are
+    /// not rows there.
+    pub(super) fn show_subagent(self: &Rc<Self>, call: &str) {
+        if self.grafted.get() {
+            if let Some(hook) = self.on_show_agents.borrow().as_ref() {
+                hook();
+            }
+        } else {
+            self.agents_tab.set_active(true);
+        }
+        self.open_agent(call);
+    }
+
+    /// Who brings the Subagents tab to the front when the window's strip
+    /// holds it as a tab of its own.
+    pub fn set_on_show_agents(&self, hook: impl Fn() + 'static) {
+        *self.on_show_agents.borrow_mut() = Some(Rc::new(hook));
     }
 
     /// The running clocks, ticking while the tab is on screen and any of
@@ -1182,11 +1353,154 @@ pub(super) fn probe_subagent_updates() -> Vec<SessionUpdate> {
         .collect()
 }
 
+/// The launch of a background subagent at work, `steps` of its own calls
+/// in — reads, searches, commands, and edits through the IDE's tools, each
+/// stamped with the launch as the pinned adapter stamps them — the last
+/// still running; and, at each place in `talk`, the user and the agent
+/// talking meanwhile (the user's words, the agent's answer). What a user
+/// who sent a long task to the background and went on talking saw as
+/// half an hour of somebody else's steps (2026-12-14): the probe's
+/// `subagent-busy`, and the roundtrip's.
+pub(super) fn probe_busy_subagent_updates(
+    launch: &str,
+    steps: usize,
+    talk: &[(usize, &str, &str)],
+) -> Vec<SessionUpdate> {
+    let meta = serde_json::json!({ "claudeCode": { "parentToolUseId": launch } });
+    let text = |words: &str| {
+        agent_client_protocol::v1::schema::ContentChunk::new(ContentBlock::Text(TextContent::new(
+            words,
+        )))
+    };
+    let parse = |value: serde_json::Value| -> SessionUpdate {
+        serde_json::from_value(value).expect("a probe update")
+    };
+    let values = vec![
+        serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": launch,
+            "title": "Prove the Paxos liveness lemma", "kind": "think", "status": "pending",
+            "name": "Agent",
+            "rawInput": {
+                "description": "Prove the Paxos liveness lemma",
+                "subagent_type": "general-purpose",
+                "run_in_background": true,
+                "prompt": "Finish the liveness proof in proofs/paxos: state the lemma, \
+                           discharge its cases against the model checker, and report what \
+                           is still assumed.",
+            },
+            "_meta": { "claudeCode": { "toolName": "Agent" } },
+        }),
+        serde_json::json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": launch, "status": "completed",
+            "content": [{ "type": "content", "content": { "type": "text",
+                "text": "Async agent launched successfully." } }],
+            "_meta": { "claudeCode": { "toolName": "Agent", "toolResponse": {
+                "isAsync": true, "status": "async_launched",
+                "resolvedModel": "claude-opus-5-5" } } },
+        }),
+    ];
+    let mut out: Vec<SessionUpdate> = values.into_iter().map(parse).collect();
+    out.push(SessionUpdate::AgentMessageChunk(text(
+        "The proof is running in the background; I will read its report when it lands. \
+         What about the release?",
+    )));
+    for n in 0..steps {
+        let call = format!("{launch}-{n}");
+        let (name, title, kind, input) = match n % 4 {
+            0 => (
+                "mcp__taste-ide__ide_read_file",
+                "mcp__taste-ide__ide_read_file",
+                "read",
+                serde_json::json!({ "path": format!("proofs/paxos/case_{}.tla", n / 4) }),
+            ),
+            1 => (
+                "mcp__taste-ide__ide_exec",
+                "mcp__taste-ide__ide_exec",
+                "execute",
+                serde_json::json!({ "command": format!("tlc -workers 4 Liveness_{}.cfg", n / 4) }),
+            ),
+            2 => (
+                "Grep",
+                "rg -n 'Ballot' proofs/paxos",
+                "search",
+                serde_json::json!({ "pattern": "Ballot", "path": "proofs/paxos" }),
+            ),
+            _ => (
+                "mcp__taste-ide__ide_exec",
+                "mcp__taste-ide__ide_exec",
+                "execute",
+                serde_json::json!({ "command": format!("cargo test -p paxos liveness_{}", n / 4) }),
+            ),
+        };
+        let mut started = serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": call, "title": title,
+            "kind": kind, "status": "in_progress", "name": name, "rawInput": input,
+        });
+        started["_meta"] = meta.clone();
+        out.push(parse(started));
+        if n + 1 < steps {
+            let mut done = serde_json::json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": call, "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text",
+                    "text": format!("ok: case {n} holds") } }],
+            });
+            done["_meta"] = meta.clone();
+            out.push(parse(done));
+        }
+        for (at, said, answered) in talk {
+            if *at == n {
+                out.push(SessionUpdate::UserMessageChunk(text(said)));
+                out.push(SessionUpdate::AgentMessageChunk(text(answered)));
+            }
+        }
+    }
+    out
+}
+
+/// The probe's and the roundtrip's talk beside a busy subagent: two
+/// messages the user sent after its launch, and the agent's answers.
+pub(super) const PROBE_TALK: [(usize, &str, &str); 2] = [
+    (
+        40,
+        "What is left before the release?",
+        "The changelog, and the migration note for the new ballot format.",
+    ),
+    (
+        110,
+        "Draft the changelog entry.",
+        "Drafted in `CHANGELOG.md` under 0.9.0: the ballot format, and why it moved.",
+    ),
+];
+
 impl ChatPane {
+    /// TASTE_PROBE_CHECK only: `TASTE_PROBE_CHAT=subagent-busy` — a
+    /// background subagent mid-run, 140 steps in, and two messages the
+    /// user sent after its launch, answered by the agent meanwhile. The
+    /// transcript holds the launch's row, the messages, and the answers,
+    /// and no step of the subagent's.
+    #[doc(hidden)]
+    pub(super) fn seed_subagent_busy_for_probe(self: &Rc<Self>, variant: &str) {
+        use agent_client_protocol::v1::schema::ContentChunk;
+        let text = |t: &str| ContentChunk::new(ContentBlock::Text(TextContent::new(t)));
+        self.render_update(SessionUpdate::UserMessageChunk(text(
+            "The Paxos proof is going to take a while. Move it to a background subagent so \
+             we can talk about the release.",
+        )));
+        for update in probe_busy_subagent_updates("probe-paxos", 140, &PROBE_TALK) {
+            self.render_update(update);
+        }
+        self.finalize_stream();
+        // `subagent-busy-detail`: its page, a click on its line away.
+        if variant == "subagent-busy-detail" {
+            self.open_agents_for_probe(Some(0));
+        }
+    }
+
     /// TASTE_PROBE_CHECK only: `TASTE_PROBE_CHAT=subagents` — a turn that
     /// started three, one still running in the background — with
     /// `subagents-detail` the running one's page open, `subagents-report`
-    /// the finished one's, and `subagents-empty` the tab open over a
+    /// the finished one's, `subagents-transcript` the tab shut on the
+    /// launches' rows, and `subagents-empty` the tab open over a
     /// conversation that started none.
     #[doc(hidden)]
     pub(super) fn seed_subagents_for_probe(self: &Rc<Self>, variant: &str) {
@@ -1205,6 +1519,10 @@ impl ChatPane {
             "The map is in. The review is still running; I will read it when it lands.",
         )));
         self.finalize_stream();
+        // `subagents-transcript`: the launches' rows, the tab shut.
+        if variant == "subagents-transcript" {
+            return;
+        }
         self.open_agents_for_probe(match variant {
             "subagents-detail" => Some(0),
             "subagents-report" => Some(-1),
