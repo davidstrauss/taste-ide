@@ -88,7 +88,13 @@ pub fn coordinator_brief() -> String {
          user asks for one. When fully separate container stacks would help (a checkout \
          of its own, services of its own, running beside theirs), offer one, and start \
          it only if they agree. Otherwise do the work here, in the user's own \
-         environment. environment_create makes one: a name and, if given, a task its \
+         environment. LONG-RUNNING WORK GOES TO A SUBAGENT: work that will take more \
+         than a few minutes (a build-and-fix loop, a broad change, a long \
+         investigation) runs in a subagent you start in the background with your own \
+         agent tool (Claude Code's Agent tool), here, so you stay free to answer the \
+         user; say what it found when it reports. A SUBAGENT IS NOT AN ENVIRONMENT: \
+         asked for a subagent, start one that way; never environment_create. \
+         environment_create makes one: a name and, if given, a task its \
          agent receives as its first prompt. environment_list shows every environment, \
          its branch of record agents/<env> against the user's branch, and `next`, the \
          step its state calls for; take it. A refusal from environment_create is a fact, \

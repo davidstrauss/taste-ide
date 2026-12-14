@@ -563,7 +563,7 @@ impl McpServer {
 /// once, when its session starts, and a conversation outlives the IDE that
 /// briefed it. Raise it whenever what [`guidance`] says changes — the test
 /// `the_guidance_revision_moves_with_its_text` fails until it is.
-pub const GUIDANCE_REVISION: u32 = 41;
+pub const GUIDANCE_REVISION: u32 = 42;
 
 /// `result` with each image block replaced by
 /// [`taste_core::imageless::WITHHELD`].
@@ -7033,8 +7033,8 @@ mod tests {
     fn the_guidance_revision_moves_with_its_text() {
         use sha2::Digest;
         const GUIDANCE_SHA256: &str =
-            "88f0e2a5e45c03c1075dcc83d55b460650c1849023d446c1cc99503252ca32dd";
-        const AT_REVISION: u32 = 41;
+            "055dafe507518779fb7f8612c548d5228ae9189445ccc5f54e9bd1d794145d8f";
+        const AT_REVISION: u32 = 42;
         let root = tempfile::tempdir().unwrap();
         let text = guidance(root.path(), &EnvironmentId::primary())
             + "\u{0}"
@@ -10323,6 +10323,21 @@ mod tests {
         // it"). None is inferable from the tool names above.
         assert!(
             coordinator.contains("Start another environment only when the user asks for one."),
+            "{coordinator}"
+        );
+        // A subagent asked for is the agent's own, never an environment:
+        // asked twice to move item 83 to a subagent, the coordinator made an
+        // environment instead (David, 2026-12-14: "I asked it to create a
+        // subagent. An environment isn't that").
+        assert!(
+            coordinator.contains("A SUBAGENT IS NOT AN ENVIRONMENT"),
+            "{coordinator}"
+        );
+        // Long-running work in a background subagent, so the coordinator
+        // stays free to answer (David, 2026-12-14: "In general, it should use
+        // subagents for long-running work").
+        assert!(
+            coordinator.contains("LONG-RUNNING WORK GOES TO A SUBAGENT"),
             "{coordinator}"
         );
         assert!(
