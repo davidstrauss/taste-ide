@@ -32,7 +32,15 @@ this host twice. **Never start a workspace-wide build while another
 environment is in one.** Cap each build with `CARGO_BUILD_JOBS=8` and the
 container's memory limit (`--memory=16g --memory-swap=16g` on a bare
 `podman run`), and prefer `cargo check` and per-crate tests until the
-final gate.
+final gate. **A build yields to the user's desktop and to the IDE they
+are working in**: run it with `--cpu-shares=64`, which only orders it
+against the other containers in the user manager's `user.slice`, where
+rootless podman puts them — so the slice itself is lowered too,
+`systemctl --user set-property --runtime user.slice CPUWeight=10
+IOWeight=10`, for as long as builds run beside the user's work (David,
+2026-12-13: "It's essential that the IDE itself remain snappy at all
+times if it is at all under our control"). The IDE's own VMs sit in
+`app.slice` at `provision::VM_WEIGHT`.
 
 **Where the IDE's own containers run, as of 2026-12-02.** In a Fedora
 CoreOS VM the IDE provisions per workspace under systemd-vmspawn, each VM
