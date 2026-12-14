@@ -646,6 +646,20 @@ inside the Flatpak, confined when held). Keep any new host git on
   `.gitignore` or a `.gitattributes` landed on either side.
   `Supervisor::sync_primary_blocking` goes again for it, as for a missed
   write or a push.
+- **The folder's fetched refs follow into Personal (2026-12-14).**
+  Personal's `refs/remotes/*` used to be given only at the seed and after
+  the IDE's own Fetch, Pull, and Push. A fetch or a push the user made in
+  a terminal never reached the checkout. In remise, Personal's
+  `origin/main` stood 40 commits back, and its agent told David that main
+  had 40 unpushed commits.
+  - Each repository's pass, the parent's as well as each submodule's,
+    now pushes its remote-tracking refs whenever they have moved
+    (`peer::share_fetched_refs`, formerly `share_submodule_remotes`). It
+    uses the same changed-only mark, so a pass in which they did not move
+    opens no connection.
+  - The IDE's Fetch pushes them whatever the mark says, and keeps it.
+  - The folder watcher now counts a move under the folder's own
+    `.git/refs/remotes/`.
 - **`ide_sync_wait` (Personal only, `GUIDANCE_REVISION` 41).** An agent
   names paths, and they are synced ahead of the rest; the call returns
   when each matches on both sides, or at its timeout (60 s by default,

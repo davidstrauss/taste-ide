@@ -3193,8 +3193,11 @@ impl Supervisor {
                         // submodule's git directory holds is a change: the
                         // sync's own fetches and records land there.
                         Some((true, inside)) => moves_a_ref(inside, true),
-                        // The folder's own `.git`: the sync's.
-                        Some((false, _)) => false,
+                        // The folder's own `.git` is the sync's, but for
+                        // its remote-tracking refs: a fetch or a push the
+                        // user made in a terminal moves them, and the pass
+                        // gives them to Personal (`peer::share_fetched_refs`).
+                        Some((false, inside)) => inside.starts_with("refs/remotes/"),
                     }
                 })
             });
@@ -3370,13 +3373,10 @@ impl Supervisor {
             .cloned()
             .with_context(|| format!("{}'s substrate is not its VM {vm}", self.env.id))?;
         let keys = crate::keys::Keys::for_workspace(&self.env.workspace_root);
-        crate::peer::push_to_guest(
-            &self.env.peer,
-            &vm_info,
-            &keys,
-            &path,
-            &[crate::peer::REMOTES_REFSPEC],
-        )?;
+        // Pushed whatever the pass's mark says, since the caller reads them
+        // over there next, and the mark kept, so the next pass does not
+        // push them again.
+        crate::peer::share_fetched_refs(&self.env.peer, &vm_info, &keys, &path, true)?;
         // Personal's checkout tracks what the folder tracks: the remote
         // the refs just given belong to, and each branch's upstream.
         if self.env.id.is_primary() {

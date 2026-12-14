@@ -1406,7 +1406,7 @@ fn share_submodule(
         );
         // A push of the folder's fetched refs that the incomplete copy
         // refused is remembered, and not tried again until the refs move
-        // ([`share_submodule_remotes`]); the copy that refused it is gone,
+        // ([`share_fetched_refs`]); the copy that refused it is gone,
         // so the next pass tries now.
         if let Ok(mark) = remotes_mark(&clone) {
             let _ = std::fs::remove_file(mark);
@@ -1676,6 +1676,17 @@ fn sync_primary_peer_pass(
             note: Some(format!("{busy}; the two are compared once it is over")),
             ..PeerSync::default()
         });
+    }
+    // What the folder fetched, given to Personal's copy: its remote-tracking
+    // refs, the parent's and each submodule's in its own pass, whenever
+    // they have moved since they were last given, whatever moved them. A
+    // fetch or a push the user made in a terminal moves them too, and
+    // Personal's `origin/main` stayed where the checkout was seeded: an
+    // agent read `git status -sb` there and told the user main had 40
+    // unpushed commits, which had all been pushed (2026-12-14). A pass in
+    // which they did not move opens no connection for them.
+    if let Err(e) = share_fetched_refs(peer, vm, keys, path, false) {
+        tracing::warn!("giving Personal {}'s fetched refs: {e:#}", peer.display());
     }
     // What Personal's HEAD names, from its own file. A detached one was
     // pinned to a ref by the look, so the fetch brings its commit: a commit
@@ -2173,14 +2184,6 @@ fn sync_submodules(
         {
             continue;
         }
-        // What the folder's clone fetched, given to Personal's copy, as the
-        // parent's remote-tracking refs are: nothing in the VM can fetch.
-        if let Err(e) = share_submodule_remotes(&clone, vm, keys, &there) {
-            tracing::warn!(
-                "giving Personal the submodule {}'s fetched refs: {e:#}",
-                sub.display()
-            );
-        }
         let prefixed = |done: usize, of: usize, p: &Path| on_send(done, of, &sub.join(p));
         let within = |line: &str| say(&format!("{}: {line}", sub.display()));
         say(&format!(
@@ -2284,22 +2287,24 @@ fn checkout_git_dir(files: &Files, path: &Path) -> PathBuf {
     }
 }
 
-/// Where [`share_submodule_remotes`] remembers what it last pushed from the
-/// folder's clone at `clone`, and whether that went: in the clone's own git
+/// Where [`share_fetched_refs`] remembers what it last pushed from the
+/// folder's repository at `clone`, and whether that went: in its own git
 /// directory.
 fn remotes_mark(clone: &Path) -> Result<PathBuf> {
     let git = taste_git::cli::Git::exactly(clone, None);
     Ok(PathBuf::from(git.text(&["rev-parse", "--absolute-git-dir"])?).join("taste/remotes-shared"))
 }
 
-/// The folder's clone of a submodule's remote-tracking refs — what a
-/// fetch there brought — pushed into Personal's copy at `there`, as
-/// [`REMOTES_REFSPEC`] gives the parent's; nothing in the VM can fetch,
-/// holding none of the user's keys (David, 2026-10-05: "I did a git fetch
-/// for the submodule, but the refs aren't available to the container").
-/// Pushed only when they have changed since the last push, which a mark in
-/// the clone's own git directory remembers, so a sync that moves no ref
-/// opens no connection for it.
+/// The remote-tracking refs of one of the folder's repositories, the
+/// parent or a submodule's clone at `clone` — what a fetch there brought —
+/// pushed into Personal's copy at `there` ([`REMOTES_REFSPEC`]); nothing
+/// in the VM can fetch, holding none of the user's keys (David,
+/// 2026-10-05: "I did a git fetch for the submodule, but the refs aren't
+/// available to the container"). Pushed only when they have changed since
+/// the last push, which a mark in the repository's own git directory
+/// remembers, so a sync that moves no ref opens no connection for it;
+/// `always` pushes them whatever the mark says, for a caller about to read
+/// them over there (the IDE's own Fetch and Pull), and keeps the mark.
 ///
 /// A push that failed is remembered by the same mark, against the same
 /// refs, and not tried again until they change: into a copy of Personal's
@@ -2308,7 +2313,13 @@ fn remotes_mark(clone: &Path) -> Result<PathBuf> {
 /// the push's quarantine, and four nested submodules' pushes were packed,
 /// sent, and refused on every pass, minutes of each (2026-12-13,
 /// docs/spikes/sync-cost.md). Said once, with git's reason, when it fails.
-fn share_submodule_remotes(clone: &Path, vm: &Vm, keys: &Keys, there: &Path) -> Result<()> {
+pub(crate) fn share_fetched_refs(
+    clone: &Path,
+    vm: &Vm,
+    keys: &Keys,
+    there: &Path,
+    always: bool,
+) -> Result<()> {
     use std::hash::{Hash, Hasher};
     let git = taste_git::cli::Git::exactly(clone, None);
     let refs = git.text(&[
@@ -2325,6 +2336,7 @@ fn share_submodule_remotes(clone: &Path, vm: &Vm, keys: &Keys, there: &Path) -> 
     let failed = format!("failed {print}");
     let mark = remotes_mark(clone)?;
     match std::fs::read_to_string(&mark).ok() {
+        _ if always => {}
         Some(last) if last == print => return Ok(()),
         Some(last) if last == failed => {
             tracing::debug!(
@@ -2356,7 +2368,7 @@ fn share_submodule_remotes(clone: &Path, vm: &Vm, keys: &Keys, there: &Path) -> 
     })
 }
 
-/// [`share_submodule_remotes`] for every submodule checked out on both
+/// [`share_fetched_refs`] for every submodule checked out on both
 /// sides — what the IDE's own Fetch does after fetching the parent.
 pub fn share_submodules_remotes(peer: &Path, vm: &Vm, keys: &Keys, files: &Files, path: &Path) {
     let Some(git) = taste_git::GitWorkspace::discover(peer) else {
@@ -2368,7 +2380,7 @@ pub fn share_submodules_remotes(peer: &Path, vm: &Vm, keys: &Keys, files: &Files
         if !clone.join(".git").exists() || !files.exists(&there.join(".git")) {
             continue;
         }
-        if let Err(e) = share_submodule_remotes(&clone, vm, keys, &there) {
+        if let Err(e) = share_fetched_refs(&clone, vm, keys, &there, false) {
             tracing::warn!(
                 "giving Personal the submodule {}'s fetched refs: {e:#}",
                 sub.display()
@@ -4324,6 +4336,65 @@ mod tests {
     /// waited for whatever set off the next pass — a minute and a half on
     /// a large project, where the agent that added the line in Personal
     /// took it for never (2026-12-13).
+    /// The folder's remote-tracking refs reach Personal's copy in the next
+    /// pass, however they moved — here as a push the user made in a
+    /// terminal leaves them, with a commit only they reach — and a pass in
+    /// which they did not move gives nothing (2026-12-14: Personal's
+    /// `origin/main` stood forty commits back, and its agent said main had
+    /// forty unpushed commits).
+    #[test]
+    fn the_folders_fetched_refs_follow_into_personal() {
+        let whole = Whole::new("fetched-refs");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        let tree = pair.git("folder", &["rev-parse", "HEAD^{tree}"]);
+        let pushed = pair.git(
+            "folder",
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                "HEAD",
+                "-m",
+                "pushed from elsewhere",
+            ],
+        );
+        pair.git(
+            "folder",
+            &["update-ref", "refs/remotes/origin/main", &pushed],
+        );
+        whole.pass("the ref moved");
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "refs/remotes/origin/main"]),
+            pushed
+        );
+        // Personal's copy moved behind the IDE's back; a pass in which the
+        // folder's did not move leaves it so, having pushed nothing.
+        let head = pair.git("checkout", &["rev-parse", "HEAD"]);
+        pair.git(
+            "checkout",
+            &["update-ref", "refs/remotes/origin/main", &head],
+        );
+        whole.pass("nothing moved");
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "refs/remotes/origin/main"]),
+            head
+        );
+        // The IDE's own Fetch gives them whatever the mark says.
+        share_fetched_refs(
+            &pair.dir.join("folder"),
+            &whole.vm,
+            &whole.keys,
+            &pair.dir.join("checkout"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "refs/remotes/origin/main"]),
+            pushed
+        );
+    }
+
     #[test]
     fn an_ignored_file_crosses_once_an_attribute_syncs_it() {
         let mut n = 0;
@@ -5645,7 +5716,7 @@ mod tests {
         let there = pair.dir.join("checkout/tpl/deep");
         // As it went before the share completed anything, remembered as a
         // failure against these refs.
-        let refused = share_submodule_remotes(&clone, &vm, &keys, &there);
+        let refused = share_fetched_refs(&clone, &vm, &keys, &there, false);
         assert!(refused.is_err(), "the push into the partial clone");
 
         let folder = pair.dir.join("folder");
