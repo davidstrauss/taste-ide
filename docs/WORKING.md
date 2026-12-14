@@ -668,6 +668,35 @@ before it builds: through a build beside, the state stays `Running`, and
 says `Building` only from the teardown on. Code that assumes an environment
 is down for the whole of a build is to be named here when found.
 
+## Agents hold their credential, and their host stands in for the window
+
+**Approved, 2026-12-13; ready to build once the open questions are
+answered.** The design is docs/spikes/always-served.md (ROADMAP → "Agents
+hold their project's credential, and outlive the window"). Claude Code
+agents get the project's own credential from `anthropic.json` and reach
+Anthropic themselves; the agent host in each container answers what lives
+there (terminals, `ide_exec` builds, and, with no window, file reads and
+writes and settled permissions), forwards the rest to an attached window,
+and logs what it stood in for. The keeper, the close's handover, the
+open's stand-down, the Anthropic route of the auth proxy, and
+`placeholders.json` go, in six batches; the first only stops the close
+waiting for the keeper. Its open questions are David's, and the batches
+that depend on one say which.
+
+**Touching, once it starts:** `crates/taste-serve` (`keeper.rs`, `keep.rs`,
+and `queue.rs` go; `permission.rs` gains fixtures the host is held to),
+`crates/taste-devcontainer/src/channel.rs` (the host), `crates/taste-acp`
+(`authproxy.rs`, `relocate.rs`, `terminal.rs`, `session.rs`),
+`crates/taste-authproxy` (down to the custom route), `crates/taste-mcp`
+(`exec.rs`, the detached mode), and `crates/taste-app` (`window.rs`'s
+close and open, `chat.rs`'s usage and kept records, `console.rs`'s pool).
+
+**For the others:** do not build on the keeper, its queue, or the
+Anthropic route's placeholders, all of which this removes; anything new an
+agent reaches the IDE by goes through the agent host, which will answer
+for it while no window is attached, so say here what it needs from the
+host. Nothing is built yet.
+
 ## Proposed, not approved
 
 
