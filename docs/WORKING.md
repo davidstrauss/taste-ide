@@ -619,6 +619,17 @@ inside the Flatpak, confined when held). Keep any new host git on
     heap size. This touches the git stream's `cli.rs`. Any other
     `Command` that clears its environment, sets PATH, and runs a bare
     name pays the same fork; give it an absolute path.
+  - A repository that two passes in a row found unchanged on both sides
+    is skipped by the next pass (`peer::quiet_print`). The pass still
+    runs the look and compares a print of both sides, and its submodules
+    are each judged on their own print. The mark is kept in the
+    repository's git directory (`taste/quiet`), so it lasts across
+    launches. A skipped pass says "unchanged on both sides since the last
+    pass". The simulation runs one pass in three, and its final check,
+    with no skip (`peer::full_passes`), and ends each schedule with edits
+    made while no IDE runs (`edited_while_closed`). On busybar, at 100 ms a trip, a
+    quiet pass went from 26.8 s to 12.2 s; what is left is mostly the
+    look's own snapshot.
 
 **For every stream, 2026-12-12:** safe mode restricts no writes, the
 user's or the agent's: `policy::write_allowed(root, path)` takes no mode,

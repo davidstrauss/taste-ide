@@ -142,6 +142,14 @@ struct World {
     /// A folder directory refuses writes for this pass: a fault for the
     /// sync, so the actors stay out of the folder meanwhile.
     locked: Cell<bool>,
+    /// Passes run, for the one in three that skips no pair
+    /// (`peer::full_passes`): counted rather than drawn, so the schedule
+    /// every seed makes is the one it made before the skip.
+    passes: Cell<usize>,
+    /// The IDE was closed and opened again: every pass may skip a quiet
+    /// pair, so that a skip trusting a mark nothing watched over is what
+    /// the schedule's last check judges.
+    reopened: Cell<bool>,
 }
 
 impl World {
@@ -174,6 +182,8 @@ impl World {
             n: Cell::new(0),
             log: RefCell::new(Vec::new()),
             locked: Cell::new(false),
+            passes: Cell::new(0),
+            reopened: Cell::new(false),
         };
         // The submodule's upstream.
         let upstream = world.root.path().join("upstream");
@@ -735,8 +745,13 @@ impl World {
             }
         };
         let say = |line: &str| {
-            // The position protocol's own steps, always in the schedule.
-            if line.starts_with("moving Personal to") || line.starts_with("sending this folder") {
+            // The position protocol's own steps, always in the schedule,
+            // and a pair passed over as quiet, so the tally says how often
+            // the skip was taken.
+            if line.starts_with("moving Personal to")
+                || line.starts_with("sending this folder")
+                || line.ends_with(QUIET_SKIP)
+            {
                 self.say(format!("  {line}"));
             }
             maybe(line)
@@ -751,7 +766,12 @@ impl World {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
             self.locked.set(true);
         }
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Every third pass a whole one, whatever the quiet marks say: a
+        // pair skipped while it had work is then found out mid-schedule,
+        // not only at the end (`peer::quiet_print`).
+        let n = self.passes.get();
+        self.passes.set(n + 1);
+        let run = || {
             sync_primary_peer_with(
                 &self.side(Where::Folder),
                 &self.vm,
@@ -762,6 +782,13 @@ impl World {
                 &on_send,
                 &say,
             )
+        };
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if n % 3 == 2 && !self.reopened.get() {
+                crate::peer::full_passes(run)
+            } else {
+                run()
+            }
         }));
         // Wherever the locked directory went: an actor may have renamed it
         // during the pass.
@@ -1201,6 +1228,61 @@ impl World {
             self.user_merges();
             sync = self.settle(None);
         }
+        // Judged after whole passes: settled by passes that may skip a pair
+        // as quiet, the two must still be settled when no pair is skipped,
+        // or a skip hid work (P4). Four passes more first: a pass that
+        // fetched leaves no quiet mark, the next two see and confirm one,
+        // and of the two after them at most one is a whole pass, so every
+        // schedule ends over pairs its last state passed over.
+        for _ in 0..4 {
+            self.settle(None);
+        }
+        let sync = crate::peer::full_passes(|| self.settle(None));
+        self.check(&sync);
+        self.edited_while_closed();
+    }
+
+    /// The IDE closes over a settled pair whose quiet marks are confirmed,
+    /// files are written and removed on either side with nothing staged —
+    /// the user in the folder, a build in Personal while the keeper serves
+    /// — and no watcher sees them, and the IDE opens again. The marks are
+    /// on disk and say quiet; the passes after must look anyway, since
+    /// each reads both working trees for its print (`peer::quiet_print`),
+    /// and the two must come to agree with no whole pass to catch a skip.
+    fn edited_while_closed(&self) {
+        self.say("while no IDE runs:");
+        let mut touched: Vec<&Path> = Vec::new();
+        for _ in 0..1 + self.rng.below(3) {
+            let path = Path::new(*self.rng.pick(&PATHS));
+            // One side's edit at a path, never both sides' at one path or
+            // at a path and one inside it, which would be a conflict for
+            // the user rather than an edit to carry.
+            if touched
+                .iter()
+                .any(|t| t.starts_with(path) || path.starts_with(t))
+            {
+                continue;
+            }
+            let side = if self.rng.chance(50) {
+                Where::Folder
+            } else {
+                Where::Checkout
+            };
+            if path.starts_with(SUB) && !self.sub_here(side) {
+                continue;
+            }
+            touched.push(path);
+            if self.held(side, path).is_some() && self.rng.chance(25) {
+                self.say(format!("{}: remove {}", side.dir(), path.display()));
+                self.remove(side, path);
+            } else {
+                self.say(format!("{}: write {}", side.dir(), path.display()));
+                self.write(side, &path.to_string_lossy());
+            }
+        }
+        self.say("the IDE opens again:");
+        self.reopened.set(true);
+        let sync = self.settle(None);
         self.check(&sync);
     }
 
@@ -1471,7 +1553,10 @@ fn git_in(dir: &Path) -> std::process::Command {
     git
 }
 
-const COVERAGE: [(&str, &str); 19] = [
+/// What a pass over a pair passed over as quiet says (`peer::quiet_print`).
+const QUIET_SKIP: &str = "unchanged on both sides since the last pass";
+
+const COVERAGE: [(&str, &str); 21] = [
     ("saves during placement", "during placement:"),
     ("links made", ": link "),
     ("rules changed", ": rules:"),
@@ -1491,6 +1576,8 @@ const COVERAGE: [(&str, &str); 19] = [
     ("removal crossed", "taking the submodule tpl out of"),
     ("the user took one out too", "the user takes tpl out"),
     ("the user cloned it back", "the user clones tpl"),
+    ("quiet pairs passed over", QUIET_SKIP),
+    ("edits while no IDE ran", "while no IDE runs:"),
 ];
 
 static TALLY: tracing_mutex::stdsync::Mutex<[usize; COVERAGE.len()]> =

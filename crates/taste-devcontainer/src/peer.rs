@@ -1683,7 +1683,33 @@ fn sync_primary_peer_pass(
     // says without a connection.
     let refspecs = Look::refspecs(detached);
     let refspecs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
-    if look.fetch_needed(&git, detached)? {
+    let fetch = look.fetch_needed(&git, detached)?;
+    // Both sides as a pass that changed nothing has twice found them: the
+    // pass is skipped, but for each submodule's own ([`quiet_print`]).
+    // A whole pass ([`full_passes`]) still keeps the marks, so the passes
+    // after it skip as they would have.
+    let answering = resolve.is_some_and(|r| !r.paths.is_empty());
+    let print = if fetch || answering {
+        None
+    } else {
+        Some(quiet_print(&git, &look, &submodules)?)
+    };
+    if let (Some(print), false) = (&print, full_passes_only()) {
+        if quiet_mark(&git) == Some((true, print.clone())) {
+            say("unchanged on both sides since the last pass");
+            let mut sync = PeerSync {
+                branch: git.branch_name().or_else(|| git.unborn_branch()),
+                mirrored: true,
+                ..PeerSync::default()
+            };
+            sync_submodules(
+                &git, peer, vm, keys, files, path, resolve, on_send, say, transfers, &look.subs,
+                &mut sync,
+            );
+            return Ok(sync);
+        }
+    }
+    if fetch {
         say("fetching Personal's branches and working copy");
         match transfers {
             // Its progress, for the files coming down: git says how far
@@ -2067,6 +2093,21 @@ fn sync_primary_peer_pass(
             }
         }
     }
+    // What this pass came to, for the next one's skip: settled — nothing
+    // moved, written, or said, and the mirror done — on a folder that did
+    // not change while it ran.
+    let settled = !commits_unsettled
+        && sync
+            == PeerSync {
+                branch: sync.branch.clone(),
+                mirrored: true,
+                ..PeerSync::default()
+            };
+    let still = match (&print, settled) {
+        (Some(print), true) => (quiet_print(&git, &look, &submodules)? == *print).then_some(print),
+        _ => None,
+    };
+    set_quiet_mark(&git, still.map(String::as_str));
     // Then each submodule, as a pair of its own, after the parent — in
     // every pass, whatever the parent's commits did in it. Waiting for a
     // pass where the parent had settled left a parent commit that records
@@ -2396,12 +2437,155 @@ for p in "$@"; do
 done
 "#;
 
+/// Where a repository's quiet mark is kept, in its git directory: `seen
+/// <print>` after one pass that changed nothing over a folder and a
+/// checkout whose state is the print, `confirmed <print>` after a second.
+const QUIET_MARK: &str = "taste/quiet";
+
+/// Both sides of a pair, as one string: everything a pass reads that the
+/// user or an agent can change, and nothing the pass itself writes. The
+/// folder's HEAD, its branches and tags, the checkout's refs as last
+/// fetched, its working tree as a tree ([`taste_git::GitWorkspace::
+/// worktree_tree`]), its own ignore and attribute files, where its index
+/// points each submodule, and which submodules it has cloned; and of the
+/// checkout what the look saw ([`LOOK_SCRIPT`]): its HEAD, its refs, its
+/// snapshot, and which submodules it holds. The mirror's own record is
+/// left out, since every pass writes it.
+///
+/// A pass is a function of these, so a pair whose print a pass that
+/// changed nothing has seen twice — the second pass starting from where
+/// the first left the record — would be passed over by a third with
+/// nothing done, and is skipped instead: no fetch, no mirror, no share,
+/// and a few gits in place of a hundred (2026-12-13,
+/// docs/spikes/sync-cost.md). Twice, not once, so that what the first
+/// pass's record changed is a state a pass has been run from. Its
+/// submodules are each their own pair, and are passed or skipped on their
+/// own prints. Nothing here leans on a watcher: the folder's side is read
+/// afresh each pass, so a change made while no IDE was open is seen like
+/// any other.
+fn quiet_print(
+    git: &taste_git::GitWorkspace,
+    look: &Look,
+    submodules: &[PathBuf],
+) -> Result<String> {
+    use std::hash::{Hash, Hasher};
+    let refs = git.git().text(&[
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        "refs/heads",
+        "refs/tags",
+        VM_BRANCH_NAMESPACE.trim_end_matches('/'),
+        VM_TAG_NAMESPACE.trim_end_matches('/'),
+        VM_SNAPSHOT_NAMESPACE.trim_end_matches('/'),
+        VM_HEAD,
+        "refs/taste/snapshot",
+    ])?;
+    let tree = git.worktree_tree()?;
+    let links = if submodules.is_empty() {
+        String::new()
+    } else {
+        let mut args: Vec<String> = ["ls-files", "--stage", "-z", "--"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        args.extend(
+            submodules
+                .iter()
+                .map(|sub| format!(":(literal){}", sub.display())),
+        );
+        git.git().text(&args)?
+    };
+    let read = |name: &str| std::fs::read(git.git_dir().join(name)).unwrap_or_default();
+    let clones: Vec<bool> = submodules
+        .iter()
+        .map(|sub| git.workdir().join(sub).join(".git").exists())
+        .collect();
+    let mut theirs: Vec<(&PathBuf, &bool)> = look.subs.iter().collect();
+    theirs.sort();
+    let mut print = String::new();
+    for seed in ["folder and checkout", "checkout and folder"] {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        seed.hash(&mut hasher);
+        read("HEAD").hash(&mut hasher);
+        refs.hash(&mut hasher);
+        tree.as_str().hash(&mut hasher);
+        read("info/exclude").hash(&mut hasher);
+        read("info/attributes").hash(&mut hasher);
+        links.hash(&mut hasher);
+        submodules.hash(&mut hasher);
+        clones.hash(&mut hasher);
+        look.head_line.hash(&mut hasher);
+        look.refs.hash(&mut hasher);
+        look.snapshot.hash(&mut hasher);
+        theirs.hash(&mut hasher);
+        print.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    Ok(print)
+}
+
+/// The quiet mark ([`QUIET_MARK`]): whether it is confirmed, and its print.
+fn quiet_mark(git: &taste_git::GitWorkspace) -> Option<(bool, String)> {
+    let text = std::fs::read_to_string(git.git_dir().join(QUIET_MARK)).ok()?;
+    let (word, print) = text.trim().split_once(' ')?;
+    Some((word == "confirmed", print.to_string()))
+}
+
+/// The quiet mark after a pass: `print` when it changed nothing on a pair
+/// that did not change under it, confirmed when the last pass said the
+/// same, and none at all otherwise.
+fn set_quiet_mark(git: &taste_git::GitWorkspace, print: Option<&str>) {
+    let mark = git.git_dir().join(QUIET_MARK);
+    let Some(print) = print else {
+        let _ = std::fs::remove_file(&mark);
+        return;
+    };
+    let word = match quiet_mark(git) {
+        Some((_, last)) if last == print => "confirmed",
+        _ => "seen",
+    };
+    if let Some(dir) = mark.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&mark, format!("{word} {print}\n"));
+}
+
+thread_local! {
+    /// Set while [`full_passes`] runs: no pair is skipped.
+    static FULL_PASSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether every pass on this thread is a whole one ([`full_passes`]).
+fn full_passes_only() -> bool {
+    FULL_PASSES.with(|full| full.get())
+}
+
+/// `f`, with no pair skipped however quiet ([`quiet_print`]): what the
+/// sync's simulation judges its specification by, so a skip that hid work
+/// is caught by the whole pass after it. Put back as it was however `f`
+/// ends: the simulation stops a pass by unwinding out of it, and a switch
+/// left on made every pass after it, the next seeds' too, a whole one.
+#[cfg(test)]
+pub(crate) fn full_passes<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FULL_PASSES.with(|full| full.set(self.0));
+        }
+    }
+    let _restore = Restore(FULL_PASSES.with(|full| full.replace(true)));
+    f()
+}
+
 /// What [`LOOK_SCRIPT`] saw of a checkout.
 #[derive(Debug, Default, Clone)]
 struct Look {
     /// The operation git is partway through there.
     busy: Option<&'static str>,
     head: Option<taste_git::mirror::Head>,
+    /// HEAD's line as it was read, and what the snapshot said, for the
+    /// quiet print ([`quiet_print`]).
+    head_line: String,
+    snapshot: String,
     /// Its refs a fetch would bring — branches, tags, snapshots, and the
     /// pin — by name, with what each names.
     refs: Vec<(String, String)>,
@@ -2522,7 +2706,11 @@ fn look_in_checkout(
                     .find(|(name, _)| *name == rest)
                     .map(|(_, op)| *op)
             }
-            "head" => look.head = taste_git::mirror::Head::parse(rest),
+            "head" => {
+                look.head = taste_git::mirror::Head::parse(rest);
+                look.head_line = rest.to_string();
+            }
+            "snapshot" => look.snapshot = rest.to_string(),
             "ref" => {
                 if let Some((oid, name)) = rest.split_once(' ') {
                     look.refs.push((name.to_string(), oid.to_string()));
@@ -5023,6 +5211,64 @@ mod tests {
             .dir
             .join("checkout/.git/modules/tpl/taste/submodules/deep.git/HEAD")
             .exists());
+    }
+
+    /// A pair two passes found unchanged is skipped by the third, each
+    /// submodule on its own print ([`quiet_print`]); an edit on either
+    /// side, in the parent or in a submodule, ends the skip, and the edit
+    /// crosses as it would have without one.
+    #[test]
+    fn a_quiet_pair_is_skipped_until_either_side_changes() {
+        let pair = nested_pair("subquiet", |inner| inner.display().to_string());
+        let (vm, keys) = loopback_vm(&pair);
+        let folder = pair.dir.join("folder");
+        let checkout = pair.dir.join("checkout");
+        let pass = || {
+            let said = std::cell::RefCell::new(Vec::<String>::new());
+            sync_primary_peer_with(
+                &folder,
+                &vm,
+                &keys,
+                &Files::Local,
+                &checkout,
+                None,
+                &|_, _, _| {},
+                &|line| said.borrow_mut().push(line.to_string()),
+            )
+            .unwrap();
+            said.into_inner()
+        };
+        let skipped = |said: &[String], prefix: &str| {
+            said.iter()
+                .any(|l| l == &format!("{prefix}unchanged on both sides since the last pass"))
+        };
+        let mut said = Vec::new();
+        for _ in 0..8 {
+            said = pass();
+            if skipped(&said, "") && skipped(&said, "tpl: ") {
+                break;
+            }
+        }
+        assert!(skipped(&said, ""), "{said:#?}");
+        assert!(skipped(&said, "tpl: "), "{said:#?}");
+        // Personal's edit in the parent: the parent is passed whole and
+        // brings it, and the submodule, untouched, is still skipped.
+        pair.write("checkout", "agent.txt", "the agent's\n");
+        let said = pass();
+        assert!(!skipped(&said, ""), "{said:#?}");
+        assert!(skipped(&said, "tpl: "), "{said:#?}");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("agent.txt")).unwrap(),
+            "the agent's\n"
+        );
+        // The folder's edit in the submodule, the same the other way.
+        pair.write("folder/tpl", "lib.txt", "the user's\n");
+        let said = pass();
+        assert!(!skipped(&said, "tpl: "), "{said:#?}");
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("tpl/lib.txt")).unwrap(),
+            "the user's\n"
+        );
     }
 
     /// A nested submodule the project's own tooling cloned in Personal

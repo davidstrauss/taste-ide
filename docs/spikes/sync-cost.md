@@ -157,3 +157,69 @@ each, which accounts for 3 to 5 minutes of fork in the IDE.
 
 The harness's own process is small, so this understates what the IDE
 gains.
+
+### A quiet pair is passed over
+
+Each repository is a pair of its own, and in a quiet pass nearly every
+pair has nothing to do. Most of what such a pass still cost was the
+mirror proving it: its status, its reads of the record, and the tree it
+compares, in all 28 repositories.
+
+`peer::quiet_print` hashes everything a pass reads that the user or an
+agent can change, and nothing the pass writes itself. On the folder's
+side that is HEAD, the branches and tags, the refs last fetched from the
+checkout, the working tree as a tree, `info/exclude` and
+`info/attributes`, where the index points each submodule, and which
+submodules are cloned. On the checkout's side it is what the look saw:
+HEAD, the refs, the snapshot, and which submodules it holds. The mirror's
+own record is left out, since every pass writes it.
+
+A pass that changes nothing, over a pair whose print is the same at its
+end as at its start, leaves a mark in the repository's git directory:
+`seen <print>`, or `confirmed <print>` when the last mark had the same
+print. Any other pass removes the mark. A pass whose print matches a
+confirmed mark, with no fetch to make and no conflict being answered,
+does nothing else. Two passes, not one, so that what the first pass's
+record changed is a state a pass has already been run from. The print is
+read afresh every pass, never from a watcher, so a change made while no
+IDE was open ends the skip like any other.
+
+The simulation is what holds this to the specification. It runs every
+third pass with no skip (`peer::full_passes`; such a pass still keeps the
+marks), and ends each schedule with four passes that may skip and one
+that may not before it judges. A skip that hid work is then a pass that
+does something, which the check refuses. Its tally counts the pairs
+passed over ("quiet pairs passed over"), which is how a skip the
+schedules never reach would show.
+
+The marks last across launches, so a schedule then closes the IDE
+(`World::edited_while_closed`). Over pairs whose marks are confirmed, one
+to three files are written or removed on either side, in the parent or in
+the submodule, with nothing staged and no pass running: the user in the
+folder, or a build in Personal while the keeper serves. Then the IDE
+opens again, every pass may skip, and the two must come to agree. What
+makes them look is that a mark is never trusted alone: the print is read
+afresh from both working trees, by a status in the folder and by the
+look's snapshot in Personal, and the snapshot's change also makes the
+fetch needed, which forbids the skip by itself.
+
+Over seeds 1000 to 1199 the schedules passed over 1,182 pairs and carried
+199 sets of edits made while the IDE was closed, and held the
+specification. The tally is also how the switch that turns the skip off
+was caught leaking: a pass the simulation stops unwinds out of
+`full_passes`, which left the switch on for every pass after it until a
+drop guard put it back, and the tally read 11 skips in 40 seeds rather
+than 217. `a_quiet_pair_is_skipped_until_either_side_changes`
+covers the skip and its end on each side, in a parent and its submodule.
+
+| pass, latency 100 ms | before | after |
+| --- | --- | --- |
+| launch, no marks yet | 47.8 s | 48.9 s |
+| quiet, first two | 22.6 s | 26.8 s |
+| quiet, after | 22.6 s | 12.2 s |
+| host processes, quiet | 1,727 | 397 |
+
+The first two passes after the change pay for two prints each, and the
+marks then last across launches. What a skipped pass still costs is the
+look, about 0.3 s a repository at this latency, most of it the snapshot's
+`read-tree` and `add` in the checkout.
