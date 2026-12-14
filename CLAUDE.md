@@ -497,8 +497,14 @@ default window's short strip (`Supervisor::begin_move`, `StartupPage::fit`) —,
 image downloading partway, the page OFFERED as a tab beside the others,
 pinned while busy, and the selection left where it was
 (`Editor::offer_startup`) —, `premove-failed` — that download failing, the
-tab unpinned and marked for attention —, either with `:open`
-to select the tab five seconds in, as a click does, to see its page)
+tab unpinned and marked for attention —, `beside` — a rebuild's image
+building beside the running container, offered and pinned
+(`Event::BuildBeside`) —, `beside-built` — built, waiting for the agent's
+turn to end —, `beside-swap` — the swap under way, still pinned —,
+`beside-failed` — the build failing, nothing running touched, the tab
+unpinned and marked —, any of these with `:open`
+to select the tab five seconds in, as a click does, to see its page, and
+each printing whether its tab is pinned)
 poses the environment's startup page — the checklist over the stripes,
 the log below, the safe-mode note on the fallback faces
 — offered in the editor's strip as a real start offers it, spinning

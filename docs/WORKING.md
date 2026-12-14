@@ -693,6 +693,14 @@ first.
 before it builds: through a build beside, the state stays `Running`, and
 says `Building` only from the teardown on. Code that assumes an environment
 is down for the whole of a build is to be named here when found.
+- The startup page was one: it came up only on `Building`, so a rebuild
+  showed nothing for its whole build (David, 2026-12-13: "Shouldn't the
+  rebuild tab be up?"). The supervisor now says `Event::BuildBeside`
+  (`BesidePhase`: building, built and waiting for the turn, failed), and
+  the page is offered as a move's is, pinned and unclosable from the
+  build through the swap until ready or failed (`StartupPage::holds_tab`),
+  never put in front. `TASTE_PROBE_STARTUP=beside`, `beside-built`,
+  `beside-swap`, and `beside-failed` pose it.
 
 ## Agents hold their credential, and their host stands in for the window
 

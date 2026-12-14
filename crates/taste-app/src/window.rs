@@ -1712,10 +1712,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 editor.hide_startup();
             }
             // Nothing blocked: offered, not put in front.
-            if let Some(page) = page
-                .as_ref()
-                .filter(|p| p.preparing_move() || p.move_failed())
-            {
+            if let Some(page) = page.as_ref().filter(|p| p.holds_tab() || p.offer_failed()) {
                 editor.offer_startup(env, page.clone());
                 return;
             }
@@ -1734,21 +1731,31 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     // the page; `:aside` leaves the selection where the start left it, the
     // editor in front (with `TASTE_PROBE_PREVIEW` for a file open).
     // `premove` and `premove-failed` are a move getting ready while the
-    // environment runs on, and that failing: offered as a tab, the
-    // selection left where it was; `:open` after either selects the tab.
+    // environment runs on, and that failing, and `beside`, `beside-built`,
+    // `beside-swap`, and `beside-failed` a rebuild beside the running
+    // container: offered as a tab, the selection left where it was, and
+    // whether the tab is pinned printed; `:open` after any selects the tab.
     if let Ok(kind) = std::env::var("TASTE_PROBE_STARTUP") {
+        let offered = kind.starts_with("premove") || kind.starts_with("beside");
         let (kind, open) = if let Some(kind) = kind.strip_suffix(":open") {
             (kind.to_string(), true)
         } else if let Some(kind) = kind.strip_suffix(":aside") {
             (kind.to_string(), false)
         } else {
-            let open = !kind.starts_with("premove");
-            (kind, open)
+            (kind, !offered)
         };
         startup.pose_for_probe(&kind);
         let primary = taste_core::environment::EnvironmentId::primary();
-        if kind.starts_with("premove") {
+        if offered {
             editor.offer_startup(&primary, startup.clone());
+            println!(
+                "probe startup {kind}: offered tab {}",
+                match editor.offered_startup_pinned(&primary) {
+                    Some(true) => "pinned, no close button",
+                    Some(false) => "unpinned, closable",
+                    None => "not offered",
+                }
+            );
         } else {
             editor.show_startup(startup.clone());
         }
@@ -4748,6 +4755,31 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                             editor.offer_startup(&env, page);
                         }
                     }
+                    Event::BuildBeside { env, phase } => {
+                        // A rebuild while the environment runs on: its page
+                        // offered and pinned until the rebuild ends, never
+                        // put in front. Not under a probe, which poses it.
+                        if !probe_mode {
+                            let page = startup_for(&env);
+                            page.on_build_beside(&phase);
+                            // The build's last time, read by the supervisor
+                            // before it began.
+                            if let (taste_core::event::BesidePhase::Building { .. }, Some(last)) = (
+                                &phase,
+                                environments_for_events
+                                    .get(&env)
+                                    .and_then(|s| s.last_build()),
+                            ) {
+                                page.expect_build(last);
+                            }
+                            if filetree.aimed_environment() == env {
+                                if *startup_shown.borrow() == env {
+                                    editor.hide_startup();
+                                }
+                                editor.offer_startup(&env, page);
+                            }
+                        }
+                    }
                     Event::ShowVmLog => open_log(primary_env.clone(), crate::logview::LogKind::Vm),
                     // The primary's working copy is in the VM now: the
                     // workspace's view root moves, and every pane that
@@ -4869,6 +4901,12 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                                 if !aimed {
                                     return;
                                 }
+                                // A rebuild's swap stays on its offered tab,
+                                // pinned until the new container is up.
+                                if page.holds_tab() {
+                                    editor.offer_startup(&env, page.clone());
+                                    return;
+                                }
                                 if *startup_shown.borrow() != env {
                                     editor.hide_startup();
                                     *startup_shown.borrow_mut() = env.clone();
@@ -4887,10 +4925,13 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                                 S::Running { .. } => {
                                     // Running on while its move gets ready
                                     // is not the page's end.
-                                    if page.underway() && !page.preparing_move() {
+                                    if page.underway() && !page.runs_on() {
                                         page.mark_settled();
-                                        // Its spinner stops for the linger.
-                                        if aimed && *startup_shown.borrow() == env {
+                                        // Its spinner stops for the linger,
+                                        // and a rebuild's tab is unpinned.
+                                        if aimed && editor.startup_offered(&page) {
+                                            editor.offer_startup(&env, page.clone());
+                                        } else if aimed && *startup_shown.borrow() == env {
                                             editor.show_startup(page.clone());
                                         }
                                         let page = page.clone();
@@ -4911,6 +4952,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                                                     return;
                                                 }
                                                 page.end();
+                                                editor.withdraw_startup_offer(&page);
                                                 if *shown.borrow() == env {
                                                     editor.hide_startup();
                                                 }

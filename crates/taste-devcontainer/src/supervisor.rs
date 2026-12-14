@@ -2626,6 +2626,16 @@ impl Supervisor {
         });
         self.post_news(NEWS_ENVIRONMENT, beside.words());
         *self.beside.lock().unwrap() = Some(beside);
+        self.say_beside(taste_core::event::BesidePhase::Building { from_baseline });
+    }
+
+    /// Where a build beside has got, to the startup page, which the state
+    /// does not say: it stays `Running` until the swap.
+    fn say_beside(&self, phase: taste_core::event::BesidePhase) {
+        self.events.publish(Event::BuildBeside {
+            env: self.env.id.clone(),
+            phase,
+        });
     }
 
     /// A line of a build beside: its step, said in the agent's news.
@@ -2651,6 +2661,19 @@ impl Supervisor {
             return;
         };
         let reason = beside_reason(&format!("{error:#}"));
+        // The page quotes the reason this failure was remembered with,
+        // which carries podman's own `Error:` line, where there is one; an
+        // earlier failure's, still remembered, is not this one's.
+        let error_said = error.to_string();
+        let said = self
+            .build_failed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, said)| said.clone())
+            .filter(|said| said.contains(&error_said))
+            .unwrap_or_else(|| reason.clone());
+        self.say_beside(taste_core::event::BesidePhase::Failed { reason: said });
         self.post_news(
             NEWS_ENVIRONMENT,
             if beside.from_baseline {
@@ -2683,6 +2706,7 @@ impl Supervisor {
             self.log("built; the agent is between turns, so the switch is now");
             return;
         }
+        self.say_beside(taste_core::event::BesidePhase::Built);
         self.post_news(
             NEWS_ENVIRONMENT,
             if from_baseline {

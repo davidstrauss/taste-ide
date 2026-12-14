@@ -218,6 +218,15 @@ pub enum Event {
         reason: String,
         retry_minutes: u64,
     },
+    /// `env`'s rebuild, its new image built beside the container that runs
+    /// on (`Supervisor::reload`), at `phase`. Its state stays `Running`
+    /// until the swap, so this is what draws the build on its startup page,
+    /// offered as a tab and pinned until the rebuild ends, never put in
+    /// front; the swap's own `Building` takes over from there.
+    BuildBeside {
+        env: EnvironmentId,
+        phase: BesidePhase,
+    },
     /// One environment's devcontainer lifecycle moved to a new state.
     DevcontainerState {
         env: EnvironmentId,
@@ -528,6 +537,7 @@ impl Event {
     pub fn activity_env(&self) -> Option<&EnvironmentId> {
         match self {
             Event::DevcontainerState { env, .. }
+            | Event::BuildBeside { env, .. }
             | Event::DevcontainerPendingChanges { env, .. }
             | Event::DevcontainerLog { env, .. }
             | Event::ContainerOutput { env, .. }
@@ -637,6 +647,20 @@ pub enum FlatpakStateEvent {
 /// How long a toast with a button stays up: long enough to read the
 /// failure and reach the button, short enough not to be furniture.
 pub const ACTION_TOAST_SECS: u32 = 30;
+
+/// Where a rebuild beside a running container has got
+/// ([`Event::BuildBeside`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BesidePhase {
+    /// The new image is building; `from_baseline` when what runs is the
+    /// IDE's baseline and the build is the project's own environment.
+    Building { from_baseline: bool },
+    /// Built, and waiting for the agent's turn to end before the swap.
+    Built,
+    /// The build failed, and nothing running was touched: the
+    /// environment runs on in its current container.
+    Failed { reason: String },
+}
 
 /// Devcontainer supervisor states, mirrored from `taste-devcontainer` so the
 /// UI and MCP server need not depend on it directly.

@@ -4597,7 +4597,11 @@ questions.
    container runs on, the failure is remembered for the banner, and the
    agent is told — where once the baseline replaced the project's
    container. With nothing running, the order changes nothing but when the
-   state says `Building`.
+   state says `Building`. The window draws a build beside on the
+   environment's startup page from `Event::BuildBeside`, since the state
+   says nothing until the swap: offered as a tab, pinned from the build
+   through the wait and the swap, never put in front, and on a failure
+   saying that nothing running was touched.
 
 What may start the primary, exhaustively: the window's automatic
 baseline (step 5); the banner's Start or Rebuild and the row's Rebuild

@@ -167,6 +167,23 @@ impl Step {
     }
 }
 
+/// Where a rebuild beside the running container is, as the page draws it
+/// ([`StartupPage::on_build_beside`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rebuild {
+    /// No rebuild: a start, a move, or nothing.
+    None,
+    /// The new image building while the environment runs on.
+    Building,
+    /// Built, and waiting for the agent's turn to end.
+    Built,
+    /// The old container stopping and the new one starting, the state's
+    /// own steps from here.
+    Swapping,
+    /// The build failed, and the environment runs on as it was.
+    Failed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {
     Pending,
@@ -482,6 +499,11 @@ pub struct StartupPage {
     /// ([`StartupPage::on_move_failed`]), which stays up until the next
     /// start or move.
     move_failed: Cell<bool>,
+    /// What is drawn is a rebuild beside the running container
+    /// ([`StartupPage::on_build_beside`]), and whether it is out of the
+    /// baseline into the project's own environment.
+    rebuild: Cell<Rebuild>,
+    rebuild_from_baseline: Cell<bool>,
     area: gtk::DrawingArea,
     offset: Cell<f64>,
     tick: RefCell<Option<gtk::TickCallbackId>>,
@@ -644,6 +666,8 @@ impl StartupPage {
             me: RefCell::new(std::rc::Weak::new()),
             preparing_move: Cell::new(false),
             move_failed: Cell::new(false),
+            rebuild: Cell::new(Rebuild::None),
+            rebuild_from_baseline: Cell::new(false),
         });
         {
             let weak = Rc::downgrade(&this);
@@ -711,6 +735,7 @@ impl StartupPage {
         self.moving.set(false);
         self.preparing_move.set(false);
         self.move_failed.set(false);
+        self.rebuild.set(Rebuild::None);
         for step in Step::MOVE_ONLY {
             self.row(step).row.set_visible(false);
         }
@@ -859,8 +884,11 @@ impl StartupPage {
             // A move getting ready stops nothing to make room: that is the
             // move's own, after the stop, and ticked off here it read as
             // done.
+            // Nor does a rebuild boot, connect, or place anything: the VM,
+            // the files service, and the checkout are as they were.
             .filter(|(step, row)| {
-                let skipped = self.preparing_move.get() && *step == Step::Sweep;
+                let skipped = (self.preparing_move.get() && *step == Step::Sweep)
+                    || (self.rebuild.get() != Rebuild::None && *step < Step::Build);
                 if skipped {
                     row.row.set_visible(false);
                 }
@@ -1198,15 +1226,29 @@ impl StartupPage {
                     None => self.activate(Step::for_preparing(what), None),
                 }
             }
-            DevcontainerStateEvent::Building => self.activate(Step::Build, None),
-            DevcontainerStateEvent::Starting => self.activate(Step::Start, None),
-            // Running on while its move gets ready is no start's end.
+            DevcontainerStateEvent::Building => {
+                self.swap_rebuild();
+                self.activate(Step::Build, None)
+            }
+            DevcontainerStateEvent::Starting => {
+                self.swap_rebuild();
+                self.activate(Step::Start, None)
+            }
+            // Running on while its move gets ready, or while its new image
+            // builds, is no start's end.
             DevcontainerStateEvent::Running { .. } => {
-                if self.underway.get() && !self.preparing_move.get() {
+                if self.underway.get() && !self.runs_on() {
                     self.finish();
+                    if self.rebuild.get() == Rebuild::Swapping {
+                        self.rebuild.set(Rebuild::None);
+                    }
                 }
             }
             DevcontainerStateEvent::Failed { message } => {
+                // A swap that fails is a start that failed, drawn as one.
+                if self.rebuild.get() == Rebuild::Swapping {
+                    self.rebuild.set(Rebuild::None);
+                }
                 if !self.underway.get() {
                     self.begin();
                 }
@@ -1484,9 +1526,148 @@ impl StartupPage {
                 .any(|row| row.status.get() == Status::Failed)
     }
 
-    /// Whether the page's last word is a move that failed.
-    pub fn move_failed(&self) -> bool {
-        self.move_failed.get()
+    /// Whether the environment runs on while the page draws what is getting
+    /// ready for it — a move's download, or a rebuild's new image — so its
+    /// `Running` is not the page's end.
+    pub fn runs_on(&self) -> bool {
+        self.preparing_move()
+            || (self.underway.get()
+                && matches!(self.rebuild.get(), Rebuild::Building | Rebuild::Built))
+    }
+
+    /// Whether the page's tab, offered rather than put in front, is pinned
+    /// and cannot be closed: a move getting ready, or a rebuild from its
+    /// build to the new container up — the wait for the agent's turn and
+    /// the swap included (David, 2026-12-13). Ready or failed, it closes.
+    pub fn holds_tab(&self) -> bool {
+        self.preparing_move()
+            || (self.underway.get()
+                && !self.settled.get()
+                && matches!(
+                    self.rebuild.get(),
+                    Rebuild::Building | Rebuild::Built | Rebuild::Swapping
+                ))
+    }
+
+    /// Whether the page's last word is work that failed while the
+    /// environment ran on — a move, or a rebuild's build — which is
+    /// offered to be read, marked for attention.
+    pub fn offer_failed(&self) -> bool {
+        self.move_failed.get() || self.rebuild.get() == Rebuild::Failed
+    }
+
+    /// The offered tab's tooltip, for what it draws.
+    pub fn offer_tooltip(&self) -> &'static str {
+        match (self.rebuild.get(), self.move_failed.get()) {
+            (Rebuild::Failed, _) => "The environment's rebuild failed; it runs on as it was",
+            (Rebuild::Building | Rebuild::Built, _) => {
+                "The environment rebuilding; it runs on until the new container is built"
+            }
+            (Rebuild::Swapping, _) => "The environment switching to its rebuilt container",
+            (_, true) => "The environment's move failed; it runs on where it was",
+            _ => "The environment getting ready to move; it runs on meanwhile",
+        }
+    }
+
+    /// A rebuild of the running container, its new image built beside it
+    /// (`Supervisor::reload`, `Event::BuildBeside`): drawn as the start the
+    /// swap becomes, from the build on, under a heading and a note that
+    /// say the environment runs on meanwhile. The swap's own states take
+    /// over from where this leaves the page ([`Self::swap_rebuild`]), so
+    /// its steps and its log carry on rather than start over.
+    pub fn on_build_beside(self: &Rc<Self>, phase: &taste_core::event::BesidePhase) {
+        use taste_core::event::BesidePhase;
+        match phase {
+            BesidePhase::Building { from_baseline } => {
+                self.begin();
+                self.rebuild.set(Rebuild::Building);
+                self.rebuild_from_baseline.set(*from_baseline);
+                let subject = self.subject.borrow().clone();
+                if *from_baseline {
+                    self.heading
+                        .set_label(&format!("{subject} moving into its devcontainer"));
+                    self.set_note(
+                        "It runs on in the safe-mode environment while the project's image \
+                         builds. The switch waits for the agent's turn to end.",
+                    );
+                } else {
+                    self.heading.set_label(&format!("{subject} rebuilding"));
+                    self.set_note(
+                        "It runs on in its current container while the new image builds. The \
+                         container is replaced once the image is built and the agent's turn \
+                         has ended.",
+                    );
+                }
+                self.activate(Step::Build, None);
+            }
+            BesidePhase::Built => {
+                if !self.underway.get() || self.rebuild.get() != Rebuild::Building {
+                    return;
+                }
+                self.rebuild.set(Rebuild::Built);
+                self.set_note(
+                    "Built. It runs on as it is until the agent's turn ends, and the new \
+                     container takes its place then; the conversation continues there.",
+                );
+                self.activate(
+                    Step::Start,
+                    Some("Waiting for the agent's turn to end before switching"),
+                );
+            }
+            BesidePhase::Failed { reason } => {
+                let first = reason.lines().next().unwrap_or(reason).trim().to_string();
+                if !self.underway.get() {
+                    self.begin();
+                    self.activate(Step::Build, None);
+                }
+                let failed = Step::ALL
+                    .into_iter()
+                    .find(|step| self.row(*step).status.get() == Status::Active)
+                    .or(self.current.get())
+                    .unwrap_or(Step::Build);
+                self.row(failed).set(Status::Failed, Some(&first));
+                let subject = self.subject.borrow().clone();
+                // A refusal, not a failed start: nothing that runs was
+                // touched, so nothing falls back.
+                if self.rebuild_from_baseline.get() {
+                    self.heading
+                        .set_label(&format!("{subject} stays in safe mode"));
+                    self.set_note(
+                        "The project's devcontainer did not build. Nothing running was \
+                         touched: the safe-mode environment runs on as it was. The log below \
+                         has the build's end.",
+                    );
+                } else {
+                    self.heading.set_label(&format!("{subject} not rebuilt"));
+                    self.set_note(
+                        "The new image did not build. Nothing running was touched: the \
+                         environment runs on in its current container, as it was. The log \
+                         below has the build's end.",
+                    );
+                }
+                self.queue_fit();
+                self.end();
+                self.rebuild.set(Rebuild::Failed);
+            }
+        }
+    }
+
+    /// The swap after a build beside begins — the state's own `Building`
+    /// at its teardown, or its `Starting`: the page carries on from where
+    /// the build left it, still pinned, under a note that says so.
+    fn swap_rebuild(&self) {
+        if !self.underway.get() || !matches!(self.rebuild.get(), Rebuild::Building | Rebuild::Built)
+        {
+            return;
+        }
+        self.rebuild.set(Rebuild::Swapping);
+        self.set_note(if self.rebuild_from_baseline.get() {
+            "Switching to the project's devcontainer: the safe-mode environment stops, and the \
+             agent continues in the new one."
+        } else {
+            "Switching to the rebuilt container: the old one stops, and the agent continues in \
+             the new one."
+        });
     }
 
     /// The guest image a move is waiting on, downloading while its
@@ -1637,7 +1818,7 @@ impl StartupPage {
     }
 
     /// TASTE_PROBE_CHECK only: pose the page at a stage —
-    /// `TASTE_PROBE_STARTUP=vm|image|novm|service|place|catchup|catchup-ready|build|build-over|failed|full|full-failed|noconfig|ready` — with a few
+    /// `TASTE_PROBE_STARTUP=vm|image|novm|service|place|catchup|catchup-ready|build|build-over|failed|full|full-failed|noconfig|ready|beside|beside-built|beside-swap|beside-failed` — with a few
     /// lines in its log, since a start is a minute of a machine's life and
     /// a shot has none of it.
     #[doc(hidden)]
@@ -1879,6 +2060,75 @@ impl StartupPage {
                 self.activate(Step::Place, None);
                 self.on_state(&DevcontainerStateEvent::NoConfig, false);
                 self.activate(Step::Build, Some("the safe-mode environment"));
+            }
+            // A rebuild beside the running container, a minute and a half
+            // into a build that took four minutes and ten seconds the last
+            // time; `beside-built` the image built and waiting for the
+            // agent's turn to end; `beside-swap` the swap under way, the
+            // state's own steps carrying on from there; `beside-failed`
+            // the build failing, nothing running touched.
+            "beside" | "beside-built" | "beside-swap" | "beside-failed" => {
+                use taste_core::event::BesidePhase;
+                self.on_build_beside(&BesidePhase::Building {
+                    from_baseline: false,
+                });
+                self.expect_build(std::time::Duration::from_secs(250));
+                self.since
+                    .set(std::time::Instant::now().checked_sub(std::time::Duration::from_secs(95)));
+                let steps = [
+                    "STEP 1/9: FROM registry.fedoraproject.org/fedora:44",
+                    "--> Using cache 4f1c2a9e0b7d",
+                    "STEP 2/9: RUN dnf install -y gcc git",
+                    "--> Using cache 81d0e6b3c2aa",
+                    "STEP 3/9: RUN useradd -m dev",
+                    "--> Using cache 0c9e4d1f7a62",
+                    "STEP 4/9: RUN dnf install -y python3-pip nodejs",
+                    "Installing: nodejs-22.11.0-1.fc44.x86_64",
+                ];
+                let rest = [
+                    "STEP 5/9: COPY requirements.txt /tmp/",
+                    "STEP 6/9: RUN pip install -r /tmp/requirements.txt",
+                    "STEP 7/9: RUN npm install -g pnpm",
+                    "STEP 8/9: USER dev",
+                    "STEP 9/9: WORKDIR /workspaces/taste-ide",
+                    "COMMIT taste-img-3f8a91c2",
+                ];
+                for line in steps {
+                    self.on_build_line(line);
+                }
+                match kind {
+                    "beside-failed" => {
+                        self.on_build_line(
+                            "Error: building at STEP \"RUN dnf install -y python3-pip nodejs\": \
+                             while running runtime: exit status 1",
+                        );
+                        self.on_build_beside(&BesidePhase::Failed {
+                            reason: "podman build failed: exit status: 1 — Error: building at \
+                                     STEP \"RUN dnf install -y python3-pip nodejs\": while \
+                                     running runtime: exit status 1"
+                                .into(),
+                        });
+                    }
+                    "beside-built" | "beside-swap" => {
+                        for line in rest {
+                            self.on_build_line(line);
+                        }
+                        self.on_build_line(
+                            "built; waiting for the agent's turn to end before switching (at \
+                             most 5 min)",
+                        );
+                        self.on_build_beside(&BesidePhase::Built);
+                        if kind == "beside-swap" {
+                            self.on_state(&DevcontainerStateEvent::Building, false);
+                            self.on_build_line(
+                                "removing the previous container (taste-primary), if there is one",
+                            );
+                            self.on_state(&DevcontainerStateEvent::Starting, false);
+                            self.on_build_line("running postCreateCommand: pnpm install");
+                        }
+                    }
+                    _ => {}
+                }
             }
             // A move getting ready while its environment runs on: the
             // guest image downloading, partway; `premove-failed` is that

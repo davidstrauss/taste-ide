@@ -1276,7 +1276,7 @@ impl Editor {
                 // Except an offered startup whose work is under way, which
                 // stays until that work is over (`offer_startup`).
                 if key == offered_startup_key(&surface.env)
-                    && matches!(&surface.kind, SurfaceKind::Startup(p) if p.preparing_move())
+                    && matches!(&surface.kind, SurfaceKind::Startup(p) if p.holds_tab())
                 {
                     tabs.close_page_finish(page, false);
                     return glib::Propagation::Stop;
@@ -2794,12 +2794,14 @@ impl Editor {
     /// where it is: what its environment is doing while nothing is blocked
     /// — a move getting ready while it runs on, or one that failed and
     /// left it running where it was (David, 2026-10-29: "provide the tab,
-    /// not force a switch to it"). While the work is under way it is
-    /// pinned, its spinner in the icon's place, and cannot be closed (David:
-    /// "Don't let the tab be closed if it's busy. You can even pin it if
-    /// you want"); a failure unpins it, marked for attention, to be read
-    /// and closed. Asked again as the work goes on, it only restyles the
-    /// tab. Nothing while a start holds the strip.
+    /// not force a switch to it"), or a rebuild, from its build beside the
+    /// running container to the swap's end. While the work is under way it
+    /// is pinned, its spinner in the icon's place, and cannot be closed
+    /// (David: "Don't let the tab be closed if it's busy. You can even pin
+    /// it if you want"; `StartupPage::holds_tab`); a failure unpins it,
+    /// marked for attention, to be read and closed. Asked again as the work
+    /// goes on, it only restyles the tab. Nothing while a start holds the
+    /// strip.
     pub fn offer_startup(
         self: &Rc<Self>,
         env: &taste_core::environment::EnvironmentId,
@@ -2808,7 +2810,7 @@ impl Editor {
         if self.startup_tab.borrow().is_some() {
             return;
         }
-        let failed = page.move_failed();
+        let failed = page.offer_failed();
         let key = offered_startup_key(env);
         let existing = self.surfaces.borrow().get(&key).map(|s| s.tab.clone());
         let tab = match existing {
@@ -2829,12 +2831,8 @@ impl Editor {
                 tab
             }
         };
-        tab.set_tooltip(if failed {
-            "The environment's move failed; it runs on where it was"
-        } else {
-            "The environment getting ready to move; it runs on meanwhile"
-        });
-        let busy = page.preparing_move();
+        tab.set_tooltip(page.offer_tooltip());
+        let busy = page.holds_tab();
         tab.set_loading(busy);
         if tab.is_pinned() != busy {
             if let Some(view) = self.view_of(&tab) {
@@ -2863,6 +2861,34 @@ impl Editor {
         if let Some(tab) = tab {
             self.tabs().set_selected_page(&tab);
         }
+    }
+
+    /// Whether `page` is on a tab offered beside the others
+    /// ([`Self::offer_startup`]) rather than a start's own.
+    pub fn startup_offered(&self, page: &Rc<crate::startup::StartupPage>) -> bool {
+        self.surfaces.borrow().iter().any(|(key, s)| {
+            *key == offered_startup_key(&s.env)
+                && matches!(&s.kind, SurfaceKind::Startup(p) if Rc::ptr_eq(p, page))
+        })
+    }
+
+    /// Whether `env`'s offered startup tab is pinned, and so has no close
+    /// button; `None` when none is offered. The probe's way to say so.
+    #[doc(hidden)]
+    pub fn offered_startup_pinned(
+        &self,
+        env: &taste_core::environment::EnvironmentId,
+    ) -> Option<bool> {
+        self.surfaces
+            .borrow()
+            .get(&offered_startup_key(env))
+            .map(|s| s.tab.is_pinned())
+    }
+
+    /// The offered tab that shows `page`, closed, as a start's is once it
+    /// has lingered on ready.
+    pub fn withdraw_startup_offer(&self, page: &Rc<crate::startup::StartupPage>) {
+        self.withdraw_offered_startup(page);
     }
 
     /// The offered tab that shows `page`, closed, wherever it is.
@@ -6631,6 +6657,102 @@ mod tests {
                 editor.startup_tab.borrow().is_some(),
                 "a new start is offered"
             );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// A rebuild beside the running container is offered and pinned — no
+    /// close button — from its build through the wait for the agent's turn
+    /// and the swap, and closes once it ends, ready or failed; the file
+    /// the user is in stays selected throughout (David, 2026-12-13).
+    #[test]
+    fn a_rebuild_beside_is_pinned_until_it_ends() {
+        crate::gtk_test::on_gtk_thread("rebuild beside: no display — skipped", || {
+            use taste_core::event::{BesidePhase, DevcontainerStateEvent as S};
+            let dir = std::env::temp_dir().join(format!("taste-beside-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::languages::register();
+            let editor = super::Editor::new(taste_core::Workspace::open(dir.clone()));
+            let primary = taste_core::environment::EnvironmentId::primary();
+            editor.open_log(&primary, crate::logview::LogKind::Vm, Vec::new());
+            let log = editor.tabs().selected_page().unwrap();
+            let offered = |editor: &std::rc::Rc<super::Editor>| {
+                editor
+                    .surfaces
+                    .borrow()
+                    .get(&super::offered_startup_key(&primary))
+                    .map(|s| s.tab.clone())
+            };
+            let page = crate::startup::StartupPage::new();
+            let phases: [(&str, &dyn Fn()); 4] = [
+                ("building", &|| {
+                    page.on_build_beside(&BesidePhase::Building {
+                        from_baseline: false,
+                    })
+                }),
+                ("built, waiting for the turn", &|| {
+                    page.on_build_beside(&BesidePhase::Built)
+                }),
+                ("swapping: its teardown", &|| {
+                    page.on_state(&S::Building, false)
+                }),
+                ("swapping: the new container starting", &|| {
+                    page.on_state(&S::Starting, false)
+                }),
+            ];
+            for (phase, step) in phases {
+                step();
+                assert!(page.runs_on() || phase.starts_with("swapping"));
+                editor.offer_startup(&primary, page.clone());
+                let tab = offered(&editor).expect("offered");
+                assert!(
+                    tab.is_pinned() && tab.is_loading(),
+                    "{phase}: pinned, so it has no close button, and spinning"
+                );
+                assert!(
+                    editor.startup_tab.borrow().is_none(),
+                    "{phase}: never in front"
+                );
+                assert_eq!(editor.tabs().selected_page().as_ref(), Some(&log));
+                // A close asked of it anyway is refused.
+                editor.tabs().close_page(&tab);
+                assert!(offered(&editor).is_some(), "{phase}: still there");
+            }
+            // Ready: unpinned, and closable.
+            page.on_state(
+                &S::Running {
+                    container_id: "c".into(),
+                },
+                false,
+            );
+            page.mark_settled();
+            assert!(!page.holds_tab());
+            editor.offer_startup(&primary, page.clone());
+            let tab = offered(&editor).unwrap();
+            assert!(!tab.is_pinned() && !tab.is_loading(), "ready: closable");
+            editor.withdraw_startup_offer(&page);
+            assert!(offered(&editor).is_none(), "gone after its linger");
+
+            // A build that fails: unpinned, marked, and closable.
+            let page = crate::startup::StartupPage::new();
+            page.on_build_beside(&BesidePhase::Building {
+                from_baseline: false,
+            });
+            editor.offer_startup(&primary, page.clone());
+            assert!(offered(&editor).unwrap().is_pinned());
+            page.on_build_beside(&BesidePhase::Failed {
+                reason: "podman build failed: exit status: 1".into(),
+            });
+            assert!(page.offer_failed() && !page.holds_tab() && !page.runs_on());
+            editor.offer_startup(&primary, page.clone());
+            let tab = offered(&editor).unwrap();
+            assert!(
+                !tab.is_pinned() && tab.needs_attention(),
+                "failed: to be read"
+            );
+            editor.tabs().close_page(&tab);
+            assert!(offered(&editor).is_none(), "failed: closed when asked");
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
