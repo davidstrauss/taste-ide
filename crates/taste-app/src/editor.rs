@@ -5391,6 +5391,40 @@ impl Editor {
         self.sync_toggle_to_selection();
     }
 
+    /// A burst of files changed on disk: [`Self::on_file_changed`] for
+    /// each one a tab has open, and nothing for the rest. The open tabs are
+    /// a handful and the burst can be tens of thousands, so the tabs'
+    /// paths are gathered once and each changed path costs one lookup —
+    /// asking every path of a 28,126-file burst the whole question held the
+    /// main thread 207 ms (2026-12-14).
+    pub fn on_files_changed(self: &Rc<Self>, paths: &[PathBuf]) {
+        let open: std::collections::HashSet<PathBuf> = {
+            let pages = self.pages.borrow();
+            let surfaces = self.surfaces.borrow();
+            pages
+                .keys()
+                .cloned()
+                .chain(surfaces.iter().filter_map(|(key, surface)| {
+                    match &surface.kind {
+                        SurfaceKind::View(_) => key
+                            .to_str()
+                            .and_then(|key| key.strip_prefix("view:"))
+                            .map(PathBuf::from),
+                        _ => None,
+                    }
+                }))
+                .collect()
+        };
+        if open.is_empty() {
+            return;
+        }
+        for path in paths {
+            if open.contains(path) {
+                self.on_file_changed(path);
+            }
+        }
+    }
+
     /// A file changed on disk (agent, container build, terminal). Clean
     /// buffers reload in place; dirty buffers are flagged, never clobbered.
     /// The disk is read BEFORE deciding anything: our own saves echo back

@@ -4689,9 +4689,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         }) {
                             refresh_tasks_for_events();
                         }
-                        for path in &paths {
-                            editor.on_file_changed(path);
-                        }
+                        editor.on_files_changed(&paths);
                         filetree.on_git_status_changed();
                         semantic_keeper.schedule_refresh();
                         // The dots are the USER's uncommitted files, read
