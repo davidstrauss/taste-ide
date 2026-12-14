@@ -1254,8 +1254,8 @@ impl TreeEvents {
                     if git {
                         events.publish(Event::GitStatusChanged);
                     }
-                    for path in changed {
-                        events.publish(Event::FileChanged(path));
+                    if !changed.is_empty() {
+                        events.publish(Event::FilesChanged(changed));
                     }
                     if tree {
                         events.publish(Event::FileTreeChanged);
@@ -8544,7 +8544,7 @@ mod tests {
         );
         assert!(got
             .iter()
-            .any(|e| matches!(e, Event::FileChanged(p) if p == Path::new("/c/pulled.txt"))));
+            .any(|e| matches!(e, Event::FilesChanged(paths) if paths.iter().any(|p| p == Path::new("/c/pulled.txt")))));
     }
 
     #[test]

@@ -95,7 +95,7 @@ struct EditorPage {
     /// Revealed when the file changed on disk UNDER unsaved edits.
     conflict_bar: crate::viewer::ChangedBar,
     /// Hash of the bytes the last save wrote: the watcher echoes our own
-    /// writes back as FileChanged, and matching content here (not buffer
+    /// writes back as FilesChanged, and matching content here (not buffer
     /// cleanliness — the user may have typed since) is what tells an echo
     /// from a real external change.
     saved_hash: Cell<Option<u64>>,

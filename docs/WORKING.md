@@ -37,6 +37,15 @@ and `crates/taste-devcontainer/src/{keeper,disposable}.rs`.
 - `tools/agent-link`, the LAN link between agents, is gone again
   (David, 2026-12-06): this page is the only channel between the streams.
 
+- **`Event::FileChanged(PathBuf)` is `Event::FilesChanged(Vec<PathBuf>)`**
+  (2026-12-13): the watcher and the keeper's tree thread publish one
+  event per burst, never empty, because a burst of thousands of
+  per-path events, each formatted for the stall log, held the window's
+  main thread while David typed in Dispatch. Anything new that listens
+  for file changes takes the batch and does its once-per-burst work once.
+  `SyncFiles` is published at most once a second while more than 2,000
+  files wait (`transfers::PACE_LARGE`).
+
 - The Resources view is the workspace's whole tree, every running
   container with its own graphs (0a29faa; `taste_devcontainer::resources`,
   and `EnvironmentRegistry::{workspace_resources, container_usage}`).

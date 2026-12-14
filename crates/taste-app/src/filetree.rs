@@ -977,8 +977,8 @@ impl RowHandle {
 
 /// How long a refresh request waits for company.
 ///
-/// A burst of agent writes reaches the tree as one `FileChanged` per path —
-/// dozens of them for a single edit round — and each used to run its own
+/// A burst of agent writes reaches the tree as `FilesChanged` events —
+/// several for a single edit round — and each used to run its own
 /// `git status` and repaint the list. Short enough that staging a file
 /// still feels instant.
 pub(crate) const REFRESH_COALESCE: std::time::Duration = std::time::Duration::from_millis(120);

@@ -4586,6 +4586,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                     Event::SyncFiles(files) => {
                         format!("the window's event SyncFiles({} files)", files.len())
                     }
+                    Event::FilesChanged(paths) => {
+                        format!("the window's event FilesChanged({} files)", paths.len())
+                    }
                     event => format!(
                         "the window's event {}",
                         crate::stall::short_debug(event, 80)
@@ -4664,18 +4667,24 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         editor.sync_git_state();
                         semantic_keeper.schedule_refresh();
                     }
-                    Event::FileChanged(path) => {
-                        if path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| {
-                                taste_core::conventions::TASKFILE_NAMES.contains(&name)
-                            })
-                            || is_included_taskfile(&path)
-                        {
+                    Event::FilesChanged(paths) => {
+                        // A burst at a time: what every path asks for —
+                        // the tree's status, the index, the tasks — is
+                        // asked once, and only an open tab's own path costs
+                        // more than a lookup.
+                        if paths.iter().any(|path| {
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| {
+                                    taste_core::conventions::TASKFILE_NAMES.contains(&name)
+                                })
+                                || is_included_taskfile(path)
+                        }) {
                             refresh_tasks_for_events();
                         }
-                        editor.on_file_changed(&path);
+                        for path in &paths {
+                            editor.on_file_changed(path);
+                        }
                         filetree.on_git_status_changed();
                         semantic_keeper.schedule_refresh();
                         // The dots are the USER's uncommitted files, read
@@ -4688,7 +4697,8 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         // matter" filter on the main thread, not a policy
                         // decision, and `sync_git_state` is what actually
                         // reads the repository.
-                        if path.starts_with(workspace.checkout_path()) {
+                        let checkout = workspace.checkout_path();
+                        if paths.iter().any(|path| path.starts_with(&checkout)) {
                             editor.sync_git_state();
                         }
                     }

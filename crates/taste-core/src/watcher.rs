@@ -4,7 +4,7 @@
 //! the IDE must reflect immediately. This watcher turns raw notify events
 //! into debounced, deduplicated bus events:
 //!
-//! - content modifications → [`Event::FileChanged`] per path
+//! - content modifications → one [`Event::FilesChanged`] a burst
 //! - create/remove/rename → one [`Event::FileTreeChanged`]
 //! - anything under `.git/` → [`Event::GitStatusChanged`] (an agent's
 //!   `git commit` shows up in the tree like our own)
@@ -319,8 +319,8 @@ fn debounce_loop(
         if structural {
             events.publish(Event::FileTreeChanged);
         }
-        for path in changed {
-            events.publish(Event::FileChanged(path));
+        if !changed.is_empty() {
+            events.publish(Event::FilesChanged(changed.into_iter().collect()));
         }
     }
 }
@@ -396,7 +396,7 @@ mod tests {
         let mut seen = false;
         while std::time::Instant::now() < deadline && !seen {
             match rx.try_recv() {
-                Ok(Event::FileChanged(_)) | Ok(Event::FileTreeChanged) => seen = true,
+                Ok(Event::FilesChanged(_)) | Ok(Event::FileTreeChanged) => seen = true,
                 _ => std::thread::sleep(Duration::from_millis(50)),
             }
         }
@@ -423,7 +423,9 @@ mod tests {
         let mut seen = false;
         while std::time::Instant::now() < deadline && !seen {
             match rx.try_recv() {
-                Ok(Event::FileChanged(path)) if path.ends_with("b.txt") => seen = true,
+                Ok(Event::FilesChanged(paths)) if paths.iter().any(|p| p.ends_with("b.txt")) => {
+                    seen = true
+                }
                 Ok(Event::FileTreeChanged) => {} // the mkdir itself
                 _ => std::thread::sleep(Duration::from_millis(50)),
             }
@@ -436,7 +438,7 @@ mod tests {
         // Write-temp-then-rename is how careful tools save — editors, and
         // the agent's own file writes. The rename is a STRUCTURAL event, so
         // this used to publish FileTreeChanged alone and leave every open
-        // buffer stale. FileChanged for the renamed-onto path is the fix.
+        // buffer stale. FilesChanged naming the renamed-onto path is the fix.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         let temp = dir.path().join("a.txt.tmp");
@@ -452,7 +454,9 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             match rx.try_recv() {
-                Ok(Event::FileChanged(path)) if path.ends_with("a.txt") => break,
+                Ok(Event::FilesChanged(paths)) if paths.iter().any(|p| p.ends_with("a.txt")) => {
+                    break
+                }
                 Ok(_) => {}
                 Err(_) => {
                     assert!(
@@ -470,7 +474,9 @@ mod tests {
         let deadline = std::time::Instant::now() + within;
         while std::time::Instant::now() < deadline {
             match rx.try_recv() {
-                Ok(Event::FileChanged(path)) if path.ends_with(name) => return true,
+                Ok(Event::FilesChanged(paths)) if paths.iter().any(|p| p.ends_with(name)) => {
+                    return true
+                }
                 Ok(_) => {}
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
@@ -534,7 +540,9 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             match rx.try_recv() {
-                Ok(Event::FileChanged(path)) if path.ends_with("a.txt") => break,
+                Ok(Event::FilesChanged(paths)) if paths.iter().any(|p| p.ends_with("a.txt")) => {
+                    break
+                }
                 Ok(Event::FileTreeChanged) => break, // some backends report create
                 Ok(_) => {}
                 Err(_) => {

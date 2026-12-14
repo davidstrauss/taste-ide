@@ -353,9 +353,14 @@ pub enum Event {
     /// The payload is kept opaque here; `taste-acp` defines the rich type
     /// and the UI downcasts via the session registry.
     AgentSessionUpdate { session_id: String },
-    /// A file's *content* changed on disk outside the editor (agent edit,
-    /// container build, terminal). Editors reload clean buffers in place.
-    FileChanged(PathBuf),
+    /// Files whose *content* changed on disk outside the editor (agent
+    /// edit, container build, terminal), a watcher's whole burst in one:
+    /// editors reload clean buffers in place. One event a path once
+    /// flooded the window's main thread with thousands while a sync wrote
+    /// a checkout's files, each labelled, looked up, and handled alone,
+    /// and typing in Dispatch lagged behind them (busybar-sidecar,
+    /// 2026-12-13). Never empty.
+    FilesChanged(Vec<PathBuf>),
     /// Files were created, removed, or renamed: the tree's structure is
     /// stale and needs a rebuild.
     FileTreeChanged,
@@ -545,7 +550,7 @@ impl Event {
             | Event::FlatpakState(_)
             | Event::FlatpakLog(_)
             | Event::AgentSessionUpdate { .. }
-            | Event::FileChanged(_)
+            | Event::FilesChanged(_)
             | Event::FileTreeChanged
             | Event::OpenFileRequested { .. }
             | Event::ShowDevcontainerLog
