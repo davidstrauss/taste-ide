@@ -1702,6 +1702,9 @@ fn sync_primary_peer_pass(
                 mirrored: true,
                 ..PeerSync::default()
             };
+            if let Some(transfers) = transfers {
+                transfers.settle_except(&submodules);
+            }
             sync_submodules(
                 &git, peer, vm, keys, files, path, resolve, on_send, say, transfers, &look.subs,
                 &mut sync,
@@ -2114,7 +2117,11 @@ fn sync_primary_peer_pass(
     // a new submodule commit in Personal with the submodule not yet given
     // it, warned about as missing until something else set off another
     // pass (2026-10-06: "I shouldn't see this error while the env
-    // builds").
+    // builds"). This repository's own files are done with first, so the
+    // tree stops marking them while its submodules' passes run.
+    if let Some(transfers) = transfers {
+        transfers.settle_except(&submodules);
+    }
     sync_submodules(
         &git, peer, vm, keys, files, path, resolve, on_send, say, transfers, &look.subs, &mut sync,
     );
@@ -2197,6 +2204,11 @@ fn sync_submodules(
             &within,
             scoped.as_ref(),
         );
+        // Its files, its own submodules' among them, are done with as its
+        // pass ends, whatever it came to.
+        if let Some(scoped) = &scoped {
+            scoped.settle();
+        }
         match inner {
             Ok(inner) => {
                 sync.sent += inner.sent;

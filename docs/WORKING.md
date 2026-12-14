@@ -627,9 +627,15 @@ inside the Flatpak, confined when held). Keep any new host git on
     launches. A skipped pass says "unchanged on both sides since the last
     pass". The simulation runs one pass in three, and its final check,
     with no skip (`peer::full_passes`), and ends each schedule with edits
-    made while no IDE runs (`edited_while_closed`). On busybar, at 100 ms a trip, a
-    quiet pass went from 26.8 s to 12.2 s; what is left is mostly the
-    look's own snapshot.
+    made while no IDE runs (`edited_while_closed`). On busybar, at 100 ms
+    a trip, a quiet pass went from 26.8 s to 12.2 s; what is left is
+    mostly the look's own snapshot.
+  - The transfers the file tree marks settle per repository
+    (`Transfers::settle_except`, and a submodule's scoped `settle`): a
+    repository's own files as its pass ends, before its submodules'
+    passes, and each submodule's as its pass returns, rather than all at
+    the end of the whole pass. A scoped settle that takes nothing out
+    publishes nothing.
 
 **For every stream, 2026-12-12:** safe mode restricts no writes, the
 user's or the agent's: `policy::write_allowed(root, path)` takes no mode,

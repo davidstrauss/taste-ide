@@ -245,11 +245,33 @@ impl Transfers {
     }
 
     /// A pass ended: what came down has landed, and anything still waiting
-    /// had nothing to move.
+    /// had nothing to move. Only what is under this handle's scope: a
+    /// submodule's pass settles its own files as it ends, the next
+    /// submodule's still to come, rather than all of them waiting for the
+    /// last of 28 repositories.
     pub fn settle(&self) {
+        self.settle_except(&[]);
+    }
+
+    /// This handle's repository's own pass ended, its submodules' passes
+    /// still to come: what is under its scope settles, but for what is
+    /// inside the submodules at `subs` (each named from this handle's
+    /// scope), which their own passes settle.
+    pub fn settle_except(&self, subs: &[PathBuf]) {
         let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
-        let files = std::mem::take(&mut inner.files);
+        let subs: Vec<PathBuf> = subs.iter().map(|sub| self.scope.join(sub)).collect();
+        let (files, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut inner.files)
+            .into_iter()
+            .partition(|(path, _)| {
+                path.starts_with(&self.scope) && !subs.iter().any(|sub| path.starts_with(sub))
+            });
+        inner.files = kept;
+        // The whole pass's settle is always said, so a set that went stale
+        // is put right; a repository's within it only when it took
+        // something out, so a pass of 28 quiet ones publishes nothing more.
+        let whole = self.scope.as_os_str().is_empty() && subs.is_empty();
+        let any = !files.is_empty();
         // What was coming down came down with the pass, whether or not the
         // fetch was big enough to report on; what was going up moved only
         // if it was sent.
@@ -260,7 +282,9 @@ impl Transfers {
         }
         inner.fetch_since = None;
         inner.landed.retain(|_, (_, at)| at.elapsed() < ECHO);
-        self.publish(&mut inner);
+        if whole || any {
+            self.publish(&mut inner);
+        }
     }
 
     fn publish(&self, inner: &mut Inner) {
@@ -438,6 +462,33 @@ mod tests {
         assert_eq!(set[Path::new("README.md")].fraction, None);
         sub.sending(Path::new("src/y.rs"), 1, 2);
         assert!(settled(&rx).contains_key(Path::new("ext/lib/src/y.rs")));
+    }
+
+    /// Each repository's files settle as its own pass ends: the parent's
+    /// before its submodules' passes, and a submodule's when its pass
+    /// returns, while the next submodule's still wait.
+    #[test]
+    fn each_repository_settles_as_its_pass_ends() {
+        let events = EventBus::new();
+        let rx = events.subscribe();
+        let transfers = Transfers::new(events);
+        for path in ["README.md", "ext/lib/src/x.rs", "ext/other/y.rs"] {
+            transfers.changed(Path::new(path), false);
+        }
+        let subs = [PathBuf::from("ext/lib"), PathBuf::from("ext/other")];
+        transfers.settle_except(&subs);
+        let set = settled(&rx);
+        assert!(!set.contains_key(Path::new("README.md")), "{set:?}");
+        assert_eq!(set.len(), 2, "{set:?}");
+        transfers.within(&subs[0]).settle();
+        let set = settled(&rx);
+        assert_eq!(
+            set.keys().collect::<Vec<_>>(),
+            [Path::new("ext/other/y.rs")],
+            "the next submodule's still wait"
+        );
+        transfers.within(&subs[1]).settle();
+        assert!(settled(&rx).is_empty());
     }
 
     /// What comes down wears the fetch's progress, said to be shared, and

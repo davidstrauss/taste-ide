@@ -223,3 +223,16 @@ The first two passes after the change pay for two prints each, and the
 marks then last across launches. What a skipped pass still costs is the
 look, about 0.3 s a repository at this latency, most of it the snapshot's
 `read-tree` and `add` in the checkout.
+
+### Each repository's transfers settle with its pass
+
+The file tree's rings and arrows (`taste_devcontainer::transfers`) were
+cleared once, when the whole pass ended. In a pass over 28 repositories a
+file in the parent that had long since crossed kept its ring until the
+last submodule was done. Each repository now settles what is its own as
+its own pass ends: the parent before its submodules' passes start
+(`Transfers::settle_except`, which leaves the submodules' files to them),
+and each submodule, its own submodules with it, when its pass returns.
+The whole pass's settle stays at the end, for anything that changed
+meanwhile, and a repository's settle that takes nothing out publishes
+nothing, so a quiet pass sends no more sets than before.
