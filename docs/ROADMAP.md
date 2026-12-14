@@ -247,9 +247,57 @@ If A proves frictional in practice, C is the principled retreat, not B.
 Do not ship C without settling the trust question explicitly — it is a
 design change, not a fix.
 
+## Agents hold their project's credential, and outlive the window (approved 2026-12-13)
+
+David, 2026-12-13: "I mostly want long-running stuff to keep going and
+survive an IDE detach/reattach. However, I think we should consider just
+giving agents their credentials: Claude Code is already super sandboxed
+for its creds (basically billing only); I want Claude Code remote to
+work" — and then: "I want you to do this change as an approved thing in
+the backlog."
+
+What is approved:
+
+- **An agent holds its project's own Claude credential** — the one the
+  user provisioned to the project (`anthropic.json`), never one read
+  from the machine; "Credentials are the project's" stands unchanged. It
+  reaches Anthropic directly, so it keeps working with no window and no
+  host-side process up, and Claude Code's remote features, which need a
+  real login, work. This supersedes "Agent hardening → 1. The agent
+  should hold no credentials" below for Claude Code; what the auth proxy
+  did besides holding the credential (per-environment spend, the Plan
+  gauge and Utilization tab, the custom-model route, per-environment
+  revocation) is kept, replaced, or dropped as the design decides, each
+  one said.
+- **Long-running work survives the window going and coming back.** An
+  always-on proxy in the VM, beside the agents, is what every agent
+  talks to for what it gets from the IDE — its MCP tools, filesystem
+  mediation, permissions, questions. While the IDE is reachable it
+  forwards; while it is not, it answers as a surrogate wherever it can
+  and logs what it did, for the window to show on its return. A close is
+  a disconnect and an open a connect: no handover, no stand-down, no
+  drain, and no second auth proxy over a shared placeholder file (the
+  handover cost a close 20 s of waiting, and its mark 30 s more, on
+  2026-12-13; the two proxies lost a running agent's placeholder the
+  same day).
+- **No credential of the user's machine enters the VM**, as before; what
+  enters is the project's, provisioned for that purpose.
+
+The design is [spikes/always-served.md](spikes/always-served.md): the
+surrogate table, the credential's path into the VM, what each credential
+kind can reach if it leaks and how it is revoked, the changes this makes
+to CLAUDE.md, ARCHITECTURE, and ENVIRONMENTS → "Isolation", and the
+batches, the first the one that removes the most waiting at close. Its
+open questions are David's to settle before the batches that depend on
+them.
+
 ## Agent hardening (queued)
 
 ### 1. The agent should hold no credentials (auth proxy) — now Phase 1 of the multi-environment program
+
+> **Superseded for Claude Code, 2026-12-13:** agents hold their project's
+> credential — see "Agents hold their project's credential, and outlive
+> the window" above. What follows is the record of the proxy as built.
 
 > **Status: ON BY DEFAULT — verified live 2026-08-31.** The user
 > provisioned a `claude setup-token` credential and the live round-trip
