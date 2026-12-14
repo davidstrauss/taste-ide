@@ -2347,6 +2347,10 @@ impl Editor {
                 // is the theme's faintest grey, and the caret would move.
                 crate::palette::highlight_range(buffer.upcast_ref(), &start, &end);
                 page.view.scroll_to_iter(&mut start, 0.2, false, 0.0, 0.0);
+                // The source scrolled alone, under a preview that stayed
+                // where it was (David, 2026-12-13: "Choosing these doesn't
+                // jump to the right spot in the MD preview").
+                self.reveal_in_preview(path, &page, *line);
             }
             crate::results::Target::PdfPage { page } => {
                 if let Some(surface) = self.selected_surface() {
