@@ -1635,3 +1635,49 @@ async fn a_request_held_past_the_hold_fails_with_how_long_it_waited() {
         .unwrap()
         .contains("could not be reached for"));
 }
+
+/// The window's proxy and the keeper's share one file. Each once wrote only
+/// what it held, so a placeholder the other minted for a running agent was
+/// written out of the file, and the next proxy refused that agent; and a
+/// spawn that attached to a running agent kept its unused placeholder,
+/// counted against the environment's cap like a live one (2026-12-13).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_proxies_over_one_file_keep_each_others_placeholders() {
+    let upstream = start_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state/placeholders.json");
+    let key = || Arc::new(StaticKey::api_key("real"));
+    let window = AuthProxy::spawn(upstream.uri(), key()).unwrap();
+    window.keep_placeholders(path.clone());
+    let keeper = AuthProxy::spawn(upstream.uri(), key()).unwrap();
+    keeper.keep_placeholders(path.clone());
+
+    let wait_for = |want: &str, not: Option<&str>| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if text.contains(want) && not.is_none_or(|not| !text.contains(not)) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{text}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let running = keeper.issue_placeholder("primary");
+    wait_for(&running, None);
+    // The window learns of it from the file, though it read the file
+    // before the keeper minted it.
+    assert!(window.honours(&running));
+    // The window's own write keeps the keeper's.
+    let unused = window.issue_placeholder("primary");
+    wait_for(&unused, None);
+    wait_for(&running, None);
+    // An attach gives its unused one back, and it stays gone though the
+    // keeper's next write still holds it.
+    window.withdraw_placeholder(&unused);
+    wait_for(&running, Some(&unused));
+    assert!(!window.honours(&unused));
+    let later = keeper.issue_placeholder("primary");
+    wait_for(&later, None);
+    assert!(window.honours(&running));
+}

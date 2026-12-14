@@ -22,7 +22,11 @@
 //! **What is kept**: the newest [`KEPT_PER_ENVIRONMENT`] per environment,
 //! by the order they were minted in. An agent spends with the placeholder
 //! of its last start; older ones belong to agents that a later start
-//! replaced. A placeholder revoked is dropped from the file with it.
+//! replaced. A start that attaches to an agent already running mints none
+//! that stays: it withdraws the one it minted
+//! (`Handle::withdraw_placeholder`). A placeholder revoked is dropped from
+//! the file with it. The window's proxy and the keeper's share the file,
+//! so each write takes in what the other wrote first.
 
 use std::path::{Path, PathBuf};
 
@@ -32,7 +36,9 @@ use serde::{Deserialize, Serialize};
 use crate::proxy::Route;
 
 /// How many of an environment's placeholders the file keeps.
-pub const KEPT_PER_ENVIRONMENT: usize = 16;
+/// Generous, since what a placeholder costs to keep is a line of a file,
+/// and what one dropped too soon costs is a running agent refused.
+pub const KEPT_PER_ENVIRONMENT: usize = 64;
 
 const VERSION: u32 = 1;
 
@@ -132,12 +138,13 @@ mod tests {
     /// the file is its owner's alone and read back as written.
     #[test]
     fn the_newest_are_kept_privately() {
-        let mut all: Vec<Kept> = (0..20).map(|n| kept("a", n)).collect();
+        let minted = KEPT_PER_ENVIRONMENT as u64 + 4;
+        let mut all: Vec<Kept> = (0..minted).map(|n| kept("a", n)).collect();
         all.push(kept("b", 3));
         let kept_now = pruned(all);
         assert_eq!(kept_now.len(), KEPT_PER_ENVIRONMENT + 1);
         assert_eq!(kept_now[0].n, 3);
-        assert_eq!(kept_now.last().unwrap().n, 19);
+        assert_eq!(kept_now.last().unwrap().n, minted - 1);
         assert!(kept_now.iter().any(|k| k.env == "b"));
         assert!(!kept_now.iter().any(|k| k.env == "a" && k.n < 4));
 

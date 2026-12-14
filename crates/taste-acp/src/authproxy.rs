@@ -229,6 +229,15 @@ pub fn honours(token: &str) -> bool {
     handle().is_some_and(|handle| handle.honours(token))
 }
 
+/// Give back placeholder `token`, minted for a spawn that attached to an
+/// agent already running rather than starting one
+/// (`taste_authproxy::Handle::withdraw_placeholder`).
+pub fn withdraw(token: &str) {
+    if let Some(handle) = handle() {
+        handle.withdraw_placeholder(token);
+    }
+}
+
 /// The custom model this project was provisioned with, if it was.
 ///
 /// A pure read, safe from the GTK thread, and free of the server's key —

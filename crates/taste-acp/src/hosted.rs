@@ -62,6 +62,9 @@ pub(crate) struct Hosting {
 pub(crate) struct HostedSession {
     pub ready: tokio::sync::oneshot::Receiver<Result<Hosting, String>>,
     pub go: tokio::sync::oneshot::Sender<()>,
+    /// The auth proxy's placeholder minted for this start, if any: given
+    /// back when the start attaches to an agent already running instead.
+    pub minted: Option<String>,
 }
 
 /// What the client keeps: enough to stop its agent on purpose.
@@ -165,7 +168,11 @@ pub(crate) fn connect(
     ));
     (
         agent_client_protocol::DynConnectTo::new(lines),
-        HostedSession { ready, go },
+        HostedSession {
+            ready,
+            go,
+            minted: None,
+        },
         handle,
     )
 }

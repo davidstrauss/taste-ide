@@ -772,12 +772,19 @@ impl AgentClient {
                 )
             }
             Transport::Hosted { host, start } => {
-                let (agent, session, handle) = crate::hosted::connect(
+                let (agent, mut session, handle) = crate::hosted::connect(
                     host,
                     start,
                     resume_session.clone(),
                     hosted_exit.clone(),
                 );
+                // The placeholder this spawn minted, which an attach to an
+                // agent already running gives back (`run_session`).
+                session.minted = spec
+                    .env
+                    .iter()
+                    .find(|(key, _)| key == "ANTHROPIC_AUTH_TOKEN")
+                    .map(|(_, token)| token.clone());
                 (agent, Some(session), Some(handle))
             }
         };
@@ -1346,6 +1353,11 @@ async fn run_session(
     if let Some(hosting) = hosting {
         match hosting.ready.await {
             Ok(Ok(found)) if found.attached => {
+                // The agent spends with the placeholder of its own start;
+                // the one minted for this spawn is nobody's.
+                if let Some(minted) = &hosting.minted {
+                    crate::authproxy::withdraw(minted);
+                }
                 return attach_session(
                     &connection,
                     found.answer,

@@ -379,12 +379,59 @@ struct Keeping {
     generation: AtomicU64,
     /// The generation last written. Taken alone.
     written: Mutex<u64>,
+    /// Placeholders this proxy revoked or withdrew: never taken back in
+    /// from the file, which another process may still be writing them to.
+    /// Taken alone.
+    dropped: Mutex<std::collections::HashSet<String>>,
+    /// When the file was last read for a placeholder this proxy did not
+    /// know. Taken alone.
+    reread: Mutex<Option<std::time::Instant>>,
 }
 
 impl ProxyState {
     fn issued_for(&self, token: &str) -> Option<Issued> {
         self.load_kept();
+        if let Some(issued) = self.tokens.lock().ok()?.get(token).cloned() {
+            return Some(issued);
+        }
+        // Not this process's, and not in the file when it was first read:
+        // the window and the keeper each run a proxy over the one file, so
+        // one may have minted it since. Read again, at most once a second,
+        // since an unknown token is also what a stranger presents.
+        let keeping = self.keeping()?;
+        {
+            let mut reread = keeping.reread.lock().ok()?;
+            if reread.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
+                return None;
+            }
+            *reread = Some(std::time::Instant::now());
+        }
+        self.merge_file(&keeping);
         self.tokens.lock().ok()?.get(token).cloned()
+    }
+
+    /// Take into memory what the file holds that this proxy has not
+    /// dropped itself.
+    fn merge_file(&self, keeping: &Keeping) {
+        let file = crate::placeholders::load(&keeping.path);
+        let dropped = keeping
+            .dropped
+            .lock()
+            .map(|dropped| dropped.clone())
+            .unwrap_or_default();
+        if let Ok(mut tokens) = self.tokens.lock() {
+            for kept in file {
+                if dropped.contains(&kept.token) {
+                    continue;
+                }
+                self.counter.fetch_max(kept.n + 1, Ordering::Relaxed);
+                tokens.entry(kept.token).or_insert(Issued {
+                    env: kept.env,
+                    route: kept.route,
+                    n: kept.n,
+                });
+            }
+        }
     }
 
     fn keeping(&self) -> Option<Arc<Keeping>> {
@@ -424,6 +471,13 @@ impl ProxyState {
             return;
         };
         self.load_kept();
+        // What another process wrote since this one read the file goes
+        // back out with this write, rather than being written over: the
+        // window's proxy and the keeper's share the file, and each once
+        // wrote only its own, so a placeholder the other had minted for a
+        // running agent was lost, and its next request refused
+        // (2026-12-13).
+        self.merge_file(&keeping);
         let Some((generation, all)) = self.tokens.lock().ok().map(|tokens| {
             (
                 keeping.generation.load(Ordering::SeqCst),
@@ -834,6 +888,8 @@ impl Handle {
                 loaded: Mutex::new(false),
                 generation: AtomicU64::new(0),
                 written: Mutex::new(0),
+                dropped: Mutex::new(std::collections::HashSet::new()),
+                reread: Mutex::new(None),
             }));
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -894,10 +950,51 @@ impl Handle {
     pub fn revoke(&self, env_id: &str) {
         self.state.load_kept();
         let keeping = self.state.keeping();
+        if let Some(keeping) = &keeping {
+            self.state.merge_file(keeping);
+        }
+        let mut gone = Vec::new();
         if let Ok(mut tokens) = self.state.tokens.lock() {
-            tokens.retain(|_, issued| issued.env != env_id);
+            tokens.retain(|token, issued| {
+                let keep = issued.env != env_id;
+                if !keep {
+                    gone.push(token.clone());
+                }
+                keep
+            });
             if let Some(keeping) = &keeping {
                 keeping.generation.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if let Some(keeping) = &keeping {
+            if let Ok(mut dropped) = keeping.dropped.lock() {
+                dropped.extend(gone);
+            }
+        }
+        self.state.kept_changed();
+    }
+
+    /// Take back one placeholder that no agent holds: minted for a spawn
+    /// that attached to an agent already running instead, which spends
+    /// with the placeholder of its own start. Kept, each of those counted
+    /// against the environment's [`crate::placeholders::KEPT_PER_ENVIRONMENT`]
+    /// like a live one, and a day of relaunches pushed the running agent's
+    /// own out of the file, so the next window refused its every request
+    /// (2026-12-13).
+    pub fn withdraw_placeholder(&self, token: &str) {
+        self.state.load_kept();
+        let keeping = self.state.keeping();
+        if let Ok(mut tokens) = self.state.tokens.lock() {
+            if tokens.remove(token).is_none() {
+                return;
+            }
+            if let Some(keeping) = &keeping {
+                keeping.generation.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if let Some(keeping) = &keeping {
+            if let Ok(mut dropped) = keeping.dropped.lock() {
+                dropped.insert(token.to_string());
             }
         }
         self.state.kept_changed();
