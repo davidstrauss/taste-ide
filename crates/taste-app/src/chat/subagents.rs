@@ -38,7 +38,11 @@
 //!   `<task-notification>` message the model gets is not sent, live or
 //!   replayed. What is known instead is that the adapter holds a turn open
 //!   until every subagent it started has ended, so one still unreported
-//!   when its turn ends has ENDED, and how is not known;
+//!   when its turn ends has ENDED, and how is not known. A message steered
+//!   into a held turn (`_session/steering`) is answered inside it, and the
+//!   hold is taken up again after; what settles a held turn early is a
+//!   cancel (Stop, so `Stopped`) or a new `session/prompt`, which this
+//!   client never sends while a turn runs;
 //! - an older adapter's replay did send the `<task-notification>` message,
 //!   which names the launch (`<tool-use-id>`) and how it ended, and it is
 //!   read here when it does.

@@ -55,6 +55,15 @@ to the request it withdrew.
 so a test can watch a long-running command while it runs — the case the
 console's Kill button exists for. "/termstatus ID" and "/termrelease ID"
 finish the job afterwards.
+
+With FAKE_AGENT_STEERING=1 in its environment the agent advertises the
+steering extension in initialize's `_meta`, as the pinned Claude adapter
+does, and answers `_session/steering`. "/hold" starts a turn that does not
+end on its own, as a turn the adapter holds open for background subagents:
+a steer into it is answered `injected`, streams "steered <texts>", and ends
+the turn. "/norun" starts one whose steer finds the turn already over, as
+one that ended just as the message went: the steer is answered
+`promptRequired`, and the turn ends after it.
 """
 import json
 import time
@@ -176,6 +185,11 @@ def take_back(method, params):
 # Sessions the agent has lost ("/die", "/forget") until a resume.
 lost = set()
 
+# Whether this agent advertises steering, and the turn held open for a steer
+# ("/hold", "/norun"): its session, its request id, and which verb held it.
+steering = os.environ.get("FAKE_AGENT_STEERING") == "1"
+held = None
+
 while True:
     line = sys.stdin.readline()
     if not line:
@@ -194,14 +208,49 @@ while True:
 
     if method == "initialize":
         client_capabilities.update(msg.get("params", {}).get("clientCapabilities", {}))
-        respond(req_id, {
+        answer = {
             "protocolVersion": 1,
             "agentCapabilities": {
                 "loadSession": True,
                 "sessionCapabilities": {"resume": {}},
             },
             "authMethods": [],
+        }
+        if steering:
+            answer["_meta"] = {"steering": {"supported": True}}
+        respond(req_id, answer)
+    elif method == "_session/steering":
+        texts = [b.get("text", "") for b in msg["params"].get("prompt", [])
+                 if b.get("type") == "text"]
+        idle = (msg["params"].get("_meta") or {}).get("steering", {}).get("idleBehavior")
+        if held is None or held[2] == "/norun":
+            if idle == "promptRequired":
+                respond(req_id, {"outcome": "promptRequired", "reason": "noRunningTurn"})
+            else:
+                respond(req_id, {"outcome": "startedNewTurn"})
+            if held is not None:
+                session_id, turn, _ = held
+                held = None
+                notify("session/update", {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "norun done"},
+                    },
+                })
+                respond(turn, {"stopReason": "end_turn"})
+            continue
+        session_id, turn, _ = held
+        held = None
+        respond(req_id, {"outcome": "injected"})
+        notify("session/update", {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "steered " + " | ".join(texts)},
+            },
         })
+        respond(turn, {"stopReason": "end_turn"})
     elif method == "session/new":
         respond(req_id, {
             "sessionId": "sess-1",
@@ -256,6 +305,10 @@ while True:
             continue
         if prompt.startswith("/echo "):
             reply("echo " + " | ".join(texts))
+            continue
+        # A turn that waits for a steer to end it.
+        if prompt in ("/hold", "/norun"):
+            held = (session_id, req_id, prompt)
             continue
         # A turn that takes a while, for a prompt to be sent during.
         if prompt.startswith("/slow "):

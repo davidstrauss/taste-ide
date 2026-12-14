@@ -42,7 +42,8 @@ async fn full_session_roundtrip() {
             SessionEvent::QueuedDropped { count } => format!("QueuedDropped({count})"),
             SessionEvent::TurnCancelled => "TurnCancelled".to_string(),
             SessionEvent::QueuedWithdrawn { ids } => format!("QueuedWithdrawn({ids:?})"),
-            SessionEvent::QueuedTaken { ids } => format!("QueuedTaken({ids:?})"),
+            SessionEvent::Steered { id } => format!("Steered({id:?})"),
+            SessionEvent::SteerDeclined { id } => format!("SteerDeclined({id:?})"),
             SessionEvent::QueuedHandedOver { ids } => format!("QueuedHandedOver({ids:?})"),
             SessionEvent::Ready { .. } => unreachable!(),
             SessionEvent::Permission { .. } => "Permission".to_string(),
@@ -574,6 +575,8 @@ async fn a_prompt_sent_during_a_turn_goes_after_it_with_a_note() {
         next_event(&client).await,
         SessionEvent::Ready { .. }
     ));
+    // An agent that does not steer: what is sent during a turn waits.
+    assert!(!client.steers());
 
     async fn replies(client: &AgentClient, turns: usize) -> Vec<String> {
         let mut said = Vec::new();
@@ -756,4 +759,150 @@ async fn a_cancelled_turn_says_so() {
             assert_eq!(cancels_in_turn(&client).await, 0);
         }
     }
+}
+
+/// The fake agent as one that advertises steering (`_session/steering`),
+/// as the pinned Claude adapter does.
+fn steering_agent_spec() -> AgentSpec {
+    let mut spec = fake_agent_spec();
+    spec.env.push(("FAKE_AGENT_STEERING".into(), "1".into()));
+    spec
+}
+
+/// What a turn said and what became of the messages offered to it, up to
+/// `turns` turn ends.
+#[derive(Debug, Default)]
+struct Heard {
+    said: Vec<String>,
+    steered: Vec<String>,
+    declined: Vec<String>,
+    /// How many turns had ended when each message was steered.
+    steered_after: Vec<usize>,
+}
+
+async fn hear(client: &AgentClient, turns: usize) -> Heard {
+    let mut heard = Heard::default();
+    let mut ended = 0;
+    while ended < turns {
+        match next_event(client).await {
+            SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) => {
+                if let ContentBlock::Text(text) = chunk.content {
+                    heard.said.push(text.text);
+                }
+            }
+            SessionEvent::Steered { id } => {
+                heard.steered.push(id.unwrap_or_default());
+                heard.steered_after.push(ended);
+            }
+            SessionEvent::SteerDeclined { id } => heard.declined.push(id.unwrap_or_default()),
+            SessionEvent::TurnEnded { .. } => ended += 1,
+            SessionEvent::Closed(error) => panic!("closed: {error:?}"),
+            _ => {}
+        }
+    }
+    heard
+}
+
+fn text(t: &str) -> Vec<ContentBlock> {
+    vec![ContentBlock::Text(
+        agent_client_protocol::v1::schema::TextContent::new(t.to_string()),
+    )]
+}
+
+fn written() -> taste_core::queued::Queued {
+    taste_core::queued::Queued::new(
+        taste_core::queued::Reference::TurnStart,
+        &Default::default(),
+    )
+}
+
+/// A message sent during a turn of an agent that steers goes INTO that turn
+/// (`_session/steering`): the agent takes it and answers it in the same
+/// turn, the chat hears it was taken before the turn ends, and nothing is
+/// left to go after the turn. This is the turn the adapter holds open for
+/// background subagents, which a steer resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_sent_during_a_turn_goes_into_it_when_the_agent_steers() {
+    let workspace = tempfile::tempdir().unwrap();
+    let client = AgentClient::spawn_unconfined_for_tests(
+        steering_agent_spec(),
+        workspace.path().to_path_buf(),
+    );
+    assert!(matches!(
+        next_event(&client).await,
+        SessionEvent::Ready { .. }
+    ));
+    assert!(client.steers());
+
+    client.prompt("/hold").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client
+        .prompt_blocks_queued(text("look at the tests first"), written(), Some("s".into()))
+        .unwrap();
+    let heard = hear(&client, 1).await;
+    assert_eq!(heard.steered, ["s"], "{heard:?}");
+    assert_eq!(heard.steered_after, [0], "{heard:?}");
+    assert!(heard.declined.is_empty(), "{heard:?}");
+    assert_eq!(heard.said, ["steered look at the tests first"]);
+
+    // Nothing waited behind the turn: the next prompt is the next turn,
+    // and goes without a note.
+    client.prompt("/echo after").unwrap();
+    assert_eq!(hear(&client, 1).await.said, ["echo /echo after"]);
+}
+
+/// A steer that finds the turn already over (`promptRequired`, the opt-in
+/// the client asks for) is the queue's again: the message goes after the
+/// turn, with its note, as it would to an agent that does not steer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steer_the_agent_declines_goes_after_the_turn() {
+    let workspace = tempfile::tempdir().unwrap();
+    let client = AgentClient::spawn_unconfined_for_tests(
+        steering_agent_spec(),
+        workspace.path().to_path_buf(),
+    );
+    assert!(matches!(
+        next_event(&client).await,
+        SessionEvent::Ready { .. }
+    ));
+    client.prompt("/norun").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client
+        .prompt_blocks_queued(text("and then the docs"), written(), Some("n".into()))
+        .unwrap();
+    let heard = hear(&client, 2).await;
+    assert_eq!(heard.declined, ["n"], "{heard:?}");
+    assert!(heard.steered.is_empty(), "{heard:?}");
+    assert_eq!(heard.said[0], "norun done");
+    assert!(heard.said[1].starts_with("noted [Queued for "), "{heard:?}");
+    assert!(heard.said[1].ends_with(" | and then the docs"), "{heard:?}");
+}
+
+/// A command is never steered, since the adapter runs one only as a turn
+/// of its own: it waits behind the turn even when the agent steers, and a
+/// message steered after it does not jump it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_sent_during_a_turn_waits_even_when_the_agent_steers() {
+    let workspace = tempfile::tempdir().unwrap();
+    let client = AgentClient::spawn_unconfined_for_tests(
+        steering_agent_spec(),
+        workspace.path().to_path_buf(),
+    );
+    assert!(matches!(
+        next_event(&client).await,
+        SessionEvent::Ready { .. }
+    ));
+    client.prompt("/hold").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client
+        .prompt_blocks_queued(text("/echo later"), written(), Some("c".into()))
+        .unwrap();
+    client
+        .prompt_blocks_queued(text("go on"), written(), Some("g".into()))
+        .unwrap();
+    let heard = hear(&client, 2).await;
+    assert_eq!(heard.steered, ["g"], "{heard:?}");
+    assert_eq!(heard.said[0], "steered go on");
+    assert!(heard.said[1].starts_with("noted [Queued for "), "{heard:?}");
+    assert!(heard.said[1].ends_with(" | /echo later"), "{heard:?}");
 }

@@ -77,7 +77,8 @@ fn describe(event: &SessionEvent) -> String {
         SessionEvent::QueuedDropped { count } => format!("QueuedDropped({count})"),
         SessionEvent::TurnCancelled => "TurnCancelled".into(),
         SessionEvent::QueuedWithdrawn { ids } => format!("QueuedWithdrawn({ids:?})"),
-        SessionEvent::QueuedTaken { ids } => format!("QueuedTaken({ids:?})"),
+        SessionEvent::Steered { id } => format!("Steered({id:?})"),
+        SessionEvent::SteerDeclined { id } => format!("SteerDeclined({id:?})"),
         SessionEvent::QueuedHandedOver { ids } => format!("QueuedHandedOver({ids:?})"),
         SessionEvent::Permission { .. } => "Permission".into(),
         SessionEvent::Elicitation { .. } => "Elicitation".into(),
@@ -266,7 +267,6 @@ fn attach_strip(
                 OrchestrationRequest::Find { .. } => {
                     OrchestrationReply::Found(taste_core::orchestration::FoundInside::default())
                 }
-                OrchestrationRequest::TakeWaiting { .. } => OrchestrationReply::Taken(Vec::new()),
             };
             let _ = reply.send(answer).await;
         }

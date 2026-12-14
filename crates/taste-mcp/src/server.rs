@@ -99,10 +99,6 @@ const ORCHESTRATION_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// cut off by the outer timer with nothing to say.
 const ORCHESTRATION_CREATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// How long the message hook's take may wait on the main thread: under the
-/// four seconds the hook itself waits (`taste_acp::relocate`).
-const HOOK_TAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
 /// The page sizes of the three workspace searches: what a call returns
 /// when it names no `limit`, and the most it may ask for. Every paged tool
 /// speaks the same envelope — `limit`, `offset`, and a `next_offset` that
@@ -1366,12 +1362,8 @@ impl McpServer {
                 break Ok(());
             };
             // A tool call is open from the moment it is read, so a Stop or a
-            // cancel reaches it while it waits for a permit too. Not the
-            // message hook's take: the messages it takes are the user's,
-            // and an answer dropped after the take would lose them.
-            let call = (request.method == "tools/call"
-                && request.params["name"].as_str() != Some(taste_core::nudge::TAKE_TOOL))
-            .then(|| {
+            // cancel reaches it while it waits for a permit too.
+            let call = (request.method == "tools/call").then(|| {
                 let call = self.workspace.calls.begin(&env);
                 open.lock().unwrap().insert(id.to_string(), call.handle());
                 call
@@ -1765,11 +1757,7 @@ impl McpServer {
             let listed = tools
                 .iter()
                 .any(|t| t["name"].as_str() == Some(name.as_str()));
-            if !listed
-                && !own_gate
-                && !REPLACED.contains(&name.as_str())
-                && name != taste_core::nudge::TAKE_TOOL
-            {
+            if !listed && !own_gate && !REPLACED.contains(&name.as_str()) {
                 break 'call tool_result(
                     &json!({"error": format!("{name} is not a tool of this environment")}),
                     true,
@@ -1806,6 +1794,9 @@ impl McpServer {
         mut ready: impl FnMut() -> bool,
     ) -> Woke {
         let deadline = tokio::time::Instant::now() + timeout;
+        // A message steered into the turn from here on: the agent takes it
+        // beside this wait's result, so the wait ends for it, once.
+        let steers = self.workspace.nudges.steers(env);
         loop {
             if ready() {
                 return Woke::Ready;
@@ -1816,7 +1807,10 @@ impl McpServer {
             // woke the agent a second time, per wait, to read "message"
             // (hetchy, 2026-11-24). Nor does it take the message's ask,
             // which is the next blocking call's to deliver.
-            if !tasks::as_task() && self.workspace.nudges.should_wake(env) {
+            if !tasks::as_task()
+                && (self.workspace.nudges.should_wake(env)
+                    || self.workspace.nudges.steers(env) != steers)
+            {
                 return Woke::Message;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -2836,7 +2830,6 @@ impl McpServer {
             | "devcontainer_logs"
             | "devcontainer_resources"
             | "ide_environment" => self.environment_tool(env, name, &args).await,
-            name if name == taste_core::nudge::TAKE_TOOL => self.take_user_messages(env).await,
             "ide_guide" => Ok(json!({
                 "revision": GUIDANCE_REVISION,
                 "guidance": guidance(self.workspace.root(), env),
@@ -4865,34 +4858,6 @@ impl McpServer {
             .into_iter()
             .filter(|supervisor| !supervisor.id().is_primary())
             .count()
-    }
-
-    /// The hook's call after each of the agent's tool calls
-    /// ([`taste_core::nudge::TAKE_TOOL`]): the messages waiting behind the
-    /// turn, taken. Answered here, with nothing, while none is waiting —
-    /// the common case, after every tool call there is — so the main thread
-    /// is asked only when there is something to take.
-    async fn take_user_messages(&self, env: &EnvironmentId) -> Result<Value> {
-        use taste_core::orchestration::{OrchestrationReply, OrchestrationRequest};
-        if !self.workspace.nudges.should_wake(env) {
-            return Ok(json!({ "messages": [] }));
-        }
-        // Inside the hook's own four seconds: an answer that came after
-        // the hook gave up would be messages taken and read by nobody. Given
-        // up on here first, the strip finds nobody asking and takes nothing,
-        // and what it took after all it sends again
-        // (`ChatPane::give_back_taken`).
-        let reply = self
-            .orchestrate(
-                OrchestrationRequest::TakeWaiting { chat: env.clone() },
-                HOOK_TAKE_TIMEOUT,
-            )
-            .await;
-        let messages = match reply {
-            Ok(OrchestrationReply::Taken(messages)) => messages,
-            _ => Vec::new(),
-        };
-        Ok(json!({ "messages": messages }))
     }
 
     /// The three ceilings a new environment is held to — the running cap,
@@ -8600,40 +8565,6 @@ mod tests {
         serde_json::from_str(text).unwrap()
     }
 
-    /// The hook's tool answers with nothing, asking nobody, while no message
-    /// waits; with one waiting it takes it from the chat strip. Unlisted,
-    /// and callable all the same.
-    #[tokio::test]
-    async fn the_hook_takes_a_waiting_message_and_nothing_otherwise() {
-        let dir = tempfile::tempdir().unwrap();
-        let (socket, workspace) = start_test_server(dir.path()).await;
-        let log = attach_fake_strip(&workspace);
-        let mut stream = UnixStream::connect(&socket).await.unwrap();
-        let listed = roundtrip(
-            &mut stream,
-            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
-        )
-        .await;
-        assert!(
-            !listed.to_string().contains(taste_core::nudge::TAKE_TOOL),
-            "{listed}"
-        );
-
-        let none = call_tool(&mut stream, taste_core::nudge::TAKE_TOOL, json!({})).await;
-        assert_eq!(none["messages"], json!([]), "{none}");
-        assert!(log.lock().unwrap().is_empty(), "nobody was asked");
-
-        workspace.nudges.message_waiting(&EnvironmentId::primary());
-        let taken = call_tool(&mut stream, taste_core::nudge::TAKE_TOOL, json!({})).await;
-        assert_eq!(
-            taken["messages"],
-            json!(["hold on, use the other parser"]),
-            "{taken}"
-        );
-        assert_eq!(*log.lock().unwrap(), vec!["take primary".to_string()]);
-        workspace.nudges.withdraw(&EnvironmentId::primary());
-    }
-
     /// A wait ends on the first of its set — here, its time — and always,
     /// at once, on a message from the user, whether or not a turn was asked
     /// for; a task never run is refused rather than waited on forever.
@@ -8669,6 +8600,22 @@ mod tests {
         let long = call_tool(&mut stream, "wait", json!({"seconds": 600})).await;
         assert_eq!(long["capped_to"], WAIT_MAX_SECS, "{long}");
         workspace.nudges.withdraw(&EnvironmentId::primary());
+
+        // A message steered into the turn ends the wait under way, which
+        // is where the agent takes it, and only that one: a wait begun
+        // after it runs its time.
+        let nudges = workspace.nudges.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            nudges.steered(&EnvironmentId::primary());
+        });
+        let started = std::time::Instant::now();
+        let steered = call_tool(&mut stream, "wait", json!({"seconds": 60})).await;
+        assert_eq!(steered["woke"], "message", "{steered}");
+        assert_eq!(steered["next"], taste_core::nudge::WOKEN);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let after = call_tool(&mut stream, "wait", json!({"seconds": 1})).await;
+        assert_eq!(after["woke"], "time", "{after}");
 
         let refused = call_tool_raw(&mut stream, "wait", json!({"tasks": ["build"]})).await;
         assert!(refused.to_string().contains("has no run here"), "{refused}");
@@ -10108,10 +10055,6 @@ mod tests {
                             }],
                             chats: Vec::new(),
                         })
-                    }
-                    OrchestrationRequest::TakeWaiting { chat } => {
-                        recorder.lock().unwrap().push(format!("take {chat}"));
-                        OrchestrationReply::Taken(vec!["hold on, use the other parser".into()])
                     }
                     OrchestrationRequest::ChatTranscript { chat, max } => {
                         recorder

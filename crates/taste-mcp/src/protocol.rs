@@ -353,7 +353,6 @@ pub fn reach_named(tool: &str) -> Option<Reach> {
         // Answered by the agent host, attached or not.
         | "keep_awake"
         | "keep_awake_release" => Reach::Free,
-        tool if tool == taste_core::nudge::TAKE_TOOL => Reach::Free,
         _ => return None,
     })
 }

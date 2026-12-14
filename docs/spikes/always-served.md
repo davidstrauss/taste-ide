@@ -335,8 +335,7 @@ and is never made the VM's. Logged: each, with the note.
 `devcontainer_resources`, `devcontainer_logs`, `ide_environment`,
 `flatpak_status`, `flatpak_logs`, `task_list`, `task_output`,
 `task_run`, `task_monitor`, `task_stop`, `chat_status`,
-`chat_transcript_tail`, `environment_list`, and the waiting-message take
-(`taste_core::nudge::TAKE_TOOL`). Attached: forwarded. Away: held 10 s,
+`chat_transcript_tail`, and `environment_list`. Attached: forwarded. Away: held 10 s,
 then refused with `taste_mcp::not_attached`'s words, plus the one line
 that names the agent's own tool for the same need (Grep and Glob for the
 searches, Bash for git and `task`, Read for the files), since a turn that

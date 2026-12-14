@@ -289,8 +289,12 @@ the command printed).
    `CLAUDE_AGENT_ACP_PROTOCOL` goes inside the wrapped argv or in the exec's
    environment, never in front of the wrapper. The stdio
    MCP server the IDE hands the agent gets an absolute `command`, which v2
-   requires. Steering (`_session/steering`) is v1-only, and the IDE does not
-   use it: it queues and nudges by cancelling.
+   requires. Steering (`_session/steering`) is v1-only, and on v1 the IDE
+   uses it: a message sent during a turn of an agent that advertises it
+   goes into that turn (`taste_acp::session`, `drive_turn`), and only an
+   agent that does not queues it and is nudged. Under v2, `session/prompt`
+   sent to a busy session steers natively, so this connection would have
+   no queue of its own for Claude Code.
 2. **The agent host and the keeper.** The host's turn tracking reads
    `state_update`. Its cached `initialize` is replayed with the version it
    was made with, and an attach that asks for the other version gets a new

@@ -69,8 +69,10 @@ pub(super) enum Delivery {
     NotSent(String),
     /// The agent stopped before it took it.
     Lost,
-    /// Read by the agent within the turn it waited behind, at its next step
-    /// (`taste_core::nudge::TAKE_TOOL`), rather than sent after it.
+    /// Taken into the turn under way, which the agent answers it within, at
+    /// its next step (`_session/steering`), rather than sent after it: one
+    /// the agent has, drawn as any prompt it has. Also what an earlier IDE
+    /// recorded for a message its Claude Code hook handed the agent.
     WithinTurn,
     /// Read back from the record never taken: the IDE closed first.
     Undelivered,

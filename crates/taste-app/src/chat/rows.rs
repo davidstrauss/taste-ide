@@ -255,11 +255,8 @@ impl ChatPane {
         // Where it has got to, under the words: why it has not gone yet,
         // how long it waited, or that it never went.
         let (label, tooltip): (String, Option<String>) = match &user.delivery {
-            Delivery::Delivered | Delivery::Sent => return card,
-            Delivery::Queued => queued_badge(
-                taste_acp::relocate::reads_queued_within_turn(&self.agent_id()),
-                !user.attachments.is_empty(),
-            ),
+            Delivery::Delivered | Delivery::Sent | Delivery::WithinTurn => return card,
+            Delivery::Queued => ("queued — sends when the current turn ends".into(), None),
             Delivery::Asking { told: false } => (
                 "queued — asking the agent to end its turn after its current step".into(),
                 None,
@@ -281,13 +278,6 @@ impl ChatPane {
             Delivery::Lost => (
                 "not delivered — the agent stopped before it took this".into(),
                 None,
-            ),
-            Delivery::WithinTurn => (
-                "read by the agent during its turn".into(),
-                Some(
-                    "The agent took this at its next step, without ending the turn it was in"
-                        .into(),
-                ),
             ),
             Delivery::Undelivered => (
                 "not delivered — the IDE closed before the agent took this".into(),
@@ -1759,32 +1749,6 @@ fn draw_answer(doc: &crate::markdown_view::Incremental, head: &str, whole: Optio
     }
 }
 
-/// A queued message's badge, and its tooltip: where it goes depends on
-/// whether the agent reads queued messages within its turn
-/// (`taste_acp::relocate::reads_queued_within_turn`), and a message with an
-/// attachment waits for the turn's end even then (`taste_core::nudge`).
-fn queued_badge(reads_within_turn: bool, attached: bool) -> (String, Option<String>) {
-    match (reads_within_turn, attached) {
-        (true, false) => (
-            "queued — the agent reads it at its next step, or when its turn ends".into(),
-            Some(
-                "Read after the agent's next tool call, within the turn it is in, or sent \
-                 when the turn ends if it makes none"
-                    .into(),
-            ),
-        ),
-        (true, true) => (
-            "queued — sends when the current turn ends".into(),
-            Some(
-                "A message with an attachment waits for the turn to end; words alone the \
-                 agent reads at its next step"
-                    .into(),
-            ),
-        ),
-        (false, _) => ("queued — sends when the current turn ends".into(), None),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     /// Words that begin inside a code block get its fence back; words that
@@ -1816,19 +1780,6 @@ mod tests {
         );
         assert_eq!(reopened_fence("and so on.\n```\nplain\n```\nDone.\n"), None);
         assert_eq!(reopened_fence("no code at all"), None);
-    }
-
-    #[test]
-    fn a_queued_badge_says_when_the_agent_reads_it() {
-        let (within, _) = super::queued_badge(true, false);
-        assert!(within.contains("next step"), "{within}");
-        let (attached, why) = super::queued_badge(true, true);
-        assert!(
-            attached.contains("turn ends") && why.is_some(),
-            "{attached}"
-        );
-        let (other, _) = super::queued_badge(false, false);
-        assert_eq!(other, "queued — sends when the current turn ends");
     }
 
     use gtk::prelude::*;

@@ -311,11 +311,11 @@ startup page's room list in `crates/taste-app/src/startup.rs`.
   shell draw a redraw over its line. A new consumer of
   `Event::DevcontainerLog` or `ContainerOutput` that shows the text reads
   it through `redraw::read`, which strips the marks.
-- The `PostToolUse` message hook (`relocate::CLAUDE_MESSAGE_HOOK`) reads
-  its stdin and takes the user's waiting messages only for a main-thread
-  tool call: one with `agent_id` is a subagent's, and the message waits
-  for the main agent. A subagent used to take it, which put a mid-turn
-  "cancel" in the subagent and nowhere else.
+- A message sent during a Claude Code turn is steered into it
+  (`_session/steering`, `taste_acp::session::drive_turn`), so the
+  `PostToolUse` message hook that once handed waiting messages to the agent
+  is gone, and the settings merge takes an earlier IDE's out
+  (`relocate::claude_settings_script`, until 2027-06-14).
 - A chat's loading page spins only while the agent itself starts
   (`Loading::starting`); while its environment comes up it says "Claude
   Code is not running yet" and why, with nothing turning.
@@ -780,6 +780,37 @@ Anthropic route's placeholders, all of which this removes; anything new an
 agent reaches the IDE by goes through the agent host, which will answer
 for it while no window is attached, so say here what it needs from the
 host. Nothing is built yet.
+
+## Messages sent during a turn are steered into it
+
+**Touching:** `drive_turn` and `Steering` in `crates/taste-acp/src/session.rs`,
+`SessionEvent::{Steered, SteerDeclined}`, the chat's send paths
+(`ChatPane::starts_as`, `steered_into_turn`, `steer_declined`,
+`crates/taste-app/src/chat.rs`), `taste_core::nudge` (`Nudges::steered`),
+the MCP waits in `crates/taste-mcp/src/server.rs`, and the Claude settings
+merge in `crates/taste-acp/src/relocate.rs`.
+
+**Landed:**
+- claude-agent-acp is pinned at 0.117.1.
+- A prompt sent during a turn of an agent whose `initialize` answer has
+  `_meta.steering.supported` goes as `_session/steering`, with
+  `idleBehavior: "promptRequired"`, rather than waiting behind the turn.
+  `injected` is `SessionEvent::Steered`: the chat draws the message as
+  sent and records it `withinTurn`, so a restore draws it the same.
+  `promptRequired`, an error, or no answer within ten seconds of the
+  turn's end is `SteerDeclined`, and the message waits behind the turn
+  as before, note and nudge included. A slash command is never steered.
+  Agents that do not advertise it (Claude Code under `TASTE_ACP_V2` among
+  them) keep the queue as it was.
+- The `PostToolUse` take-messages hook, `TAKE_TOOL`,
+  `OrchestrationRequest::TakeWaiting`, and `SessionEvent::QueuedTaken` are
+  gone. A steered message ends the IDE's waits already under way, once
+  (`Nudges::steers`), rather than every wait until the turn ends.
+
+**For the others:** a match on `SessionEvent` needs the two new variants.
+The agent host forwards `_session/steering` as any other request; one in
+flight across a reattach is declined and queued, so at worst the agent
+sees it twice.
 
 ## Proposed, not approved
 

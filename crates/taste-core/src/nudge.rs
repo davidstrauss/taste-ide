@@ -1,37 +1,34 @@
 //! Asking an agent for a turn without stopping it.
 //!
-//! A message sent during a turn waits for the turn to end
-//! (`crate::queued`), and ACP's only way to end one sooner is to cancel it,
-//! which throws away the step in hand. Agents here do nearly all their work
-//! through the IDE's own tools, so the IDE asks through those instead: the
-//! user's Ask for a Turn on a queued message marks the environment, and the
-//! next result of one of its tools carries [`NOTE`] — once — asking the
-//! agent to finish its step and end the turn (David, 2026-10-11: "is there
-//! any way to nudge the agent to let it know I need a turn?").
+//! ACP's own prompt waits for the turn under way to end (`crate::queued`),
+//! and its one way to end one sooner is to cancel it, which throws away the
+//! step in hand. An agent that offers the steering extension
+//! (`_session/steering`, advertised in its `initialize` as
+//! `_meta.steering.supported`) takes a message INTO the running turn
+//! instead, at its next step; the pinned Claude Code adapter does, and for
+//! it nothing waits and nothing here is needed (`taste_acp::session`'s
+//! steer, David, 2026-12-14). For every other agent: agents here do nearly
+//! all their work through the IDE's own tools, so the IDE asks through
+//! those. The user's Ask for a Turn on a queued message marks the
+//! environment, and the next result of one of its tools carries [`NOTE`] —
+//! once — asking the agent to finish its step and end the turn (David,
+//! 2026-10-11: "is there any way to nudge the agent to let it know I need a
+//! turn?").
 //!
-//! Any message waiting is also what every wait in the IDE's tools wakes
+//! A message for the agent is also what every wait in the IDE's tools wakes
 //! for — the `wait` tool, a task's run, a command's output — so an agent
 //! waiting on a build hears the user at once rather than at the end of its
 //! sleep (David, 2026-10-17: "The user sending a message should implicitly
 //! be something the agent waits on and activates for if in any wait
-//! loop").
-//!
-//! Claude Code needs neither: the IDE installs a hook of Claude Code's own
-//! (`PostToolUse`, its documented `additionalContext`) that, after each of
-//! the agent's tool calls — its own tools as well as the IDE's, and the
-//! main agent's only, never a subagent's, which would keep the message
-//! from the agent the user is talking to — takes the messages waiting
-//! behind the turn ([`TAKE_TOOL`]) and puts them beside the tool's result,
-//! for the agent's next step. The message is read within
-//! the turn, as Claude Code's own editor integrations deliver it, and never
-//! sent again after it. A message with an attachment, or one sent while the
-//! agent makes no further tool call, still waits for the turn to end; other
-//! agents keep the ask above.
+//! loop"). A message waiting behind the turn wakes every wait until the
+//! turn ends, since ending the turn is how it arrives; one steered into the
+//! turn wakes the waits under way when it went in ([`Nudges::steered`]),
+//! once, since it reaches the agent beside the result of the wait it ends.
 //!
 //! Workspace-wide and a handle, like the standing answers: the chat pane
 //! asks on the GTK thread and the MCP server delivers from tokio.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tracing_mutex::stdsync::Mutex;
 
@@ -41,20 +38,9 @@ use crate::environment::EnvironmentId;
 pub const NOTE: &str = "[The user has a message waiting for you. Finish the step you are on, \
                         then end your turn so it can be sent.]";
 
-/// The IDE's tool a Claude Code hook calls after each of the agent's tool
-/// calls (`taste_acp::relocate`'s hook script): the user's messages waiting
-/// behind the turn, taken for the agent to read within it, which is how a
-/// message reaches Claude Code at its next step, as it does in Claude
-/// Code's own editor integrations, rather than after the turn ends. Not in
-/// any environment's tool listing — the agent is told its messages, not
-/// asked to fetch them — and callable on every environment's socket all the
-/// same (David, 2026-10-26: "Is there a better way to tell Claude to read a
-/// pending message or end its turn?").
-pub const TAKE_TOOL: &str = "take_user_messages";
-
 /// What a wait that a message ended says, in place of what it waited for.
-/// Never "end your turn" alone: Claude Code has the message beside this
-/// very result (the hook above), and told to end its turn it answered the
+/// Never "end your turn" alone: an agent that steers has the message beside
+/// this very result, and Claude Code, told to end its turn, answered the
 /// user's question and stopped the work it was waiting on (2026-11-15;
 /// David: "This is not good behavior"). A message is something to answer,
 /// not an order to stop; the turn ends only for an agent the message has
@@ -69,6 +55,8 @@ struct Inner {
     asked: BTreeSet<EnvironmentId>,
     /// A message waiting behind the running turn.
     waiting: BTreeSet<EnvironmentId>,
+    /// How many messages have been steered into each environment's turns.
+    steered: BTreeMap<EnvironmentId, u64>,
 }
 
 /// The environments whose agent has a message waiting, and those whose
@@ -111,6 +99,32 @@ impl Nudges {
         let inner = self.0.lock().unwrap();
         inner.waiting.contains(env) || inner.asked.contains(env)
     }
+
+    /// A message went into the turn of `env`'s agent (`_session/steering`):
+    /// the agent takes it at its next step, which a wait under way now is
+    /// holding back, so every such wait ends ([`Self::steers`]). A wait
+    /// begun after it is not ended by it.
+    pub fn steered(&self, env: &EnvironmentId) {
+        *self
+            .0
+            .lock()
+            .unwrap()
+            .steered
+            .entry(env.clone())
+            .or_default() += 1;
+    }
+
+    /// How many messages have gone into the turns of `env`'s agent: a wait
+    /// notes it as it begins, and ends when it moves.
+    pub fn steers(&self, env: &EnvironmentId) -> u64 {
+        self.0
+            .lock()
+            .unwrap()
+            .steered
+            .get(env)
+            .copied()
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -147,5 +161,19 @@ mod tests {
         assert!(!nudges.should_wake(&env));
         nudges.ask(&env);
         assert!(nudges.should_wake(&env));
+    }
+
+    /// A steered message is counted per environment, and is not a message
+    /// waiting: what wakes on it is a wait that noted the count before.
+    #[test]
+    fn a_steered_message_moves_its_environments_count_alone() {
+        let nudges = Nudges::default();
+        let env = EnvironmentId::parse("i-0004").unwrap();
+        let other = EnvironmentId::parse("i-0005").unwrap();
+        let before = nudges.steers(&env);
+        nudges.steered(&env);
+        assert_ne!(nudges.steers(&env), before);
+        assert_eq!(nudges.steers(&other), 0);
+        assert!(!nudges.should_wake(&env), "nothing waits behind the turn");
     }
 }

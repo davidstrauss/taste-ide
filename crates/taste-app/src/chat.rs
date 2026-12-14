@@ -669,12 +669,12 @@ const QUESTION_TITLE_DROP: i32 = 4;
 const SEND_TOOLTIP: &str = "Send";
 /// The same contract while a turn is running. Saying "queued" up front
 /// matters: the alternative reading of a live Send button mid-turn is that
-/// it interrupts the answer being written. Which of the two depends on the
-/// agent: Claude Code reads a queued message at its next step, within the
-/// turn (`taste_acp::relocate::reads_queued_within_turn`).
+/// it interrupts the answer being written. An agent that steers takes the
+/// message into the turn at its next step instead
+/// (`taste_acp::AgentClient::steers`), and says so in the same place.
 const SEND_TOOLTIP_QUEUED: &str = "Queue — sends when the current turn ends";
-const SEND_TOOLTIP_QUEUED_WITHIN: &str =
-    "Queue — the agent reads it at its next step, or when its turn ends";
+const SEND_TOOLTIP_STEER: &str =
+    "Send — the agent takes it at its next step, without ending its turn";
 
 /// What the working line says when the turn is between tool calls — the
 /// model is writing and there is genuinely nothing more specific to report.
@@ -1029,16 +1029,6 @@ fn replayed_replies(records: &[model::Record]) -> (Vec<taste_core::Reply>, bool)
         }
     }
     (replies, several)
-}
-
-/// Where a prompt sent now starts: queued behind the turn under way, when
-/// it was written during one.
-fn queued_or_sent(written: &Option<taste_core::queued::Queued>) -> model::Delivery {
-    if written.is_some() {
-        model::Delivery::Queued
-    } else {
-        model::Delivery::Sent
-    }
 }
 
 /// A row's kind, by name: what the scroll bench says a build was of.
@@ -1599,6 +1589,9 @@ pub struct ChatPane {
     /// reached the agent's host (Unix milliseconds): the working line says
     /// since when, and that the IDE was away, when it was.
     away_turn: Cell<Option<u64>>,
+    /// A probe's pose of an agent that steers (`TASTE_PROBE_CHAT=steered`),
+    /// since a probe has no agent to say so.
+    steering_posed: Cell<bool>,
     /// What the keeper kept for this chat while no IDE was attached, held
     /// until the conversation is drawn and caught up ([`ChatPane::take_kept`]).
     kept_waiting: RefCell<Vec<taste_serve::queue::Queued>>,
@@ -4305,6 +4298,7 @@ impl ChatPane {
             reattach_heard: Cell::new(None),
             reattach_began: Cell::new(None),
             away_turn: Cell::new(None),
+            steering_posed: Cell::new(false),
             kept_waiting: RefCell::new(Vec::new()),
             kept_written: RefCell::new(None),
             asking_kept: Cell::new(None),
@@ -5290,13 +5284,14 @@ impl ChatPane {
         self.finalize_stream();
         let written = self.written_now();
         let id = new_prompt_id();
-        self.show_prompt(&id, &text, &[], queued_or_sent(&written));
+        let starts = self.starts_as(&written, &text);
+        let queued = starts == model::Delivery::Queued;
+        self.show_prompt(&id, &text, &[], starts);
         let blocks = vec![ContentBlock::Text(TextContent::new(text.clone()))];
         let result = self.send_blocks(&id, blocks, written.clone());
         match result {
             Ok(()) => {
                 self.mark_session_content();
-                let queued = written.is_some();
                 if queued {
                     self.offer_nudge();
                 }
@@ -6361,7 +6356,7 @@ impl ChatPane {
                             prompt.prompt.clone(),
                             prompt.text.clone(),
                             prompt.attachments.clone(),
-                            queued_or_sent(&prompt.queued),
+                            self.starts_as(&prompt.queued, &prompt.text),
                         )
                     }),
             )
@@ -6545,24 +6540,19 @@ impl ChatPane {
             }
             // Written a while ago, maybe: if it waits behind a turn now, the
             // note says how long, from when it was written.
-            let behind_a_turn = self.stop_button.get_visible();
+            let starts = if self.stop_button.get_visible() {
+                self.starts_as(&Some(item.written.clone()), &item.text)
+            } else {
+                model::Delivery::Sent
+            };
             let result = self.send_blocks(&item.prompt, blocks, Some(item.written.clone()));
             match result {
                 Ok(()) => {
                     self.mark_session_content();
-                    if behind_a_turn {
+                    if starts == model::Delivery::Queued {
                         self.offer_nudge();
                     }
-                    self.update_model(|model| {
-                        model.set_delivery(
-                            &item.prompt,
-                            if behind_a_turn {
-                                model::Delivery::Queued
-                            } else {
-                                model::Delivery::Sent
-                            },
-                        )
-                    });
+                    self.update_model(|model| model.set_delivery(&item.prompt, starts));
                     let text = item.text.trim().to_string();
                     self.pending_prompts.borrow_mut().push_back(PendingPrompt {
                         // Back where it came from if it is orphaned again,
@@ -8194,6 +8184,37 @@ impl ChatPane {
         self.nudged_prompt.borrow_mut().take();
     }
 
+    /// Whether this chat's agent takes a message into its running turn
+    /// (`taste_acp::AgentClient::steers`), at its next step.
+    fn steers(&self) -> bool {
+        self.steering_posed.get()
+            || self
+                .client
+                .borrow()
+                .as_ref()
+                .is_some_and(taste_acp::AgentClient::steers)
+    }
+
+    /// Where a prompt sent now starts, `written` when a turn is running:
+    /// in that turn when the agent steers, drawn as any prompt sent since
+    /// the agent takes it at its next step; waiting behind it when the
+    /// agent does not, or for a command, which is a command only as a
+    /// prompt of its own (`taste_acp::session::steerable`); sent when no
+    /// turn runs.
+    fn starts_as(
+        &self,
+        written: &Option<taste_core::queued::Queued>,
+        text: &str,
+    ) -> model::Delivery {
+        match written {
+            None => model::Delivery::Sent,
+            Some(_) if self.steers() && taste_acp::session::steerable(text) => {
+                model::Delivery::Sent
+            }
+            Some(_) => model::Delivery::Queued,
+        }
+    }
+
     /// When and where a message sent now is written, if a turn is running
     /// for it to wait behind; `None` when it goes straight to the agent.
     fn written_now(&self) -> Option<taste_core::queued::Queued> {
@@ -8350,76 +8371,51 @@ impl ChatPane {
         }
     }
 
-    /// The messages waiting behind this chat's turn, taken from its session
-    /// for the agent to read within it (`taste_core::nudge::TAKE_TOOL`);
-    /// `None` with no agent.
-    pub fn take_waiting_for_hook(
-        &self,
-    ) -> Option<tokio::sync::oneshot::Receiver<taste_acp::session::TakenMessages>> {
-        self.client.borrow().as_ref()?.take_waiting().ok()
-    }
-
-    /// Messages taken for the hook that it never had — it gave up waiting
-    /// first: queued again behind the turn, as typed, to go after it, their
-    /// cards back to queued. Not recorded again: their records were written
-    /// when they were first sent.
-    pub fn give_back_taken(&self, taken: taste_acp::session::TakenMessages) {
-        for (prompt, text) in taken {
-            let written = self.written_here();
-            let blocks = vec![ContentBlock::Text(TextContent::new(text.clone()))];
-            let sent = match self.client.borrow().as_ref() {
-                Some(client) => {
-                    client.prompt_blocks_queued(blocks, written.clone(), Some(prompt.clone()))
-                }
-                None => Err(anyhow::anyhow!("no agent to send to")),
-            };
-            match sent {
-                Ok(()) => {
-                    self.pending_prompts.borrow_mut().push_back(PendingPrompt {
-                        unfinished: Unfinished::Composer(text.clone()),
-                        prompt: prompt.clone(),
-                        text,
-                        attachments: Vec::new(),
-                        queued: Some(written),
-                        joined: false,
-                        taken: false,
-                    });
-                    self.offer_nudge();
-                    self.deliver(&prompt, model::Delivery::Queued);
-                }
-                Err(e) => self.deliver(&prompt, model::Delivery::NotSent(e.to_string())),
-            }
-        }
-    }
-
-    /// These messages were taken from behind the turn for the agent to read
-    /// within it (`SessionEvent::QueuedTaken`): out of what waits, their
-    /// cards saying so. Never the turn's own prompt, at the front.
-    fn taken_within_turn(&self, ids: &[String]) {
-        let (taken, still_waiting): (Vec<model::PromptId>, bool) = {
-            let mut pending = self.pending_prompts.borrow_mut();
-            let taken = ids
-                .iter()
-                .filter_map(|id| {
-                    let at = pending
-                        .iter()
-                        .position(|p| p.prompt == *id && !p.taken && !p.joined)
-                        .filter(|at| *at > 0)?;
-                    pending.remove(at).map(|prompt| prompt.prompt)
-                })
-                .collect();
-            (taken, pending.len() > 1)
+    /// A message went into the turn under way (`SessionEvent::Steered`):
+    /// the agent takes it at its next step and answers it within this turn,
+    /// so it is out of what waits, its card one the agent has, and every
+    /// wait of the agent's in the IDE's tools under way now ends for it
+    /// (`taste_core::nudge`). Never the turn's own prompt, at the front —
+    /// unless this window did not start the turn, when nothing of its is.
+    fn steered_into_turn(&self, prompt: Option<&str>) {
+        self.workspace.nudges.steered(&self.environment);
+        let Some(prompt) = prompt else {
+            return;
         };
-        for prompt in taken {
-            if self.nudged_prompt.borrow().as_ref() == Some(&prompt) {
-                self.end_nudge();
-            }
-            self.deliver(&prompt, model::Delivery::WithinTurn);
+        let first = usize::from(self.away_turn.get().is_none());
+        let steered = {
+            let mut pending = self.pending_prompts.borrow_mut();
+            pending
+                .iter()
+                .position(|p| p.prompt == prompt && !p.taken && !p.joined)
+                .filter(|at| *at >= first)
+                .and_then(|at| pending.remove(at))
+                .is_some()
+        };
+        if steered {
+            self.deliver(prompt, model::Delivery::WithinTurn);
+            // Written now rather than with the turn, as a prompt taken is:
+            // a message the IDE closed over is still the user's.
+            self.flush_stash();
         }
-        // Nothing left behind the turn: no wait of its tools is to wake for
-        // a message any more.
-        if !still_waiting {
-            self.end_nudge();
+    }
+
+    /// A message offered to the turn under way that the agent would not
+    /// take there (`SessionEvent::SteerDeclined`): it waits behind the turn,
+    /// as a message to an agent that does not steer does, and its card says
+    /// so.
+    fn steer_declined(&self, prompt: Option<&str>) {
+        let Some(prompt) = prompt else {
+            return;
+        };
+        let waiting = self
+            .pending_prompts
+            .borrow()
+            .iter()
+            .any(|p| p.prompt == prompt && !p.taken);
+        if waiting {
+            self.offer_nudge();
+            self.deliver(prompt, model::Delivery::Queued);
         }
     }
 
@@ -8574,8 +8570,12 @@ impl ChatPane {
     }
 
     /// The agent has started on the prompt at the front, and on any that
-    /// went out joined to it.
+    /// went out joined to it — in a turn of this window's: in one it did
+    /// not start, the front is a message sent during it ([`Self::pop_turn`]).
     fn record_taken(&self) {
+        if self.away_turn.get().is_some() {
+            return;
+        }
         let taken: Vec<model::PromptId> = {
             let mut pending = self.pending_prompts.borrow_mut();
             pending
@@ -9888,16 +9888,15 @@ impl ChatPane {
         // Mid-turn sends are QUEUED by the session layer, not refused — so
         // the button says "Queue" rather than pretending to send now or
         // going dead and stranding what the user just typed. Disabling it
-        // would be the dishonest choice here: the send genuinely works.
-        if busy {
+        // would be the dishonest choice here: the send genuinely works. An
+        // agent that steers takes the message into the turn, and for it
+        // the button says Send, as it does.
+        if busy && self.steers() {
+            self.send_button.set_label("Send");
+            self.send_button.set_tooltip_text(Some(SEND_TOOLTIP_STEER));
+        } else if busy {
             self.send_button.set_label("Queue");
-            self.send_button.set_tooltip_text(Some(
-                if taste_acp::relocate::reads_queued_within_turn(&self.agent_id()) {
-                    SEND_TOOLTIP_QUEUED_WITHIN
-                } else {
-                    SEND_TOOLTIP_QUEUED
-                },
-            ));
+            self.send_button.set_tooltip_text(Some(SEND_TOOLTIP_QUEUED));
         } else {
             self.send_button.set_label("Send");
             self.send_button.set_tooltip_text(Some(SEND_TOOLTIP));
@@ -10066,7 +10065,14 @@ impl ChatPane {
     /// saw. Returns the marker's row so it can be cleaned up with the card.
     /// Take the prompt a turn was for off the queue, with every message
     /// that went out inside it (`PendingPrompt::joined`).
+    /// A turn this window did not start — one it attached to, or one the
+    /// agent's host began (`SessionEvent::TurnRunning`) — was for none of
+    /// them: what is at the front then is a message sent during it, which
+    /// stays, and the next turn is this window's again.
     fn pop_turn(&self) -> Vec<PendingPrompt> {
+        if self.away_turn.take().is_some() {
+            return Vec::new();
+        }
         let mut pending = self.pending_prompts.borrow_mut();
         let mut turn: Vec<PendingPrompt> = pending.pop_front().into_iter().collect();
         while pending.front().is_some_and(|prompt| prompt.joined) {
@@ -10243,9 +10249,12 @@ impl ChatPane {
 
         let written = self.written_now();
         let id = new_prompt_id();
-        // Sending mid-turn is fine: the session layer queues it, and the
-        // card says so until its turn starts.
-        self.show_prompt(&id, &text, &attachments, queued_or_sent(&written));
+        // Sending mid-turn is fine: the session layer puts it into the turn
+        // when the agent steers, and queues it otherwise, the card saying so
+        // until its turn starts.
+        let starts = self.starts_as(&written, &text);
+        let queued = starts == model::Delivery::Queued;
+        self.show_prompt(&id, &text, &attachments, starts);
         let mut blocks: Vec<ContentBlock> =
             attachments.iter().map(|(_, block)| block.clone()).collect();
         if !text.trim().is_empty() {
@@ -10255,7 +10264,7 @@ impl ChatPane {
         match result {
             Ok(()) => {
                 self.mark_session_content();
-                if written.is_some() {
+                if queued {
                     self.offer_nudge();
                 }
                 self.pending_prompts.borrow_mut().push_back(PendingPrompt {
@@ -10731,7 +10740,8 @@ impl ChatPane {
             SessionEvent::Withdrawn => self.on_withdrawn(),
             SessionEvent::QueuedDropped { count } => self.withdraw_queued(count),
             SessionEvent::QueuedWithdrawn { ids } => self.withdraw_prompts(&ids),
-            SessionEvent::QueuedTaken { ids } => self.taken_within_turn(&ids),
+            SessionEvent::Steered { id } => self.steered_into_turn(id.as_deref()),
+            SessionEvent::SteerDeclined { id } => self.steer_declined(id.as_deref()),
             // Handed to the agent's host as the window closes, which sends
             // them after the turn: nothing of this window's is left to do.
             SessionEvent::QueuedHandedOver { ids } => tracing::info!(
@@ -14225,6 +14235,29 @@ impl ChatPane {
                     model::Delivery::Queued,
                 );
                 self.offer_nudge();
+            }
+            // `steered`: the same turn, with a message sent during it taken
+            // INTO the turn, as an agent that steers takes one: no badge, the
+            // agent's answer to it under it, and Send rather than Queue.
+            Ok("steered") => {
+                use agent_client_protocol::v1::schema::ContentChunk;
+                self.steering_posed.set(true);
+                self.set_busy(true);
+                let id = new_prompt_id();
+                self.show_prompt(
+                    &id,
+                    "Look at the failing tests before the docs.",
+                    &[],
+                    model::Delivery::Sent,
+                );
+                self.deliver(&id, model::Delivery::WithinTurn);
+                self.render_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                    ContentBlock::Text(TextContent::new(
+                        "Understood: the failing tests first, then the docs.",
+                    )),
+                )));
+                self.finalize_stream();
+                self.set_activity("cargo test -p taste-app filetree");
             }
             // `refused`: a message the agent would not take, kept where it
             // was sent with what the agent said under it.
@@ -18856,9 +18889,8 @@ fn session_event_label(event: &SessionEvent) -> String {
         SessionEvent::QueuedWithdrawn { ids } => {
             format!("{} queued messages withdrawn", ids.len())
         }
-        SessionEvent::QueuedTaken { ids } => {
-            format!("{} queued messages taken within the turn", ids.len())
-        }
+        SessionEvent::Steered { .. } => "a message taken into the turn".into(),
+        SessionEvent::SteerDeclined { .. } => "a message left behind the turn".into(),
         SessionEvent::QueuedHandedOver { ids } => {
             format!("{} queued messages handed to the agent host", ids.len())
         }

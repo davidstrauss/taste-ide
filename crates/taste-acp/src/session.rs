@@ -47,7 +47,10 @@ pub enum Command {
     /// A full prompt: text plus any attached context blocks (files,
     /// selections, images) — and, for one written while a turn ran, when
     /// and where it was written, for the note it goes out after if it does
-    /// wait behind that turn (`taste_core::queued`).
+    /// wait behind that turn (`taste_core::queued`). One written while a
+    /// turn runs goes INTO that turn when the agent steers
+    /// ([`AgentClient::steers`]), and waits behind it only when the agent
+    /// will not take it there.
     Prompt {
         blocks: Vec<ContentBlock>,
         queued: Option<taste_core::queued::Queued>,
@@ -68,11 +71,6 @@ pub enum Command {
     /// Cancel the in-flight turn and drop the prompts waiting behind it,
     /// which never reach the agent ([`SessionEvent::QueuedDropped`]).
     CancelAll,
-    /// Take the messages waiting behind the turn for the agent to read
-    /// within it, by a Claude Code hook ([`TakenMessages`]): out of the
-    /// queue, so they are not sent again after it
-    /// ([`SessionEvent::QueuedTaken`]). Empty when no turn is running.
-    TakeWaiting(tokio::sync::oneshot::Sender<TakenMessages>),
     /// Take the messages waiting behind the turn as one prompt, as they
     /// would have gone after it, for the agent host to send in the IDE's
     /// place ([`AgentClient::hand_over_waiting`]): text alone, up to the
@@ -176,10 +174,16 @@ pub enum SessionEvent {
     /// [`Command::Withdraw`] or a [`Command::Expedite`], and will never be
     /// sent.
     QueuedWithdrawn { ids: Vec<String> },
-    /// These prompts, by their ids, were taken from behind the turn for the
-    /// agent to read within it ([`Command::TakeWaiting`]), and will not be
-    /// sent after it.
-    QueuedTaken { ids: Vec<String> },
+    /// This prompt, by its id, went into the turn under way
+    /// (`_session/steering`, [`STEER_METHOD`]): the agent takes it at its
+    /// next step and answers it within that turn, so it is delivered, and
+    /// nothing is sent after the turn for it.
+    Steered { id: Option<String> },
+    /// This prompt, by its id, was offered to the turn under way and the
+    /// agent would not take it there — no turn was running on its side
+    /// any more, or it refused — so it waits behind the turn, as any
+    /// prompt to an agent that does not steer.
+    SteerDeclined { id: Option<String> },
     /// These prompts, by their ids, were handed to the agent's host, which
     /// sends them after the turn in the IDE's place
     /// ([`Command::HandOver`]): not sent from here.
@@ -223,6 +227,10 @@ pub struct AgentClient {
     /// the client detaches and leaves the agent working; [`Self::stop`]
     /// ends it.
     hosted: Option<crate::hosted::HostedHandle>,
+    /// Whether the agent said, in its `initialize`, that it takes a message
+    /// into a running turn ([`advertises_steering`]); set once that answer
+    /// is in.
+    steering: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A session's terminals do not outlive it.
@@ -328,14 +336,6 @@ impl AgentClient {
         })
     }
 
-    /// Take the messages waiting behind the turn ([`Command::TakeWaiting`]):
-    /// the answer comes on the receiver, empty when nothing could be taken.
-    pub fn take_waiting(&self) -> Result<tokio::sync::oneshot::Receiver<TakenMessages>> {
-        let (reply, taken) = tokio::sync::oneshot::channel();
-        self.send(Command::TakeWaiting(reply))?;
-        Ok(taken)
-    }
-
     /// Hand the messages waiting behind the turn to the agent's host, which
     /// sends them as one prompt after the turn — what an IDE that is going
     /// away does with them (docs/spikes/agent-continuity.md). `None` for an
@@ -390,6 +390,15 @@ impl AgentClient {
     /// Whether the agent runs under its container's agent host.
     pub fn hosted(&self) -> bool {
         self.hosted.is_some()
+    }
+
+    /// Whether a prompt sent while a turn runs goes into that turn, which
+    /// the agent takes at its next step ([`SessionEvent::Steered`]), rather
+    /// than waiting behind it: the agent advertised the steering extension
+    /// ([`advertises_steering`]), as the pinned Claude Code adapter does.
+    /// False until the agent's `initialize` is answered.
+    pub fn steers(&self) -> bool {
+        self.steering.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Cancel the in-flight turn (no-op when idle).
@@ -732,6 +741,8 @@ impl AgentClient {
     ) -> Self {
         let (command_tx, command_rx) = async_channel::unbounded::<Command>();
         let (event_tx, event_rx) = async_channel::unbounded::<SessionEvent>();
+        let steering: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let steering_for_session = steering.clone();
         // Why a hosted agent's session ended, when the host said: its exit,
         // or the host gone. Said in `Closed` in place of the transport's
         // own reading.
@@ -1170,6 +1181,7 @@ impl AgentClient {
                         serves_terminals,
                         hosting,
                         hosted_exit,
+                        steering_for_session,
                     )
                     .await
                 })
@@ -1198,6 +1210,7 @@ impl AgentClient {
             events: event_rx,
             terminals,
             hosted,
+            steering,
         }
     }
 }
@@ -1345,6 +1358,7 @@ async fn run_session(
     serves_terminals: bool,
     hosting: Option<crate::hosted::HostedSession>,
     hosted_exit: std::sync::Arc<tracing_mutex::stdsync::Mutex<Option<String>>>,
+    steering: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), agent_client_protocol::Error> {
     // Under the agent host: attached to an agent already running, the
     // session takes its `initialize` and its session from the host and is
@@ -1366,6 +1380,7 @@ async fn run_session(
                     command_rx,
                     event_tx,
                     (cwd, mcp_bridge),
+                    &steering,
                 )
                 .await;
             }
@@ -1456,6 +1471,8 @@ async fn run_session(
             return Ok(());
         }
     };
+    let steers = advertises_steering(&init);
+    steering.store(steers, std::sync::atomic::Ordering::Relaxed);
     let auth_methods = init.auth_methods;
     let can_load = init.agent_capabilities.load_session;
     let can_resume = init
@@ -1467,6 +1484,7 @@ async fn run_session(
         cwd: cwd.clone(),
         mcp_bridge: mcp_bridge.clone(),
         can_resume,
+        steers,
     };
     // Commands that arrive before the session exists (the user's first
     // prompt racing the sign-in round-trip) are deferred, never dropped.
@@ -1622,6 +1640,7 @@ async fn run_session(
 /// of followed to its end. Its history is the one this machine kept, as
 /// for a resume; what it said past that comes from the host's journal as
 /// ordinary updates after `Ready`.
+#[allow(clippy::too_many_arguments)]
 async fn attach_session(
     connection: &ConnectionTo<Agent>,
     answer: taste_core::agent_host::AttachAnswer,
@@ -1630,6 +1649,7 @@ async fn attach_session(
     command_rx: async_channel::Receiver<Command>,
     event_tx: async_channel::Sender<SessionEvent>,
     (cwd, mcp_bridge): (PathBuf, Option<(String, Vec<String>)>),
+    steering: &std::sync::atomic::AtomicBool,
 ) -> Result<(), agent_client_protocol::Error> {
     let wanted = resume_session.map(|restore| restore.session);
     let Some(session) = answer
@@ -1649,7 +1669,10 @@ async fn attach_session(
         .clone()
         .and_then(|init| serde_json::from_value::<InitializeResponse>(init).ok());
     // Resumed as the window that started it would have: the agent's own
-    // `initialize` says whether it can.
+    // `initialize` says whether it can, and whether it steers — the same
+    // answer the window that started it was given, kept by the host.
+    let steers = init.as_ref().is_some_and(advertises_steering);
+    steering.store(steers, std::sync::atomic::Ordering::Relaxed);
     let revive = Revive {
         cwd,
         mcp_bridge,
@@ -1659,6 +1682,7 @@ async fn attach_session(
                 .resume
                 .is_some()
         }),
+        steers,
     };
     let auth_methods = init.map(|init| init.auth_methods).unwrap_or_default();
     let modes = session
@@ -1761,47 +1785,6 @@ fn is_prompt(command: &Command, id: &str) -> bool {
     matches!(command, Command::Prompt { id: Some(own), .. } if own == id)
 }
 
-/// Messages taken from behind a turn ([`Command::TakeWaiting`]), in the
-/// order they were sent: each one's id and its words.
-pub type TakenMessages = Vec<(String, String)>;
-
-/// Take from `queued` the prompts a turn's own reading can carry: those
-/// waiting at its front, text alone and named, up to the first that is not
-/// — a message with a picture or a file in it waits for the turn to end,
-/// and nothing after it goes ahead of it. The other commands waiting (a
-/// mode, a setting) stay where they are.
-fn take_waiting(queued: &mut std::collections::VecDeque<Command>) -> TakenMessages {
-    let mut taken = Vec::new();
-    let mut at = 0;
-    while at < queued.len() {
-        let Command::Prompt { blocks, id, .. } = &queued[at] else {
-            at += 1;
-            continue;
-        };
-        let text_only = blocks.iter().all(|b| matches!(b, ContentBlock::Text(_)));
-        if id.is_none() || !text_only {
-            break;
-        }
-        if let Some(Command::Prompt {
-            blocks,
-            id: Some(id),
-            ..
-        }) = queued.remove(at)
-        {
-            let text = blocks
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            taken.push((id, text));
-        }
-    }
-    taken
-}
-
 /// The prompts waiting at the front of `queued` that the agent host can
 /// send in the IDE's place, as one prompt as [`join_waiting`] makes it, and
 /// their ids: those that waited behind the turn, text alone, up to the first
@@ -1839,8 +1822,9 @@ fn hand_over(
 /// sessions. Commands arriving while a turn is in flight are queued (Cancel
 /// excepted), never dropped, and run in the order they came: a prompt typed
 /// during a turn runs right after it, after a note that it waited
-/// (`taste_core::queued`). `running` is a turn the session attached to in
-/// the middle of, followed to its end first.
+/// (`taste_core::queued`) — unless the agent steers, when it goes into the
+/// turn instead ([`drive_turn`]). `running` is a turn the session attached
+/// to in the middle of, followed to its end first.
 #[allow(clippy::too_many_arguments)]
 async fn serve_commands(
     connection: &ConnectionTo<Agent>,
@@ -1903,6 +1887,7 @@ async fn serve_commands(
                         &command_rx,
                         &event_tx,
                         &auth_methods,
+                        revive.steers,
                     )
                     .await?
                     {
@@ -1948,9 +1933,6 @@ async fn serve_commands(
             }
             // Nothing in flight, so nothing waits behind it either.
             Command::Cancel | Command::CancelAll | Command::Withdraw(_) | Command::Expedite(_) => {}
-            Command::TakeWaiting(reply) => {
-                let _ = reply.send(Vec::new());
-            }
             Command::HandOver(reply) => {
                 let _ = reply.send(None);
             }
@@ -2103,6 +2085,7 @@ async fn follow_host_turn(
         command_rx,
         event_tx,
         auth_methods,
+        revive.steers,
     )
     .await?
     {
@@ -2136,10 +2119,14 @@ async fn follow_host_turn(
 /// What a session needs to be asked back on its own connection: where
 /// it runs, the IDE's MCP server, and whether the agent resumes one at all
 /// (without replaying it, which would draw the conversation twice).
+///
+/// And whether it takes a message into a running turn ([`advertises_steering`]),
+/// which is the other thing a turn's following needs to know of its agent.
 struct Revive {
     cwd: PathBuf,
     mcp_bridge: Option<(String, Vec<String>)>,
     can_resume: bool,
+    steers: bool,
 }
 
 /// Whether `error`, answering a prompt, says the agent no longer holds
@@ -2226,8 +2213,196 @@ type TurnFuture<'a> = std::pin::Pin<
     >,
 >;
 
+/// The steering extension's request: a message for the turn under way, which
+/// the agent takes at its next step rather than after the turn
+/// (`@agentclientprotocol/claude-agent-acp`'s `v1/steering.js`).
+pub const STEER_METHOD: &str = "_session/steering";
+
+/// Whether `init` advertises the steering extension: `_meta.steering.supported`
+/// at the top of the agent's `initialize` answer, a sibling of its
+/// capabilities, as the pinned Claude Code adapter puts it.
+pub fn advertises_steering(init: &InitializeResponse) -> bool {
+    init.meta
+        .as_ref()
+        .and_then(|meta| meta.get("steering"))
+        .and_then(|steering| steering.get("supported"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether a prompt beginning with `text` may go into a running turn: not a
+/// command (`/compact`, `/model`, an agent's own), which is a command only
+/// as a prompt of its own, and inside a turn would be words the agent reads.
+pub fn steerable(text: &str) -> bool {
+    !text.trim_start().starts_with('/')
+}
+
+/// [`steerable`] for a prompt's blocks: its first text block's words.
+fn steerable_blocks(blocks: &[ContentBlock]) -> bool {
+    blocks
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .is_none_or(steerable)
+}
+
+/// What the agent said of a message offered to its running turn.
+enum Steer {
+    /// In the turn: it takes it at its next step.
+    Injected,
+    /// Not taken there (no turn on its side any more, a refusal, or the
+    /// connection gone): it waits behind the turn, why given.
+    Declined(String),
+}
+
+/// A message on its way into the running turn, by the number it was
+/// offered under ([`drive_turn`]'s `offered`).
+type SteerFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (u64, Steer)> + Send + 'a>>;
+
+/// Offer `blocks` to the turn running in `session_id`, with the
+/// `promptRequired` fallback, so a turn already over on the agent's side
+/// leaves the message to the IDE, which sends it as a prompt of its own.
+fn steer(
+    connection: &ConnectionTo<Agent>,
+    session_id: &agent_client_protocol::v1::schema::SessionId,
+    blocks: &[ContentBlock],
+    number: u64,
+) -> SteerFuture<'static> {
+    let params = serde_json::json!({
+        "sessionId": session_id.to_string(),
+        "prompt": blocks,
+        "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+    });
+    let sent = agent_client_protocol::UntypedMessage::new(STEER_METHOD, params)
+        .map(|request| connection.send_request(request));
+    Box::pin(async move {
+        let answer = match sent {
+            Ok(sent) => sent.block_task().await,
+            Err(e) => Err(e),
+        };
+        let steer = match answer {
+            Ok(answer)
+                if answer.get("outcome").and_then(serde_json::Value::as_str)
+                    == Some("injected") =>
+            {
+                Steer::Injected
+            }
+            Ok(answer) => Steer::Declined(format!("the agent answered {answer}")),
+            Err(e) => Steer::Declined(e.to_string()),
+        };
+        (number, steer)
+    })
+}
+
+/// How long a turn that has ended waits for the agent's word on the
+/// messages offered to it, before it takes them as declined.
+const STEER_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The messages offered to a running turn ([`steer`]), until the agent says
+/// what it did with each.
+#[derive(Default)]
+struct Steering<'a> {
+    answers: futures::stream::FuturesUnordered<SteerFuture<'a>>,
+    offered: std::collections::HashMap<u64, Command>,
+    next: u64,
+    /// The turn was stopped with what waits behind it (Ctrl+Stop, or a
+    /// message fast-forwarded past it): a message the agent then declines
+    /// goes with the rest, never sent.
+    dropping: bool,
+}
+
+impl<'a> Steering<'a> {
+    fn offer(
+        &mut self,
+        connection: &ConnectionTo<Agent>,
+        session_id: &agent_client_protocol::v1::schema::SessionId,
+        prompt: Command,
+    ) {
+        let Command::Prompt { blocks, .. } = &prompt else {
+            return;
+        };
+        let number = self.next;
+        self.next += 1;
+        self.answers
+            .push(steer(connection, session_id, blocks, number));
+        self.offered.insert(number, prompt);
+    }
+
+    /// Said to the chat: in the turn, or waiting behind it (or dropped, if
+    /// the turn was stopped with what waits).
+    async fn settle(
+        &mut self,
+        number: u64,
+        steer: Steer,
+        queued: &mut std::collections::VecDeque<Command>,
+        event_tx: &async_channel::Sender<SessionEvent>,
+    ) {
+        let Some(prompt) = self.offered.remove(&number) else {
+            return;
+        };
+        let id = match &prompt {
+            Command::Prompt { id, .. } => id.clone(),
+            _ => None,
+        };
+        match steer {
+            Steer::Injected => {
+                let _ = event_tx.send(SessionEvent::Steered { id }).await;
+            }
+            Steer::Declined(why) => {
+                tracing::info!("a message for the running turn waits behind it instead: {why}");
+                if self.dropping {
+                    let _ = event_tx
+                        .send(SessionEvent::QueuedWithdrawn {
+                            ids: id.into_iter().collect(),
+                        })
+                        .await;
+                } else {
+                    queued.push_back(prompt);
+                    let _ = event_tx.send(SessionEvent::SteerDeclined { id }).await;
+                }
+            }
+        }
+    }
+
+    /// The turn is over: every answer still to come is waited for, a while,
+    /// so the chat hears where each message went before it hears the turn
+    /// end; one the agent never answers waits behind the turn.
+    async fn settle_all(
+        &mut self,
+        queued: &mut std::collections::VecDeque<Command>,
+        event_tx: &async_channel::Sender<SessionEvent>,
+    ) {
+        use futures::StreamExt as _;
+        let deadline = tokio::time::Instant::now() + STEER_SETTLE;
+        while !self.answers.is_empty() {
+            match tokio::time::timeout_at(deadline, self.answers.next()).await {
+                Ok(Some((number, steer))) => self.settle(number, steer, queued, event_tx).await,
+                Ok(None) | Err(_) => break,
+            }
+        }
+        self.answers = Default::default();
+        let mut left: Vec<u64> = self.offered.keys().copied().collect();
+        left.sort_unstable();
+        for number in left {
+            self.settle(
+                number,
+                Steer::Declined("the agent did not answer in time".into()),
+                queued,
+                event_tx,
+            )
+            .await;
+        }
+    }
+}
+
 /// Follow one turn to its end, serving Cancel and its kin meanwhile and
-/// queuing everything else behind it.
+/// queuing everything else behind it — but for a prompt, which goes into
+/// the turn when the agent `steers` ([`steer`]), and waits behind it only
+/// if the agent will not take it there.
+#[allow(clippy::too_many_arguments)]
 async fn drive_turn(
     connection: &ConnectionTo<Agent>,
     session_id: &agent_client_protocol::v1::schema::SessionId,
@@ -2236,15 +2411,19 @@ async fn drive_turn(
     command_rx: &async_channel::Receiver<Command>,
     event_tx: &async_channel::Sender<SessionEvent>,
     auth_methods: &[AuthMethod],
+    steers: bool,
 ) -> Result<Turned, agent_client_protocol::Error> {
+    use futures::StreamExt as _;
+    let mut steering = Steering::default();
     // Keep serving Cancel while the turn runs; the prompt then resolves
     // with StopReason::Cancelled on its own.
-    loop {
+    let turned = loop {
         tokio::select! {
-            result = &mut turn => match result {
-                Ok(response) => return Ok(Turned::Ended(Box::new(response))),
+            result = &mut turn => break match result {
+                Ok(response) => Turned::Ended(Box::new(response)),
                 Err(error) => {
                     if let Some(cut_turn) = session_lost(&error, session_id) {
+                        steering.settle_all(queued, event_tx).await;
                         return Ok(Turned::Lost {
                             why: error.message.clone(),
                             cut_turn,
@@ -2261,6 +2440,7 @@ async fn drive_turn(
                             })
                             .await;
                     }
+                    steering.settle_all(queued, event_tx).await;
                     let _ = event_tx
                         .send(SessionEvent::PromptFailed { message })
                         .await;
@@ -2274,7 +2454,18 @@ async fn drive_turn(
                     return Ok(Turned::Failed);
                 }
             },
+            Some((number, steer)) = steering.answers.next(), if !steering.answers.is_empty() => {
+                steering.settle(number, steer, queued, event_tx).await;
+            }
             command = command_rx.recv() => match command {
+                // A message written during the turn, to an agent that takes
+                // one into it: offered there, and queued only if declined.
+                Ok(prompt @ Command::Prompt { queued: Some(_), .. })
+                    if steers
+                        && matches!(&prompt, Command::Prompt { blocks, .. } if steerable_blocks(blocks)) =>
+                {
+                    steering.offer(connection, session_id, prompt);
+                }
                 Ok(Command::Cancel) => {
                     connection.send_notification(CancelNotification::new(session_id.clone()))?;
                     let _ = event_tx.send(SessionEvent::TurnCancelled).await;
@@ -2284,22 +2475,13 @@ async fn drive_turn(
                     let _ = event_tx.send(SessionEvent::TurnCancelled).await;
                     // What waits behind the turn goes too; a mode or a
                     // setting changed meanwhile stays.
+                    steering.dropping = true;
                     let before = queued.len();
                     queued.retain(|command| !matches!(command, Command::Prompt { .. }));
                     let count = before - queued.len();
                     if count > 0 {
                         let _ = event_tx.send(SessionEvent::QueuedDropped { count }).await;
                     }
-                }
-                Ok(Command::TakeWaiting(reply)) => {
-                    let taken = take_waiting(queued);
-                    let ids: Vec<String> = taken.iter().map(|(id, _)| id.clone()).collect();
-                    // Said to the chat before the hook has them, so a turn
-                    // that ends meanwhile cannot send them again.
-                    if !ids.is_empty() {
-                        let _ = event_tx.send(SessionEvent::QueuedTaken { ids }).await;
-                    }
-                    let _ = reply.send(taken);
                 }
                 Ok(Command::HandOver(reply)) => {
                     let (prompt, ids) = hand_over(queued);
@@ -2333,6 +2515,7 @@ async fn drive_turn(
                         if let Some(kept) = kept {
                             queued.push_front(kept);
                         }
+                        steering.dropping = true;
                         connection.send_notification(CancelNotification::new(session_id.clone()))?;
                         let _ = event_tx.send(SessionEvent::TurnCancelled).await;
                         if !dropped.is_empty() {
@@ -2346,7 +2529,12 @@ async fn drive_turn(
                 Err(_) => return Ok(Turned::Over), // UI dropped the client
             },
         }
-    }
+    };
+    // Where each message offered to the turn went is said before the turn
+    // ends, so the chat never takes a message that went into this turn for
+    // the next one's.
+    steering.settle_all(queued, event_tx).await;
+    Ok(turned)
 }
 
 /// The IDE's MCP stdio bridge as a session mcp_servers entry.
@@ -2746,44 +2934,49 @@ pub fn login_command(
 mod tests {
     use super::*;
 
-    /// What a turn's own reading takes from behind it: the named text
-    /// messages at the front, in order, past a mode change, up to the first
-    /// with anything but text in it — which keeps its place, with all after
-    /// it, and so does the mode change.
+    /// Steering is what the agent's `initialize` says at its top, under
+    /// `_meta.steering.supported`, as the pinned Claude Code adapter puts
+    /// it; an agent that says nothing, or says it elsewhere, does not steer.
     #[test]
-    fn the_hook_takes_the_text_at_the_front_and_nothing_past_an_attachment() {
-        let text = |t: &str| ContentBlock::Text(TextContent::new(t.to_string()));
-        let prompt = |blocks: Vec<ContentBlock>, id: &str| Command::Prompt {
-            blocks,
-            queued: None,
-            id: Some(id.to_string()),
+    fn steering_is_read_from_the_initialize_answers_meta() {
+        let answer = |extra: serde_json::Value| -> InitializeResponse {
+            let mut value = serde_json::json!({
+                "protocolVersion": 1,
+                "agentCapabilities": {},
+                "authMethods": [],
+            });
+            if let (Some(object), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+                object.extend(extra.clone());
+            }
+            serde_json::from_value(value).unwrap()
         };
+        assert!(advertises_steering(&answer(serde_json::json!({
+            "_meta": { "steering": { "supported": true }, "sessionRead": {} },
+        }))));
+        assert!(!advertises_steering(&answer(serde_json::json!({}))));
+        assert!(!advertises_steering(&answer(serde_json::json!({
+            "_meta": { "steering": { "supported": false } },
+        }))));
+        assert!(!advertises_steering(&answer(serde_json::json!({
+            "agentCapabilities": { "_meta": { "steering": { "supported": true } } },
+        }))));
+    }
+
+    /// A command waits for the turn's end, since inside a turn it would be
+    /// words; anything else may go into the turn, attachments included.
+    #[test]
+    fn a_command_is_never_steered() {
+        let text = |t: &str| ContentBlock::Text(TextContent::new(t.to_string()));
+        assert!(steerable("look at the tests first"));
+        assert!(!steerable("/compact"));
+        assert!(!steerable("  /model opus"));
         let picture = ContentBlock::Image(agent_client_protocol::v1::schema::ImageContent::new(
             "iVBORw0KGgo=",
             "image/png",
         ));
-        let mut queued: std::collections::VecDeque<Command> = [
-            prompt(vec![text("first")], "a"),
-            Command::SetMode(SessionModeId::new("plan")),
-            prompt(vec![text("second"), text("more")], "b"),
-            prompt(vec![text("look"), picture], "c"),
-            prompt(vec![text("after")], "d"),
-        ]
-        .into_iter()
-        .collect();
-        let taken = take_waiting(&mut queued);
-        assert_eq!(
-            taken,
-            vec![
-                ("a".to_string(), "first".to_string()),
-                ("b".to_string(), "second\n\nmore".to_string()),
-            ]
-        );
-        assert_eq!(queued.len(), 3);
-        assert!(matches!(queued[0], Command::SetMode(_)));
-        assert!(is_prompt(&queued[1], "c"));
-        assert!(is_prompt(&queued[2], "d"));
-        assert!(take_waiting(&mut std::collections::VecDeque::new()).is_empty());
+        assert!(steerable_blocks(&[picture.clone(), text("what is this?")]));
+        assert!(!steerable_blocks(&[picture.clone(), text("/review")]));
+        assert!(steerable_blocks(&[picture]));
     }
 
     /// The messages that waited behind a turn go out as one prompt, each
