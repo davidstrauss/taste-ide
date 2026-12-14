@@ -279,6 +279,13 @@ pub struct Pass {
     pub conflicts: Vec<PathBuf>,
     /// The folder was switched onto the checkout's branch.
     pub switched: bool,
+    /// A `.gitignore` or `.gitattributes` was written, either way: what is
+    /// in scope has changed on the side that took it, and an ignored file
+    /// its new line syncs is in that side's tree only from its next look.
+    /// A file the user made in the folder, ignored, once waited two passes
+    /// for an attribute the agent added in Personal — a minute and a half
+    /// on a large project, which the agent took for never (2026-12-13).
+    pub rules_moved: bool,
 }
 
 /// One path's new state in the folder, for the checkout to take.
@@ -1027,6 +1034,18 @@ impl GitWorkspace {
             .map(|(write, _)| write.path.clone())
             .take(5)
             .collect();
+        let rules_moved = plan
+            .to_checkout
+            .iter()
+            .zip(&landed_checkout)
+            .chain(plan.to_folder.iter().zip(&landed_folder))
+            .any(|(write, landed)| {
+                *landed
+                    && write
+                        .path
+                        .file_name()
+                        .is_some_and(|name| name == ".gitignore" || name == ".gitattributes")
+            });
         Ok(Mirror::Done(Pass {
             received: landed(&landed_folder),
             sent: landed(&landed_checkout),
@@ -1036,6 +1055,7 @@ impl GitWorkspace {
             missed_paths,
             conflicts: plan.conflicts,
             switched: !on_branch,
+            rules_moved,
         }))
     }
 

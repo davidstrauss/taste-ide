@@ -1491,6 +1491,10 @@ pub struct PeerSync {
     pub missed_paths: Vec<PathBuf>,
     /// The folder was switched onto the checkout's branch this pass.
     pub switched: bool,
+    /// A `.gitignore` or `.gitattributes` crossed, either way, in any of
+    /// the repositories: an ignored file its new line syncs crosses on the
+    /// next pass, which is due now rather than at the next change.
+    pub rules_moved: bool,
 }
 
 /// Bring the user's folder — the primary's peer — up to date with the
@@ -2221,6 +2225,7 @@ fn sync_submodules(
                 // submodule's working copy waited for something else to set
                 // one off (the sync's simulation, 2026-10-12).
                 sync.pushed |= inner.pushed;
+                sync.rules_moved |= inner.rules_moved;
                 sync.conflicts
                     .extend(inner.conflicts.into_iter().map(|p| sub.join(p)));
                 if let Some(note) = inner.note {
@@ -2893,6 +2898,7 @@ fn settle_mirror(outcome: taste_git::mirror::Mirror, branch: Option<&str>, sync:
             sync.missed += pass.missed;
             sync.missed_paths.extend(pass.missed_paths);
             sync.switched = pass.switched;
+            sync.rules_moved |= pass.rules_moved;
             sync.mirrored = true;
             sync.branch = branch.map(str::to_string).or(sync.branch.take());
             // A note made earlier in the pass — a submodule that could not
@@ -4177,8 +4183,90 @@ mod tests {
             panic!("{step}: still writing after six passes");
         }
 
+        /// The passes one change sets off, as the supervisor runs them: a
+        /// pass, and the passes it goes again for straight away
+        /// (`Supervisor::sync_primary_blocking`), up to two more.
+        fn round(&self, step: &str) {
+            for n in 0..3 {
+                let pass = self.pass(&format!("{step}, pass {n}"));
+                if pass.missed == 0 && !pass.pushed && !pass.rules_moved {
+                    return;
+                }
+            }
+        }
+
         fn read(&self, p: &str) -> Option<String> {
             std::fs::read_to_string(self.pair.dir.join(p)).ok()
+        }
+    }
+
+    /// An ignored file that exists on one side only — made in the folder
+    /// by a command the user ran, owner-only as podman leaves it, or in
+    /// Personal by the agent — crosses once a `taste-sync` attribute names
+    /// it, untouched since, in the passes the attribute's own change sets
+    /// off: whichever side the attribute is added on, and whether the file
+    /// came before the attribute or after it. An attribute added on the
+    /// other side from the file reaches the file's side in one pass, and
+    /// that side's tree holds the file only from its next look, which once
+    /// waited for whatever set off the next pass — a minute and a half on
+    /// a large project, where the agent that added the line in Personal
+    /// took it for never (2026-12-13).
+    #[test]
+    fn an_ignored_file_crosses_once_an_attribute_syncs_it() {
+        let mut n = 0;
+        for made_in in ["folder", "checkout"] {
+            for attributed_in in ["checkout", "folder"] {
+                for file_first in [true, false] {
+                    n += 1;
+                    let case = format!(
+                        "made in the {made_in}, the attribute added in the {attributed_in}, \
+                         the file first: {file_first}"
+                    );
+                    let other = if made_in == "folder" {
+                        "checkout"
+                    } else {
+                        "folder"
+                    };
+                    let whole = Whole::new(&format!("attr-sync-{n}"));
+                    let pair = &whole.pair;
+                    std::fs::create_dir_all(pair.dir.join("folder/lib/lutron")).unwrap();
+                    pair.write("folder", ".gitignore", "/lib/lutron/assets.inc\n");
+                    pair.write("folder", "lib/lutron/leap.c", "leap\n");
+                    pair.git("folder", &["add", "-A"]);
+                    pair.commit("folder", "lutron");
+                    whole.settle(&format!("{case}: agreed"));
+                    let made = || {
+                        let at = pair.dir.join(made_in).join("lib/lutron/assets.inc");
+                        std::fs::write(&at, "credentials\n").unwrap();
+                        std::fs::set_permissions(
+                            &at,
+                            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+                        )
+                        .unwrap();
+                    };
+                    let there = format!("{other}/lib/lutron/assets.inc");
+                    if file_first {
+                        made();
+                        whole.round(&format!("{case}: made"));
+                        assert_eq!(whole.read(&there), None, "{case}: crossed while ignored");
+                    }
+                    pair.write(
+                        attributed_in,
+                        ".gitattributes",
+                        "/lib/lutron/assets.inc taste-sync\n",
+                    );
+                    whole.round(&format!("{case}: attributed"));
+                    if !file_first {
+                        made();
+                        whole.round(&format!("{case}: made"));
+                    }
+                    assert_eq!(
+                        whole.read(&there).as_deref(),
+                        Some("credentials\n"),
+                        "{case}"
+                    );
+                }
+            }
         }
     }
 

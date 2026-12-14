@@ -2900,7 +2900,7 @@ impl Supervisor {
                  on what you last saw of it."
             ));
         }
-        if (sync.missed > 0 || sync.pushed) && depth < 2 {
+        if (sync.missed > 0 || sync.pushed || sync.rules_moved) && depth < 2 {
             // Said, since each is a whole pass more: what a close waits on
             // when a pass goes three times over (2026-10-26).
             let mut why = Vec::new();
@@ -2918,6 +2918,9 @@ impl Supervisor {
             }
             if sync.pushed {
                 why.push("the folder's commits went to Personal".into());
+            }
+            if sync.rules_moved {
+                why.push("a .gitignore or .gitattributes crossed".into());
             }
             tracing::info!("Personal's sync goes again: {}", why.join("; "));
             self.sync_primary_blocking(vm, keys, path, None, depth + 1, also)?;
