@@ -182,6 +182,9 @@ enum Rebuild {
     Swapping,
     /// The build failed, and the environment runs on as it was.
     Failed,
+    /// The build could not reach the network; the environment runs on as
+    /// it was, and the build is tried again when the network answers.
+    Offline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1560,6 +1563,9 @@ impl StartupPage {
     pub fn offer_tooltip(&self) -> &'static str {
         match (self.rebuild.get(), self.move_failed.get()) {
             (Rebuild::Failed, _) => "The environment's rebuild failed; it runs on as it was",
+            (Rebuild::Offline, _) => {
+                "The environment's rebuild waits for the network; it runs on as it was"
+            }
             (Rebuild::Building | Rebuild::Built, _) => {
                 "The environment rebuilding; it runs on until the new container is built"
             }
@@ -1649,6 +1655,29 @@ impl StartupPage {
                 self.end();
                 self.rebuild.set(Rebuild::Failed);
             }
+            BesidePhase::Offline { line } => {
+                if !self.underway.get() {
+                    self.begin();
+                }
+                let waiting = format!("Waiting for the network: {}", line.trim());
+                for step in Step::ALL {
+                    if self.row(step).status.get() == Status::Active {
+                        self.row(step).set(Status::Pending, None);
+                    }
+                }
+                self.row(Step::Build).set(Status::Pending, Some(&waiting));
+                let subject = self.subject.borrow().clone();
+                self.heading
+                    .set_label(&format!("{subject} waiting for the network"));
+                self.set_note(
+                    "The build could not reach the network. Nothing running was touched: the \
+                     environment runs on as it was, and the build is tried again when the \
+                     network answers.",
+                );
+                self.queue_fit();
+                self.end();
+                self.rebuild.set(Rebuild::Offline);
+            }
         }
     }
 
@@ -1724,9 +1753,14 @@ impl StartupPage {
         }
         self.heading
             .set_label(&format!("{} did not move", self.subject.borrow()));
+        let when = if retry_minutes == 0 {
+            "once the network answers".to_string()
+        } else {
+            format!("in {retry_minutes} minutes")
+        };
         self.set_note(&format!(
             "The move failed: {first}. It runs on where it was, as it was, and the move is \
-             tried again in {retry_minutes} minutes."
+             tried again {when}."
         ));
         self.queue_fit();
         self.end();
@@ -2066,8 +2100,9 @@ impl StartupPage {
             // time; `beside-built` the image built and waiting for the
             // agent's turn to end; `beside-swap` the swap under way, the
             // state's own steps carrying on from there; `beside-failed`
-            // the build failing, nothing running touched.
-            "beside" | "beside-built" | "beside-swap" | "beside-failed" => {
+            // the build failing, nothing running touched; `beside-offline`
+            // the build losing the network, which is waited out, not failed.
+            "beside" | "beside-built" | "beside-swap" | "beside-failed" | "beside-offline" => {
                 use taste_core::event::BesidePhase;
                 self.on_build_beside(&BesidePhase::Building {
                     from_baseline: false,
@@ -2097,6 +2132,12 @@ impl StartupPage {
                     self.on_build_line(line);
                 }
                 match kind {
+                    "beside-offline" => {
+                        let line = "Curl error (6): Could not resolve hostname for \
+                                    https://mirrors.fedoraproject.org/metalink?repo=fedora-45";
+                        self.on_build_line(&format!(">>> {line}"));
+                        self.on_build_beside(&BesidePhase::Offline { line: line.into() });
+                    }
                     "beside-failed" => {
                         self.on_build_line(
                             "Error: building at STEP \"RUN dnf install -y python3-pip nodejs\": \

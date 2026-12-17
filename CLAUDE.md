@@ -508,7 +508,8 @@ building beside the running container, offered and pinned
 (`Event::BuildBeside`) —, `beside-built` — built, waiting for the agent's
 turn to end —, `beside-swap` — the swap under way, still pinned —,
 `beside-failed` — the build failing, nothing running touched, the tab
-unpinned and marked —, any of these with `:open`
+unpinned and marked —, `beside-offline` — the build losing the network,
+waited out rather than failed, the tab unpinned and unmarked —, any of these with `:open`
 to select the tab five seconds in, as a click does, to see its page, and
 each printing whether its tab is pinned)
 poses the environment's startup page — the checklist over the stripes,
@@ -1008,6 +1009,17 @@ to.
   needing attention is amber; a full context window, which the agent
   compacts, is not a status at all. Red is what has gone wrong: a failed
   build, a refused request, a closed plan window.
+- **Expected errors are avoided or handled, never surfaced as failures**
+  (David, 2026-12-17: "expected errors should either be avoided or
+  handled thoughtfully, not surfaced in ways that make the user think
+  things are misbehaving"; "I don't need this to push a desktop
+  notification or show an error when it's expected"). A network that
+  drops, an agent that goes with the container a rebuild replaced, a
+  mirror's outage: the IDE waits it out or recovers, and says what it is
+  doing in plain words where someone will look — no error row, no red, no
+  desktop notification, no tab marked for attention, and nothing sent to
+  an agent that invites it to "fix" what is not broken. Before an error
+  reaches a surface, ask whether it was foreseeable; if it was, handle it.
 - **The interface must be beautiful — and the chat pane and prompt box
   are held to the highest bar in the app.** Beauty here means libadwaita
   HIG fluency (spacing, typography, focus, motion), streaming that never

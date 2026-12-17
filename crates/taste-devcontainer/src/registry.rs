@@ -589,6 +589,10 @@ pub struct EnvironmentRegistry {
     migration_clock_started: AtomicBool,
     /// Moves under way, so the clock does not start a second of one.
     relocations_in_flight: Mutex<std::collections::BTreeSet<EnvironmentId>>,
+    /// Moves that failed because their build could not reach the network,
+    /// and the log line that said so: each is tried again when the network
+    /// answers rather than on the clock ([`Self::await_network_for_move`]).
+    moves_awaiting_network: Mutex<BTreeMap<EnvironmentId, String>>,
     /// One move at a time: each is a container stopped and a checkout
     /// re-seeded, and two at once contend for one host.
     relocating: tokio::sync::Mutex<()>,
@@ -680,6 +684,7 @@ impl EnvironmentRegistry {
             migrations: Mutex::new(BTreeMap::new()),
             migration_clock_started: AtomicBool::new(false),
             relocations_in_flight: Mutex::new(std::collections::BTreeSet::new()),
+            moves_awaiting_network: Mutex::new(BTreeMap::new()),
             relocating: tokio::sync::Mutex::new(()),
             prefetching_guest: AtomicBool::new(false),
             preparing_golden: AtomicBool::new(false),
@@ -5824,6 +5829,21 @@ impl EnvironmentRegistry {
             if self.relocations_in_flight.lock().unwrap().contains(&id) {
                 continue;
             }
+            // Nothing is nudged or forced while it could only fail for the
+            // network: while the desktop says the connection does not reach
+            // the internet, or after a try that could not reach it, until
+            // the network answers again (David, 2026-12-17: "If we're not
+            // online, maybe we shouldn't even attempt? Or handle failure by
+            // retrying once online?"). Each is due as soon as it does.
+            if taste_core::network::reach() != taste_core::network::Reach::Full
+                || self
+                    .moves_awaiting_network
+                    .lock()
+                    .unwrap()
+                    .contains_key(&id)
+            {
+                continue;
+            }
             // On a metered connection, or while the user presents, nothing
             // is nudged, told, or forced: each ends in a rebuild that
             // downloads a base image or a new VM's worth, and swaps an
@@ -6138,6 +6158,75 @@ impl EnvironmentRegistry {
         ))
     }
 
+    /// Try `env`'s move again as soon as the network answers, which a
+    /// lookup of the host its build could not reach — named in `line` —
+    /// from its running container says (`Supervisor::network_answers`),
+    /// asked every half minute. The clock leaves the move alone meanwhile
+    /// ([`Self::tick_migrations_with`]); after an hour, or with the
+    /// environment gone, it takes the move back, at its quarter hour.
+    fn await_network_for_move(self: &Arc<Self>, env: &EnvironmentId, line: String) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+        const FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+        if self
+            .moves_awaiting_network
+            .lock()
+            .unwrap()
+            .insert(env.clone(), line.clone())
+            .is_some()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let env = env.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(EVERY).await;
+                let Some(registry) = weak.upgrade() else {
+                    return;
+                };
+                let supervisor = registry.get(&env);
+                let waited_out = started.elapsed() >= FOR;
+                let back = match &supervisor {
+                    Some(supervisor) if !waited_out => supervisor.network_answers(&line).await,
+                    _ => false,
+                };
+                if !back && supervisor.is_some() && !waited_out {
+                    continue;
+                }
+                registry.moves_awaiting_network.lock().unwrap().remove(&env);
+                if !back {
+                    return;
+                }
+                // Due at the clock's next tick, as a move another's
+                // finishing let go is (`relocate`).
+                let retried = registry
+                    .migrations
+                    .lock()
+                    .unwrap()
+                    .get_mut(&env)
+                    .and_then(|m| {
+                        let failed = m.failed_at.take()?;
+                        m.approved_at = m.approved_at.or(Some(failed));
+                        Some(m.clone())
+                    });
+                if let Some(m) = retried {
+                    let _ = m.write(&registry.env_dir(&env));
+                    taste_core::app_log::push(
+                        "info",
+                        "environments",
+                        &format!(
+                            "the network answers again; reinstantiating environment {env} ({}) \
+                             is tried again",
+                            m.row_words()
+                        ),
+                    );
+                }
+                return;
+            }
+        });
+    }
+
     fn spawn_relocate(self: &Arc<Self>, env: EnvironmentId, why: String) {
         if !self
             .relocations_in_flight
@@ -6170,7 +6259,9 @@ impl EnvironmentRegistry {
 
     /// Move `env` to a VM on the current release, and say how it went: to
     /// its agent and the user when it is done, and to the coordinator and
-    /// the user when it failed — the move then tried again later.
+    /// the user when it failed — the move then tried again later — unless
+    /// it failed for the network, which is only logged and tried again
+    /// once the network answers.
     async fn relocate(self: &Arc<Self>, env: &EnvironmentId, why: &str) {
         let _one_at_a_time = self.relocating.lock().await;
         let Some(migration) = self.migration_of(env) else {
@@ -6259,6 +6350,35 @@ impl EnvironmentRegistry {
                     "reinstantiating environment {env} ({}) failed: {e:#}",
                     migration.row_words()
                 );
+                // A build that could not reach the network is the IDE's to
+                // try again — its own waits, the network watch, and this
+                // reinstantiation's retry — and nothing in the project is
+                // wrong, so neither the user nor the coordinator is asked to
+                // look into it: a mirror's outage once had the coordinator
+                // spend a turn proving the Containerfile innocent (David,
+                // 2026-12-15: "This should be handled at a higher level,
+                // right?"). The log keeps it, and the row says it.
+                let offline = self.get(env).and_then(|s| s.waiting_for_network());
+                if let Some(line) = offline {
+                    taste_core::app_log::push(
+                        "info",
+                        "environments",
+                        &format!(
+                            "reinstantiating environment {env} ({}) is waiting for the \
+                             network, and is tried again once it answers: {line}",
+                            migration.row_words()
+                        ),
+                    );
+                    if migration.kind == crate::migration::Kind::Guest {
+                        self.events.publish(Event::MoveFailed {
+                            env: env.clone(),
+                            reason: format!("the build could not reach the network — {line}"),
+                            retry_minutes: 0,
+                        });
+                    }
+                    self.await_network_for_move(env, line);
+                    return;
+                }
                 taste_core::app_log::push("warn", "environments", &note);
                 self.events.publish(Event::Toast(match migration.kind {
                     crate::migration::Kind::Guest => format!(

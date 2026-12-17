@@ -210,7 +210,8 @@ pub enum Event {
         fetch: GuestImageFetch,
     },
     /// `env`'s move to a VM on the current release failed, and it runs on
-    /// where it was until the move is tried again in `retry_minutes`.
+    /// where it was until the move is tried again in `retry_minutes` — or,
+    /// when that is 0, once the network answers.
     /// Drawn on its startup page, offered as a tab with the failure on it
     /// rather than put in front.
     MoveFailed {
@@ -660,6 +661,10 @@ pub enum BesidePhase {
     /// The build failed, and nothing running was touched: the
     /// environment runs on in its current container.
     Failed { reason: String },
+    /// The build could not reach the network — `line` is where its log
+    /// said so — and nothing running was touched. Not a failure: the IDE
+    /// builds it again when the network answers.
+    Offline { line: String },
 }
 
 /// Devcontainer supervisor states, mirrored from `taste-devcontainer` so the

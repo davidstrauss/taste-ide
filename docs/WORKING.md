@@ -812,6 +812,39 @@ The agent host forwards `_session/steering` as any other request; one in
 flight across a reattach is declined and queued, so at worst the agent
 sees it twice.
 
+## A build that loses the network is the IDE's to retry
+
+**Touching:** `network_failure`'s `SIGNS`, `Supervisor::waiting_for_network`,
+`reload_reporting`, and `beside_failed` in
+`crates/taste-devcontainer/src/supervisor.rs`; the failure branch of
+`EnvironmentRegistry::relocate` and `tick_migrations_with` in `registry.rs`;
+`BesidePhase` in `taste-core`; the startup page's beside faces; and the
+chat's close (`crates/taste-app/src/chat.rs`).
+
+**Landed (2026-12-15):** a TLS handshake cut off or a connection dropped
+partway (dnf's `Curl error (35): SSL connect error … unexpected eof while
+reading`, a mirror's outage) is a network failure, so the build's own waits
+and the network watch take it. A reinstantiation that fails that way is
+logged and tried again, and a VM move's tab still says why; neither a toast
+nor the coordinator's `MigrationNotice` is sent, since nothing in the
+project is wrong. Any other failure is told to both, as before.
+
+**And (2026-12-17):** such a move is not tried while the desktop says the
+connection does not reach the internet (`taste_core::network::reach`), and
+after a try that could not reach it, it is tried again when its host
+resolves from the running container (`EnvironmentRegistry::
+await_network_for_move`, half-minutely for an hour) rather than on the
+quarter-hour clock; the supervisor's own network watch stands down for a
+refresh from nothing, which has this one. A build that failed for the
+network is never passed over at the next reload (it once left a project on
+the baseline for two days). A build beside that loses the network ends on
+`BesidePhase::Offline` — the page waiting, unpinned and unmarked — and the
+agent is told nothing. A chat whose relocated agent went with a container
+a rebuild replaced (`ChatPane::container_replaced`) says so in a note and
+reconnects, with no error row and no desktop notification.
+
+**For the others:** a match on `BesidePhase` needs `Offline`.
+
 ## Proposed, not approved
 
 

@@ -6793,6 +6793,25 @@ mod tests {
             );
             editor.tabs().close_page(&tab);
             assert!(offered(&editor).is_none(), "failed: closed when asked");
+
+            // A build that lost the network: unpinned, closable, and not
+            // marked, since nothing failed that anyone has to read.
+            let page = crate::startup::StartupPage::new();
+            page.on_build_beside(&BesidePhase::Building {
+                from_baseline: false,
+            });
+            editor.offer_startup(&primary, page.clone());
+            page.on_build_beside(&BesidePhase::Offline {
+                line: "Could not resolve host: mirrors.fedoraproject.org".into(),
+            });
+            assert!(!page.offer_failed() && !page.holds_tab() && !page.runs_on());
+            editor.offer_startup(&primary, page.clone());
+            let tab = offered(&editor).unwrap();
+            assert!(
+                !tab.is_pinned() && !tab.needs_attention(),
+                "offline: no failure"
+            );
+            editor.tabs().close_page(&tab);
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

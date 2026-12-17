@@ -726,11 +726,15 @@ const NETWORK_WATCH_FOR: std::time::Duration = std::time::Duration::from_secs(60
 
 /// The line of a failed build's log that says it could not reach the
 /// network, if one does: a name that would not resolve, a connection that
-/// timed out or was refused a route, as dnf, curl, apt, npm, pip, Go's
-/// resolver (podman's own pull), and the TLS layer each say it. A typo in a
-/// registry's name reads the same, and costs only the waits.
+/// timed out or was refused a route, or a connection cut off partway — a
+/// TLS handshake or a transfer the far end dropped — as dnf, curl, apt,
+/// npm, pip, Go's resolver (podman's own pull), and the TLS layer each say
+/// it. A typo in a registry's name reads the same, and costs only the waits.
+/// dnf's `Curl error (35): SSL connect error … unexpected eof while reading`
+/// was missing (2026-12-15): a mirror outage read as a broken build, and was
+/// put to the coordinator to investigate.
 pub(crate) fn network_failure(log: &[String]) -> Option<String> {
-    const SIGNS: [&str; 20] = [
+    const SIGNS: [&str; 27] = [
         "could not resolve host",
         "couldn't resolve host",
         "could not resolve hostname",
@@ -751,6 +755,13 @@ pub(crate) fn network_failure(log: &[String]) -> Option<String> {
         "etimedout",
         "enetunreach",
         "newconnectionerror",
+        "ssl connect error",
+        "tls connect error",
+        "unexpected eof while reading",
+        "failure when receiving data from the peer",
+        "recv failure",
+        "remote end closed connection",
+        "curl error (28)",
     ];
     // This build's lines only: the tail can still hold an earlier try's,
     // and the IDE's own "waiting for the network" line quotes one.
@@ -2833,6 +2844,16 @@ impl Supervisor {
         let Some(beside) = self.beside.lock().unwrap().take() else {
             return;
         };
+        // The network's failure, not the project's: the page says it waits
+        // for the network, unmarked, and the agent, whose container runs on
+        // untouched, is told nothing — there is nothing for it to do
+        // (David, 2026-12-17: "expected errors should either be avoided or
+        // handled thoughtfully, not surfaced in ways that make the user
+        // think things are misbehaving").
+        if let Some(line) = self.offline.lock().unwrap().clone() {
+            self.say_beside(taste_core::event::BesidePhase::Offline { line });
+            return;
+        }
         let reason = beside_reason(&format!("{error:#}"));
         // The page quotes the reason this failure was remembered with,
         // which carries podman's own `Error:` line, where there is one; an
@@ -3872,6 +3893,14 @@ impl Supervisor {
         *self.failed_build_log.lock().unwrap() = Some(log);
     }
 
+    /// The line of the last build's log that says it could not reach the
+    /// network, while that is why it failed: the IDE tries it again itself
+    /// ([`Self::reload`]'s waits, then [`Self::watch_for_network`]), so it is
+    /// nobody's to investigate.
+    pub fn waiting_for_network(&self) -> Option<String> {
+        self.offline.lock().unwrap().clone()
+    }
+
     /// A failed build or pull, said as the environment's state — unless it
     /// failed for the network and another try follows, which is no
     /// failure yet ([`Self::reload_reporting`]). One that failed for the
@@ -3966,7 +3995,7 @@ impl Supervisor {
     /// Whether the host a build could not reach — named in `line` — now
     /// resolves from the running container; a well-known host when the
     /// line names none.
-    async fn network_answers(&self, line: &str) -> bool {
+    pub async fn network_answers(&self, line: &str) -> bool {
         let host = host_named(line).unwrap_or_else(|| "registry.fedoraproject.org".to_string());
         let args: Vec<String> = ["exec", &self.container_name(), "getent", "hosts", &host]
             .map(String::from)
@@ -5453,7 +5482,15 @@ impl Supervisor {
         }
         // A reason the network was down is the last build's; this one has
         // yet to say (and a watch waiting on it stands down if it builds).
-        self.offline.lock().unwrap().take();
+        // Nor is a build that failed for the network passed over as broken
+        // (`resolve_config`): nothing in the project was wrong, so it is
+        // built again. A mirror's outage once left a project on the
+        // baseline, and its agent, told the config was passed over, offered
+        // to wrap the Containerfile's dnf in a retry loop (2026-12-17).
+        if self.offline.lock().unwrap().take().is_some() {
+            self.build_failed.lock().unwrap().take();
+            self.failed_build_log.lock().unwrap().take();
+        }
         let failed_before = self.build_failed.lock().unwrap().clone();
         // A build that could not reach the network is tried again after a
         // wait, a few times, before anything is said to have failed: a
@@ -5499,9 +5536,16 @@ impl Supervisor {
         };
         self.network_retry_follows.store(false, Ordering::SeqCst);
         let failed_after = self.build_failed.lock().unwrap().clone();
-        if result.is_err() && failed_after.is_some() && self.offline.lock().unwrap().is_some() {
+        if result.is_err()
+            && failed_after.is_some()
+            && self.offline.lock().unwrap().is_some()
+            && !self.fresh_build.load(Ordering::SeqCst)
+        {
             // Still unreachable: the safe-mode environment stands in, and
-            // the project's build follows the network back.
+            // the project's build follows the network back. A refresh from
+            // nothing has its own watch, the reinstantiation's
+            // (`EnvironmentRegistry::relocate`), which builds it from
+            // nothing again; this one would build from the cache first.
             self.watch_for_network();
         }
         // A build beside a container that runs on replaced nothing, and
@@ -10603,6 +10647,20 @@ mod network_tests {
             "npm error request to https://registry.npmjs.org/x failed",
         ));
         assert!(network_failure(&npm).is_some());
+
+        // The mirror that cut its TLS connections off partway, as remise's
+        // package refresh met it (2026-12-15).
+        let cut = lines(concat!(
+            "$ podman build -t taste-img-1 -f Containerfile .\n",
+            ">>> Curl error (35): SSL connect error for ",
+            "https://mirrors.fedoraproject.org/metalink?repo=fedora-44&arch=x86_64 ",
+            "[TLS connect error: error:0A000126:SSL routines::unexpected eof while reading]\n",
+            "Failed to download metadata (metalink: \"https://mirrors.fedoraproject.org/",
+            "metalink?repo=updates-released-f44&arch=x86_64\") for repository \"updates\"\n",
+            "Error: building at STEP \"RUN dnf -y install git\": exit status 1",
+        ));
+        let said = network_failure(&cut).expect("a network failure");
+        assert!(said.contains("SSL connect error"), "{said}");
     }
 }
 

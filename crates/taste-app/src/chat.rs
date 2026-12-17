@@ -1645,6 +1645,10 @@ pub struct ChatPane {
     /// process was spawned in, so a transition is detected by comparing it
     /// with what the environment now allows rather than by counting events.
     relocated: Cell<bool>,
+    /// The container a relocated agent was started in, so a close after a
+    /// rebuild swapped in another reads as that swap
+    /// ([`Self::container_replaced`]).
+    agent_container: RefCell<Option<String>>,
     /// Whether the last refused launch was one outside a container — what
     /// its note says the container's standing for. Apart from
     /// `relocated`, which stays the running agent's until another starts.
@@ -2108,6 +2112,15 @@ fn rebuild_report(ok: bool, on_project: bool, message: &str, failure: Option<&st
             "Outcome: the rebuild failed: {}\n",
             failure.unwrap_or(message)
         )),
+    }
+    if failure
+        .unwrap_or(message)
+        .contains("could not reach the network")
+    {
+        text.push_str(
+            "The network failed, not the project: change nothing in the configuration. The \
+             IDE builds it again when the network answers.\n",
+        );
     }
     text.push_str(
         "WHAT TO DO NOW\n\
@@ -4313,6 +4326,7 @@ impl ChatPane {
             card_holds: RefCell::new(HashMap::new()),
             capture: RefCell::new(None),
             relocated: Cell::new(false),
+            agent_container: RefCell::new(None),
             refused_outside: Cell::new(false),
             hosting_refusal: RefCell::new(None),
             relocation_pending: Cell::new(false),
@@ -6154,6 +6168,26 @@ impl ChatPane {
     /// teardown for exactly this reading). Not a failure of the agent's.
     fn closed_by_environment(&self) -> bool {
         self.environment_in_transition() || (self.relocated.get() && !self.has_exec_target())
+    }
+
+    /// The id of the container this chat's environment runs, while it runs.
+    fn running_container(&self) -> Option<String> {
+        self.environments
+            .get(&self.environment)
+            .and_then(|s| match s.state() {
+                taste_devcontainer::SupervisorState::Running { container_id } => Some(container_id),
+                _ => None,
+            })
+    }
+
+    /// Whether the container the agent was started in has been replaced by
+    /// another: a rebuild beside it swapped, and the agent went with the
+    /// old one. By the time the attachment gives up on it the swap is
+    /// over, so the environment reads as running, not in transition.
+    fn container_replaced(&self) -> bool {
+        let started_in = self.agent_container.borrow().clone();
+        self.relocated.get()
+            && started_in.is_some_and(|was| self.running_container().is_some_and(|now| now != was))
     }
 
     fn environment_in_transition(&self) -> bool {
@@ -10469,6 +10503,7 @@ impl ChatPane {
             }
         };
         self.relocated.set(relocating);
+        *self.agent_container.borrow_mut() = relocating.then(|| self.running_container()).flatten();
         self.refused_launch.borrow_mut().take();
         // Every relocation is run by the container's agent host, so a
         // relocated agent outlives this window: a keeper has it to keep.
@@ -11107,6 +11142,18 @@ impl ChatPane {
                     ));
                 } else if self.environment_in_transition() {
                     self.note("the agent stopped with its container — it comes back when the rebuild finishes");
+                } else if self.container_replaced() {
+                    // The rebuild's ordinary consequence, as above, met
+                    // after its swap: nothing failed, and the reconnect
+                    // below brings the agent back in the new container
+                    // (David, 2026-12-17: "expected errors should either be
+                    // avoided or handled thoughtfully").
+                    tracing::info!(
+                        "chat {}: its agent went with the container a rebuild replaced: {}",
+                        self.environment,
+                        error.as_deref().unwrap_or("clean")
+                    );
+                    self.note("the agent stopped with its container, which the rebuild replaced");
                 } else if self.closed_by_environment() {
                     // Stopped rather than rebuilt: the supervisor gives up
                     // the exec target before its teardown for exactly this
