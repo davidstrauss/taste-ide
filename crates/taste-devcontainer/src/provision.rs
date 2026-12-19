@@ -3983,8 +3983,8 @@ impl VmSession {
                     trimmed += 1;
                     self.say(
                         &domain,
-                        "trimmed, for this host is short of room: what the guest had freed is \
-                         the host's again",
+                        "gave the host back the disk space this VM had freed, since the host \
+                         is low on room",
                     );
                 } else {
                     tracing::warn!("{domain}: could not be trimmed for a host short of room");
