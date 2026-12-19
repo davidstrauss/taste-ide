@@ -1162,6 +1162,11 @@ pub struct ChatPane {
     /// Offered during the turn, shown when it ends: a question is answered
     /// once it has been asked, not while the agent is still writing it.
     pending_replies: RefCell<Vec<taste_core::Reply>>,
+    /// A rebuild's outcome kept for the user's answer to the question the
+    /// agent's turn ended on, and put ahead of it ([`Self::with_briefing`])
+    /// rather than sent as a prompt of its own, which started a turn that
+    /// buried the question ([`Self::on_reload_report`]).
+    held_rebuild_report: RefCell<Option<String>>,
     /// The pending replies combine — checkboxes, every one ticked sent
     /// together — rather than exclude one another.
     replies_several: Cell<bool>,
@@ -4200,6 +4205,7 @@ impl ChatPane {
             replies_bar,
             replies_box,
             pending_replies: RefCell::new(Vec::new()),
+            held_rebuild_report: RefCell::new(None),
             replies_several: Cell::new(false),
             revive_bar,
             revive_label,
@@ -6952,6 +6958,17 @@ impl ChatPane {
         // and the first would have told it of a fault already gone (David,
         // 2026-10-04: "Why is this queued twice?").
         self.withdraw_held_rebuild_reports();
+        // The agent's turn ended on a question to the user, which is the
+        // quiet point the swap waited for: the question stands, and the
+        // outcome goes with the answer, ahead of it. Sent on its own it
+        // started a turn that took the question's replies down and set the
+        // agent to work on the report instead (David, 2026-12-19: "can we
+        // have questions survive a rebuild?").
+        if !self.pending_replies.borrow().is_empty() {
+            *self.held_rebuild_report.borrow_mut() = Some(text);
+            self.note("the rebuild finished; the agent hears how with your answer");
+            return;
+        }
         if self.submit_prompt(text.clone()).is_err() {
             self.note(&text);
         }
@@ -8708,6 +8725,17 @@ impl ChatPane {
                 self.meta_row(&summary);
                 front.push(text);
             }
+        }
+        // A rebuild's outcome that waited for the answer to the question
+        // the agent was asking (`on_reload_report`).
+        let report = self.held_rebuild_report.borrow_mut().take();
+        if let Some(report) = report {
+            self.meta_row("the rebuild's outcome went with this prompt");
+            front.push(report.replace(
+                "WHAT TO DO NOW\n",
+                "WHAT TO DO NOW\nThe message after this is the user's answer to the question \
+                 you asked before the rebuild. ",
+            ));
         }
         // What happened to this environment's git from outside the
         // conversation — the user's Push publishing its branch, their Pull

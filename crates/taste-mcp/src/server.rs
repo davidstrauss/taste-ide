@@ -2264,9 +2264,10 @@ impl McpServer {
                  you did not make may be the user's, unfinished, so leave it to them. \
                  Editor buffers and chats survive it. A running container keeps running \
                  while the new image builds, and you move into the new one when your \
-                 turn ends, so waiting for that within the turn does not help. Returns at \
-                 once unless `wait_seconds` is set; a full build can take minutes, so \
-                 call environment to follow it.",
+                 turn ends, or at once while you wait here with `wait_seconds`; either \
+                 way the outcome comes to you as your next message. Returns at once \
+                 unless `wait_seconds` is set; a full build can take minutes, so call \
+                 environment to follow it.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -3009,10 +3010,15 @@ impl McpServer {
                     0,
                     RELOAD_WAIT_MAX_SECS,
                 );
-                let settled = wait > 0
-                    && tokio::time::timeout(std::time::Duration::from_secs(wait), reloading)
+                // Waiting here is a quiet point: the built image swaps in
+                // now rather than at this turn's end, which this wait would
+                // otherwise hold off (`Supervisor::waiting_on_reload`).
+                let settled = wait > 0 && {
+                    let _waiting = supervisor.waiting_on_reload();
+                    tokio::time::timeout(std::time::Duration::from_secs(wait), reloading)
                         .await
-                        .is_ok();
+                        .is_ok()
+                };
                 let situation = supervisor.situation();
                 Ok(json!({
                     "started": true,

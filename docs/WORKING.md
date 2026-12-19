@@ -845,6 +845,14 @@ reconnects, with no error row and no desktop notification.
 
 **For the others:** a match on `BesidePhase` needs `Offline`.
 
+**And (2026-12-19):** an agent waiting inside `devcontainer_reload`'s
+`wait_seconds` is a quiet point (`Supervisor::waiting_on_reload`): the
+built image swaps in at once, where the swap waited for the turn and the
+turn for the swap. A rebuild that lands while the agent's turn ended on a
+question with offered replies keeps its report for the user's answer and
+puts it ahead of it (`ChatPane::held_rebuild_report`, `with_briefing`),
+rather than sending it as a prompt that buried the question.
+
 ## Proposed, not approved
 
 

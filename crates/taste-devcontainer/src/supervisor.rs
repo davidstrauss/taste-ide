@@ -355,6 +355,18 @@ pub enum SupervisorState {
     Stopped,
 }
 
+/// An agent's call waiting on its environment's reload, from
+/// [`Supervisor::waiting_on_reload`]; dropped when the call answers.
+pub struct ReloadWaiter(Arc<Supervisor>);
+
+impl Drop for ReloadWaiter {
+    fn drop(&mut self) {
+        self.0
+            .reload_waiters
+            .send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
 /// One environment's situation, said for an agent: see
 /// [`Supervisor::situation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -982,6 +994,12 @@ pub struct Supervisor {
     /// says ([`Self::set_turn_running`]): a built image waits for it to
     /// end before the container it lives in is replaced.
     turn: tokio::sync::watch::Sender<bool>,
+    /// How many of the agent's calls are waiting, right now, for this
+    /// environment's reload to settle (`devcontainer_reload`'s
+    /// `wait_seconds`): a turn held only by that wait is a quiet point, or
+    /// the swap waits on the turn and the turn on the swap
+    /// ([`Self::wait_for_quiet`], [`Self::waiting_on_reload`]).
+    reload_waiters: tokio::sync::watch::Sender<usize>,
     /// When the checkout's git was last tidied of what its replaced
     /// snapshots left (`taste_git::snapshot::TIDY_SCRIPT`).
     last_tidy: Mutex<Option<std::time::Instant>>,
@@ -1367,6 +1385,7 @@ impl Supervisor {
             news: Mutex::new(Vec::new()),
             beside: Mutex::new(None),
             turn: tokio::sync::watch::channel(false).0,
+            reload_waiters: tokio::sync::watch::channel(0).0,
             last_tidy: Mutex::new(None),
             last_build: Mutex::new(None),
             agent_node: Mutex::new(None),
@@ -2896,8 +2915,13 @@ impl Supervisor {
             beside.as_ref().is_some_and(|b| b.from_baseline)
         };
         let mut turn = self.turn.subscribe();
+        let mut waiters = self.reload_waiters.subscribe();
         if !*turn.borrow_and_update() {
             self.log("built; the agent is between turns, so the switch is now");
+            return;
+        }
+        if *waiters.borrow_and_update() > 0 {
+            self.log("built; the agent is waiting on this rebuild, so the switch is now");
             return;
         }
         self.say_beside(taste_core::event::BesidePhase::Built);
@@ -2915,12 +2939,30 @@ impl Supervisor {
             "built; waiting for the agent's turn to end before switching (at most {} min)",
             SWAP_DEADLINE.as_secs() / 60
         ));
-        if tokio::time::timeout(SWAP_DEADLINE, turn.wait_for(|running| !running))
-            .await
-            .is_err()
-        {
+        // An agent that starts waiting on this rebuild meanwhile is as
+        // quiet as one whose turn ended: it is waiting for exactly the
+        // swap, and it is told the outcome as its next message (David,
+        // 2026-12-19: "It's waiting on the agent, and the agent is waiting
+        // on it").
+        let quiet = async {
+            tokio::select! {
+                _ = turn.wait_for(|running| !running) => {}
+                _ = waiters.wait_for(|n| *n > 0) => {
+                    self.log("the agent is waiting on this rebuild; switching now");
+                }
+            }
+        };
+        if tokio::time::timeout(SWAP_DEADLINE, quiet).await.is_err() {
             self.log("the agent's turn ran past the deadline; switching now");
         }
+    }
+
+    /// Held while one of the agent's calls waits for this environment's
+    /// reload to settle; while any is held, a built image swaps in at once
+    /// rather than at the turn's end ([`Self::wait_for_quiet`]).
+    pub fn waiting_on_reload(self: &Arc<Self>) -> ReloadWaiter {
+        self.reload_waiters.send_modify(|n| *n += 1);
+        ReloadWaiter(self.clone())
     }
 
     /// The swap after a build beside is done: the agent told it has moved.
