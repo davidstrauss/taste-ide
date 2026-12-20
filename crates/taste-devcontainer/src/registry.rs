@@ -3047,6 +3047,28 @@ impl EnvironmentRegistry {
     /// The placement's pass, said as the startup page's conclusion for
     /// the step and a line of the VM's story.
     fn conclude_in_step(&self, vm: &Vm, sync: &crate::peer::PeerSync) {
+        // Not in step while a write the passes made did not land: said,
+        // with what, rather than claimed.
+        if sync.missed > 0 {
+            let named: Vec<String> = sync
+                .missed_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            let words = format!(
+                "{} file(s) not yet the same in the folder and the checkout ({}); the next \
+                 change tries again",
+                sync.missed,
+                named.join(", ")
+            );
+            self.note_vm(&vm.domain, format!("checkout and folder: {words}"));
+            let branch = sync.branch.as_deref().unwrap_or("its branch");
+            self.conclude(
+                taste_core::StartupStage::Place,
+                format!("Already in the VM, on {branch}; {words}."),
+            );
+            return;
+        }
         self.note_vm(
             &vm.domain,
             match &sync.note {

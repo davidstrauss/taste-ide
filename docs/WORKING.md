@@ -859,7 +859,9 @@ rather than sending it as a prompt that buried the question.
 folder's watch in `Supervisor::watch_folder` (`watch_folder_dirs`,
 `folder_dir_watched`), `Carried::may_carry_under` in
 `taste-git/src/sync_ignored.rs`, `Supervisor::land_catch_up` and
-`take_wake_news`, `Event::NewsWaiting`, and `ChatPane::on_news_waiting`.
+`take_wake_news`, `Event::NewsWaiting`, `ChatPane::on_news_waiting`,
+`peer::share_excludes`, `conclude_in_step` in `registry.rs`, and
+`chat/subagents.rs`.
 
 **Landed (2026-12-19):** the folder's watch for the sync was one recursive
 watch, which took a watch for every directory a flatpak-builder made in
@@ -874,6 +876,16 @@ And an agent told not to edit until a message says the catch-up is done is
 sent that message as a prompt when its turn is not running (or as its turn
 ends), since news otherwise rides on a prompt or a tool result an agent
 waiting for it never makes; with a question open, it goes with the answer.
+
+**And (2026-12-20):** `.git/info/exclude` is carried both ways
+(`peer::share_excludes`), merged by line against the copy the two last
+agreed on (`taste-exclude-agreed` in the folder's git directory): an agent
+put `/*.apk` in Personal's, and the folder's 587 MB APK, which its own git
+did not ignore, was sent and refused on every pass for hours. The startup
+page says which files did not land rather than "in step", from the last
+pass rather than the first (`conclude_in_step`). A subagent settled as
+`Ended` — a window reattaching to a turn still running reads the history to
+its end — is `Running` again at its next step (`Subagents::tool`).
 
 **For the others:** a watch over a tree that can grow goes through
 `DirWatches`, never `RecursiveMode::Recursive` (configwatch's over

@@ -380,6 +380,14 @@ impl Subagents {
             }
             (None, None) => return,
         };
+        // A step of its own is the subagent at work, whatever was inferred:
+        // `Ended` is only a turn or a history ending without a word from it,
+        // and a window that came back to a turn still running read the
+        // history to its end and settled a background subagent that went on
+        // for 656 steps more, drawn as ended throughout (2026-12-19).
+        if self.list[at].state == State::Ended {
+            self.list[at].state = State::Running;
+        }
         {
             let child = &mut self.list[at].steps[step];
             if let Some(line) = seen.line.filter(|line| !line.trim().is_empty()) {
@@ -673,6 +681,20 @@ mod tests {
             Some(&child),
         ));
         assert_eq!(agents.list()[0].doing(), Some("line of c1"));
+        // A history read to its end settles it, as a window coming back to
+        // a turn still running reads one; a step of its own after that is
+        // it at work again.
+        agents.settle();
+        assert_eq!(agents.list()[0].state, State::Ended);
+        agents.tool(seen(
+            "c2",
+            Some("Bash"),
+            Some(ToolCallStatus::InProgress),
+            None,
+            Some(&child),
+        ));
+        assert_eq!(agents.list()[0].state, State::Running);
+        assert_eq!(agents.list()[0].doing(), Some("line of c2"));
         let message = serde_json::json!({ "message": "## Findings\n\nNone." });
         let handback = meta(serde_json::json!({ "claudeCode": {
             "toolName": "SubagentHandback", "parentToolUseId": "launch" }}));
@@ -692,7 +714,7 @@ mod tests {
         assert_eq!(agent.state, State::Finished);
         assert_eq!(agent.report.as_deref(), Some("## Findings\n\nNone."));
         assert_eq!(agent.model.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(agent.steps.len(), 2);
+        assert_eq!(agent.steps.len(), 3);
     }
 
     #[test]

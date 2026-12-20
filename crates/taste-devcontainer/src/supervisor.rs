@@ -1781,7 +1781,13 @@ impl Supervisor {
             // the ref that restores the working copy as it stands after it.
             // A submodule's are under `.git/modules/<name>/`, and move its
             // own pair (`crate::peer::sync_primary_peer_with`).
+            // The checkout's excludes, which the pass carries to the
+            // folder (`crate::peer::share_excludes`), start one too.
             let ref_moved = match git_part(&name) {
+                Some((false, "info/exclude")) if primary => {
+                    carried.rules_moved();
+                    true
+                }
                 Some((false, inside)) => {
                     inside == "HEAD" || inside == "packed-refs" || inside.starts_with("refs/heads/")
                 }
@@ -3183,7 +3189,14 @@ impl Supervisor {
                 why.push("a .gitignore or .gitattributes crossed".into());
             }
             tracing::info!("Personal's sync goes again: {}", why.join("; "));
-            self.sync_primary_blocking(vm, keys, path, None, depth + 1, also)?;
+            let last = self.sync_primary_blocking(vm, keys, path, None, depth + 1, also)?;
+            // What is still not written is the last pass's to say: the
+            // outcome of the first, whatever the later passes landed, was
+            // what the startup page drew, and it claimed the two in step
+            // while every pass refused the same file (2026-12-19).
+            let mut sync = sync;
+            sync.missed = last.missed;
+            sync.missed_paths = last.missed_paths;
             return Ok(sync);
         }
         // Nothing left for another pass, and neither side partway through
@@ -3280,11 +3293,18 @@ impl Supervisor {
             // The rules changed: a directory they kept out may hold a
             // change to carry now, so the walk goes over the folder again
             // (what is watched already costs it no watch).
+            let excludes = root.join(".git/info/exclude");
             let rules = event.paths.iter().any(|path| {
                 path.file_name()
                     .is_some_and(|name| name == ".gitignore" || name == ".gitattributes")
+                    || *path == excludes
             });
             if rules {
+                // The judge's `check-ignore` read the old rules once, at
+                // its start; the next question starts one on the new.
+                if event.paths.contains(&excludes) {
+                    carried.rules_moved();
+                }
                 let _ = dirs.send(root.clone());
             }
             // Before the keeper, noted and nothing more: there is no
@@ -3327,8 +3347,12 @@ impl Supervisor {
                         // The folder's own `.git` is the sync's, but for
                         // its remote-tracking refs: a fetch or a push the
                         // user made in a terminal moves them, and the pass
-                        // gives them to Personal (`peer::share_fetched_refs`).
-                        Some((false, inside)) => inside.starts_with("refs/remotes/"),
+                        // gives them to Personal (`peer::share_fetched_refs`);
+                        // and its excludes, which the pass carries too
+                        // (`peer::share_excludes`).
+                        Some((false, inside)) => {
+                            inside.starts_with("refs/remotes/") || inside == "info/exclude"
+                        }
                     }
                 })
             });
@@ -8417,6 +8441,16 @@ impl ChangeJudge {
 }
 
 impl ChangeJudge {
+    /// The excludes changed: the next question is asked of the new ones.
+    fn rules_moved(&self) {
+        if let Some(carried) = &self.0 {
+            carried
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rules_moved();
+        }
+    }
+
     /// Whether a change under the directory `rel` can be one the mirror
     /// carries, and so whether the folder's watch watches it.
     fn watches_under(&self, rel: &str) -> bool {
@@ -8478,15 +8512,7 @@ fn watch_folder_dirs(
 /// is taken to be — and in the working tree, what [`ChangeJudge`] says
 /// can hold a change to carry.
 fn folder_dir_watched(dir: &Path, rel: &str, carried: &ChangeJudge) -> bool {
-    const NO_REFS: [&str; 7] = [
-        "objects",
-        "logs",
-        "lfs",
-        "hooks",
-        "info",
-        "rr-cache",
-        "worktrees",
-    ];
+    const NO_REFS: [&str; 6] = ["objects", "logs", "lfs", "hooks", "rr-cache", "worktrees"];
     if git_part(rel).is_some() {
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
         return !(NO_REFS.contains(&name)

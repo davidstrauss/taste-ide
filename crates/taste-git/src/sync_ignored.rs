@@ -1006,6 +1006,13 @@ impl Carried {
         !(self.ignored(rel) && !self.rules.syncs(rel))
     }
 
+    /// The rules changed outside a `.gitignore` or a `.gitattributes` —
+    /// the repository's own `info/exclude` — and are read again.
+    pub fn rules_moved(&mut self) {
+        self.rules = self.git.sync_rules();
+        self.ignores.stop();
+    }
+
     /// Whether anything under the directory `rel` can be a change the
     /// mirror carries: `false` only for a directory git ignores whole that
     /// no `taste-sync` line reaches into, where a watcher has nothing to

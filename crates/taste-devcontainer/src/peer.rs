@@ -1657,6 +1657,11 @@ fn sync_primary_peer_pass(
     if folder_busy.is_none() {
         say("looking at Personal's working copy");
     }
+    // The two sides' own excludes made one, before either is looked at,
+    // so both judge what is ignored alike in this pass.
+    if let Err(e) = share_excludes(git.git_dir(), files, path) {
+        tracing::info!("the folder's and Personal's .git/info/exclude not shared: {e:#}");
+    }
     let submodules: Vec<PathBuf> = git.submodules().into_iter().map(|(_, sub)| sub).collect();
     let look = look_in_checkout(
         files,
@@ -2285,6 +2290,80 @@ fn checkout_git_dir(files: &Files, path: &Path) -> PathBuf {
         },
         Err(_) => dot_git,
     }
+}
+
+/// Where the folder's repository keeps the last `.git/info/exclude` the
+/// two sides agreed on ([`share_excludes`]).
+const EXCLUDES_AGREED: &str = "taste-exclude-agreed";
+
+/// `.git/info/exclude`, carried both ways. Each side's git directory has
+/// its own, which nothing else carries, and what one side ignores and the
+/// other does not is a file the second sends every pass and the first
+/// refuses every pass: an agent put `/*.apk` in Personal's, and a 587 MB
+/// APK the folder had went over and was refused for hours, the startup
+/// page saying the two were in step (David, 2026-12-19: carry it both
+/// ways). Merged by line against the copy they last agreed on, kept in the
+/// folder's git directory: a line either side added is in both, a line
+/// either side took out is in neither; before any agreed copy, the union.
+fn share_excludes(folder_git_dir: &Path, files: &Files, path: &Path) -> Result<()> {
+    let folder_file = folder_git_dir.join("info/exclude");
+    let agreed_file = folder_git_dir.join(EXCLUDES_AGREED);
+    let checkout_dir = checkout_git_dir(files, path).join("info");
+    let checkout_file = checkout_dir.join("exclude");
+    let folder = std::fs::read_to_string(&folder_file).unwrap_or_default();
+    let checkout = match files.read(&checkout_file) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).context("reading Personal's .git/info/exclude"),
+    };
+    let agreed = std::fs::read_to_string(&agreed_file).ok();
+    let merged = merge_excludes(agreed.as_deref(), &folder, &checkout);
+    if merged != folder {
+        std::fs::create_dir_all(folder_git_dir.join("info"))?;
+        let staged = folder_git_dir.join("info/exclude.taste-new");
+        std::fs::write(&staged, &merged)?;
+        std::fs::rename(&staged, &folder_file).context("writing the folder's .git/info/exclude")?;
+    }
+    if merged != checkout {
+        files.mkdir_all(&checkout_dir)?;
+        files
+            .write(&checkout_file, merged.as_bytes())
+            .context("writing Personal's .git/info/exclude")?;
+    }
+    if agreed.as_deref() != Some(merged.as_str()) {
+        std::fs::write(&agreed_file, &merged)?;
+    }
+    Ok(())
+}
+
+/// Two excludes made one against what they last agreed on
+/// ([`share_excludes`]): the folder's lines in their order, less any
+/// either side took out since, then the checkout's that are new.
+fn merge_excludes(agreed: Option<&str>, folder: &str, checkout: &str) -> String {
+    if folder == checkout {
+        return folder.to_string();
+    }
+    let has = |text: &str, line: &str| text.lines().any(|l| l == line);
+    let removed: std::collections::HashSet<&str> = agreed
+        .map(|agreed| {
+            agreed
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .filter(|line| !has(folder, line) || !has(checkout, line))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out: Vec<&str> = folder.lines().filter(|l| !removed.contains(l)).collect();
+    for line in checkout.lines() {
+        if !removed.contains(line) && !line.trim().is_empty() && !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    let mut merged = out.join("\n");
+    if !merged.is_empty() {
+        merged.push('\n');
+    }
+    merged
 }
 
 /// Where [`share_fetched_refs`] remembers what it last pushed from the
@@ -3839,6 +3918,43 @@ fn push_ahead_into_checkout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two sides' excludes made one: the first time, everything either
+    /// has; after, a line either added is in both and a line either took
+    /// out is in neither.
+    #[test]
+    fn excludes_merge_by_line_against_what_was_agreed() {
+        let template = "# git ls-files --others\n# *~\n";
+        let agent = "# git ls-files --others\n# *~\n/*.apk\n/re/\n";
+        // Never agreed: the union, the folder's order first.
+        assert_eq!(merge_excludes(None, template, agent), agent);
+        assert_eq!(
+            merge_excludes(None, "", agent),
+            "# git ls-files --others\n# *~\n/*.apk\n/re/\n"
+        );
+        assert_eq!(
+            merge_excludes(None, "build/\n", "/*.apk\n"),
+            "build/\n/*.apk\n"
+        );
+        // The same: nothing to do.
+        assert_eq!(merge_excludes(Some(template), agent, agent), agent);
+        // The folder took a line out since: it goes from both.
+        assert_eq!(
+            merge_excludes(Some(agent), "# git ls-files --others\n# *~\n/re/\n", agent),
+            "# git ls-files --others\n# *~\n/re/\n"
+        );
+        // The checkout added one and the folder another: both kept.
+        assert_eq!(
+            merge_excludes(
+                Some(template),
+                "# git ls-files --others\n# *~\nout/\n",
+                agent
+            ),
+            "# git ls-files --others\n# *~\nout/\n/*.apk\n/re/\n"
+        );
+        // A removal on one side and an addition on the other.
+        assert_eq!(merge_excludes(Some("a\nb\n"), "a\n", "a\nb\nc\n"), "a\nc\n");
+    }
 
     /// A rebase stopped on a conflict, and a merge stopped on one, are each
     /// seen as under way from what git leaves in the git directory, and
