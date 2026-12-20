@@ -796,6 +796,10 @@ pub struct Editor {
     /// offered again until the start fails or another begins
     /// (`hide_startup`).
     startup_closed: Cell<bool>,
+    /// A start held out of the strip while the last session's tabs reopen
+    /// (`hold_startup`): `Some` while held, holding the page asked for
+    /// meanwhile, if any.
+    startup_held: RefCell<Option<Option<Rc<crate::startup::StartupPage>>>>,
     /// Guards toggle updates driven by page switches from re-triggering.
     /// Edit ↔ changes-view toggle for the selected tab.
     /// Latest git states of uncommitted files (absolute paths), for the
@@ -989,6 +993,7 @@ impl Editor {
             on_prompt_agent: RefCell::new(None),
             startup_tab: RefCell::new(None),
             startup_closed: Cell::new(false),
+            startup_held: RefCell::new(None),
             git_dirty: RefCell::new(HashMap::new()),
             git_refresh: crate::filetree::RefreshGate::default(),
             environments: RefCell::new(None),
@@ -2741,6 +2746,10 @@ impl Editor {
     /// while busy until 2026-12-12 (David: "this ends ... any exclusivity
     /// for the env build tab").
     pub fn show_startup(self: &Rc<Self>, page: Rc<crate::startup::StartupPage>) {
+        if let Some(held) = self.startup_held.borrow_mut().as_mut() {
+            *held = Some(page);
+            return;
+        }
         // The page offered as a tab gives its widget to the one in front.
         self.withdraw_offered_startup(&page);
         let existing = self.startup_tab.borrow().clone();
@@ -2794,6 +2803,25 @@ impl Editor {
             tab.set_needs_attention(true);
         }
         self.sync_toggle_to_selection();
+    }
+
+    /// Hold a start out of the strip while the last session's tabs reopen,
+    /// and, `false`, let it in: as a tab behind them, if it is still
+    /// starting, or in front of an editor nothing reopened into. A start
+    /// asked for first landed in an empty strip, which put it in front, and
+    /// the tabs reopening a moment later put it behind, and a warm start's
+    /// end a few seconds after closed it — a flash of a page that had
+    /// nothing to say (David, 2026-12-20: "I saw a flash of the rebuild
+    /// tab, and that was ugly").
+    pub fn hold_startup(self: &Rc<Self>, hold: bool) {
+        if hold {
+            self.startup_held.borrow_mut().get_or_insert(None);
+            return;
+        }
+        let held = self.startup_held.borrow_mut().take().flatten();
+        if let Some(page) = held.filter(|p| p.failed() || (p.underway() && !p.settled())) {
+            self.show_startup(page);
+        }
     }
 
     /// `env`'s startup page as a tab beside the others, the selection left
@@ -2922,6 +2950,9 @@ impl Editor {
 
     /// The start is over: the tab goes, and the next start offers it again.
     pub fn hide_startup(self: &Rc<Self>) {
+        if let Some(held) = self.startup_held.borrow_mut().as_mut() {
+            *held = None;
+        }
         self.startup_closed.set(false);
         let Some(tab) = self.startup_tab.borrow_mut().take() else {
             return;

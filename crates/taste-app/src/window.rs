@@ -5672,6 +5672,17 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         }
         let editor = editor.clone();
         let tree = filetree.clone();
+        // A start asked for meanwhile waits for these, behind them
+        // (`Editor::hold_startup`) — or for five seconds, should a look at
+        // the files hang, since a start kept out for good is worse than a
+        // flash.
+        editor.hold_startup(true);
+        {
+            let editor = editor.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
+                editor.hold_startup(false);
+            });
+        }
         glib::spawn_future_local(async move {
             let (present, missing) = crate::runtime::runtime()
                 .spawn_blocking(move || {
@@ -5699,6 +5710,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 editor.open_in_background(path, None);
             }
             tree.hold_reveal(false);
+            editor.hold_startup(false);
             editor.sync_git_state();
             let in_checkout = |path: &PathBuf| {
                 path.strip_prefix(&base)

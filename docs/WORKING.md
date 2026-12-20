@@ -751,6 +751,13 @@ is down for the whole of a build is to be named here when found.
   build through the swap until ready or failed (`StartupPage::holds_tab`),
   never put in front. `TASTE_PROBE_STARTUP=beside`, `beside-built`,
   `beside-swap`, and `beside-failed` pose it.
+- A relaunch's start no longer flashes in front: a start asked for
+  before the last session's tabs reopened landed in an empty strip,
+  which selected it, and was closed a few seconds later when the warm
+  start ended (David, 2026-12-20: "I saw a flash of the rebuild tab, and
+  that was ugly"). `Editor::hold_startup` keeps every `show_startup` out
+  of the strip until the restore has run (five seconds at most), then
+  lets the start in behind what reopened.
 
 ## Agents hold their credential, and their host stands in for the window
 
