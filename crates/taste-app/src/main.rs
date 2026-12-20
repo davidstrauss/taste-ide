@@ -832,6 +832,10 @@ fn main() -> glib::ExitCode {
                     prompt in the editor; it says so on hover. */\n\
                  .clipped-prompt:hover { background-color: color-mix(in srgb, \
                    currentColor 12%, var(--card-bg-color)); }\n\
+                 /* The bar beside what a prompt quotes with `>` (chat/rows.rs): \
+                    the preview's quote bar, 3px at a quarter of the ink. */\n\
+                 .quote-bar { min-width: 3px; border-radius: 1.5px; \
+                   margin: 2px 0; background-color: alpha(currentColor, 0.25); }\n\
                  /* A step's header is a button so the step opens on a \
                     click and from the keyboard; the button's chrome is not \
                     wanted, and its text has to stand on the step column. */\n\

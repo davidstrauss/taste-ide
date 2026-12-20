@@ -490,21 +490,41 @@ impl ChatPane {
         // rest (David, 2026-09-07).
         let (head, hidden) = clip_prompt(text);
         if !text.is_empty() {
-            let label = gtk::Label::builder()
-                .label(head.as_str())
-                .attributes(&no_hyphens())
-                .wrap(true)
-                .wrap_mode(gtk::pango::WrapMode::WordChar)
-                .max_width_chars(40)
-                .xalign(0.0)
-                .hexpand(true)
-                .selectable(hidden == 0)
-                .focusable(false)
-                .margin_top(CARD_INSET)
-                .margin_bottom(if hidden > 0 { 2 } else { CARD_INSET })
-                .margin_start(CARD_INSET)
-                .margin_end(CARD_INSET)
-                .build();
+            // The words, a label a block: what the user quoted with `>`
+            // dim beside a bar for each level, as the preview draws a
+            // quote (`doc_text`'s `Decor::Quote`), and the rest as typed.
+            let body = gtk::Box::new(gtk::Orientation::Vertical, PROMPT_BLOCK_GAP);
+            body.set_hexpand(true);
+            body.set_margin_top(CARD_INSET);
+            body.set_margin_bottom(if hidden > 0 { 2 } else { CARD_INSET });
+            body.set_margin_start(CARD_INSET);
+            body.set_margin_end(CARD_INSET);
+            for block in prompt_blocks(&head) {
+                let words = gtk::Label::builder()
+                    .label(block.text.as_str())
+                    .attributes(&no_hyphens())
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::WordChar)
+                    .max_width_chars(40)
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .selectable(hidden == 0)
+                    .focusable(false)
+                    .build();
+                if block.depth == 0 {
+                    body.append(&words);
+                    continue;
+                }
+                words.add_css_class("dim-label");
+                let quote = gtk::Box::new(gtk::Orientation::Horizontal, QUOTE_BAR_GAP);
+                for _ in 0..block.depth {
+                    let bar = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                    bar.add_css_class("quote-bar");
+                    quote.append(&bar);
+                }
+                quote.append(&words);
+                body.append(&quote);
+            }
             // At the card's right edge, centred on the first line of text
             // (David, 2026-09-16).
             let copy = gtk::Button::builder()
@@ -523,8 +543,8 @@ impl ChatPane {
             crate::copy::button(&copy, Ok(text.to_string()));
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             line.set_hexpand(true);
-            label.set_halign(gtk::Align::Fill);
-            line.append(&label);
+            body.set_halign(gtk::Align::Fill);
+            line.append(&body);
             line.append(&copy);
             card.append(&line);
             if hidden > 0 {

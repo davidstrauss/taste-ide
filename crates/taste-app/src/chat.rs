@@ -640,6 +640,11 @@ const PROMPT_GAP: i32 = 14;
 const STEP_GAP: i32 = 8;
 /// The air above a prompt's box, after the turn before it.
 const PROMPT_TOP: i32 = 18;
+/// The air between a prompt's blocks — a quote and the words around it —
+/// the same an answer keeps between its own (`answer_widget`).
+const PROMPT_BLOCK_GAP: i32 = 6;
+/// The air between a quote's bar and its words, or the next bar.
+const QUOTE_BAR_GAP: i32 = 8;
 /// The air under the last row, at rest — the same the rows keep at their
 /// sides, so the transcript has a margin all round rather than three.
 /// Without it the last card sat flush on the pane's bottom edge and the
@@ -14049,8 +14054,21 @@ impl ChatPane {
             ])
         };
         self.render_update(SessionUpdate::Plan(plan()));
+        // `quoted`: a prompt that quotes, as a reply to an answer is
+        // written — its `>` lines drawn as a quote (`prompt_blocks`).
+        let quoted = std::env::var("TASTE_PROBE_CHAT").as_deref() == Ok("quoted");
         self.render_update(SessionUpdate::UserMessageChunk(ContentChunk::new(
-            ContentBlock::Text(TextContent::new(
+            ContentBlock::Text(TextContent::new(if quoted {
+                "> Clear error states: for example, if a charger refuses the \
+                 connection, the app explains that it has to be added to your \
+                 account.\n\
+                 \n\
+                 How does this work? Does the vendor sign something passed to the \
+                 charger?\n\
+                 \n\
+                 > > nested, as a quote of a quote\n\
+                 > and back out"
+            } else {
                 "The Dirty filter jumps back to the top every time git status \
                  refreshes. Keep the scroll position across the rebuild. Repro in \
                  /var/home/straussd/.local/state/taste-ide/environments/799fd7acd369bf5c/i-0001/repo/crates/taste-app/src/filetree.rs\n\
@@ -14062,8 +14080,8 @@ impl ChatPane {
                  filetree: refresh_status: 201 entries\n\
                  filetree: rebuild rows (dirty filter)\n\
                  filetree: adjustment reset 0.0 (was 1840.0)\n\
-                 filetree: refresh_status: 202 entries",
-            )),
+                 filetree: refresh_status: 202 entries"
+            })),
         )));
         // The agent restating its plan as it picks up the prompt: no news,
         // so nothing new on screen.
@@ -14629,11 +14647,14 @@ impl ChatPane {
         }
 
         // One pane gets one screenshot, and a transcript worth looking at is
-        // taller than the pane. `TASTE_PROBE_CHAT=top` detaches the tail and
+        // taller than the pane. `TASTE_PROBE_CHAT=top` (and `quoted`) detaches the tail and
         // parks at the beginning, so the half that scrolls off the bottom —
         // the plan card, the prompt, the finished thought and its duration —
         // can be looked at too.
-        if std::env::var("TASTE_PROBE_CHAT").as_deref() == Ok("top") {
+        if std::env::var("TASTE_PROBE_CHAT")
+            .as_deref()
+            .is_ok_and(|v| v == "top" || v == "quoted")
+        {
             self.stick_to_bottom.set(false);
             // Through the list, which goes there and measures what it
             // finds: a value set straight to the top moved the scroll and
@@ -18822,6 +18843,75 @@ fn clip_prompt(text: &str) -> (String, usize) {
     (cut, hidden.max(1))
 }
 
+/// One block of a prompt as its card draws it: plain words, or words the
+/// user quoted with Markdown's `>`, and how deep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromptBlock {
+    /// 0 for plain words; otherwise how many `>` the lines stood behind.
+    depth: usize,
+    text: String,
+}
+
+/// A prompt's text split into its plain runs and its quotes, so a quote
+/// draws with a bar beside it, as the preview draws one, rather than as
+/// the `>` it was typed with. A line is a quote's when it starts, after up
+/// to three spaces, with `>`; its markers go, and the one space after each.
+/// Inside a fenced code block nothing is a quote, and the blank lines
+/// between a quote and the words around it are the gap between blocks.
+fn prompt_blocks(text: &str) -> Vec<PromptBlock> {
+    let mut blocks: Vec<PromptBlock> = Vec::new();
+    let mut fence: Option<&str> = None;
+    for line in text.split('\n') {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        let opens = ["```", "~~~"].into_iter().find(|f| trimmed.starts_with(f));
+        let (depth, words) = match (fence, opens) {
+            (Some(open), Some(f)) if f == open => {
+                fence = None;
+                (0, line)
+            }
+            (Some(_), _) => (0, line),
+            (None, Some(f)) if indent < 4 => {
+                fence = Some(f);
+                (0, line)
+            }
+            (None, _) if indent < 4 && trimmed.starts_with('>') => {
+                let mut rest = trimmed;
+                let mut depth = 0;
+                while let Some(after) = rest.strip_prefix('>') {
+                    depth += 1;
+                    rest = after.strip_prefix(' ').unwrap_or(after);
+                    let inner = rest.trim_start_matches(' ');
+                    if !inner.starts_with('>') || rest.len() - inner.len() > 3 {
+                        break;
+                    }
+                    rest = inner;
+                }
+                (depth, rest)
+            }
+            _ => (0, line),
+        };
+        match blocks.last_mut() {
+            Some(last) if last.depth == depth => {
+                last.text.push('\n');
+                last.text.push_str(words);
+            }
+            _ => blocks.push(PromptBlock {
+                depth,
+                text: words.to_string(),
+            }),
+        }
+    }
+    let quoted = blocks.iter().any(|b| b.depth > 0);
+    for block in &mut blocks {
+        if quoted {
+            block.text = block.text.trim_matches('\n').to_string();
+        }
+    }
+    blocks.retain(|b| !b.text.trim().is_empty() || !quoted);
+    blocks
+}
+
 /// The protocol's diff as the text the editor page and the step both draw.
 fn edit_from(diff: &Diff) -> crate::chatdoc::Edit {
     crate::chatdoc::Edit {
@@ -21192,6 +21282,37 @@ mod tests {
         assert!(head.chars().count() <= PROMPT_CLIP_CHARS + 1);
         assert!(head.ends_with('…'));
         assert_eq!(hidden, 1);
+    }
+
+    #[test]
+    fn a_prompt_quote_draws_as_a_quote_and_the_rest_as_typed() {
+        let block = |depth, text: &str| PromptBlock {
+            depth,
+            text: text.to_string(),
+        };
+        // Nothing quoted: the text exactly as typed, one block.
+        let plain = "one\n\ntwo\n";
+        assert_eq!(prompt_blocks(plain), vec![block(0, plain)]);
+        // A quoted line and the question under it, as a reply is written.
+        assert_eq!(
+            prompt_blocks(
+                "> Clear error states: for example\n> it explains.\n\nHow does this work?"
+            ),
+            vec![
+                block(1, "Clear error states: for example\nit explains."),
+                block(0, "How does this work?"),
+            ]
+        );
+        // A quote's blank `>` line stays in it; a nested one is deeper.
+        assert_eq!(
+            prompt_blocks(">a\n>\n>b\n> > c\nd"),
+            vec![block(1, "a\n\nb"), block(2, "c"), block(0, "d")]
+        );
+        // A `>` in a fence, or indented as code, is not a quote.
+        let fenced = "```\n> not a quote\n```";
+        assert_eq!(prompt_blocks(fenced), vec![block(0, fenced)]);
+        let code = "    > code";
+        assert_eq!(prompt_blocks(code), vec![block(0, code)]);
     }
 
     #[test]

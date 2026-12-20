@@ -133,7 +133,7 @@ for mains instead, a struck plug in the minutes' place) —,
 `stashed` — the Stashed filter view with two rows checked, its pane's
 Unstash and held trash in the frame, against the checkout's own stash)
 and `TASTE_PROBE_CHAT` the transcript's
-(`empty`, `top`, `busy`, `quiet` — `busy` silent for over a minute, the
+(`empty`, `top`, `quoted` — `top` with a prompt that quotes, its `>` lines drawn dim beside a bar, one a level (`chat::prompt_blocks`) —, `busy`, `quiet` — `busy` silent for over a minute, the
 working line saying for how long and naming Stop —, `background` — a command the agent moved to the background, its step finished and printing on, wearing Stop because the agent says it can stop it (the ACP v2 bridge's `tasteTerminalCancel`, `taste_core::agent_host`) —, `queued` — `busy` with a message sent during the turn waiting behind it, as an agent that does not steer has it, its fast-forward (a click asks for a turn, `taste_core::nudge`; a two-second hold stops the turn and sends it alone) and its trash can at the badge's end —, `steered` — `busy` with a message sent during the turn taken INTO it, as Claude Code takes one (`_session/steering`, `taste_acp::session`): no badge, the agent's answer under it, and the composer's button Send rather than Queue —, `refused` — `busy` with a message the agent refused, kept where it was sent and marked so —, `starting` — the line above the composer while the environment comes up,
 a message waiting on it —, `loading` — a chat whose agent is not up yet:
 in the middle of the empty transcript, "Claude Code is not running yet"
