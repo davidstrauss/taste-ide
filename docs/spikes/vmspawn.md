@@ -404,8 +404,8 @@ guest decides:
   minutes before powering itself off. The marker is a record of a fact
   now — `<name>.synced-at-exit`, "this VM's work was all synced back at
   IDE exit", with the time and what was compared — and one whose re-check
-  never ran is not believed, nor one whose VM's state moved since, and a VM met running more than two minutes after its
-  close does not come back clean (`disposable::CLEAN_RETURN_WINDOW`).
+  never ran is not believed, nor one whose VM's state moved since, and a VM met running comes back clean only when the
+  close's look, taken again, reports the same (`disposable::note_return`).
 - **The launch sweep** stops another project's unowned VM only when its
   guest says it is past its time, quiet, or says nothing, and names on
   its startup step the ones it left at work.

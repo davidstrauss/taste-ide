@@ -3324,9 +3324,9 @@ impl VmSession {
         // Held until its unit has started: no window's disposal removes
         // it from here on ([`Self::dispose`]).
         let _in_use = crate::guest::lock_file(use_lock_path(&vm.domain)).await?;
-        // Whether it returns marked — down or still up — is read before
-        // the marker goes.
-        crate::disposable::note_return(vm);
+        // What it returns with of its exit sync is read before the marker
+        // goes, and judged once its state is known (`note_return`).
+        let record = crate::disposable::exit_record(vm);
         // In use from here on, so what it holds is no longer known: the
         // marker its last window left goes before anything can write.
         crate::disposable::withdraw(&vm.domain);
@@ -3338,6 +3338,7 @@ impl VmSession {
             match self.state(vm).await? {
                 VmState::Running => {
                     self.say(&vm.domain, "the VM is already running");
+                    crate::disposable::note_return(vm, record, true).await;
                     return Ok(());
                 }
                 // Frozen by the disk guard: it goes on once the host has
@@ -3350,12 +3351,14 @@ impl VmSession {
                     self.thaw(&vm.domain).await?;
                     PAUSED_WHY.lock().unwrap().remove(&vm.domain);
                     self.say(&vm.domain, "thawed: this host has room again");
+                    crate::disposable::note_return(vm, record, true).await;
                     return Ok(());
                 }
                 VmState::ShutOff => {
                     if let Err(e) = self.raise_vcpus(vm) {
                         self.say(&vm.domain, format!("its vCPUs could not be raised: {e:#}"));
                     }
+                    crate::disposable::note_return(vm, record, false).await;
                     return self.start(vm).await;
                 }
                 VmState::Other(state) if state == "in shutdown" => {

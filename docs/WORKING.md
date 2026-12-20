@@ -862,7 +862,8 @@ folder's watch in `Supervisor::watch_folder` (`watch_folder_dirs`,
 `take_wake_news`, `Event::NewsWaiting`, `ChatPane::on_news_waiting`,
 `peer::share_excludes`, `conclude_in_step` in `registry.rs`,
 `chat/subagents.rs`, `chat/agents_tab.rs`, `chat/work.rs`, and
-`step_widget`/`step_face` in `chat/rows.rs`.
+`step_widget`/`step_face` in `chat/rows.rs`, and the clean return in
+`disposable.rs` and `VmSession::bring_up`.
 
 **Landed (2026-12-19):** the folder's watch for the sync was one recursive
 watch, which took a watch for every directory a flatpak-builder made in
@@ -899,6 +900,17 @@ drawn as the transcript draws a step (`ChatPane::subagent_step`, sharing
 drawn once and counted, and a command by its description or less a `cd`
 into its own checkout (`Step::gist`, `without_checkout_cd`), which is how
 nearly every one of a subagent's 243 commands in power-manager began.
+
+**And (2026-12-20):** a VM recorded as synced at its window's close and
+met still running no longer comes back clean by a clock. Two minutes of
+grace (`CLEAN_RETURN_WINDOW`, gone) let a relaunch 43 seconds after a close
+make Personal the folder's (`give_checkout_the_folder`) over a commit an
+agent made in between, its turn handed to the keeper. The bring-up reads
+the record (`disposable::exit_record`) before withdrawing it, and
+`note_return` holds a running VM to the close's look taken again, byte
+for byte; from shut off, to its re-check having confirmed it. And the
+working line says "while the IDE was away" only of a turn that began
+after the keeper's stretch did (`ChatPane::away_from`).
 
 **For the others:** a watch over a tree that can grow goes through
 `DirWatches`, never `RecursiveMode::Recursive` (configwatch's over

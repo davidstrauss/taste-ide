@@ -706,8 +706,9 @@ fn launched_ms() -> u64 {
 
 /// The working line for a turn this window did not start: "Working since
 /// 14:02, while the IDE was away", or without the last part when the turn
-/// began after this window came. It says the IDE went away, never that it
-/// was restarting.
+/// began after this window came, or before the IDE went away — under the
+/// last window, whose relaunch it ran on through. It says the IDE went
+/// away, never that it was restarting.
 fn away_working(since_ms: u64, while_away: bool) -> String {
     let at = glib::DateTime::from_unix_local((since_ms / 1000) as i64)
         .ok()
@@ -1600,6 +1601,10 @@ pub struct ChatPane {
     /// reached the agent's host (Unix milliseconds): the working line says
     /// since when, and that the IDE was away, when it was.
     away_turn: Cell<Option<u64>>,
+    /// When the IDE went away, as the keeper's account of the stretch
+    /// says (`Event::Away`), unix milliseconds: a turn that began before
+    /// it began under the last window, not while the IDE was away.
+    away_from: Cell<Option<u64>>,
     /// A probe's pose of an agent that steers (`TASTE_PROBE_CHAT=steered`),
     /// since a probe has no agent to say so.
     steering_posed: Cell<bool>,
@@ -4323,6 +4328,7 @@ impl ChatPane {
             reattach_heard: Cell::new(None),
             reattach_began: Cell::new(None),
             away_turn: Cell::new(None),
+            away_from: Cell::new(None),
             steering_posed: Cell::new(false),
             kept_waiting: RefCell::new(Vec::new()),
             kept_written: RefCell::new(None),
@@ -5055,6 +5061,19 @@ impl ChatPane {
         for entry in entries {
             match entry.event {
                 Event::Away { from, until, turns } => {
+                    let left = glib::DateTime::from_iso8601(&from, None)
+                        .ok()
+                        .map(|at| at.to_unix().max(0) as u64 * 1000);
+                    if left.is_some() {
+                        // The working line said again if it says the old
+                        // words, and left alone on a step's title.
+                        let said = self.idle_activity();
+                        self.away_from.set(left);
+                        if *self.activity.borrow() == said {
+                            *self.activity.borrow_mut() = self.idle_activity();
+                            self.draw_activity_line();
+                        }
+                    }
                     // A stretch in which nothing happened says nothing.
                     if turns == 0 && questions + permissions == 0 {
                         continue;
@@ -10093,7 +10112,10 @@ impl ChatPane {
     /// was away, when its prompt reached the agent before this window was.
     fn idle_activity(&self) -> String {
         match self.away_turn.get() {
-            Some(since) => away_working(since, since < launched_ms()),
+            Some(since) => away_working(
+                since,
+                since < launched_ms() && self.away_from.get().is_none_or(|left| since >= left),
+            ),
             None => BUSY_IDLE.to_string(),
         }
     }

@@ -121,65 +121,102 @@ pub fn recheck_path(domain: &str) -> PathBuf {
     disks_dir().join(format!("{domain}.recheck"))
 }
 
-/// The VMs this process brought back into use clean ([`returns_clean`]):
+/// The VMs this process brought back into use clean ([`note_return`]):
 /// their window's close found nothing on them this machine lacked, and
-/// nothing has run on them since that could have changed it. What differs
-/// from the folder on such a VM's return was done on this side, and wins
-/// (`peer::give_checkout_the_folder`) — whether the VM shut down in
-/// between, its re-check confirming the record, or was met still running
-/// within [`CLEAN_RETURN_WINDOW`] of the close.
+/// nothing has changed on them since. What differs from the folder on such
+/// a VM's return was done on this side, and wins
+/// (`peer::give_checkout_the_folder`).
 /// The record is a synchronization point: the close found Personal holding
-/// nothing the folder lacks, and while the IDE is gone the folder is the
-/// only side anyone works on. That holds from the close, not from the
-/// power-off, so the VM's state on return does not enter into it. Keyed to
-/// the power-off, it skipped the common relaunch and kept a re-cloned
-/// folder standing as a divergence (David, 2026-10-27: "The local copy is
-/// supposed to win when the VM diverges (including no shared history) and
-/// the VM was already marked as safe to delete"). Personal's old tip is
-/// kept either way.
+/// nothing the folder lacks. Keyed to the power-off, it skipped the common
+/// relaunch and kept a re-cloned folder standing as a divergence (David,
+/// 2026-10-27: "The local copy is supposed to win when the VM diverges
+/// (including no shared history) and the VM was already marked as safe to
+/// delete"). But what the close left running — an agent in its turn, a
+/// build — goes on writing to Personal after it, so the record says what
+/// was true at the close and no later: a VM met still running is held to
+/// the close's look taken again, never to a clock. Two minutes of grace
+/// once let a relaunch 43 seconds after a close make Personal the folder's
+/// over a commit an agent had made in between (2026-12-20). Personal's old
+/// tip is kept either way.
 static CLEAN_RETURNS: tracing_mutex::stdsync::Mutex<Vec<String>> =
     tracing_mutex::stdsync::Mutex::new(Vec::new());
 
-/// How long after its window's close a VM met still running, its record
-/// not yet confirmed by its re-check, still comes back clean: the
-/// relaunch the old two-minute shutdown's grace was for. Past it, what
-/// the close left running — a build, a task, an agent, which go on since
-/// 2026-12-02 — may have written to Personal since the look, so its return
-/// keeps the ordinary rules, where nothing is overwritten unasked.
-pub const CLEAN_RETURN_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Whether `vm` comes back clean as of `now` (seconds since the epoch):
-/// synced at exit, and either confirmed — its re-check ran with its containers
-/// stopped as it went down, or it never had one — or met within
-/// [`CLEAN_RETURN_WINDOW`] of the close's look.
-fn returns_clean(vm: &Vm, now: u64) -> bool {
-    clean_by(
-        read_marker(vm).map(|marker| marker.synced_at),
-        recheck_path(&vm.domain).exists(),
-        now,
-    )
+/// A VM's record of its exit sync as its return into use found it: read
+/// before the bring-up withdraws it ([`exit_record`]).
+#[derive(Debug, Clone)]
+pub struct ExitRecord {
+    /// The SHA-256 of the report its close judged it on; empty in a
+    /// record written before reports were kept.
+    digest: String,
+    /// Its re-check ran as it went down, its containers stopped, and found
+    /// that report again.
+    confirmed: bool,
 }
 
-/// [`returns_clean`] from what it reads: when the record was written, if
-/// there is one, and whether its re-check is still to run.
-fn clean_by(marked_at: Option<u64>, recheck_pending: bool, now: u64) -> bool {
-    marked_at.is_some_and(|marked_at| {
-        !recheck_pending || now.saturating_sub(marked_at) <= CLEAN_RETURN_WINDOW.as_secs()
+/// `vm`'s record of its exit sync, if it has one, for [`note_return`].
+pub fn exit_record(vm: &Vm) -> Option<ExitRecord> {
+    let marker = read_marker(vm)?;
+    Some(ExitRecord {
+        digest: marker.report_sha256,
+        confirmed: !recheck_path(&vm.domain).exists(),
     })
 }
 
-/// `vm` is being brought into use: remember whether it comes back clean
-/// ([`returns_clean`]). Asked before its record is withdrawn, which the
-/// bring-up does next.
-pub fn note_return(vm: &Vm) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    if returns_clean(vm, now) {
+/// The SHA-256 of `bytes`, in hex: what a report is known by.
+fn hex_sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Whether a VM comes back clean: from shut off, when its re-check
+/// confirmed the record as it went down; met running, when the look taken
+/// again now (`looked_again`, the SHA-256 of its report, or none when the
+/// guest did not answer) is the close's.
+fn clean_return(record: &ExitRecord, was_running: bool, looked_again: Option<&str>) -> bool {
+    if was_running {
+        !record.digest.is_empty() && looked_again == Some(record.digest.as_str())
+    } else {
+        record.confirmed
+    }
+}
+
+/// `vm` is back in use, as `record` (its [`exit_record`]) found it, and
+/// `was_running` says whether it was met running — paused counts — or
+/// started from shut off: remembered as clean when nothing on it can have
+/// changed since its close's look ([`clean_return`]). Met running, that is
+/// asked of the guest with the same look, which costs a fraction of a
+/// second.
+pub async fn note_return(vm: &Vm, record: Option<ExitRecord>, was_running: bool) {
+    let Some(record) = record else {
+        return;
+    };
+    let looked_again = if was_running && !record.digest.is_empty() {
+        match tokio::time::timeout(MARK_TIMEOUT, look(vm, false)).await {
+            Ok(Ok((_, stdout))) => Some(hex_sha256(&stdout)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if clean_return(&record, was_running, looked_again.as_deref()) {
         let mut clean = CLEAN_RETURNS.lock().unwrap();
         if !clean.contains(&vm.domain) {
             clean.push(vm.domain.clone());
         }
+    } else {
+        tracing::info!(
+            "{}: recorded as synced at its window's close, but {}; the sync takes it as it \
+             stands, overwriting nothing unasked",
+            vm.domain,
+            if was_running {
+                "what ran on it since has changed it"
+            } else {
+                "it went down without its re-check confirming that"
+            }
+        );
     }
 }
 
@@ -559,13 +596,9 @@ pub async fn look_and_record(vm: &Vm, stop_containers: bool, recheck: bool) -> R
     };
     let reasons = unique_here(&report, &vm.workspace_root);
     if reasons.is_empty() {
-        use sha2::Digest;
         let places: Vec<String> = report.checkouts.iter().map(|c| c.place.clone()).collect();
         let count = places.len();
-        let digest: String = sha2::Sha256::digest(&stdout)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let digest = hex_sha256(&stdout);
         if recheck {
             let path = recheck_path(&vm.domain);
             std::fs::write(&path, recheck_script(vm, &digest))
@@ -1149,18 +1182,35 @@ mod tests {
         assert!(!idle_past(&vm, day(7), |_| day(8)));
     }
 
-    /// A marked VM comes back clean once its re-check confirmed the
-    /// marker, or within the relaunch's two minutes of the close while it
-    /// is still to run; past that, what the close left running may have
-    /// written since, and it is not.
+    /// A VM comes back clean from shut off only once its re-check confirmed
+    /// its record, and met running only when the close's look, taken again,
+    /// reports the same — never by how soon it came back.
     #[test]
-    fn a_vm_comes_back_clean_only_confirmed_or_soon() {
-        assert!(!clean_by(None, false, 1000));
-        assert!(clean_by(Some(10), false, 1_000_000), "confirmed");
-        assert!(clean_by(Some(1000), true, 1000 + 120), "the relaunch");
+    fn a_vm_comes_back_clean_only_as_the_close_left_it() {
+        let record = |digest: &str, confirmed| ExitRecord {
+            digest: digest.into(),
+            confirmed,
+        };
+        assert!(clean_return(&record("abc", true), false, None), "confirmed");
         assert!(
-            !clean_by(Some(1000), true, 1000 + 121),
-            "hours of work since"
+            !clean_return(&record("abc", false), false, None),
+            "went down unconfirmed"
+        );
+        assert!(
+            clean_return(&record("abc", false), true, Some("abc")),
+            "unchanged"
+        );
+        assert!(
+            !clean_return(&record("abc", false), true, Some("abd")),
+            "an agent committed since the close"
+        );
+        assert!(
+            !clean_return(&record("abc", true), true, None),
+            "the guest did not answer"
+        );
+        assert!(
+            !clean_return(&record("", true), true, Some("")),
+            "a record with no report to hold it to"
         );
     }
 
