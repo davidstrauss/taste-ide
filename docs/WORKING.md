@@ -758,6 +758,19 @@ is down for the whole of a build is to be named here when found.
   that was ugly"). `Editor::hold_startup` keeps every `show_startup` out
   of the strip until the restore has run (five seconds at most), then
   lets the start in behind what reopened.
+- A warm relaunch (VM and container running, agent alive) took 15 s to
+  a caught-up chat on 2026-12-20, 6.2 s of it the hosting probe. A
+  container met running now has its answer before its files are settled
+  (`Supervisor::probe_container_with(false)`, `settle_after`; a `No`
+  settles and asks again), and the probe logs each step's time ("asked
+  whether an agent can move into this container: …"). A resumed
+  session's rows are made while its agent waits for its container
+  (`ChatPane::make_history_ahead`, used at Ready only if the model and
+  the record are as they were), and the guest's tuning is skipped where
+  this boot already ran the same script clean (`/run/taste-tuned`).
+  Still to do, by likely gain: the adoption and probe beside the files
+  service, node, and placement chain rather than after it; the probe's
+  execs in one; and a remembered answer per container instance.
 
 ## Agents hold their credential, and their host stands in for the window
 

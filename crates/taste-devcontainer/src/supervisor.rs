@@ -4277,7 +4277,16 @@ impl Supervisor {
         if self.probing.swap(true, Ordering::SeqCst) {
             return AgentHosting::Unknown;
         }
-        let hosting = self.probe_container().await;
+        // A container met running was settled when the start that made it
+        // asked (`start`, which settles first): the walks over the home
+        // and the checkout come after the answer here, and were most of
+        // a relaunch's wait for its agent (2026-12-20: the probe held the
+        // chat 6 s on a warm start). Asked again settled if the answer is
+        // no, for a container whose start never got that far.
+        let (mut hosting, after) = self.probe_container_with(false).await;
+        if matches!(hosting, AgentHosting::No { .. }) && after.is_some() {
+            hosting = self.probe_container_with(true).await.0;
+        }
         self.probing.store(false, Ordering::SeqCst);
         // Republish Running so a chat that already connected — because the
         // answer was still Unknown when it did — gets the one event it
@@ -4288,6 +4297,9 @@ impl Supervisor {
         {
             self.set_state(SupervisorState::Running { container_id });
         }
+        if let (AgentHosting::Yes, Some(after)) = (&hosting, after) {
+            self.settle_after(after).await;
+        }
         hosting
     }
 
@@ -4297,8 +4309,16 @@ impl Supervisor {
     /// keeps the common case to one spawn: by the time a chat sees
     /// `Running`, the answer is already in.
     async fn probe_container(&self) -> AgentHosting {
+        self.probe_container_with(true).await.0
+    }
+
+    /// The probe, settling the container user's files first when
+    /// `settle_first`, or else handing back what is to be settled — and
+    /// checked — once the answer is out ([`Self::settle_after`]). Every
+    /// step's time goes to the log with the answer.
+    async fn probe_container_with(&self, settle_first: bool) -> (AgentHosting, Option<Settle>) {
         if self.inside {
-            return AgentHosting::Unknown;
+            return (AgentHosting::Unknown, None);
         }
         // Asked again when it goes on: the registry says the state again.
         if let Some(why) = self.vm_paused() {
@@ -4306,8 +4326,16 @@ impl Supervisor {
                 "not asking whether an agent can move into this container yet: its VM is \
                  paused: {why}"
             ));
-            return AgentHosting::Unknown;
+            return (AgentHosting::Unknown, None);
         }
+        let began = std::time::Instant::now();
+        let mut lap = began;
+        let mut steps: Vec<(&str, u128)> = Vec::new();
+        let mut time = |step: &'static str| {
+            let now = std::time::Instant::now();
+            steps.push((step, now.duration_since(lap).as_millis()));
+            lap = now;
+        };
         let name = self.container_name();
         // As the user the container's commands run as, which is who the
         // answers are about.
@@ -4347,6 +4375,7 @@ impl Supervisor {
             .map(|bin| bin.trim().to_string())
             .filter(|bin| !bin.is_empty());
         *self.agent_node.lock().unwrap() = ours.clone();
+        time("node");
         // The IDE's Task, which is static and so runs where its node may
         // not (an Alpine image).
         let task = self
@@ -4356,6 +4385,7 @@ impl Supervisor {
             .map(|dir| dir.trim().to_string())
             .filter(|dir| !dir.is_empty());
         *self.agent_task.lock().unwrap() = task;
+        time("task");
         // Who the container's commands run as, for `ide_exec` to know a
         // package install it would run can only fail.
         let owner: Option<(u32, u32)> = self
@@ -4367,8 +4397,15 @@ impl Supervisor {
                 Some((ids.next()??, ids.next()??))
             });
         *self.exec_uid.lock().unwrap() = owner.map(|(uid, _)| uid);
+        time("user");
+        let mut after = None;
         if let Some((uid, gid)) = owner {
-            self.settle_ownership(&name, uid, gid).await;
+            if settle_first {
+                self.settle_ownership(&name, uid, gid).await;
+                time("ownership");
+            } else {
+                after = Some(Settle { uid, gid });
+            }
         }
         // Set where the probe got no answer, rather than a no.
         let mut unanswered = false;
@@ -4416,17 +4453,60 @@ impl Supervisor {
                     },
                 }
             };
+        time("home and channel");
         let hosting = self.unless_unanswered(hosting, unanswered);
+        let said = match &hosting {
+            AgentHosting::Yes => "yes",
+            AgentHosting::No { .. } => "no",
+            AgentHosting::Unknown => "no answer",
+        };
+        let steps = steps
+            .iter()
+            .map(|(step, ms)| format!("{step} {ms}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let line = format!(
+            "asked whether an agent can move into this container: {said}, in {} ms ({steps})",
+            began.elapsed().as_millis()
+        );
+        tracing::info!("{}: {line}", self.env.id);
+        self.log(line);
         // The reason is the fact alone; its consequence is said here and
         // by each chat in its own terms (where its agent goes instead).
         if let AgentHosting::No { reason } = &hosting {
             self.log(format!("no agent can move into this container: {reason}"));
         }
-        // Under the project's config the checkout is bound read-write, and
-        // the container's user must be able to write it, or every agent
-        // edit fails as "read-only" against a read-write mount. Said
-        // plainly when it is not so — the cause is a uid the mapping did
-        // not cover, and the rebuild is the fix.
+        *self.hosting.lock().unwrap() = hosting.clone();
+        if after.is_none() {
+            self.check_checkout_writable(&name).await;
+        }
+        (hosting, after)
+    }
+
+    /// What a probe of a container met running left for after its answer
+    /// ([`Self::probe_container_with`]): its user's files settled, and the
+    /// checkout's writability said.
+    async fn settle_after(&self, after: Settle) {
+        let name = self.container_name();
+        self.settle_ownership(&name, after.uid, after.gid).await;
+        self.check_checkout_writable(&name).await;
+    }
+
+    /// Under the project's config the checkout is bound read-write, and
+    /// the container's user must be able to write it, or every agent edit
+    /// fails as "read-only" against a read-write mount. Said plainly when
+    /// it is not so — the cause is a uid the mapping did not cover, and
+    /// the rebuild is the fix.
+    async fn check_checkout_writable(&self, name: &str) {
+        let user = self.container_user();
+        let sh = |script: String| {
+            let mut args: Vec<String> = vec!["exec".into()];
+            if let Some(user) = &user {
+                args.extend(["--user".into(), user.clone()]);
+            }
+            args.extend([name.to_string(), "sh".into(), "-c".into(), script]);
+            args
+        };
         if self.config_authority() == ConfigAuthority::Project {
             let root = self.checkout().path().display().to_string();
             if self
@@ -4448,8 +4528,6 @@ impl Supervisor {
                     .publish(Event::Toast(format!("{}: {line}", self.env.id)));
             }
         }
-        *self.hosting.lock().unwrap() = hosting.clone();
-        hosting
     }
 
     /// What the IDE serves down this environment's channel.
@@ -8615,6 +8693,13 @@ async fn relay_connection(
         }
     };
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+}
+
+/// The container user's ids, whose files a probe of a container met
+/// running settles after its answer ([`Supervisor::settle_after`]).
+struct Settle {
+    uid: u32,
+    gid: u32,
 }
 
 /// Run as the container's root with the user's uid and gid and then the

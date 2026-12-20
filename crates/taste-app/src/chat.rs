@@ -983,6 +983,66 @@ fn open_line_button(label: &str, tooltip: &str) -> gtk::Button {
         .build()
 }
 
+/// A history's rows made from its record off the main thread, to be put on
+/// screen by [`ChatPane::apply_history`].
+struct MadeHistory {
+    history: model::Model,
+    replies: (Vec<taste_core::Reply>, bool),
+    /// The record's last usage and command updates, said again over it.
+    state: Vec<serde_json::Value>,
+    count: usize,
+    made_in: std::time::Duration,
+}
+
+impl MadeHistory {
+    /// `records` made into rows numbered from `first`.
+    fn of(first: model::RowId, records: Vec<serde_json::Value>) -> Self {
+        let started = std::time::Instant::now();
+        let state: Vec<serde_json::Value> = ["usage_update", "available_commands_update"]
+            .iter()
+            .filter_map(|kind| {
+                records
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        r.get("sessionUpdate").and_then(serde_json::Value::as_str) == Some(kind)
+                    })
+                    .cloned()
+            })
+            .collect();
+        let count = records.len();
+        // A record written by an older protocol is skipped rather than
+        // fatal: a stash is a convenience, and half a conversation beats an
+        // error where one used to be.
+        let records: Vec<model::Record> = records
+            .into_iter()
+            .filter_map(|value| model::Record::parse(value, NOTE_RECORD))
+            .map(|record| match record {
+                // A stash written before `without_nul` may hold one.
+                model::Record::Update(update) => model::Record::update(nul_free(*update)),
+                note => note,
+            })
+            .collect();
+        let replies = replayed_replies(&records);
+        let history = model::Model::of_record(first, records);
+        MadeHistory {
+            history,
+            replies,
+            state,
+            count,
+            made_in: started.elapsed(),
+        }
+    }
+}
+
+/// A resumed session's history made ahead of its agent
+/// ([`ChatPane::make_history_ahead`]).
+struct HistoryAhead {
+    session: String,
+    first: model::RowId,
+    made: std::pin::Pin<Box<dyn std::future::Future<Output = Option<MadeHistory>>>>,
+}
+
 /// The replies a restored conversation's last question offered, read back
 /// from its `suggest_replies` call's input: they reach a live chat as the
 /// IDE's own event, which nothing replays, so a question left unanswered
@@ -1579,6 +1639,10 @@ pub struct ChatPane {
     /// Drawing a conversation from a record rather than living it: what is
     /// drawn now is already recorded, and is not recorded again.
     drawing_history: Cell<bool>,
+    /// A resumed session's history, made while its agent waits for its
+    /// container (`make_history_ahead`): the session, the row id it was
+    /// made from, and the making.
+    history_ahead: RefCell<Option<HistoryAhead>>,
     /// Drawing from the record, this moment ([`ChatPane::as_recorded`]).
     from_record: Cell<bool>,
     /// A prompt's records and notes being gathered (`send_blocks`).
@@ -4320,6 +4384,7 @@ impl ChatPane {
             archive_buffer: RefCell::new(Vec::new()),
             recorded_seq: RefCell::new(None),
             drawing_history: Cell::new(false),
+            history_ahead: RefCell::new(None),
             from_record: Cell::new(false),
             holding: RefCell::new(None),
             archive_io: RefCell::new(None),
@@ -10486,6 +10551,9 @@ impl ChatPane {
             );
             // The activation the environment's next settled state makes
             // takes this up (`on_environment_state`).
+            if let Some(session) = &resume {
+                self.make_history_ahead(session);
+            }
             if resume.is_some() {
                 *self.pending_restore.borrow_mut() = resume;
             }
@@ -12649,45 +12717,28 @@ impl ChatPane {
         // is a moment worth saying: the empty page meanwhile read as a
         // conversation lost.
         self.sync_loading();
-        let state: Vec<serde_json::Value> = ["usage_update", "available_commands_update"]
-            .iter()
-            .filter_map(|kind| {
-                records
-                    .iter()
-                    .rev()
-                    .find(|r| {
-                        r.get("sessionUpdate").and_then(serde_json::Value::as_str) == Some(kind)
-                    })
-                    .cloned()
-            })
-            .collect();
         let first = self.model.borrow().next_id();
-        let count = records.len();
-        let started = std::time::Instant::now();
         let made = crate::runtime::runtime()
-            .spawn_blocking(move || {
-                // A record written by an older protocol is skipped rather
-                // than fatal: a stash is a convenience, and half a
-                // conversation beats an error where one used to be.
-                let records: Vec<model::Record> = records
-                    .into_iter()
-                    .filter_map(|value| model::Record::parse(value, NOTE_RECORD))
-                    .map(|record| match record {
-                        // A stash written before `without_nul` may hold one.
-                        model::Record::Update(update) => model::Record::update(nul_free(*update)),
-                        note => note,
-                    })
-                    .collect();
-                let replies = replayed_replies(&records);
-                (model::Model::of_record(first, records), replies)
-            })
+            .spawn_blocking(move || MadeHistory::of(first, records))
             .await;
-        let Ok((mut history, replies)) = made else {
+        let Ok(made) = made else {
             self.drawing_history.set(false);
             self.sync_loading();
             return;
         };
-        let made_in = started.elapsed();
+        self.apply_history(made);
+    }
+
+    /// Put a history made off the main thread on screen
+    /// ([`MadeHistory::of`]).
+    fn apply_history(self: &Rc<Self>, made: MadeHistory) {
+        let MadeHistory {
+            mut history,
+            replies,
+            state,
+            count,
+            made_in,
+        } = made;
         let started = std::time::Instant::now();
         self.clear_transcript();
         for record in state {
@@ -13068,6 +13119,32 @@ impl ChatPane {
     /// Draw `session`'s history from this machine's record of it: a resumed
     /// session has no replay, and its conversation is what was kept.
     fn draw_kept_history(self: &Rc<Self>, session: &str) {
+        // Made already, while the agent waited for its container, and
+        // still the history: nothing written to the record since, and the
+        // rows numbered from where the model is.
+        let ahead = self.history_ahead.borrow_mut().take().filter(|ahead| {
+            ahead.session == session
+                && ahead.first == self.model.borrow().next_id()
+                && self.archive_buffer.borrow().is_empty()
+        });
+        if let Some(ahead) = ahead {
+            self.drawing_history.set(true);
+            self.sync_loading();
+            let weak = Rc::downgrade(self);
+            glib::spawn_future_local(async move {
+                let made = ahead.made.await;
+                let Some(pane) = weak.upgrade() else { return };
+                match made {
+                    Some(made) => pane.apply_history(made),
+                    None => {
+                        pane.drawing_history.set(false);
+                        pane.sync_loading();
+                    }
+                }
+                pane.history_drawn();
+            });
+            return;
+        }
         // What is still buffered — a turn cut off, the IDE's note that it
         // was — is part of it, and is read back after it is written.
         self.flush_stash();
@@ -13090,6 +13167,45 @@ impl ChatPane {
             let records = read.await.unwrap_or_default();
             pane.clone().draw_history(records).await;
             pane.history_drawn();
+        });
+    }
+
+    /// Make `session`'s history from this machine's record while its agent
+    /// waits for its container, for [`Self::draw_kept_history`] to put on
+    /// screen at once when the agent resumes it: reading and making a long
+    /// one took two seconds of a relaunch, after the agent was up
+    /// (2026-12-20). Only into a pane with nothing on it, whose rows the
+    /// history replaces.
+    fn make_history_ahead(self: &Rc<Self>, session: &str) {
+        if self
+            .history_ahead
+            .borrow()
+            .as_ref()
+            .is_some_and(|ahead| ahead.session == session)
+            || !self.model.borrow().rows().is_empty()
+        {
+            return;
+        }
+        self.flush_stash();
+        let first = self.model.borrow().next_id();
+        let id = session.to_string();
+        let made = self.archive_io(move |archive, env| {
+            let records = archive
+                .load(env)
+                .session(&id)
+                .map(|records| {
+                    records
+                        .into_iter()
+                        .map(|r| r.update.clone())
+                        .collect::<Vec<serde_json::Value>>()
+                })
+                .unwrap_or_default();
+            MadeHistory::of(first, records)
+        });
+        *self.history_ahead.borrow_mut() = Some(HistoryAhead {
+            session: session.to_string(),
+            first,
+            made: Box::pin(made),
         });
     }
 

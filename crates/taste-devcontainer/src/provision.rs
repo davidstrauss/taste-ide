@@ -3675,9 +3675,23 @@ impl VmSession {
     /// reclaim, the tidy, the masks, the vsock policy, the egress
     /// ruleset — and grow its root
     /// filesystem to fill its disk ([`guest_tuning_script`]). Idempotent,
-    /// and run at every bring-up.
+    /// and run at every bring-up — but not again in the same boot once it
+    /// has run clean: a run marks the guest's `/run` with the script's
+    /// digest ([`GUEST_TUNED_MARK`]), and the script ends at once where
+    /// the mark is its own. A relaunch over a running VM spent over a
+    /// second here on every launch (2026-12-20), redoing what was done.
     pub async fn tune_guest(&self, vm: &Vm) -> Result<()> {
-        let script = guest_tuning_script();
+        let digest = {
+            use sha2::Digest;
+            sha2::Sha256::digest(guest_tuning_script().as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let script = format!(
+            "[ \"$(cat {GUEST_TUNED_MARK} 2>/dev/null)\" = {digest} ] && echo tuned && exit 0\n{}",
+            guest_tuning_script()
+        );
         let keys = Keys::for_workspace(&vm.workspace_root);
         let (program, argv) = keys.ssh_argv(vm.ssh, ["sudo", "-n", "sh", "-s"]);
         let mut child = tokio::process::Command::new(&program)
@@ -3695,15 +3709,43 @@ impl VmSession {
         if !output.status.success() {
             bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
         }
+        let said = String::from_utf8_lossy(&output.stdout);
+        if said.lines().any(|line| line == "tuned") {
+            return Ok(());
+        }
         // A step that failed without ending the tuning says so on stderr.
+        let mut clean = true;
         for failed in String::from_utf8_lossy(&output.stderr)
             .lines()
             .filter_map(|line| line.strip_prefix("taste-tune: "))
         {
+            clean = false;
             tracing::warn!("{}: guest tuning: {failed}", vm.domain);
             self.say(&vm.domain, format!("guest tuning: {failed}"));
         }
-        let said = String::from_utf8_lossy(&output.stdout);
+        // Marked only when every step went through, so a step that failed
+        // is tried again at the next bring-up.
+        if clean {
+            let (program, argv) = keys.ssh_argv(vm.ssh, ["sudo", "-n", "sh", "-s"]);
+            let mark = format!("printf '%s\\n' {digest} > {GUEST_TUNED_MARK}\n");
+            let marked = async {
+                let mut child = tokio::process::Command::new(&program)
+                    .args(&argv)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    use tokio::io::AsyncWriteExt;
+                    stdin.write_all(mark.as_bytes()).await?;
+                }
+                child.wait().await
+            }
+            .await;
+            if !marked.as_ref().is_ok_and(|status| status.success()) {
+                tracing::info!("{}: the guest's tuning was not marked as done", vm.domain);
+            }
+        }
         if said.lines().any(|line| line == "grown") {
             self.say(
                 &vm.domain,
@@ -4548,6 +4590,11 @@ if growpart "/dev/$disk" "$part" >/dev/null 2>&1 || [ $? -eq 1 ]; then
 fi
 [ "$(df -B1 --output=size /var | tail -1)" = "$before" ] || echo grown
 "#;
+
+/// Where a guest is marked as tuned by this IDE's script, by its digest
+/// ([`VmSession::tune_guest`]): under `/run`, so a boot clears it, and
+/// what a boot loses (the sysctls, the masks' `--now`) is applied again.
+const GUEST_TUNED_MARK: &str = "/run/taste-tuned";
 
 /// The script [`VmSession::tune_guest`] runs as root in the guest: the
 /// root filesystem grown to fill its disk ([`GUEST_GROW_SCRIPT`]), then
