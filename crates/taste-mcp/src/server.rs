@@ -2038,6 +2038,16 @@ impl McpServer {
             Woke::Ready => "task_output reads a task's output; ide_exec_output collects an \
                             exited command's"
                 .to_string(),
+            Woke::Time if tasks.is_empty() && commands.is_empty() => {
+                // A timer, which watched nothing: a subagent waiting out the
+                // subagents it started in the background slept two minutes
+                // at a time this way (David, 2026-12-19: "Why is this waiting
+                // 2 minutes? The agent has high-level ways to wait").
+                "a timer: nothing was watched. Wait on a task's task_id or an ide_exec \
+                 handle instead; for your own subagents, start them in the foreground, \
+                 several in one message to run them at once"
+                    .to_string()
+            }
             Woke::Time =>
                 "nothing finished: wait again with the same set to keep watching".to_string(),
         });
@@ -2734,7 +2744,10 @@ impl McpServer {
              that runs in the background reports when it ends; do not start another on \
              the same set meanwhile. A task_id is the one ide_exec or task_monitor \
              returned: call wait after that answer arrives, never beside the call in the \
-             same turn.",
+             same turn. With neither tasks nor commands it is only a timer: your own \
+             subagents and background shells finishing do not end it. To wait for \
+             subagents, start them in the foreground, several in one message to run them \
+             at once.",
             json!({
                 "type": "object",
                 "properties": {
@@ -8582,6 +8595,13 @@ mod tests {
 
         let timed = call_tool(&mut stream, "wait", json!({"seconds": 1})).await;
         assert_eq!(timed["woke"], "time", "{timed}");
+        // A timer says it watched nothing, and how to wait on what is
+        // actually running.
+        let next = timed["next"].as_str().unwrap();
+        assert!(
+            next.contains("nothing was watched") && next.contains("foreground"),
+            "{next}"
+        );
 
         let nudges = workspace.nudges.clone();
         tokio::spawn(async move {
