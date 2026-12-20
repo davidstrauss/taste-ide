@@ -1178,7 +1178,13 @@ impl ChatPane {
             permission.set_tooltip_text(Some(tooltip));
             header.append(&permission);
         }
-        let has_content = step_has_content(step);
+        // A subagent's launch in the transcript opens the subagent's page,
+        // as that page's own link comes back here: what opening it in
+        // place showed was the launch's result, the harness's words about
+        // the launch, and not the subagent (David, 2026-12-20: "this
+        // should primarily link to the subagent's full view").
+        let opens_subagent = step.launch.is_some() && face.row.is_some();
+        let has_content = step_has_content(step) && !opens_subagent;
         // What a Stop would stop: the agent's own terminal for this call,
         // found by its id — running on in the background after the call has
         // finished, when the agent says it can stop it — or, while the call
@@ -1205,7 +1211,12 @@ impl ChatPane {
         let killable = shell.is_some();
         // The disclosure, at the END of the line, only once there is
         // something to open onto; it shares its slot with the Kill.
-        if has_content && !killable {
+        if opens_subagent {
+            let arrow = gtk::Image::from_icon_name("go-next-symbolic");
+            arrow.set_valign(gtk::Align::Center);
+            arrow.add_css_class("dim-label");
+            header.append(&arrow);
+        } else if has_content && !killable {
             let arrow = gtk::Image::from_icon_name(if step.expanded {
                 "pan-down-symbolic"
             } else {
@@ -1240,11 +1251,22 @@ impl ChatPane {
         let toggle = gtk::Button::builder()
             .child(&head)
             .css_classes(["flat", "step-toggle"])
-            .can_target(has_content)
-            .can_focus(has_content)
+            .can_target(has_content || opens_subagent)
+            .can_focus(has_content || opens_subagent)
             .hexpand(true)
             .build();
-        {
+        if opens_subagent {
+            toggle.set_tooltip_text(Some(
+                "Show this subagent and its steps in the Subagents tab",
+            ));
+            let weak = self.weak_self.borrow().clone();
+            let call = step.call.clone();
+            toggle.connect_clicked(move |_| {
+                if let Some(pane) = weak.upgrade() {
+                    pane.show_subagent(&call);
+                }
+            });
+        } else {
             let open = !step.expanded;
             let flip = face.toggle.clone();
             toggle.connect_clicked(move |_| flip(open));
