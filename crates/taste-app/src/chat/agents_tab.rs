@@ -9,8 +9,10 @@
 //! one row, when it stops running — once a frame, and while the tab is not
 //! on screen nothing is drawn at all: the list is put in order when it is
 //! next opened. Activating a row opens its detail on a page of its own:
-//! its prompt, its report, its own steps — listed here and nowhere else,
-//! since they are not rows of the transcript, each opening in the editor —
+//! first how it is getting on — the step it is on, what it has done in
+//! sum, the files it changed (`super::work`) — then its report, its prompt,
+//! and its own steps, drawn as the transcript draws a step and listed here
+//! and nowhere else, since they are not rows of the transcript —
 //! and the way to its launch's place in the transcript, whose line opens
 //! this page in turn.
 //!
@@ -22,12 +24,13 @@ use std::collections::HashMap;
 
 use super::model::RowId;
 use super::subagents::{ran_for, Child, State, Subagent};
+use super::work::{did, Did, Work};
 use super::*;
 
 /// The newest of a subagent's steps its page lists until Show All is
 /// clicked: its steps are not rows of the transcript, so this page is
 /// where every one of them is.
-const STEPS_SHOWN: usize = 100;
+const STEPS_SHOWN: usize = 30;
 
 /// The tab's glyph, plain and with the busy mark — a green dot, the
 /// environment rows' "up", the way the gear wears the link's.
@@ -80,12 +83,86 @@ struct Detail {
     /// change that leaves them alone — the clock, a step — draws nothing
     /// but the clock and the steps.
     shown: Option<Subagent>,
+    work: WorkView,
     steps: StepsView,
+}
+
+/// The most changed files a page's Progress lists before saying how many
+/// more there are.
+const FILES_SHOWN: usize = 12;
+
+/// A page's account of its subagent's work, first on the page: what it is
+/// on now, while it runs, what it has done in one line, and the files it
+/// changed (`super::work`).
+struct WorkView {
+    root: gtk::Box,
+    now: gtk::Box,
+    now_mark: gtk::Box,
+    now_label: gtk::Label,
+    line: gtk::Label,
+    files: gtk::ListBox,
+    more: gtk::Label,
+    /// Each step's account by its call, kept while its revision holds: an
+    /// edit's is a diff measured.
+    did: HashMap<String, (u32, Did)>,
+    /// What it was drawn from: the sum, and the step it is on.
+    shown: Option<(Work, Option<String>)>,
+}
+
+impl WorkView {
+    fn new() -> WorkView {
+        let now_mark = mark_slot();
+        now_mark.set_valign(gtk::Align::Center);
+        let now_label = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build()
+            .full_text_on_hover();
+        let now = gtk::Box::builder().spacing(8).margin_bottom(6).build();
+        now.append(&now_mark);
+        now.append(&now_label);
+        let line = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .css_classes(["dim-label"])
+            .build();
+        let files = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .css_classes(["boxed-list"])
+            .margin_top(10)
+            .build();
+        let more = gtk::Label::builder()
+            .xalign(0.0)
+            .margin_top(6)
+            .css_classes(["caption", "dim-label"])
+            .build();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&heading("Progress", true));
+        root.append(&now);
+        root.append(&line);
+        root.append(&files);
+        root.append(&more);
+        WorkView {
+            root,
+            now,
+            now_mark,
+            now_label,
+            line,
+            files,
+            more,
+            did: HashMap::new(),
+            shown: None,
+        }
+    }
 }
 
 /// A page's list of its subagent's steps, kept rather than built again: a
 /// subagent at work takes a step every few seconds, hundreds in all, and
-/// each is a row added, or a row whose light or line moved said again.
+/// each is a row added, or a row whose call moved drawn again. Drawn as the
+/// transcript draws a step (`rows.rs`, `subagent_step`), on a rail of its
+/// own, the same step taken several times in a row drawn once and counted.
 struct StepsView {
     root: gtk::Box,
     heading: gtk::Label,
@@ -93,14 +170,13 @@ struct StepsView {
     earlier: gtk::Box,
     earlier_label: gtk::Label,
     show_all: gtk::Button,
-    list: gtk::ListBox,
+    list: gtk::Box,
     /// "None reported yet."
     none: gtk::Label,
     /// The place in the subagent's steps of the first row listed.
     first: usize,
-    /// What each listed row was drawn from: its light, its line, and
-    /// whether it opens.
-    shown: Vec<(&'static str, String, bool)>,
+    /// Each listed row, what it was drawn from, and its rail.
+    shown: Vec<ShownStep>,
     /// Show All was clicked.
     all: bool,
 }
@@ -123,10 +199,7 @@ impl StepsView {
             .build();
         earlier.append(&earlier_label);
         earlier.append(&show_all);
-        let list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["boxed-list"])
-            .build();
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let none = plain("None reported yet.");
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&heading);
@@ -146,6 +219,33 @@ impl StepsView {
             all: false,
         }
     }
+}
+
+/// One row of a page's steps: the run of steps it stands for — its first
+/// step's call, how many, and the sum of their revisions, which only grows
+/// — and its widgets.
+struct ShownStep {
+    call: String,
+    count: usize,
+    revs: u64,
+    widget: gtk::Widget,
+    rail: super::rail::Rail,
+}
+
+/// A subagent's steps from `first` as the rows its page draws them in: runs
+/// of the same line, as (where the run starts, how many), a step still
+/// without a line its own row.
+fn step_runs(steps: &[Child], first: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (index, step) in steps.iter().enumerate().skip(first) {
+        match runs.last_mut() {
+            Some((start, count)) if !step.line.is_empty() && steps[*start].line == step.line => {
+                *count += 1
+            }
+            _ => runs.push((index, 1)),
+        }
+    }
+    runs
 }
 
 /// A section's heading, as the Utilization tab's are.
@@ -721,6 +821,11 @@ impl ChatPane {
         // facts, and every section below share one column.
         top.set_margin_start(-6);
         column.append(&top);
+        // How it is getting on before what it is: the reason to open the
+        // page (David, 2026-12-20: "I mostly want to see, at a high level,
+        // how the agent is making progress").
+        let work = WorkView::new();
+        column.append(&work.root);
         column.append(&props);
         column.append(&show);
         // The steps under the other sections, kept apart from them so a
@@ -760,6 +865,7 @@ impl ChatPane {
             show,
             body,
             shown: None,
+            work,
             steps,
         });
         self.refresh_agent_detail();
@@ -844,6 +950,7 @@ impl ChatPane {
         let Some(detail) = guard.as_mut() else {
             return;
         };
+        self.sync_agent_work(&mut detail.work, agent);
         let under_body = detail.body.first_child().is_some();
         let view = &mut detail.steps;
         view.heading.set_margin_top(if under_body { 18 } else { 0 });
@@ -864,18 +971,9 @@ impl ChatPane {
         };
         // Show All reaches back past what is listed: listed again whole.
         if first < view.first {
-            view.list.remove_all();
-            view.shown.clear();
-        }
-        if view.shown.is_empty() {
-            view.first = first;
-        }
-        while view.first < first && !view.shown.is_empty() {
-            if let Some(row) = view.list.row_at_index(0) {
-                view.list.remove(&row);
+            for gone in view.shown.drain(..) {
+                view.list.remove(&gone.widget);
             }
-            view.shown.remove(0);
-            view.first += 1;
         }
         view.first = first;
         view.earlier.set_visible(first > 0);
@@ -885,27 +983,182 @@ impl ChatPane {
                 if first == 1 { "" } else { "s" }
             ));
         }
+        let runs = step_runs(&agent.steps, first);
+        // What the window lost off its top: rows gone from the front, so
+        // the rest are kept as they were drawn.
+        let front = runs
+            .first()
+            .and_then(|(start, _)| {
+                view.shown
+                    .iter()
+                    .position(|shown| shown.call == agent.steps[*start].call)
+            })
+            .unwrap_or(view.shown.len());
+        for gone in view.shown.drain(..front) {
+            view.list.remove(&gone.widget);
+        }
         let model = self.model.borrow();
-        for (index, child) in agent.steps[first..].iter().enumerate() {
-            let opens = model
-                .child_step(&child.call)
-                .is_some_and(super::rows::step_has_content);
-            let said = (child.tone, child.line.clone(), opens);
-            if view.shown.get(index) == Some(&said) {
-                continue;
-            }
-            let row = self.agent_step_row(&agent.call, child, opens);
-            if index < view.shown.len() {
-                if let Some(old) = view.list.row_at_index(index as i32) {
-                    view.list.remove(&old);
+        let total = runs.len();
+        for (index, (start, count)) in runs.into_iter().enumerate() {
+            let members = &agent.steps[start..start + count];
+            let call = &members[0].call;
+            let revs: u64 = members.iter().map(|step| u64::from(step.rev)).sum();
+            let rail = super::model::Rail {
+                top: index > 0,
+                bottom: index + 1 < total,
+                after_prompt: false,
+            };
+            if let Some(shown) = view.shown.get(index) {
+                if shown.call == *call && shown.count == count && shown.revs == revs {
+                    shown.rail.set_lines(rail.top, rail.bottom);
+                    continue;
                 }
-                view.list.insert(&row, index as i32);
-                view.shown[index] = said;
-            } else {
-                view.list.append(&row);
-                view.shown.push(said);
+            }
+            // It opens onto the last of its run.
+            let Some(step) = model.child_step(&members[count - 1].call) else {
+                continue;
+            };
+            let (widget, drawn) = self.subagent_step(step, count, rail);
+            drawn.set_lines(rail.top, rail.bottom);
+            let row = ShownStep {
+                call: call.clone(),
+                count,
+                revs,
+                widget,
+                rail: drawn,
+            };
+            match view.shown.get_mut(index) {
+                Some(old) => {
+                    view.list.insert_child_after(&row.widget, Some(&old.widget));
+                    view.list.remove(&old.widget);
+                    *old = row;
+                }
+                None => {
+                    view.list.append(&row.widget);
+                    view.shown.push(row);
+                }
             }
         }
+        // Runs that merged, or steps without a step of the model behind
+        // them, leave rows past the end.
+        let kept = total.min(view.shown.len());
+        for gone in view.shown.drain(kept..) {
+            view.list.remove(&gone.widget);
+        }
+    }
+
+    /// The open page's Progress, brought up to `agent`'s steps: whether it
+    /// shows. Drawn again only when what it says moved.
+    fn sync_agent_work(&self, view: &mut WorkView, agent: &Subagent) -> bool {
+        let model = self.model.borrow();
+        for child in &agent.steps {
+            let fresh = view
+                .did
+                .get(&child.call)
+                .is_some_and(|(rev, _)| *rev == child.rev);
+            if !fresh {
+                if let Some(step) = model.child_step(&child.call) {
+                    view.did.insert(child.call.clone(), (child.rev, did(step)));
+                }
+            }
+        }
+        drop(model);
+        let work = Work::of(agent.steps.iter().filter_map(|child| {
+            view.did
+                .get(&child.call)
+                .map(|(_, did)| (child.call.as_str(), did))
+        }));
+        let doing = agent.doing().map(str::to_string);
+        let shows = !work.is_empty() || doing.is_some();
+        view.root.set_visible(shows);
+        let said = (work, doing);
+        if view.shown.as_ref() == Some(&said) {
+            return shows;
+        }
+        let (work, doing) = &said;
+        view.now.set_visible(doing.is_some());
+        if let Some(doing) = doing {
+            fill_mark(&view.now_mark, "live");
+            view.now_label.set_label(&single_line(doing, 300));
+        }
+        view.line.set_visible(!work.is_empty());
+        view.line.set_label(&work.line());
+        view.files.remove_all();
+        view.files.set_visible(!work.files.is_empty());
+        for file in work.files.iter().take(FILES_SHOWN) {
+            view.files.append(&self.changed_file_row(&agent.call, file));
+        }
+        let more = work.files.len().saturating_sub(FILES_SHOWN);
+        view.more.set_visible(more > 0);
+        view.more.set_label(&format!(
+            "and {more} more file{}",
+            if more == 1 { "" } else { "s" }
+        ));
+        view.shown = Some(said);
+        shows
+    }
+
+    /// A file a subagent changed: its name over its folder, how much its
+    /// edits added and removed, and a click that opens the last of them.
+    fn changed_file_row(&self, launch: &str, file: &super::work::FileWork) -> adw::ActionRow {
+        let (folder, name) = match file.path.rsplit_once('/') {
+            Some((folder, name)) => (Some(folder), name),
+            None => (None, file.path.as_str()),
+        };
+        let row = adw::ActionRow::builder()
+            .title(name)
+            .use_markup(false)
+            .activatable(true)
+            .tooltip_text(format!(
+                "{} · {} edit{} · open the last in the editor",
+                file.path,
+                file.edits,
+                if file.edits == 1 { "" } else { "s" }
+            ))
+            .build();
+        if let Some(folder) = folder {
+            row.set_subtitle(folder);
+        }
+        let counts = gtk::Box::builder()
+            .spacing(6)
+            .valign(gtk::Align::Center)
+            .build();
+        // Nothing said of an edit whose size is not known — one still
+        // running — rather than a "+0" it did not make.
+        if file.added > 0 {
+            counts.append(
+                &gtk::Label::builder()
+                    .label(format!("+{}", file.added))
+                    .css_classes(["caption", "monospace", "diff-added"])
+                    .build(),
+            );
+        }
+        if file.removed > 0 {
+            counts.append(
+                &gtk::Label::builder()
+                    .label(format!("\u{2212}{}", file.removed))
+                    .css_classes(["caption", "monospace", "diff-removed"])
+                    .build(),
+            );
+        }
+        row.add_suffix(&counts);
+        let weak = self.weak_self.borrow().clone();
+        // Keyed under the launch's call, so the launch's row wears the blue
+        // while the edit is the tab in front (`highlight_document`).
+        let key = format!("{launch}/subagent-step-{}", file.last);
+        let call = file.last.clone();
+        row.connect_activated(move |_| {
+            let Some(pane) = weak.upgrade() else { return };
+            let doc = pane
+                .model
+                .borrow()
+                .child_step(&call)
+                .and_then(ChatPane::step_document);
+            if let Some(doc) = doc {
+                pane.opener(&key, doc)();
+            }
+        });
+        row
     }
 
     /// A page's sections: what it handed back (or why it failed), and what
@@ -992,59 +1245,6 @@ impl ChatPane {
                 ));
             }
         }
-    }
-
-    /// One of a subagent's steps: its line, its light, and, once it has
-    /// something to show, a click that opens it whole in the editor — a
-    /// command with what it printed, an edit, a result — since it is not a
-    /// row of the transcript to open in place.
-    fn agent_step_row(&self, launch: &str, child: &Child, opens: bool) -> gtk::ListBoxRow {
-        let mark = mark_slot();
-        mark.set_valign(gtk::Align::Center);
-        fill_mark(&mark, child.tone);
-        let label = gtk::Label::builder()
-            .label(single_line(&child.line, 300))
-            .xalign(0.0)
-            .hexpand(true)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .css_classes(["monospace", "caption"])
-            .build()
-            .full_text_on_hover();
-        // Inset as the property rows above are, so the two lists' marks
-        // and text stand in the same columns.
-        let content = gtk::Box::builder()
-            .spacing(12)
-            .margin_top(8)
-            .margin_bottom(8)
-            .margin_start(12)
-            .margin_end(12)
-            .build();
-        content.append(&mark);
-        content.append(&label);
-        let item = gtk::ListBoxRow::builder()
-            .child(&content)
-            .activatable(opens)
-            .build();
-        if opens {
-            item.set_tooltip_text(Some("Open this step in the editor"));
-            let weak = self.weak_self.borrow().clone();
-            // Keyed under the launch's call, so the launch's row wears the
-            // blue while the step is the tab in front (`highlight_document`).
-            let key = format!("{launch}/subagent-step-{}", child.call);
-            let call = child.call.clone();
-            item.connect_activate(move |_| {
-                let Some(pane) = weak.upgrade() else { return };
-                let doc = pane
-                    .model
-                    .borrow()
-                    .child_step(&call)
-                    .and_then(ChatPane::step_document);
-                if let Some(doc) = doc {
-                    pane.opener(&key, doc)();
-                }
-            });
-        }
-        item
     }
 
     /// Subagent `call`'s page in front: the Subagents tab, wherever it is
@@ -1425,12 +1625,41 @@ pub(super) fn probe_busy_subagent_updates(
                 "search",
                 serde_json::json!({ "pattern": "Ballot", "path": "proofs/paxos" }),
             ),
+            // As an agent so often runs one: from its checkout, which the
+            // page's line leaves out.
             _ => (
                 "mcp__taste-ide__ide_exec",
                 "mcp__taste-ide__ide_exec",
                 "execute",
-                serde_json::json!({ "command": format!("cargo test -p paxos liveness_{}", n / 4) }),
+                serde_json::json!({ "command": format!(
+                    "cd /var/home/{}/taste/1a2b3c4d5e6f7a8b/primary && cargo test -p paxos \
+                     liveness_{}",
+                    taste_devcontainer::provision::GUEST_USER,
+                    n / 4,
+                ) }),
             ),
+        };
+        // Every seventh step an edit of one of three files, which the
+        // page's Progress lists.
+        let edit = (n % 7 == 5).then(|| {
+            let file = ["Liveness.tla", "Ballot.tla", "README.md"][(n / 7) % 3];
+            (
+                format!(
+                    "/var/home/{}/taste/1a2b3c4d5e6f7a8b/primary/proofs/paxos/{file}",
+                    taste_devcontainer::provision::GUEST_USER
+                ),
+                format!("case {n}\n"),
+            )
+        });
+        let (name, title, kind, input) = match &edit {
+            Some((path, line)) => (
+                "mcp__taste-ide__ide_edit_file",
+                "mcp__taste-ide__ide_edit_file",
+                "edit",
+                serde_json::json!({ "path": path, "old_string": "---- MODULE ----\n",
+                    "new_string": format!("---- MODULE ----\n{line}{line}") }),
+            ),
+            None => (name, title, kind, input),
         };
         let mut started = serde_json::json!({
             "sessionUpdate": "tool_call", "toolCallId": call, "title": title,
@@ -1439,10 +1668,17 @@ pub(super) fn probe_busy_subagent_updates(
         started["_meta"] = meta.clone();
         out.push(parse(started));
         if n + 1 < steps {
+            let content = match &edit {
+                Some(_) => serde_json::json!([{ "type": "content", "content": { "type": "text",
+                    "text": "Edited." } }]),
+                None => serde_json::json!([{ "type": "content", "content": { "type": "text",
+                    "text": format!("ok: case {n} holds") } }]),
+            };
+            // One command fails, as one does.
+            let status = if n == 9 { "failed" } else { "completed" };
             let mut done = serde_json::json!({
-                "sessionUpdate": "tool_call_update", "toolCallId": call, "status": "completed",
-                "content": [{ "type": "content", "content": { "type": "text",
-                    "text": format!("ok: case {n} holds") } }],
+                "sessionUpdate": "tool_call_update", "toolCallId": call, "status": status,
+                "content": content,
             });
             done["_meta"] = meta.clone();
             out.push(parse(done));

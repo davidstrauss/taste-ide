@@ -181,7 +181,9 @@ a background subagent 140 steps in and two messages the user sent after its
 launch, answered meanwhile: none of its steps a row, its launch's dim line
 counting them and naming the one it is on, a click away from its page in the
 Subagents tab, where its steps are (`Launch`, `chat/model.rs`), and
-`subagent-busy-detail` that page open —, `subagents` — a
+`subagent-busy-detail` that page open, on its Progress (the step it is on,
+what it has done in sum, and the three files it changed; `chat/work.rs`)
+—, `subagents` — a
 turn that started three subagents, a foreground one finished, a background one
 still at work, and one whose launch failed, with the chat header's Subagents
 tab open over them (`chat/agents_tab.rs`; the list is the model's,

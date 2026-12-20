@@ -124,6 +124,10 @@ pub(super) struct Child {
     pub line: String,
     /// `live`, `ok`, `fail`, or `cut`.
     pub tone: &'static str,
+    /// How many times its call has changed — an update, a light settled,
+    /// opened or closed — so a page that drew it knows to draw it again
+    /// without comparing what it holds.
+    pub rev: u32,
 }
 
 /// One subagent, as reported so far.
@@ -374,6 +378,7 @@ impl Subagents {
                     call: seen.call.to_string(),
                     line: String::new(),
                     tone: "live",
+                    rev: 0,
                 });
                 self.child_of.insert(seen.call.to_string(), (at, step));
                 (at, step)
@@ -390,6 +395,7 @@ impl Subagents {
         }
         {
             let child = &mut self.list[at].steps[step];
+            child.rev += 1;
             if let Some(line) = seen.line.filter(|line| !line.trim().is_empty()) {
                 child.line = line;
             }
@@ -549,6 +555,7 @@ impl Subagents {
             for step in &mut agent.steps {
                 if step.tone == "live" {
                     step.tone = "cut";
+                    step.rev += 1;
                     moved = true;
                 }
             }
@@ -556,6 +563,21 @@ impl Subagents {
                 self.changed(at);
             }
         }
+    }
+
+    /// Subagent step `call` changed outside an update of it — opened or
+    /// closed — and is to be drawn again.
+    pub fn child_moved(&mut self, call: &str) {
+        if let Some(&(at, step)) = self.child_of.get(call) {
+            self.list[at].steps[step].rev += 1;
+            self.changed(at);
+        }
+    }
+
+    /// The launch row of the subagent `call` is one of the own steps of.
+    pub fn launch_row_of(&self, call: &str) -> Option<RowId> {
+        let &(at, _) = self.child_of.get(call)?;
+        self.list[at].row
     }
 
     /// The turn was stopped: what was running in it — or what its end

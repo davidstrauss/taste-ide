@@ -32,8 +32,9 @@ use agent_client_protocol::v1::schema::{
 use super::subagents::{Seen, State, Subagent, Subagents};
 use super::{
     act_kind, act_output_json, briefing_notes, call_key, content_text, edit_title, ide_edit_shape,
-    is_ide_edit_title, mcp_tool_name, replayed_attachment, step_title, task_notifications,
-    thought_header, ActKind, PendingUserMessage, BRIEFING_TAIL, INTERRUPTED_THOUGHT,
+    is_command_call, is_ide_edit_title, mcp_tool_name, replayed_attachment, single_line,
+    step_title, task_notifications, thought_header, without_checkout_cd, ActKind,
+    PendingUserMessage, BRIEFING_TAIL, INTERRUPTED_THOUGHT,
 };
 
 pub(super) type RowId = u64;
@@ -563,6 +564,40 @@ impl Step {
     pub fn text(&self) -> String {
         step_title(self.key(), self.input.as_ref(), self.output.as_ref())
             .unwrap_or_else(|| self.title.clone())
+    }
+
+    /// What its agent said a command does: Claude Code's Bash takes a
+    /// `description` beside the command ("Build the Flatpak"), and the
+    /// IDE's `ide_exec` and `task_monitor` one of their own. None for
+    /// anything else, or a command given none.
+    pub fn description(&self) -> Option<String> {
+        if !is_command_call(self.kind, self.key()) {
+            return None;
+        }
+        self.input
+            .as_ref()?
+            .get("description")?
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| single_line(text, 200))
+    }
+
+    /// Its line where a few words must say what it did — a subagent's
+    /// step, among hundreds: a command by its description when it was
+    /// given one, since `cd <checkout> && …` says the same of every one.
+    pub fn gist(&self) -> String {
+        if let Some(described) = self.description() {
+            return described;
+        }
+        let text = self.text();
+        match is_command_call(self.kind, self.key())
+            .then(|| without_checkout_cd(&text))
+            .flatten()
+        {
+            Some(rest) => single_line(rest, 200),
+            None => text,
+        }
     }
 }
 
@@ -1282,7 +1317,7 @@ impl Model {
     ) {
         let row = self.steps.get(call).copied();
         // The line is a subagent's own step's, and worded only for one.
-        let line = self.children.get(call).map(|step| step.text());
+        let line = self.children.get(call).map(|step| step.gist());
         self.subagents.tool(Seen {
             call,
             name,
@@ -2132,6 +2167,20 @@ impl Model {
             step.expanded = open;
         }
         self.changed(id);
+    }
+
+    /// Open or close one of a subagent's own steps onto its content.
+    pub fn set_child_expanded(&mut self, call: &str, open: bool) {
+        match self.children.get_mut(call) {
+            Some(step) if step.expanded != open => step.expanded = open,
+            _ => return,
+        }
+        self.subagents.child_moved(call);
+    }
+
+    /// The launch row of the subagent whose own step `call` is.
+    pub fn launch_row_of(&self, call: &str) -> Option<RowId> {
+        self.subagents.launch_row_of(call)
     }
 
     /// The row whose document is the editor's tab in front, and no other.

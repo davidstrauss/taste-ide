@@ -860,8 +860,9 @@ folder's watch in `Supervisor::watch_folder` (`watch_folder_dirs`,
 `folder_dir_watched`), `Carried::may_carry_under` in
 `taste-git/src/sync_ignored.rs`, `Supervisor::land_catch_up` and
 `take_wake_news`, `Event::NewsWaiting`, `ChatPane::on_news_waiting`,
-`peer::share_excludes`, `conclude_in_step` in `registry.rs`, and
-`chat/subagents.rs`.
+`peer::share_excludes`, `conclude_in_step` in `registry.rs`,
+`chat/subagents.rs`, `chat/agents_tab.rs`, `chat/work.rs`, and
+`step_widget`/`step_face` in `chat/rows.rs`.
 
 **Landed (2026-12-19):** the folder's watch for the sync was one recursive
 watch, which took a watch for every directory a flatpak-builder made in
@@ -886,6 +887,18 @@ page says which files did not land rather than "in step", from the last
 pass rather than the first (`conclude_in_step`). A subagent settled as
 `Ended` — a window reattaching to a turn still running reads the history to
 its end — is `Running` again at its next step (`Subagents::tool`).
+
+**And (2026-12-20):** a subagent's page in the Subagents tab opens on its
+Progress (`chat/work.rs`): the step it is on, what it has done in one line
+("Changed 3 files · ran 60 commands, 1 failed · read 30 files"), and the
+files it changed, each with what its edits added and removed and a click
+to the last of them — its facts, prompt, and steps below. Its steps are
+drawn as the transcript draws a step (`ChatPane::subagent_step`, sharing
+`step_face` with `step_widget`), opening in place
+(`Model::set_child_expanded`), the same step taken several times in a row
+drawn once and counted, and a command by its description or less a `cd`
+into its own checkout (`Step::gist`, `without_checkout_cd`), which is how
+nearly every one of a subagent's 243 commands in power-manager began.
 
 **For the others:** a watch over a tree that can grow goes through
 `DirWatches`, never `RecursiveMode::Recursive` (configwatch's over

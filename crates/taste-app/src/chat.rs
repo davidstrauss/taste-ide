@@ -18,6 +18,7 @@ mod rowbar;
 mod rows;
 mod shy;
 mod subagents;
+mod work;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -9559,8 +9560,14 @@ impl ChatPane {
             }
             // A step's documents are keyed by its call, which a restore
             // brings back the same.
+            // A subagent's own step's, by its launch's row, which stands
+            // for its steps in the transcript.
             let call = key.split('/').next().unwrap_or(key);
-            self.model.borrow().step_row(call).map(Item::Row)
+            let model = self.model.borrow();
+            model
+                .step_row(call)
+                .or_else(|| model.launch_row_of(call))
+                .map(Item::Row)
         });
         let previous = self.lit.replace(item.clone());
         if let Some(Item::Widget(row)) = &previous {
@@ -17595,6 +17602,33 @@ fn checkout_path(path: &str) -> String {
     }
 }
 
+/// `command` less a leading `cd` into an environment's own checkout — the
+/// directory the IDE runs a command in already, which an agent's commands
+/// so often begin with that a column of them read the same up to where
+/// they are cut off. None when it begins with nothing of the kind, or with
+/// a `cd` somewhere else, which is part of what it does.
+fn without_checkout_cd(command: &str) -> Option<&str> {
+    let rest = command.trim_start().strip_prefix("cd ")?.trim_start();
+    let end = rest.find(|c: char| c.is_whitespace() || c == ';' || c == '&')?;
+    let (dir, rest) = rest.split_at(end);
+    let dir = dir.trim_matches(|c| c == '"' || c == '\'');
+    let guest = format!(
+        "/var/home/{}/taste/",
+        taste_devcontainer::provision::GUEST_USER
+    );
+    let within = dir.strip_prefix(&guest)?.trim_end_matches('/');
+    // `<workspace>/<environment>`, the checkout itself and not below it.
+    if within.split('/').count() != 2 {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let rest = rest
+        .strip_prefix("&&")
+        .or_else(|| rest.strip_prefix(';'))?
+        .trim_start();
+    (!rest.is_empty()).then_some(rest)
+}
+
 /// The line under the answers saying what a standing one would bind — or
 /// `None` when the agent offered none and there is nothing to explain.
 ///
@@ -19610,6 +19644,30 @@ fn present_image_dialog(anchor: &impl IsA<gtk::Widget>, title: &str, texture: &g
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cd_into_the_checkout_is_left_off_and_any_other_kept() {
+        let checkout = format!(
+            "/var/home/{}/taste/d5ac04afdddcc903/primary",
+            taste_devcontainer::provision::GUEST_USER
+        );
+        assert_eq!(
+            without_checkout_cd(&format!("cd {checkout} && cargo build -p power-manager")),
+            Some("cargo build -p power-manager")
+        );
+        assert_eq!(
+            without_checkout_cd(&format!("cd {checkout}/; git log -1")),
+            Some("git log -1")
+        );
+        // Below the checkout, or anywhere else, the cd is part of it.
+        assert_eq!(
+            without_checkout_cd(&format!("cd {checkout}/crates && ls")),
+            None
+        );
+        assert_eq!(without_checkout_cd("cd /tmp/x && make"), None);
+        assert_eq!(without_checkout_cd(&format!("cd {checkout}")), None);
+        assert_eq!(without_checkout_cd("cargo test"), None);
+    }
 
     /// A stash of the IDE's notes and the session's bookkeeping holds no
     /// conversation, so nothing says the agent forgot one; a message does.

@@ -100,6 +100,20 @@ struct Railed {
     rail: super::rail::Rail,
 }
 
+/// What a step is drawn with besides itself: its piece of the rail and its
+/// dot, the transcript's row it is (for a launch's lines, which only a row
+/// of the transcript has), what opens or closes it, whether a command is
+/// titled by the description its agent gave it, and how many steps in a
+/// row it stands for.
+struct StepFace<'a> {
+    rail: Rail,
+    dot: Dot,
+    row: Option<&'a Row>,
+    toggle: Rc<dyn Fn(bool)>,
+    described: bool,
+    repeats: usize,
+}
+
 impl ChatPane {
     /// `row`'s widgets.
     pub(super) fn build_row(&self, row: &Row) -> RowView {
@@ -1040,7 +1054,76 @@ impl ChatPane {
     /// it went, the title what it was, a dim line under it what came of it;
     /// opened, what it did.
     fn step_widget(&self, row: &Row, step: &Step) -> (Railed, Option<Rc<LaunchLine>>) {
-        let shown = Self::step_shown_title(step);
+        let weak = self.weak_self.borrow().clone();
+        let id = row.id;
+        let toggle: Rc<dyn Fn(bool)> = Rc::new(move |open| {
+            if let Some(pane) = weak.upgrade() {
+                pane.set_step_expanded(id, open);
+            }
+        });
+        self.step_face(
+            step,
+            StepFace {
+                rail: row.rail.unwrap_or_default(),
+                dot: row.dot,
+                row: Some(row),
+                toggle,
+                described: false,
+                repeats: 1,
+            },
+        )
+    }
+
+    /// One of a subagent's own steps on its page in the Subagents tab, as
+    /// the transcript draws a step — its light on a rail, its title, the
+    /// dim line of what came of it, and a click that opens it in place —
+    /// since its steps are rows of no transcript. `repeats` is how many
+    /// steps in a row it stands for, the same step taken again and again
+    /// (a wait polled, a log read), drawn once and counted; it opens onto
+    /// the last of them. Hands back the row and its rail, whose lines the
+    /// page sets as steps are added below it.
+    pub(super) fn subagent_step(
+        &self,
+        step: &Step,
+        repeats: usize,
+        rail: Rail,
+    ) -> (gtk::Widget, super::rail::Rail) {
+        let weak = self.weak_self.borrow().clone();
+        let call = step.call.clone();
+        let toggle: Rc<dyn Fn(bool)> = Rc::new(move |open| {
+            if let Some(pane) = weak.upgrade() {
+                pane.update_model(|model| model.set_child_expanded(&call, open));
+            }
+        });
+        let (railed, _) = self.step_face(
+            step,
+            StepFace {
+                rail,
+                dot: Dot::Plain,
+                row: None,
+                toggle,
+                described: true,
+                repeats,
+            },
+        );
+        // The page's column is inset already.
+        railed.row.set_margin_start(0);
+        railed.row.set_margin_end(0);
+        (railed.row.upcast(), railed.rail)
+    }
+
+    fn step_face(&self, step: &Step, face: StepFace) -> (Railed, Option<Rc<LaunchLine>>) {
+        // On a subagent's page, a command by what its agent said it does,
+        // or by itself less the `cd` into its checkout (`Step::gist`).
+        let described = face.described.then(|| step.description()).flatten();
+        let mut shown = if face.described {
+            step.gist()
+        } else {
+            Self::step_shown_title(step)
+        };
+        if face.repeats > 1 {
+            shown = format!("{shown} \u{00d7}{}", face.repeats);
+        }
         let title_label = gtk::Label::builder()
             .xalign(0.0)
             .valign(gtk::Align::Center)
@@ -1074,7 +1157,10 @@ impl ChatPane {
         }
         // A command's step in the face its IN/OUT block is in.
         let command = is_command_call(step.kind, step.key());
+        // A command titled by what its agent said it does is in words, the
+        // command itself on hover and in its IN once open.
         let command_title = command
+            && described.is_none()
             && match mcp_tool_name(step.key()).as_deref() {
                 Some("ide_exec") => command_input_line("ide_exec", step.input.as_ref()).is_some(),
                 Some(_) => false,
@@ -1159,14 +1245,9 @@ impl ChatPane {
             .hexpand(true)
             .build();
         {
-            let weak = self.weak_self.borrow().clone();
-            let id = row.id;
             let open = !step.expanded;
-            toggle.connect_clicked(move |_| {
-                if let Some(pane) = weak.upgrade() {
-                    pane.set_step_expanded(id, open);
-                }
-            });
+            let flip = face.toggle.clone();
+            toggle.connect_clicked(move |_| flip(open));
         }
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         if killable {
@@ -1194,7 +1275,8 @@ impl ChatPane {
         let launch_line = step
             .launch
             .as_ref()
-            .map(|launch| self.launch_lines(row, step, launch, &body));
+            .zip(face.row)
+            .map(|(launch, row)| self.launch_lines(row, step, launch, &body));
         // The question it asked, as answered: shown open or closed, and
         // not part of the toggle, since it is read rather than clicked.
         if let Some(answered) = &step.answered {
@@ -1210,7 +1292,7 @@ impl ChatPane {
             self.step_content(step, &content);
             body.append(&content);
         }
-        let railed = self.on_rail(&body, row.rail.unwrap_or_default(), row.dot);
+        let railed = self.on_rail(&body, face.rail, face.dot);
         // The traffic light: green finished, red failed, the question's
         // amber while one is open, the spinner while it runs.
         let rail = &railed.rail;
