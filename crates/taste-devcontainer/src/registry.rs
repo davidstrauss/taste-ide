@@ -2771,8 +2771,10 @@ impl EnvironmentRegistry {
             // Back still marked from its close: what the folder holds now was
             // done since, and Personal takes it whole before the ordinary
             // sync, which then finds the two in step.
-            if crate::disposable::take_clean_return(&vm.domain) {
-                match crate::peer::give_checkout_the_folder(&peer, vm, &keys, &files, &path, &say) {
+            if let Some(seen) = crate::disposable::take_clean_return(&vm.domain) {
+                match crate::peer::give_checkout_the_folder(
+                    &peer, vm, &keys, &files, &path, &seen, &say,
+                ) {
                     Ok(Some(done)) => self.note_vm(&vm.domain, done),
                     Ok(None) => {}
                     Err(e) => self.note_vm(

@@ -247,9 +247,15 @@ removals emptied stayed in the checkout until 096b680 (P11).
   stopped, or, met still running, when the close's look taken again on
   its return reports the same, byte for byte (`disposable::note_return`),
   and otherwise keeps the ordinary rules, where nothing is overwritten
-  unasked. A clock decided that until 2026-12-20, when a relaunch 43
-  seconds after a close, inside its two minutes of grace, made Personal
-  the folder's over a commit an agent had made in between. Keyed
+  unasked. And the win itself is made only over Personal as the close
+  saw it: the record keeps Personal's HEAD and its working tree's tree,
+  and the script that makes the win checks both first, as it runs
+  (`peer::give_checkout_the_folder`, `disposable::WORKTREE_TREE_FN`),
+  since a look at the bring-up is seconds before the win. A clock decided
+  this until 2026-12-20, when a relaunch 43 seconds after a close, inside
+  its two minutes of grace, made Personal the folder's over a commit an
+  agent made at 16:52:15 — after the new window's bring-up, three seconds
+  before the win. Keyed
   to the power-off, the rule once skipped that relaunch, and a re-cloned
   folder stood as a divergence, with a commit made in Personal on the old
   history and uncounted by ↑ (2026-10-27; David: "The local copy is

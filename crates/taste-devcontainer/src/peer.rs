@@ -3620,10 +3620,23 @@ rm -f "$index"
 /// go to the folder's branch (`$1`, or the detached commit `$2` when that
 /// is empty), with untracked files the folder's ignore rules do not keep
 /// removed. What Personal's HEAD was is kept at `$3`. A merge, rebase, or
-/// pick under way is the folder's to replace too.
+/// pick under way is the folder's to replace too. Nothing at all unless
+/// Personal's HEAD is still `$4` and its working tree's tree `$5`, what
+/// its window's close saw: then it exits 3. Run with
+/// `disposable::WORKTREE_TREE_FN` before it.
 const FOLDER_WINS_SCRIPT: &str = r#"set -eu
-branch="$1"; tip="$2"; kept="$3"
+branch="$1"; tip="$2"; kept="$3"; head="$4"; tree="$5"
 staged="refs/taste/folder-wins/heads"
+# Only over Personal as its window's close saw it, checked as the win is
+# made: what ran on after the close — an agent in its turn — and changed
+# it keeps it, and the staged branches go (`disposable::Seen`).
+if [ "$(git rev-parse -q --verify HEAD || true)" != "$head" ] \
+   || [ "$(worktree_tree .)" != "$tree" ]; then
+  git for-each-ref --format='%(refname)' refs/taste/folder-wins | while IFS= read -r ref; do
+    git update-ref -d "$ref"
+  done
+  exit 3
+fi
 old=$(git rev-parse -q --verify HEAD || true)
 [ -z "$old" ] || git update-ref "$kept" "$old"
 gitdir=$(git rev-parse --git-dir)
@@ -3675,6 +3688,7 @@ pub fn give_checkout_the_folder(
     keys: &Keys,
     files: &Files,
     path: &Path,
+    seen: &crate::disposable::Seen,
     say: Say,
 ) -> Result<Option<String>> {
     use taste_git::mirror::Head;
@@ -3739,7 +3753,11 @@ pub fn give_checkout_the_folder(
     }
     push_to_guest(peer, vm, keys, path, &refspecs)?;
     let kept = format!("refs/taste/kept/before-folder-{}", now_secs());
-    let applied = run(FOLDER_WINS_SCRIPT, &[&branch, &tip_hex, &kept])?;
+    let script = format!(
+        "{}{FOLDER_WINS_SCRIPT}",
+        crate::disposable::WORKTREE_TREE_FN
+    );
+    let applied = run(&script, &[&branch, &tip_hex, &kept, &seen.head, &seen.tree])?;
     let _ = files.exec(
         path,
         &[
@@ -3749,6 +3767,13 @@ pub fn give_checkout_the_folder(
             format!("{FOLDER_WINS_STAGING}/head"),
         ],
     );
+    if applied.status == 3 {
+        return Ok(Some(
+            "Personal changed after its window's close — what ran on wrote to it — so it stays \
+             as it is, and the sync takes it with the folder, overwriting nothing unasked"
+                .to_string(),
+        ));
+    }
     if !applied.success() {
         bail!(
             "making Personal this folder's: {}",
@@ -4071,20 +4096,65 @@ mod tests {
                 .success()
         );
 
-        // The push, as `give_checkout_the_folder` makes it.
-        git(
-            &personal,
-            &[
-                "fetch",
-                "-q",
-                folder.to_str().unwrap(),
-                &format!("+refs/heads/*:{FOLDER_WINS_STAGING}/heads/*"),
-            ],
+        // What the close's look saw of Personal, as it records it.
+        let wins = format!(
+            "{}{FOLDER_WINS_SCRIPT}",
+            crate::disposable::WORKTREE_TREE_FN
         );
+        let seen_tree = |personal: &Path| {
+            let out = sh(
+                personal,
+                &format!("{}worktree_tree .", crate::disposable::WORKTREE_TREE_FN),
+                &[],
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let seen = seen_tree(&personal);
+        assert!(!seen.is_empty());
+        // The push, as `give_checkout_the_folder` makes it.
+        let push = || {
+            git(
+                &personal,
+                &[
+                    "fetch",
+                    "-q",
+                    folder.to_str().unwrap(),
+                    &format!("+refs/heads/*:{FOLDER_WINS_STAGING}/heads/*"),
+                ],
+            )
+        };
+
+        // An agent that ran on after the close committed: the win is
+        // refused, Personal left as it was, and the staging cleared.
+        push();
+        git(&personal, &["stash", "-q", "-u"]);
+        std::fs::write(personal.join("shot.png"), "pixels\n").unwrap();
+        git(&personal, &["add", "shot.png"]);
+        git(&personal, &["commit", "-q", "-m", "the agent's commit"]);
+        let committed = git(&personal, &["rev-parse", "HEAD"]);
+        let refused = sh(
+            &personal,
+            &wins,
+            &["main", &tip, "refs/taste/kept/before-folder-0", &old, &seen],
+        );
+        assert_eq!(refused.status.code(), Some(3));
+        assert_eq!(git(&personal, &["rev-parse", "main"]), committed);
+        assert_eq!(git(&personal, &["for-each-ref", FOLDER_WINS_STAGING]), "");
+        assert_eq!(
+            git(&personal, &["for-each-ref", "refs/taste/kept"]),
+            "",
+            "nothing was kept, since nothing was moved"
+        );
+        // Back to as the close saw it, for the win.
+        git(&personal, &["reset", "-q", "--hard", &old]);
+        git(&personal, &["stash", "pop", "-q"]);
+        assert_eq!(seen_tree(&personal), seen);
+
+        push();
         let applied = sh(
             &personal,
-            FOLDER_WINS_SCRIPT,
-            &["main", &tip, "refs/taste/kept/before-folder-1"],
+            &wins,
+            &["main", &tip, "refs/taste/kept/before-folder-1", &old, &seen],
         );
         assert!(
             applied.status.success(),

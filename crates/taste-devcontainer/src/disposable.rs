@@ -99,6 +99,18 @@ struct Marker {
     /// re-check holds the guest to.
     #[serde(default)]
     report_sha256: String,
+    /// What the look saw of Personal, the primary's checkout: what the
+    /// folder's win on its return holds it to.
+    #[serde(default)]
+    personal: Option<Seen>,
+}
+
+/// What a close's look saw of a checkout: its HEAD's commit, and its
+/// working tree's tree ([`WORKTREE_TREE_FN`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Seen {
+    pub head: String,
+    pub tree: String,
 }
 
 /// What a record says was compared.
@@ -138,7 +150,11 @@ pub fn recheck_path(domain: &str) -> PathBuf {
 /// once let a relaunch 43 seconds after a close make Personal the folder's
 /// over a commit an agent had made in between (2026-12-20). Personal's old
 /// tip is kept either way.
-static CLEAN_RETURNS: tracing_mutex::stdsync::Mutex<Vec<String>> =
+/// Each with what its close saw of Personal, which the win is held to at
+/// the moment it is made: a look on return is seconds before the win, and
+/// an agent committed in those seconds (2026-12-20, 16:52:15, between the
+/// bring-up and the win at 16:52:18).
+static CLEAN_RETURNS: tracing_mutex::stdsync::Mutex<Vec<(String, Seen)>> =
     tracing_mutex::stdsync::Mutex::new(Vec::new());
 
 /// A VM's record of its exit sync as its return into use found it: read
@@ -151,6 +167,9 @@ pub struct ExitRecord {
     /// Its re-check ran as it went down, its containers stopped, and found
     /// that report again.
     confirmed: bool,
+    /// What the close saw of Personal; none in a record written before it
+    /// was kept, which never comes back clean.
+    personal: Option<Seen>,
 }
 
 /// `vm`'s record of its exit sync, if it has one, for [`note_return`].
@@ -159,6 +178,7 @@ pub fn exit_record(vm: &Vm) -> Option<ExitRecord> {
     Some(ExitRecord {
         digest: marker.report_sha256,
         confirmed: !recheck_path(&vm.domain).exists(),
+        personal: marker.personal,
     })
 }
 
@@ -201,11 +221,13 @@ pub async fn note_return(vm: &Vm, record: Option<ExitRecord>, was_running: bool)
     } else {
         None
     };
-    if clean_return(&record, was_running, looked_again.as_deref()) {
+    let personal = record.personal.clone();
+    if let Some(seen) =
+        personal.filter(|_| clean_return(&record, was_running, looked_again.as_deref()))
+    {
         let mut clean = CLEAN_RETURNS.lock().unwrap();
-        if !clean.contains(&vm.domain) {
-            clean.push(vm.domain.clone());
-        }
+        clean.retain(|(domain, _)| *domain != vm.domain);
+        clean.push((vm.domain.clone(), seen));
     } else {
         tracing::info!(
             "{}: recorded as synced at its window's close, but {}; the sync takes it as it \
@@ -220,13 +242,13 @@ pub async fn note_return(vm: &Vm, record: Option<ExitRecord>, was_running: bool)
     }
 }
 
-/// Whether `domain` came back clean, answered once: the
-/// first sync after the return is the one it is for.
-pub fn take_clean_return(domain: &str) -> bool {
+/// Whether `domain` came back clean, answered once — the first sync after
+/// the return is the one it is for — with what its close saw of Personal,
+/// which the folder's win checks Personal against as it is made.
+pub fn take_clean_return(domain: &str) -> Option<Seen> {
     let mut clean = CLEAN_RETURNS.lock().unwrap();
-    let before = clean.len();
-    clean.retain(|d| d != domain);
-    clean.len() != before
+    let at = clean.iter().position(|(d, _)| d == domain)?;
+    Some(clean.remove(at).1)
 }
 
 /// Take a VM's record of being synced at exit back: it is about to be
@@ -270,13 +292,19 @@ fn read_marker_at(path: &Path, domain: &str, disk: &Path) -> Option<Marker> {
     (marker.domain == domain && marker.disk_inode == inode).then_some(marker)
 }
 
-fn write_marker(vm: &Vm, checkouts: Vec<String>, report_sha256: &str) -> Result<()> {
+fn write_marker(
+    vm: &Vm,
+    checkouts: Vec<String>,
+    report_sha256: &str,
+    personal: Option<Seen>,
+) -> Result<()> {
     write_marker_at(
         &marker_path(&vm.domain),
         vm,
         disk_inode(vm).context("the VM's disk is not there to record")?,
         checkouts,
         report_sha256,
+        personal,
     )
 }
 
@@ -286,6 +314,7 @@ fn write_marker_at(
     disk_inode: u64,
     checkouts: Vec<String>,
     report_sha256: &str,
+    personal: Option<Seen>,
 ) -> Result<()> {
     let marker = Marker {
         domain: vm.domain.clone(),
@@ -297,6 +326,7 @@ fn write_marker_at(
         checkouts,
         compared: COMPARED.to_string(),
         report_sha256: report_sha256.to_string(),
+        personal,
     };
     let path = path.to_path_buf();
     let part = path.with_extension("part");
@@ -329,33 +359,26 @@ fn write_marker_at(
 /// not have; a filter the guest could not run (nbstripout's, from
 /// `.git/info/attributes`) failed the look outright, and the VM was never
 /// marked (2026-10-11).
-fn report_script(workspace_dir: &Path, stop_containers: bool) -> String {
-    let stop = if stop_containers {
-        "podman stop --all --time 2 >/dev/null 2>&1 || true\n"
-    } else {
-        ""
-    };
-    format!(
-        r#"set -u
-{stop}cd '{dir}' 2>/dev/null || {{ echo NONE; echo END; exit 0; }}
-export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false
-export GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null
-# Each filter driver a checkout defines, made a passthrough for its git.
-passthrough() {{
+/// Shell functions the look and the folder's win share: `passthrough DIR`,
+/// each filter driver a checkout defines made a passthrough for its git,
+/// and `worktree_tree DIR`, the tree of DIR's working tree as `git add -A`
+/// would stage it — its own index copied, no attributes in force, so no
+/// filter or conversion of the checkout's can make the same files read
+/// differently — printed, or nothing and a failure. What the close's look
+/// recorded of Personal is what the win holds it to (`peer::give_checkout_the_folder`),
+/// so the two compute it with the same text.
+pub(crate) const WORKTREE_TREE_FN: &str = r#"passthrough() {
   git -C "$1" config --name-only --get-regexp '^filter\..*\.(clean|smudge|process|required)$' 2>/dev/null \
     | sed 's/\.[^.]*$//' | sort -u \
     | while IFS= read -r f; do printf -- '-c %s.clean=cat -c %s.smudge=cat -c %s.process= -c %s.required=false\n' "$f" "$f" "$f" "$f"; done
-}}
-report() {{
-  echo "CHECKOUT $2"
+}
+worktree_tree() {
   # The empty tree in the checkout's own object format, asked with no
   # attribute source in force: a SHA-256 checkout refuses the SHA-1 name.
   GIT_ATTR_SOURCE=$(env -u GIT_ATTR_SOURCE git -C "$1" hash-object -t tree --stdin </dev/null) \
     || GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
   export GIT_ATTR_SOURCE
-  if h=$(git -C "$1" rev-parse -q --verify HEAD); then echo "OBJ $h"; fi
-  git -C "$1" for-each-ref --format='OBJ %(objectname)' || echo "FAIL $2: its refs could not be listed"
-  idx=$(mktemp) || {{ echo "FAIL $2: no temporary index"; return; }}
+  idx=$(mktemp) || return 1
   real=$(git -C "$1" rev-parse --git-path index)
   case "$real" in /*) ;; *) real="$1/$real" ;; esac
   # The checkout's index to start from; none, and the scratch one goes too:
@@ -367,11 +390,33 @@ report() {{
   # shellcheck disable=SC2086
   if GIT_INDEX_FILE="$idx" git $safe -C "$1" add -A >/dev/null 2>&1 \
      && t=$(GIT_INDEX_FILE="$idx" git $safe -C "$1" write-tree); then
+    rm -f "$idx"; echo "$t"
+  else
+    rm -f "$idx"; return 1
+  fi
+}
+"#;
+
+fn report_script(workspace_dir: &Path, stop_containers: bool) -> String {
+    let stop = if stop_containers {
+        "podman stop --all --time 2 >/dev/null 2>&1 || true\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"set -u
+{stop}cd '{dir}' 2>/dev/null || {{ echo NONE; echo END; exit 0; }}
+export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false
+export GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null
+{tree_fn}report() {{
+  echo "CHECKOUT $2"
+  if h=$(git -C "$1" rev-parse -q --verify HEAD); then echo "OBJ $h"; echo "HEAD $h"; fi
+  git -C "$1" for-each-ref --format='OBJ %(objectname)' || echo "FAIL $2: its refs could not be listed"
+  if t=$(worktree_tree "$1"); then
     echo "TREE $t"
   else
     echo "FAIL $2: its working tree could not be read"
   fi
-  rm -f "$idx"
 }}
 for c in */; do
   c=${{c%/}}
@@ -386,7 +431,8 @@ for c in */; do
 done
 echo END
 "#,
-        dir = workspace_dir.display()
+        dir = workspace_dir.display(),
+        tree_fn = WORKTREE_TREE_FN,
     )
 }
 
@@ -453,6 +499,8 @@ fn recheck_text(domain: &str, remote: &str, look: &str, digest: &str, markers: &
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Checkout {
     place: String,
+    /// What its HEAD names, when it names a commit.
+    head: Option<String>,
     commits: Vec<String>,
     tree: Option<String>,
 }
@@ -474,6 +522,12 @@ fn parse_report(text: &str) -> Result<Report> {
                 place: rest.to_string(),
                 ..Checkout::default()
             }),
+            "HEAD" => {
+                let Some(checkout) = report.checkouts.last_mut() else {
+                    anyhow::bail!("the guest's report named a HEAD before a checkout");
+                };
+                checkout.head = Some(rest.to_string());
+            }
             "OBJ" | "TREE" => {
                 let Some(checkout) = report.checkouts.last_mut() else {
                     anyhow::bail!("the guest's report named an object before a checkout");
@@ -599,12 +653,22 @@ pub async fn look_and_record(vm: &Vm, stop_containers: bool, recheck: bool) -> R
         let places: Vec<String> = report.checkouts.iter().map(|c| c.place.clone()).collect();
         let count = places.len();
         let digest = hex_sha256(&stdout);
+        let personal = report
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.place == "primary")
+            .and_then(|checkout| {
+                Some(Seen {
+                    head: checkout.head.clone()?,
+                    tree: checkout.tree.clone()?,
+                })
+            });
         if recheck {
             let path = recheck_path(&vm.domain);
             std::fs::write(&path, recheck_script(vm, &digest))
                 .with_context(|| format!("writing {}", path.display()))?;
         }
-        write_marker(vm, places, &digest)?;
+        write_marker(vm, places, &digest, personal)?;
         Ok(Verdict::Synced { checkouts: count })
     } else {
         withdraw(&vm.domain);
@@ -1190,6 +1254,7 @@ mod tests {
         let record = |digest: &str, confirmed| ExitRecord {
             digest: digest.into(),
             confirmed,
+            personal: None,
         };
         assert!(clean_return(&record("abc", true), false, None), "confirmed");
         assert!(
@@ -1248,6 +1313,7 @@ mod tests {
         let here = Report {
             checkouts: vec![Checkout {
                 place: "primary".into(),
+                head: None,
                 commits: vec![commit.to_string()],
                 tree: Some(tree_id.to_string()),
             }],
@@ -1259,6 +1325,7 @@ mod tests {
         let elsewhere = Report {
             checkouts: vec![Checkout {
                 place: "i-0001".into(),
+                head: None,
                 commits: vec![commit.to_string(), absent.clone()],
                 tree: Some(absent),
             }],
@@ -1293,6 +1360,7 @@ mod tests {
         let report = |commit: String| Report {
             checkouts: vec![Checkout {
                 place: "i-0001".into(),
+                head: None,
                 commits: vec![commit],
                 tree: Some(tree_id.to_string()),
             }],
@@ -1315,6 +1383,7 @@ mod tests {
         let report = Report {
             checkouts: vec![Checkout {
                 place: "primary/lib".into(),
+                head: None,
                 commits: vec![],
                 tree: None,
             }],
@@ -1554,7 +1623,7 @@ mod tests {
                 recheck_text("taste-w-x", "sh -s", &look, &digest, &[&marker]),
             )
             .unwrap();
-            write_marker_at(&marker, &vm, inode, vec!["primary".into()], &digest).unwrap();
+            write_marker_at(&marker, &vm, inode, vec!["primary".into()], &digest, None).unwrap();
         };
         let clearable = || clearable_in(&disks, "taste-w-x", &disk, false);
         let recheck_runs = || {

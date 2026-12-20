@@ -908,7 +908,12 @@ make Personal the folder's (`give_checkout_the_folder`) over a commit an
 agent made in between, its turn handed to the keeper. The bring-up reads
 the record (`disposable::exit_record`) before withdrawing it, and
 `note_return` holds a running VM to the close's look taken again, byte
-for byte; from shut off, to its re-check having confirmed it. And the
+for byte; from shut off, to its re-check having confirmed it. The
+agent's commit landed after the bring-up and three seconds before the win,
+so the win itself checks Personal's HEAD and working tree against what
+the close recorded (`disposable::Seen`, `WORKTREE_TREE_FN`), exiting 3
+and touching nothing when they moved; a record without them, as every
+window before this one writes, never comes back clean. And the
 working line says "while the IDE was away" only of a turn that began
 after the keeper's stretch did (`ChatPane::away_from`).
 
