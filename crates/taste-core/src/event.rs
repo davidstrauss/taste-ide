@@ -425,6 +425,14 @@ pub enum Event {
         ok: bool,
         message: String,
     },
+    /// News for an environment's agent that it is waiting on
+    /// (`Supervisor::take_wake_news`): the folder's changes all landed,
+    /// for an agent told not to edit until a message said so. News rides
+    /// on the next prompt or tool result, and an agent that ended its turn
+    /// to wait has neither, so its chat sends this one as a prompt when no
+    /// turn is running (2026-12-19: an agent sat paused on "sync still
+    /// shows incomplete" while the sync had been done for minutes).
+    NewsWaiting { env: EnvironmentId },
     /// The auth proxy read the account's model listing and the top tier
     /// changed: a project provisioned after launch just had its first
     /// working turn, or a re-provision moved it to another account.
@@ -584,6 +592,7 @@ impl Event {
             | Event::FolderSync(_)
             | Event::SyncFiles(_)
             | Event::ReloadReport { .. }
+            | Event::NewsWaiting { .. }
             | Event::ModelsRefreshed { .. }
             | Event::AskRequested { .. }
             | Event::AskDone { .. }

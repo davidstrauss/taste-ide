@@ -853,6 +853,32 @@ question with offered replies keeps its report for the user's answer and
 puts it ahead of it (`ChatPane::held_rebuild_report`, `with_briefing`),
 rather than sending it as a prompt that buried the question.
 
+## Watches within a share, and the catch-up's end told
+
+**Touching:** `taste_core::watcher` (`DirWatches`, `watch_share`), the
+folder's watch in `Supervisor::watch_folder` (`watch_folder_dirs`,
+`folder_dir_watched`), `Carried::may_carry_under` in
+`taste-git/src/sync_ignored.rs`, `Supervisor::land_catch_up` and
+`take_wake_news`, `Event::NewsWaiting`, and `ChatPane::on_news_waiting`.
+
+**Landed (2026-12-19):** the folder's watch for the sync was one recursive
+watch, which took a watch for every directory a flatpak-builder made in
+power-manager's ignored `.flatpak-builder`: all 275,500 of the user's
+inotify watches, from 21:31 until a `flatpak install` had dbus-broker
+reload, fail to watch its config directories, and take the desktop session
+down at 23:24. It now watches each directory alone, leaving out any git
+ignores whole that no `taste-sync` line reaches into, and git's objects
+and logs; and every watch in the IDE spends from one share, a quarter of
+`max_user_watches`, past which a watcher watches no more and says so once.
+And an agent told not to edit until a message says the catch-up is done is
+sent that message as a prompt when its turn is not running (or as its turn
+ends), since news otherwise rides on a prompt or a tool result an agent
+waiting for it never makes; with a question open, it goes with the answer.
+
+**For the others:** a watch over a tree that can grow goes through
+`DirWatches`, never `RecursiveMode::Recursive` (configwatch's over
+`.devcontainer/` alone is small); a match on `Event` needs `NewsWaiting`.
+
 ## Proposed, not approved
 
 

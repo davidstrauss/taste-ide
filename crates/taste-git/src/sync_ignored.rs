@@ -1006,6 +1006,21 @@ impl Carried {
         !(self.ignored(rel) && !self.rules.syncs(rel))
     }
 
+    /// Whether anything under the directory `rel` can be a change the
+    /// mirror carries: `false` only for a directory git ignores whole that
+    /// no `taste-sync` line reaches into, where a watcher has nothing to
+    /// watch. A `.flatpak-builder` holding a deployment's hundreds of
+    /// thousands of directories is one (2026-12-19).
+    pub fn may_carry_under(&mut self, rel: &Path) -> bool {
+        if !self.ignored(rel) {
+            return true;
+        }
+        self.rules
+            .roots()
+            .iter()
+            .any(|root| root.starts_with(rel) || rel.starts_with(root))
+    }
+
     /// Whether git ignores `rel` here, by the rules alone; `false` when it
     /// cannot say.
     fn ignored(&mut self, rel: &Path) -> bool {
@@ -1078,6 +1093,41 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
             assert!(carried.carries(Path::new(".gitignore")));
             assert!(!carried.carries(Path::new("notes.tmp")), "{format}");
+        }
+    }
+
+    /// A directory ignored whole holds nothing to carry, unless a sync
+    /// line reaches into it, above or below; one not ignored always may.
+    #[test]
+    fn a_directory_ignored_whole_holds_nothing_to_carry() {
+        for format in FORMATS {
+            let dir = init(format);
+            let root = dir.path();
+            std::fs::write(root.join(".gitignore"), "/out/\n.flatpak-builder\ncache/\n").unwrap();
+            std::fs::write(root.join(".gitattributes"), "/out/keep/** taste-sync\n").unwrap();
+            for made in [
+                "src",
+                "out/keep/deep",
+                "out/other",
+                ".flatpak-builder/cache",
+                "a/cache",
+            ] {
+                std::fs::create_dir_all(root.join(made)).unwrap();
+            }
+            let mut carried = Carried::open(root).unwrap();
+            assert!(carried.may_carry_under(Path::new("src")), "{format}");
+            assert!(
+                !carried.may_carry_under(Path::new(".flatpak-builder")),
+                "{format}"
+            );
+            assert!(!carried.may_carry_under(Path::new("a/cache")), "{format}");
+            assert!(!carried.may_carry_under(Path::new("out/other")), "{format}");
+            // The sync line's root is below `out` and at `out/keep`.
+            assert!(carried.may_carry_under(Path::new("out")), "{format}");
+            assert!(
+                carried.may_carry_under(Path::new("out/keep/deep")),
+                "{format}"
+            );
         }
     }
 

@@ -6979,6 +6979,29 @@ impl ChatPane {
         }
     }
 
+    /// News the agent waits on (`Supervisor::take_wake_news`): the folder's
+    /// changes all landed, for an agent told not to edit until a message
+    /// said so. Mid-turn it rides on the next tool result, or comes back
+    /// here when the turn ends; with a question open it goes with the
+    /// user's answer, as a rebuild's outcome does; otherwise it is the
+    /// next prompt, since an agent that ended its turn to wait has nothing
+    /// else coming.
+    pub fn on_news_waiting(self: &Rc<Self>) {
+        if self.busy.get() || !self.pending_replies.borrow().is_empty() {
+            return;
+        }
+        let Some(supervisor) = self.environments.get(&self.environment) else {
+            return;
+        };
+        let Some(news) = supervisor.take_wake_news() else {
+            return;
+        };
+        let text = format!("{news} If you stopped to wait for it, carry on now.");
+        if self.submit_prompt(text).is_err() {
+            supervisor.post_news(taste_devcontainer::supervisor::NEWS_CATCH_UP, news);
+        }
+    }
+
     /// Take every rebuild report still held for the agent out of the
     /// queue and the transcript. Never a message a person typed.
     fn withdraw_held_rebuild_reports(&self) {
@@ -9930,6 +9953,16 @@ impl ChatPane {
         // (`Supervisor::set_turn_running`).
         if let Some(supervisor) = self.environments.get(&self.environment) {
             supervisor.set_turn_running(busy);
+            // A turn that ended with news it was waiting on undelivered —
+            // no tool call after it was posted — has it sent now
+            // (`on_news_waiting`).
+            if !busy && supervisor.has_wake_news() {
+                self.workspace
+                    .events
+                    .publish(taste_core::Event::NewsWaiting {
+                        env: self.environment.clone(),
+                    });
+            }
         }
         if busy {
             // A new turn answers whatever the last one asked: its replies

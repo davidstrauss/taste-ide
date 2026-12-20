@@ -18,6 +18,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_mutex::stdsync::Mutex;
@@ -73,6 +74,127 @@ enum Classification {
 pub struct WorkspaceWatcher {
     /// Never read — held to be dropped. See above.
     _watcher: Arc<Mutex<notify::RecommendedWatcher>>,
+}
+
+/// The inotify watches this process holds, across every watcher in it.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// The most inotify watches this process takes: a quarter of the user's
+/// `fs.inotify.max_user_watches`. That limit is per uid, and the desktop
+/// session, every editor, the session bus, and every container (rootless,
+/// the user's own uid) spend from it too; one that cannot add a watch
+/// fails, and dbus-broker failing at a config reload takes the whole
+/// session down. A recursive watch of a folder whose `.flatpak-builder`
+/// filled with a deployment's directories took all 275,500 for two hours,
+/// until a `flatpak install` asked the bus to reload and the session ended
+/// (2026-12-19). What a watcher cannot watch within the share it does not
+/// see change; each says so once.
+pub fn watch_share() -> usize {
+    static SHARE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| {
+        let limit = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+            .ok()
+            .and_then(|text| text.trim().parse::<usize>().ok())
+            .unwrap_or(8192);
+        (limit / 4).max(256)
+    })
+}
+
+/// How one directory's watch went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Watched {
+    /// Watched now, or already.
+    Yes,
+    /// The watch failed: unreadable, gone, or the kernel refused it.
+    Refused,
+    /// Past [`watch_share`]: not watched, so as to leave the rest of the
+    /// user's watches to everything else.
+    OverShare,
+}
+
+/// The directories one watcher watches, each alone (non-recursively),
+/// spent from this process's share ([`watch_share`]) and given back when
+/// it is dropped or a directory goes. One recursive watch cannot be held
+/// to a share: it adds a watch for every directory under it, and for every
+/// directory made there after, however many that comes to.
+pub struct DirWatches {
+    /// What the warning past the share names.
+    what: String,
+    watched: Mutex<HashSet<PathBuf>>,
+    said: AtomicBool,
+}
+
+impl DirWatches {
+    /// `what` is what the watcher watches for, as its warning says it.
+    pub fn new(what: impl Into<String>) -> Self {
+        Self {
+            what: what.into(),
+            watched: Mutex::new(HashSet::new()),
+            said: AtomicBool::new(false),
+        }
+    }
+
+    /// Watch `dir`, alone, with `watcher`, within the share.
+    pub fn add<W: Watcher>(&self, watcher: &mut W, dir: &Path) -> Watched {
+        if self.watched.lock().unwrap().contains(dir) {
+            return Watched::Yes;
+        }
+        let share = watch_share();
+        if HELD
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                (held < share).then_some(held + 1)
+            })
+            .is_err()
+        {
+            if !self.said.swap(true, Ordering::SeqCst) {
+                tracing::warn!(
+                    "{}: watching only part of it, since the IDE keeps to {share} of this \
+                     user's inotify watches and leaves the rest to the desktop; a change \
+                     in a folder past that is seen when something else starts a pass",
+                    self.what
+                );
+            }
+            return Watched::OverShare;
+        }
+        match watcher.watch(dir, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                if !self.watched.lock().unwrap().insert(dir.to_path_buf()) {
+                    HELD.fetch_sub(1, Ordering::SeqCst);
+                }
+                Watched::Yes
+            }
+            Err(_) => {
+                HELD.fetch_sub(1, Ordering::SeqCst);
+                Watched::Refused
+            }
+        }
+    }
+
+    /// A path that went, or was renamed away: if it was a watched
+    /// directory, its watch went with it (the kernel's, and notify's), and
+    /// is given back.
+    pub fn forget(&self, path: &Path) {
+        if self.watched.lock().unwrap().remove(path) {
+            HELD.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether `dir` is among them.
+    pub fn watching(&self, dir: &Path) -> bool {
+        self.watched.lock().unwrap().contains(dir)
+    }
+
+    /// How many directories this watcher watches.
+    pub fn held(&self) -> usize {
+        self.watched.lock().unwrap().len()
+    }
+}
+
+impl Drop for DirWatches {
+    fn drop(&mut self) {
+        let held = self.watched.lock().unwrap().len();
+        HELD.fetch_sub(held, Ordering::SeqCst);
+    }
 }
 
 /// At most one *extra* watcher, aimed wherever the user is watching.
@@ -185,19 +307,19 @@ pub fn start(root: PathBuf, events: EventBus) -> Result<WorkspaceWatcher> {
     std::thread::Builder::new()
         .name("taste-workspace-watch".into())
         .spawn(move || {
+            // Held by this thread, which ends once the handle is dropped:
+            // the watches go back to the share with it.
+            let watches = DirWatches::new(format!("Watching {}", root.display()));
             // .git gets shallow watches: index/HEAD/packed-refs and branch
             // tips cover "an agent committed"; object churn is noise.
             for git_dir in [".git", ".git/refs", ".git/refs/heads"] {
                 let Some(alive) = watcher.upgrade() else {
                     return; // dropped before we even armed
                 };
-                let _ = alive
-                    .lock()
-                    .unwrap()
-                    .watch(&root.join(git_dir), RecursiveMode::NonRecursive);
+                watches.add(&mut *alive.lock().unwrap(), &root.join(git_dir));
             }
-            add_dir_watches(&watcher, &root, root.clone());
-            debounce_loop(root, events, rx, watcher);
+            add_dir_watches(&watcher, &watches, &root, root.clone());
+            debounce_loop(root, events, rx, watcher, &watches);
         })?;
     Ok(handle)
 }
@@ -210,6 +332,7 @@ pub fn start(root: PathBuf, events: EventBus) -> Result<WorkspaceWatcher> {
 /// environment and closing it again must not leave a tree walk running.
 fn add_dir_watches(
     watcher: &std::sync::Weak<Mutex<notify::RecommendedWatcher>>,
+    watches: &DirWatches,
     root: &Path,
     start_dir: PathBuf,
 ) {
@@ -221,13 +344,10 @@ fn add_dir_watches(
         let Some(alive) = watcher.upgrade() else {
             return;
         };
-        if alive
-            .lock()
-            .unwrap()
-            .watch(&dir, RecursiveMode::NonRecursive)
-            .is_err()
-        {
-            continue;
+        match watches.add(&mut *alive.lock().unwrap(), &dir) {
+            Watched::Yes => {}
+            Watched::Refused => continue,
+            Watched::OverShare => return,
         }
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -246,6 +366,7 @@ fn debounce_loop(
     events: EventBus,
     rx: std::sync::mpsc::Receiver<notify::Event>,
     watcher: std::sync::Weak<Mutex<notify::RecommendedWatcher>>,
+    watches: &DirWatches,
 ) {
     while let Ok(first) = rx.recv() {
         let mut changed: HashSet<PathBuf> = HashSet::new();
@@ -259,6 +380,19 @@ fn debounce_loop(
                     event.kind,
                     EventKind::Modify(notify::event::ModifyKind::Name(_))
                 );
+            // A directory that went, or was renamed away, gives its watch
+            // back to the share.
+            if matches!(
+                event.kind,
+                EventKind::Remove(_)
+                    | EventKind::Modify(notify::event::ModifyKind::Name(
+                        notify::event::RenameMode::From
+                    ))
+            ) {
+                for path in &event.paths {
+                    watches.forget(path);
+                }
+            }
             for path in event.paths {
                 match classify(&root, &path) {
                     Classification::Noise => {}
@@ -311,7 +445,7 @@ fn debounce_loop(
             return;
         }
         for dir in created_dirs {
-            add_dir_watches(&watcher, &root, dir);
+            add_dir_watches(&watcher, watches, &root, dir);
         }
         if git {
             events.publish(Event::GitStatusChanged);

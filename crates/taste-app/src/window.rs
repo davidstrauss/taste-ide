@@ -5361,6 +5361,13 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                             pane.on_reload_report(ok, &message);
                         }
                     }
+                    // The folder's changes landed for an agent told to wait
+                    // for them: its chat says so if nothing else will.
+                    Event::NewsWaiting { env } => {
+                        if let Some(pane) = chats.pane_for(&env) {
+                            pane.on_news_waiting();
+                        }
+                    }
                     // The account's model list changed under the running
                     // agents: each Claude Code pane decides whether its
                     // picker is now missing a row, and respawns if so.

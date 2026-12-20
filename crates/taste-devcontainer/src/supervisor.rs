@@ -949,7 +949,7 @@ pub struct Supervisor {
     /// file tree's rings (`crate::transfers`). The primary's only.
     transfers: crate::transfers::Transfers,
     /// The watch on the user's folder (`watch_folder`), held for its life.
-    folder_watch: Mutex<Option<notify::RecommendedWatcher>>,
+    folder_watch: Mutex<Option<Arc<Mutex<notify::RecommendedWatcher>>>>,
     /// Whether the folder's watch sends what it sees to the checkout: not
     /// before the keeper is set, while the checkout is being placed
     /// ([`Self::watch_folder_ahead`]).
@@ -2765,7 +2765,31 @@ impl Supervisor {
         }
         if self.catch_up_told.swap(false, Ordering::SeqCst) {
             self.post_news(NEWS_CATCH_UP, CATCH_UP_DONE);
+            // The agent may have ended its turn to wait for this, and then
+            // nothing else would carry it: its chat sends it if so.
+            self.events.publish(Event::NewsWaiting {
+                env: self.env.id.clone(),
+            });
         }
+    }
+
+    /// The news an agent waits on, taken if it is waiting: the folder's
+    /// changes all landed, which an agent told otherwise is not to edit
+    /// until it hears ([`Event::NewsWaiting`]). Other news waits for
+    /// whatever reaches the agent next.
+    pub fn take_wake_news(&self) -> Option<String> {
+        let mut news = self.news.lock().unwrap();
+        let at = news.iter().position(|(kind, _)| *kind == NEWS_CATCH_UP)?;
+        Some(news.remove(at).1)
+    }
+
+    /// Whether news an agent waits on is waiting ([`Self::take_wake_news`]).
+    pub fn has_wake_news(&self) -> bool {
+        self.news
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, _)| *kind == NEWS_CATCH_UP)
     }
 
     /// News of this environment for its agent: said once, with whichever
@@ -3202,9 +3226,24 @@ impl Supervisor {
         self.watch_folder(ChangeJudge::for_folder(Some(self.env.peer.as_path())));
     }
 
+    /// Each directory is watched alone (`taste_core::watcher::DirWatches`),
+    /// within the IDE's share of the user's inotify watches, and only where
+    /// a change can be one the sync carries: a directory git ignores whole
+    /// with no sync line reaching into it is not watched, nor git's objects
+    /// and logs. A recursive watch took a watch for every directory a
+    /// flatpak-builder made in its ignored cache, the whole of the user's
+    /// limit, until the session bus could not reload and the desktop
+    /// session ended (2026-12-19). New directories are watched from a
+    /// thread of the watch's own, since notify's callback cannot add one.
     fn watch_folder(self: &Arc<Self>, carried: ChangeJudge) {
-        use notify::Watcher;
         let folder = self.env.peer.clone();
+        let watches = Arc::new(taste_core::watcher::DirWatches::new(format!(
+            "Watching {} for changes to send to the checkout",
+            folder.display()
+        )));
+        let (dirs, made) = std::sync::mpsc::channel::<PathBuf>();
+        let gone = watches.clone();
+        let walk_judge = carried.clone();
         let live = self.folder_live.clone();
         let missed = self.folder_missed.clone();
         let weak = Arc::downgrade(self);
@@ -3218,6 +3257,35 @@ impl Supervisor {
             let Ok(event) = event else { return };
             if matches!(event.kind, notify::EventKind::Access(_)) {
                 return;
+            }
+            // A directory made, or renamed in, is watched by the walk; one
+            // that went, or was renamed away, gives its watch back.
+            use notify::event::{ModifyKind, RenameMode};
+            match event.kind {
+                notify::EventKind::Remove(_)
+                | notify::EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                    for path in &event.paths {
+                        gone.forget(path);
+                    }
+                }
+                notify::EventKind::Create(_) | notify::EventKind::Modify(ModifyKind::Name(_)) => {
+                    for path in &event.paths {
+                        if path.is_dir() {
+                            let _ = dirs.send(path.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            // The rules changed: a directory they kept out may hold a
+            // change to carry now, so the walk goes over the folder again
+            // (what is watched already costs it no watch).
+            let rules = event.paths.iter().any(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == ".gitignore" || name == ".gitattributes")
+            });
+            if rules {
+                let _ = dirs.send(root.clone());
             }
             // Before the keeper, noted and nothing more: there is no
             // checkout to send it to yet.
@@ -3296,16 +3364,32 @@ impl Supervisor {
                 }
             });
         });
-        match watcher {
-            Ok(mut watcher) => match watcher.watch(&folder, notify::RecursiveMode::Recursive) {
-                Ok(()) => *self.folder_watch.lock().unwrap() = Some(watcher),
-                Err(e) => tracing::warn!(
+        let watcher = match watcher {
+            Ok(watcher) => Arc::new(Mutex::new(watcher)),
+            Err(e) => {
+                tracing::warn!(
                     "watching {} for changes to send to the checkout: {:#}",
                     folder.display(),
                     taste_core::watcher::name_the_inotify_limit(e)
-                ),
-            },
-            Err(e) => tracing::warn!("watching {}: {e}", folder.display()),
+                );
+                return;
+            }
+        };
+        // The walk holds the watcher weakly: the watch replaced, or the
+        // supervisor gone, ends it, and the channel's sender, which the
+        // watcher's callback holds, goes with the watcher.
+        let weak = Arc::downgrade(&watcher);
+        *self.folder_watch.lock().unwrap() = Some(watcher);
+        let spawned = std::thread::Builder::new()
+            .name("taste-folder-watch".into())
+            .spawn(move || {
+                watch_folder_dirs(&weak, &watches, &folder, folder.clone(), &walk_judge);
+                for dir in made {
+                    watch_folder_dirs(&weak, &watches, &folder, dir, &walk_judge);
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("watching the folder for changes: {e}");
         }
     }
 
@@ -8332,6 +8416,85 @@ impl ChangeJudge {
     }
 }
 
+impl ChangeJudge {
+    /// Whether a change under the directory `rel` can be one the mirror
+    /// carries, and so whether the folder's watch watches it.
+    fn watches_under(&self, rel: &str) -> bool {
+        match &self.0 {
+            Some(carried) => carried
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .may_carry_under(Path::new(rel)),
+            None => !churn_path(rel),
+        }
+    }
+}
+
+/// Watch `start` and the directories under it the folder's watch watches
+/// ([`folder_dir_watched`]), each alone, until the share runs out or the
+/// watcher goes.
+fn watch_folder_dirs(
+    watcher: &std::sync::Weak<Mutex<notify::RecommendedWatcher>>,
+    watches: &taste_core::watcher::DirWatches,
+    root: &Path,
+    start: PathBuf,
+    carried: &ChangeJudge,
+) {
+    use taste_core::watcher::Watched;
+    let mut stack = vec![start];
+    while let Some(dir) = stack.pop() {
+        let Ok(rel) = dir.strip_prefix(root) else {
+            continue;
+        };
+        let rel = rel.to_string_lossy();
+        if !rel.is_empty() && !folder_dir_watched(&dir, &rel, carried) {
+            continue;
+        }
+        let Some(alive) = watcher.upgrade() else {
+            return;
+        };
+        let watched = watches.add(&mut *alive.lock().unwrap(), &dir);
+        drop(alive);
+        match watched {
+            Watched::Yes => {}
+            Watched::Refused => continue,
+            Watched::OverShare => return,
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                // Not followed through a link: one out of the folder stays
+                // unwatched.
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+}
+
+/// Whether the folder's watch watches the directory `dir` (`rel` in the
+/// folder): in a git directory, all but what holds no ref — its objects,
+/// logs, and the like, which only a directory with a `HEAD` beside them
+/// is taken to be — and in the working tree, what [`ChangeJudge`] says
+/// can hold a change to carry.
+fn folder_dir_watched(dir: &Path, rel: &str, carried: &ChangeJudge) -> bool {
+    const NO_REFS: [&str; 7] = [
+        "objects",
+        "logs",
+        "lfs",
+        "hooks",
+        "info",
+        "rr-cache",
+        "worktrees",
+    ];
+    if git_part(rel).is_some() {
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        return !(NO_REFS.contains(&name)
+            && dir.parent().is_some_and(|p| p.join("HEAD").is_file()));
+    }
+    carried.watches_under(rel)
+}
+
 fn churn_path(rel: &str) -> bool {
     const CHURN: [&str; 6] = ["target", "node_modules", ".cache", "dist", "build", ".venv"];
     rel.split('/').any(|part| CHURN.contains(&part))
@@ -9233,6 +9396,74 @@ mod tests {
         );
     }
 
+    /// The folder's watch watches what can hold a change to carry, each
+    /// directory alone: not a directory ignored whole, however deep, nor
+    /// git's objects and logs; and a directory made later is watched when
+    /// the walk is given it. A recursive watch followed a flatpak-builder's
+    /// ignored cache until the user's every inotify watch was spent
+    /// (2026-12-19).
+    #[test]
+    fn the_folder_watch_leaves_out_what_is_ignored_and_git_objects() {
+        use notify::Watcher;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        taste_git::cli::Git::exactly(root, None)
+            .run(&["init", "-q"])
+            .unwrap();
+        std::fs::write(
+            root.join(".gitignore"),
+            ".flatpak-builder
+/out/
+",
+        )
+        .unwrap();
+        for made in [
+            "src/app",
+            ".flatpak-builder/cache/objects/54",
+            ".flatpak-builder/build/deep/er",
+            "out/x",
+        ] {
+            std::fs::create_dir_all(root.join(made)).unwrap();
+        }
+        let judge = ChangeJudge::for_folder(Some(root));
+        let watcher = Arc::new(Mutex::new(
+            notify::recommended_watcher(|_: notify::Result<notify::Event>| {}).unwrap(),
+        ));
+        let watches = taste_core::watcher::DirWatches::new("test");
+        let weak = Arc::downgrade(&watcher);
+        watch_folder_dirs(&weak, &watches, root, root.to_path_buf(), &judge);
+        for watched in ["", "src", "src/app", ".git", ".git/refs", ".git/refs/heads"] {
+            assert!(
+                watches.watching(&root.join(watched)),
+                "{watched} not watched"
+            );
+        }
+        for left in [
+            ".flatpak-builder",
+            ".flatpak-builder/cache",
+            "out",
+            ".git/objects",
+            ".git/hooks",
+        ] {
+            assert!(!watches.watching(&root.join(left)), "{left} watched");
+        }
+        // Made later, and given to the walk as the callback gives it.
+        std::fs::create_dir_all(root.join("src/new/inner")).unwrap();
+        watch_folder_dirs(&weak, &watches, root, root.join("src/new"), &judge);
+        assert!(watches.watching(&root.join("src/new/inner")));
+        std::fs::create_dir_all(root.join(".flatpak-builder/more")).unwrap();
+        watch_folder_dirs(
+            &weak,
+            &watches,
+            root,
+            root.join(".flatpak-builder/more"),
+            &judge,
+        );
+        assert!(!watches.watching(&root.join(".flatpak-builder/more")));
+        // Every watch is notify's too: the watcher stops watching on unwatch.
+        assert!(watcher.lock().unwrap().unwatch(&root.join("src")).is_ok());
+    }
+
     /// The clone and its build output are one tree and two numbers, and the
     /// disk budget only ever weighs the first. `.gitignore` is what
     /// separates them — the project's own statement of which files are a
@@ -9586,10 +9817,26 @@ mod tests {
             .unwrap()
             .contains("is in lib/tinyusb"));
         assert!(supervisor.take_news().is_empty(), "nothing done yet");
+        let seen = supervisor.events.subscribe();
         supervisor.land_catch_up();
         assert_eq!(supervisor.situation().folder_sync, None);
+        // An agent that ended its turn to wait is sent it: its chat is
+        // told the news is waiting, and can take it alone.
+        let mut woke = false;
+        while let Ok(event) = seen.try_recv() {
+            woke |= matches!(event, Event::NewsWaiting { .. });
+        }
+        assert!(woke, "the chat was not told");
+        assert!(supervisor.has_wake_news());
+        assert_eq!(supervisor.take_wake_news().as_deref(), Some(CATCH_UP_DONE));
+        assert!(!supervisor.has_wake_news());
+        // Or it rides on the next result, once.
+        supervisor.begin_catch_up();
+        supervisor.catch_up_note_for(Path::new("src/main.rs"));
+        supervisor.land_catch_up();
         assert_eq!(supervisor.take_news(), vec![CATCH_UP_DONE.to_string()]);
         assert!(supervisor.take_news().is_empty(), "said once");
+        assert_eq!(supervisor.take_wake_news(), None);
         // Never told, owed nothing.
         supervisor.begin_catch_up();
         supervisor.land_catch_up();
