@@ -285,6 +285,7 @@ impl DocView {
         });
         this.install_links();
         this.install_letting_go();
+        this.install_one_selection();
         // While a kept place is being put (`converge`), wherever the text
         // view moves the view to — its first line on screen held in place
         // as the lines above it are laid out, or not quite — and whenever
@@ -1068,6 +1069,139 @@ impl DocView {
             .find_map(|tag| shown.actions.get(tag).cloned())
     }
 
+    /// One selection in the document at a time. The text selects as a whole,
+    /// but a table's cells are labels in it, each with a selection of its
+    /// own, and a press on a widget in the text does not move the text's
+    /// cursor: a selection begun in a cell left the text's lit, and one
+    /// begun in the text left the cell's, as did a press on a picture
+    /// (David, 2026-12-20: "it often stays highlighted even after my
+    /// selection changes"). A press anywhere lets go of every selection
+    /// but the one it may begin: every other cell's, and the text's unless
+    /// it is on the text.
+    fn install_one_selection(self: &Rc<Self>) {
+        let click = gtk::GestureClick::new();
+        click.set_button(gtk::gdk::BUTTON_PRIMARY);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        click.connect_pressed(move |_, _, x, y| {
+            if let Some(this) = weak.upgrade() {
+                this.one_selection_at(x, y);
+            }
+        });
+        self.view.add_controller(click);
+    }
+
+    /// What a press at `x`, `y` in the view lets go of
+    /// ([`Self::install_one_selection`]).
+    fn one_selection_at(&self, x: f64, y: f64) {
+        let view: gtk::Widget = self.view.clone().upcast();
+        let picked = self.view.pick(x, y, gtk::PickFlags::DEFAULT);
+        // The cell pressed, if it is one; and whether the press is on
+        // the text itself, or on a widget in it.
+        let mut pressed_label = None;
+        let mut on_text = true;
+        let mut at = picked;
+        while let Some(widget) = at {
+            if widget == view {
+                break;
+            }
+            on_text = false;
+            if pressed_label.is_none() {
+                pressed_label = widget
+                    .downcast_ref::<gtk::Label>()
+                    .filter(|label| label.is_selectable())
+                    .cloned();
+            }
+            at = widget.parent();
+        }
+        let mut stack: Vec<gtk::Widget> = Vec::new();
+        let mut child = view.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            stack.push(widget);
+        }
+        while let Some(widget) = stack.pop() {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                if label.is_selectable()
+                    && Some(label) != pressed_label.as_ref()
+                    && label.selection_bounds().is_some()
+                {
+                    label.select_region(0, 0);
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(next) = child {
+                child = next.next_sibling();
+                stack.push(next);
+            }
+        }
+        if !on_text {
+            let buffer = self.view.buffer();
+            if buffer.has_selection() {
+                let insert = buffer.iter_at_mark(&buffer.get_insert());
+                buffer.select_range(&insert, &insert);
+            }
+        }
+    }
+
+    /// `TASTE_PROBE_SELECT=cells`: the text and a table cell each given a
+    /// selection, then a press posed on the cell and one on the text
+    /// ([`Self::one_selection_at`]), with what stays selected printed after
+    /// each — the cell's alone, then the text's alone.
+    #[doc(hidden)]
+    pub fn cells_for_probe(&self) {
+        let view: gtk::Widget = self.view.clone().upcast();
+        let mut stack = vec![view.clone()];
+        let mut cell = None;
+        while let Some(widget) = stack.pop() {
+            if let Some(label) = widget
+                .downcast_ref::<gtk::Label>()
+                .filter(|l| l.is_selectable() && l.text().chars().count() > 3)
+            {
+                cell = Some(label.clone());
+                break;
+            }
+            let mut child = widget.last_child();
+            while let Some(next) = child {
+                child = next.prev_sibling();
+                stack.push(next);
+            }
+        }
+        let Some(cell) = cell else {
+            println!("select cells: no table cell in this document");
+            return;
+        };
+        let buffer = self.view.buffer();
+        let say = |when: &str| {
+            println!(
+                "select cells: {when}: text selected {}, cell selected {}",
+                buffer.has_selection(),
+                cell.selection_bounds().is_some()
+            );
+        };
+        let (start, end) = buffer.bounds();
+        cell.select_region(0, 3);
+        buffer.select_range(&start, &end);
+        say("the cell given a selection, then the text, nothing pressed");
+        buffer.select_range(&start, &end);
+        cell.select_region(0, 3);
+        say("the text given a selection, then the cell, nothing pressed");
+        buffer.select_range(&start, &end);
+        cell.select_region(0, 3);
+        let Some(at) = cell.compute_point(&view, &gtk::graphene::Point::new(4.0, 4.0)) else {
+            println!("select cells: the cell is not in the view");
+            return;
+        };
+        self.one_selection_at(f64::from(at.x()), f64::from(at.y()));
+        say("after a press on the cell (want: text false, cell true)");
+        let rect = self
+            .view
+            .buffer_to_window_coords(gtk::TextWindowType::Widget, 4, 4);
+        self.one_selection_at(f64::from(rect.0), f64::from(rect.1));
+        buffer.select_range(&start, &end);
+        say("after a press on the text and a drag over it (want: text true, cell false)");
+    }
+
     /// Links and code spans as GTK's hypertext demo has them: a click on
     /// one (not the end of a drag) acts, the pointer over one is a hand,
     /// and its tooltip says where it goes or that it copies.
@@ -1420,6 +1554,9 @@ struct Writer<'a> {
     quote: usize,
     code: Option<(String, String)>,
     table: Option<(Vec<pulldown_cmark::Alignment>, Vec<Vec<String>>)>,
+    /// The pictures of the table being written, by the row and column of
+    /// the cell each is in, which the table draws in its cells.
+    table_pictures: Vec<((usize, usize), gtk::Widget)>,
     image: Option<(String, String)>,
     /// Nothing written yet: the first heading takes no space above it.
     blank: bool,
@@ -1569,6 +1706,7 @@ impl<'a> Writer<'a> {
             quote: 0,
             code: None,
             table: None,
+            table_pictures: Vec::new(),
             image: None,
             blank: true,
             decor: Vec::new(),
@@ -2097,7 +2235,9 @@ impl<'a> Writer<'a> {
             }
             TagEnd::Table => {
                 if let Some((alignments, rows)) = self.table.take() {
-                    let table = crate::markdown_view::table_card(&alignments, &rows);
+                    let pictures = std::mem::take(&mut self.table_pictures);
+                    let table =
+                        crate::markdown_view::table_card_pictured(&alignments, &rows, pictures);
                     let tags = vec![self.tags.widget_line.clone()];
                     self.block_widget(&table, 0, tags);
                 }
@@ -2109,8 +2249,15 @@ impl<'a> Writer<'a> {
     /// An image: a picture of the checkout's own on a line of its own, a
     /// remote one as a link the reader opens on purpose — never a fetch
     /// the document makes for them — and anything else its alt text.
+    /// In a table, the picture goes in its cell, and the words in its
+    /// cell's text: put in the document as it was read, a table's pictures
+    /// stood loose above it, and the table under them came out empty.
     fn image(&mut self, source: &str, alt: &str) {
         let file = self.base.and_then(|base| base.resolve(source));
+        let cell = self.table.as_ref().and_then(|(_, rows)| {
+            let row = rows.len().checked_sub(1)?;
+            Some((row, rows[row].len().checked_sub(1)?))
+        });
         match (file, self.base) {
             (Some(path), Some(base)) => {
                 let picture = crate::markdown_view::picture(
@@ -2119,8 +2266,21 @@ impl<'a> Writer<'a> {
                     alt,
                     self.readiness.map(Readiness::hold),
                 );
+                if let Some(cell) = cell {
+                    self.table_pictures.push((cell, picture));
+                    return;
+                }
                 let tags = vec![self.tags.widget_line.clone()];
                 self.block_widget(&picture, 0, tags);
+            }
+            _ if cell.is_some() => {
+                let words = format!(
+                    "<i>[image: {}]</i>",
+                    glib::markup_escape_text(if alt.is_empty() { source } else { alt })
+                );
+                if let Some(text) = self.cell() {
+                    text.push_str(&words);
+                }
             }
             _ if source.starts_with("http://") || source.starts_with("https://") => {
                 let identity = self.action_tag(Action::Href(source.to_string()));

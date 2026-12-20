@@ -3632,6 +3632,10 @@ impl Editor {
                 let markdown = !is_notebook(&path);
                 let weak = Rc::downgrade(&editor);
                 glib::timeout_add_local_once(std::time::Duration::from_millis(2500), move || {
+                    if mode == "cells" {
+                        doc.cells_for_probe();
+                        return;
+                    }
                     if mode == "focus" {
                         let Some(editor) = weak.upgrade() else { return };
                         editor.focus_document();

@@ -1174,6 +1174,20 @@ pub(crate) fn table_card(
     alignments: &[pulldown_cmark::Alignment],
     rows: &[Vec<String>],
 ) -> gtk::Widget {
+    table_card_pictured(alignments, rows, Vec::new())
+}
+
+/// The most a picture in a table cell asks to be wide.
+const PICTURE_IN_TABLE: i32 = 480;
+
+/// [`table_card`] with pictures in its cells, each by its cell's row and
+/// column: over the cell's text, scaled down to the column's width, which
+/// the columns share by what each wants (`crate::table::column_widths`).
+pub(crate) fn table_card_pictured(
+    alignments: &[pulldown_cmark::Alignment],
+    rows: &[Vec<String>],
+    mut pictures: Vec<((usize, usize), gtk::Widget)>,
+) -> gtk::Widget {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0) as i32;
     let mut cells: Vec<Vec<gtk::Widget>> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
@@ -1185,6 +1199,13 @@ pub(crate) fn table_card(
                 Some(pulldown_cmark::Alignment::Right) => 1.0,
                 _ => 0.0,
             };
+            let classes = if index == 0 {
+                vec!["markdown-table-cell", "markdown-table-head"]
+            } else if index % 2 == 0 {
+                vec!["markdown-table-cell", "markdown-table-alt"]
+            } else {
+                vec!["markdown-table-cell"]
+            };
             let label = gtk::Label::builder()
                 .label(text)
                 .use_markup(true)
@@ -1194,16 +1215,42 @@ pub(crate) fn table_card(
                 .wrap_mode(gtk::pango::WrapMode::WordChar)
                 .max_width_chars(32)
                 .selectable(true)
-                .css_classes(if index == 0 {
-                    vec!["markdown-table-cell", "markdown-table-head"]
-                } else if index % 2 == 0 {
-                    vec!["markdown-table-cell", "markdown-table-alt"]
-                } else {
-                    vec!["markdown-table-cell"]
-                })
                 .build();
             crate::doc_select::copies_across(&label);
-            line.push(label.upcast());
+            let here: Vec<gtk::Widget> = {
+                let (here, rest) = std::mem::take(&mut pictures)
+                    .into_iter()
+                    .partition(|(cell, _)| *cell == (index, column as usize));
+                pictures = rest;
+                here.into_iter().map(|(_, picture)| picture).collect()
+            };
+            if here.is_empty() {
+                for class in classes {
+                    label.add_css_class(class);
+                }
+                line.push(label.upcast());
+                continue;
+            }
+            // The cell's padding and stripe on the box that holds them.
+            let cell = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            for class in classes {
+                cell.add_css_class(class);
+            }
+            // Wanting no more than a column's share: at its own width, a
+            // screenshot's 1440px wanted all of the spare room, and the
+            // column of words beside it wrapped a word a line.
+            for picture in here {
+                let clamp = adw::Clamp::builder()
+                    .maximum_size(PICTURE_IN_TABLE)
+                    .tightening_threshold(PICTURE_IN_TABLE)
+                    .child(&picture)
+                    .build();
+                cell.append(&clamp);
+            }
+            if !text.is_empty() {
+                cell.append(&label);
+            }
+            line.push(cell.upcast());
         }
         cells.push(line);
     }

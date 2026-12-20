@@ -253,6 +253,8 @@ holds the place in the document rather than the pixel) opens it on its preview f
 which is how the preview's rendering — its pictures, its tables, its
 path links — gets looked at; `build-aux/headless/fixtures/markdown-table.md`
 is a short document with a table and path links for exactly that,
+`fixtures/markdown-table-pictures.md` one with pictures in its table's
+cells, side by side as a README shows screenshots, and a remote one,
 `fixtures/markdown-flow.md` one of every block the preview's text holds
 — nested and hanging lists, a quote, a code block, and a rule —,
 `fixtures/markdown-lists.md` an ordered list from 8 to 12 that wraps,
@@ -1060,7 +1062,11 @@ notebook's face, which is widgets, its longest label instead), and
 `=nomap` hides the overview strip first, which tells the strip's cost
 apart from the text's; `=focus` gives the preview the keyboard as
 a mode's toggle does and prints where it went and whether anything came out
-selected, which must be nothing. `TASTE_PROBE_EXPAND=<folder>` expands that folder of the
+selected, which must be nothing; `=cells` (with
+`fixtures/markdown-table.md`) gives the text and a table cell each a
+selection and poses a press on the cell and one on the text, printing
+what stays selected after each — one selection at a time
+(`DocView::one_selection_at`). `TASTE_PROBE_EXPAND=<folder>` expands that folder of the
 file tree and prints the longest the main thread was held while its rows
 landed (`TASTE_PROBE_EXPAND_PENDING=<file>` with a tab's selection waiting
 on a file in it); open a scratch repository with a folder of thousands of
