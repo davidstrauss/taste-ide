@@ -378,8 +378,11 @@ pub enum SupervisorState {
     ConfigDetected,
     Building,
     Starting,
+    /// Up, and `change` what is under way beside it, if anything: the
+    /// only place a build beside a running container is said.
     Running {
         container_id: String,
+        change: Option<taste_core::event::Change>,
     },
     Failed {
         message: String,
@@ -451,36 +454,51 @@ pub const NEWS_ENVIRONMENT: &str = "environment";
 /// "a five-minute deadline").
 pub const SWAP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// A build under way beside a running container ([`Supervisor::reload`]):
-/// whether what runs is the baseline, and the build's step, for the news.
-#[derive(Debug, Clone, Copy, Default)]
-struct Beside {
-    from_baseline: bool,
-    step: Option<(u32, u32)>,
-    /// Built, and waiting for the agent's turn to end.
-    built: bool,
+/// What the agent is told while a build beside runs: where it is
+/// meanwhile, and the build's step once one is seen.
+fn beside_words(from_baseline: bool, step: Option<(u32, u32)>) -> String {
+    let step = step
+        .map(|(at, of)| format!(" (step {at} of {of})"))
+        .unwrap_or_default();
+    if from_baseline {
+        format!(
+            "You are in the IDE's baseline environment while the project's devcontainer \
+             builds{step}. Work here meanwhile. When it is built, the IDE moves you into it \
+             at the end of a turn, and this conversation continues there."
+        )
+    } else {
+        format!(
+            "Your container is being rebuilt{step}. You keep working in the current \
+             container meanwhile. When it is built, the IDE moves you into the new one at \
+             the end of a turn, and this conversation continues there."
+        )
+    }
 }
 
-impl Beside {
-    /// What the agent is told while the build runs.
-    fn words(&self) -> String {
-        let step = self
-            .step
-            .map(|(at, of)| format!(" (step {at} of {of})"))
-            .unwrap_or_default();
-        if self.from_baseline {
-            format!(
-                "You are in the IDE's baseline environment while the project's devcontainer \
-                 builds{step}. Work here meanwhile. When it is built, the IDE moves you into it \
-                 at the end of a turn, and this conversation continues there."
-            )
-        } else {
-            format!(
-                "Your container is being rebuilt{step}. You keep working in the current \
-                 container meanwhile. When it is built, the IDE moves you into the new one at \
-                 the end of a turn, and this conversation continues there."
-            )
+/// Held while a build beside runs ([`Supervisor::begin_beside`]). Dropped
+/// with the change still building or built, nothing said its end, and the
+/// change is a failure: it is building, or it succeeded, or it failed,
+/// and never a build with nothing behind it.
+struct ChangeGuard<'a>(&'a Supervisor);
+
+impl Drop for ChangeGuard<'_> {
+    fn drop(&mut self) {
+        use taste_core::event::ChangePhase;
+        let Some(change) = self.0.change() else {
+            return;
+        };
+        if !matches!(change.phase, ChangePhase::Building | ChangePhase::Built) {
+            return;
         }
+        let reason = if std::thread::panicking() {
+            "the build stopped on an error in the IDE before it finished"
+        } else {
+            "the build stopped before it finished"
+        };
+        self.0.log(format!("{reason}; nothing running was touched"));
+        self.0.set_change_phase(ChangePhase::Failed {
+            reason: reason.to_string(),
+        });
     }
 }
 
@@ -565,8 +583,12 @@ impl SupervisorState {
             SupervisorState::ConfigDetected => DevcontainerStateEvent::ConfigDetected,
             SupervisorState::Building => DevcontainerStateEvent::Building,
             SupervisorState::Starting => DevcontainerStateEvent::Starting,
-            SupervisorState::Running { container_id } => DevcontainerStateEvent::Running {
+            SupervisorState::Running {
+                container_id,
+                change,
+            } => DevcontainerStateEvent::Running {
                 container_id: container_id.clone(),
+                change: change.clone(),
             },
             SupervisorState::Failed { message } => DevcontainerStateEvent::Failed {
                 message: message.clone(),
@@ -1019,9 +1041,9 @@ pub struct Supervisor {
     /// word: taken by whichever reaches the agent first, its next prompt or
     /// its next tool result ([`Self::post_news`], [`Self::take_news`]).
     news: Mutex<Vec<(&'static str, String)>>,
-    /// A build under way beside the running container, before the swap
-    /// ([`Self::reload`]); `None` otherwise.
-    beside: Mutex<Option<Beside>>,
+    /// A build beside's last step, for the agent's news only: what is
+    /// under way is the state's (`SupervisorState::Running`'s `change`).
+    beside_step: Mutex<Option<(u32, u32)>>,
     /// Whether the agent of this environment is in a turn, as its chat
     /// says ([`Self::set_turn_running`]): a built image waits for it to
     /// end before the container it lives in is replaced.
@@ -1419,7 +1441,7 @@ impl Supervisor {
             catch_up: Mutex::new(None),
             catch_up_told: AtomicBool::new(false),
             news: Mutex::new(Vec::new()),
-            beside: Mutex::new(None),
+            beside_step: Mutex::new(None),
             turn: tokio::sync::watch::channel(false).0,
             reload_waiters: tokio::sync::watch::channel(0).0,
             last_tidy: Mutex::new(None),
@@ -2899,20 +2921,52 @@ impl Supervisor {
         self.turn.send_replace(running);
     }
 
+    /// What is under way beside the running container, if anything —
+    /// read from the state, which is the only place it is kept.
+    pub fn change(&self) -> Option<taste_core::event::Change> {
+        match &*self.state.lock().unwrap() {
+            SupervisorState::Running { change, .. } => change.clone(),
+            _ => None,
+        }
+    }
+
     /// Whether a build is under way beside the running container, and
     /// whether it is built and waiting for the agent's turn to end.
     pub fn building_beside(&self) -> Option<bool> {
-        self.beside.lock().unwrap().as_ref().map(|b| b.built)
+        self.change()
+            .filter(|c| c.in_progress())
+            .map(|c| c.phase == taste_core::event::ChangePhase::Built)
+    }
+
+    /// The running container's change set to `change`, published as its
+    /// state. Nothing when the environment is not running: a change is
+    /// only ever beside a container that runs.
+    fn set_change(&self, change: Option<taste_core::event::Change>) {
+        let next = match &*self.state.lock().unwrap() {
+            SupervisorState::Running { container_id, .. } => SupervisorState::Running {
+                container_id: container_id.clone(),
+                change,
+            },
+            _ => return,
+        };
+        self.set_state(next);
+    }
+
+    /// The running change moved to `phase`; nothing when none is running.
+    fn set_change_phase(&self, phase: taste_core::event::ChangePhase) {
+        if let Some(change) = self.change() {
+            self.set_change(Some(taste_core::event::Change { phase, ..change }));
+        }
     }
 
     /// A build begun beside the running container: the agent told where
-    /// it is meanwhile.
-    fn begin_beside(&self, from_baseline: bool) {
-        let beside = Beside {
-            from_baseline,
-            step: None,
-            built: false,
-        };
+    /// it is meanwhile. The guard is held for as long as the build and its
+    /// wait for the swap run; whatever way that ends without saying how it
+    /// ended — an early return, a panic, a cancelled future — the change is
+    /// a failure rather than a build still going with nothing behind it,
+    /// which is what a build that stopped silently once left on screen
+    /// (2026-12-21).
+    fn begin_beside(&self, from_baseline: bool) -> ChangeGuard<'_> {
         self.log(if from_baseline {
             "building the project's environment beside the baseline, which keeps running until \
              it is built"
@@ -2920,18 +2974,13 @@ impl Supervisor {
             "building beside the running container, which keeps running until the new image is \
              built"
         });
-        self.post_news(NEWS_ENVIRONMENT, beside.words());
-        *self.beside.lock().unwrap() = Some(beside);
-        self.say_beside(taste_core::event::BesidePhase::Building { from_baseline });
-    }
-
-    /// Where a build beside has got, to the startup page, which the state
-    /// does not say: it stays `Running` until the swap.
-    fn say_beside(&self, phase: taste_core::event::BesidePhase) {
-        self.events.publish(Event::BuildBeside {
-            env: self.env.id.clone(),
-            phase,
-        });
+        *self.beside_step.lock().unwrap() = None;
+        self.post_news(NEWS_ENVIRONMENT, beside_words(from_baseline, None));
+        self.set_change(Some(taste_core::event::Change {
+            from_baseline,
+            phase: taste_core::event::ChangePhase::Building,
+        }));
+        ChangeGuard(self)
     }
 
     /// A line of a build beside: its step, said in the agent's news.
@@ -2939,21 +2988,20 @@ impl Supervisor {
         let Some(step) = build_step(line) else {
             return;
         };
-        let words = {
-            let mut beside = self.beside.lock().unwrap();
-            let Some(beside) = beside.as_mut() else {
-                return;
-            };
-            beside.step = Some(step);
-            beside.words()
+        let Some(change) = self.change().filter(|c| c.in_progress()) else {
+            return;
         };
-        self.post_news(NEWS_ENVIRONMENT, words);
+        *self.beside_step.lock().unwrap() = Some(step);
+        self.post_news(
+            NEWS_ENVIRONMENT,
+            beside_words(change.from_baseline, Some(step)),
+        );
     }
 
     /// A build beside that failed: nothing running was touched, and the
     /// agent is told it stays where it is, and why.
     fn beside_failed(&self, error: &anyhow::Error) {
-        let Some(beside) = self.beside.lock().unwrap().take() else {
+        let Some(change) = self.change().filter(|c| c.in_progress()) else {
             return;
         };
         // The network's failure, not the project's: the page says it waits
@@ -2963,7 +3011,7 @@ impl Supervisor {
         // handled thoughtfully, not surfaced in ways that make the user
         // think things are misbehaving").
         if let Some(line) = self.offline.lock().unwrap().clone() {
-            self.say_beside(taste_core::event::BesidePhase::Offline { line });
+            self.set_change_phase(taste_core::event::ChangePhase::Offline { line });
             return;
         }
         // Said where the build's own lines are: a failure before podman
@@ -2985,10 +3033,10 @@ impl Supervisor {
             .map(|(_, said)| said.clone())
             .filter(|said| said.contains(&error_said))
             .unwrap_or_else(|| reason.clone());
-        self.say_beside(taste_core::event::BesidePhase::Failed { reason: said });
+        self.set_change_phase(taste_core::event::ChangePhase::Failed { reason: said });
         self.post_news(
             NEWS_ENVIRONMENT,
-            if beside.from_baseline {
+            if change.from_baseline {
                 format!(
                     "The project's devcontainer did not build or start, so you are in the \
                      IDE's baseline environment: {reason}. Call environment for the log's end; fix \
@@ -3006,13 +3054,8 @@ impl Supervisor {
     /// A build beside that succeeded: the agent told it moves at the end of
     /// its turn, and the swap waits for that, or for [`SWAP_DEADLINE`].
     async fn wait_for_quiet(&self) {
-        let from_baseline = {
-            let mut beside = self.beside.lock().unwrap();
-            if let Some(beside) = beside.as_mut() {
-                beside.built = true;
-            }
-            beside.as_ref().is_some_and(|b| b.from_baseline)
-        };
+        let from_baseline = self.change().is_some_and(|c| c.from_baseline);
+        self.set_change_phase(taste_core::event::ChangePhase::Built);
         let mut turn = self.turn.subscribe();
         let mut waiters = self.reload_waiters.subscribe();
         if !*turn.borrow_and_update() {
@@ -3023,7 +3066,6 @@ impl Supervisor {
             self.log("built; the agent is waiting on this rebuild, so the switch is now");
             return;
         }
-        self.say_beside(taste_core::event::BesidePhase::Built);
         self.post_news(
             NEWS_ENVIRONMENT,
             if from_baseline {
@@ -3065,13 +3107,10 @@ impl Supervisor {
     }
 
     /// The swap after a build beside is done: the agent told it has moved.
-    fn beside_landed(&self) {
-        let Some(beside) = self.beside.lock().unwrap().take() else {
-            return;
-        };
+    fn beside_landed(&self, from_baseline: bool) {
         self.post_news(
             NEWS_ENVIRONMENT,
-            if beside.from_baseline {
+            if from_baseline {
                 "You are now in the project's devcontainer. The files are as you left them; \
                  anything you started in the baseline has stopped."
             } else {
@@ -4340,9 +4379,9 @@ impl Supervisor {
     /// Asked while one is already under way, it answers `Unknown` at once
     /// and leaves the republish to the probe in flight.
     pub async fn probe_agent_hosting(&self) -> AgentHosting {
-        let SupervisorState::Running { container_id } = self.state() else {
+        if !matches!(self.state(), SupervisorState::Running { .. }) {
             return AgentHosting::Unknown;
-        };
+        }
         if self.probing.swap(true, Ordering::SeqCst) {
             return AgentHosting::Unknown;
         }
@@ -4361,10 +4400,10 @@ impl Supervisor {
         // answer was still Unknown when it did — gets the one event it
         // relocates on. Same channel, no second mechanism, and idempotent
         // for every other subscriber.
-        if hosting != AgentHosting::Unknown
-            && matches!(self.state(), SupervisorState::Running { .. })
-        {
-            self.set_state(SupervisorState::Running { container_id });
+        // The state as it stands, a change beside it included.
+        let now = self.state();
+        if hosting != AgentHosting::Unknown && matches!(now, SupervisorState::Running { .. }) {
+            self.set_state(now);
         }
         if let (AgentHosting::Yes, Some(after)) = (&hosting, after) {
             self.settle_after(after).await;
@@ -5100,10 +5139,12 @@ impl Supervisor {
             if self.state()
                 != (SupervisorState::Running {
                     container_id: "self".into(),
+                    change: None,
                 })
             {
                 self.set_state(SupervisorState::Running {
                     container_id: "self".into(),
+                    change: None,
                 });
             }
             self.set_pending(false);
@@ -5157,7 +5198,10 @@ impl Supervisor {
                 // — of either authority. Adopt it rather than sitting in
                 // safe mode next to a healthy environment.
                 if let Some(container_id) = self.adopt_running_container() {
-                    self.set_state(SupervisorState::Running { container_id });
+                    self.set_state(SupervisorState::Running {
+                        container_id,
+                        change: None,
+                    });
                 } else if project.is_some() {
                     self.set_state(SupervisorState::ConfigDetected);
                     self.set_pending(false);
@@ -5769,7 +5813,7 @@ impl Supervisor {
         // second button press) waits instead of interleaving podman calls.
         let _lifecycle = self.lifecycle.lock().await;
         if only_if_down {
-            if let SupervisorState::Running { container_id } = self.state() {
+            if let SupervisorState::Running { container_id, .. } = self.state() {
                 self.log(format!(
                     "start requested; the environment is already running ({container_id}), so \
                      nothing is done"
@@ -5975,7 +6019,7 @@ impl Supervisor {
                 "reload"
             },
             match self.state() {
-                SupervisorState::Running { container_id } => {
+                SupervisorState::Running { container_id, .. } => {
                     format!("running ({container_id}), which this replaces")
                 }
                 SupervisorState::Preparing { what } => format!("getting ready ({what})"),
@@ -6149,16 +6193,18 @@ impl Supervisor {
         // it starts, so it is torn down first, as before.
         let compose = config.is_compose() && authority == ConfigAuthority::Project;
         let beside = !compose && matches!(self.state(), SupervisorState::Running { .. });
+        let from_baseline = self.config_authority() == ConfigAuthority::Baseline
+            && authority == ConfigAuthority::Project;
+        // The build beside's guard, held through the build and the wait
+        // for the swap ([`ChangeGuard`]).
+        let mut guard = None;
         let image = if compose {
             None
         } else {
             if beside {
                 // Out of the baseline into the project's own, or a rebuild
                 // of what runs: the agent is told which.
-                self.begin_beside(
-                    self.config_authority() == ConfigAuthority::Baseline
-                        && authority == ConfigAuthority::Project,
-                );
+                guard = Some(self.begin_beside(from_baseline));
             } else {
                 self.set_state(SupervisorState::Building);
             }
@@ -6187,6 +6233,9 @@ impl Supervisor {
         if beside || compose {
             self.set_state(SupervisorState::Building);
         }
+        // The swap is the state's now (`Building`, then a start), and the
+        // change it ends is no longer beside anything.
+        drop(guard);
         // Tear down any previous instance (ignore "no such container").
         // Each step of the teardown and the staging is said as it starts:
         // the page's step reads "Build environment image" from here, and
@@ -6522,9 +6571,14 @@ impl Supervisor {
         // read as the Taskfile check before it (2026-10-24).
         self.log("asking the container for the agent's node and the IDE's Task");
         self.probe_container().await;
-        self.set_state(SupervisorState::Running { container_id });
+        self.set_state(SupervisorState::Running {
+            container_id,
+            change: None,
+        });
         // Moved, after a build beside: the agent is told where it is now.
-        self.beside_landed();
+        if beside {
+            self.beside_landed(from_baseline);
+        }
         Ok(())
     }
 
@@ -9807,6 +9861,7 @@ mod tests {
         for state in [
             SupervisorState::Running {
                 container_id: "abc".into(),
+                change: None,
             },
             SupervisorState::Starting,
             SupervisorState::Building,
@@ -9893,7 +9948,17 @@ mod tests {
             EnvironmentIdentity::cloned(dir.path(), env("calm-1")),
         );
         assert_eq!(supervisor.building_beside(), None);
-        supervisor.begin_beside(true);
+        // Only beside something that runs.
+        let _ignored = supervisor.begin_beside(true);
+        assert_eq!(supervisor.building_beside(), None);
+        let running = |id: &str| SupervisorState::Running {
+            container_id: id.into(),
+            change: None,
+        };
+        supervisor.set_state(running("old"));
+        supervisor.take_news();
+        let guard = supervisor.begin_beside(true);
+        assert_eq!(supervisor.building_beside(), Some(false));
         supervisor.beside_line("STEP 2/6: RUN dnf install -y gcc");
         supervisor.beside_line("Installing gcc");
         let said = supervisor.take_news();
@@ -9912,18 +9977,73 @@ mod tests {
             .block_on(supervisor.wait_for_quiet());
         assert!(supervisor.take_news().is_empty());
         assert_eq!(supervisor.building_beside(), Some(true));
-        supervisor.beside_landed();
+        // The swap: the state moves on, and the change with it.
+        supervisor.set_state(SupervisorState::Building);
+        drop(guard);
+        supervisor.set_state(running("new"));
+        supervisor.beside_landed(true);
         let said = supervisor.take_news();
         assert!(said[0].starts_with("You are now in the project's devcontainer"));
         assert_eq!(supervisor.building_beside(), None);
+        assert_eq!(supervisor.change(), None);
 
-        // A build that fails says so, and why, once.
-        supervisor.begin_beside(false);
+        // A build that fails says so, and why, once, and stays failed.
+        let guard = supervisor.begin_beside(false);
+        supervisor.take_news();
         supervisor.beside_failed(&anyhow::anyhow!("podman build failed\nError: no such file"));
         supervisor.beside_failed(&anyhow::anyhow!("again"));
+        drop(guard);
         let said = supervisor.take_news();
         assert_eq!(said.len(), 1);
         assert!(said[0].contains("Error: no such file"), "{}", said[0]);
+        assert_eq!(supervisor.building_beside(), None);
+        assert!(matches!(
+            supervisor.change().map(|c| c.phase),
+            Some(taste_core::event::ChangePhase::Failed { reason }) if reason.contains("no such file")
+        ));
+    }
+
+    /// A build beside that ends with nothing said — an early return, a
+    /// panic, a dropped future — is a failure, never a build left going
+    /// with nothing behind it; one waiting for the network stays waiting.
+    #[test]
+    fn a_build_beside_that_stops_unsaid_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = make_env(
+            dir.path(),
+            EnvironmentIdentity::cloned(dir.path(), env("calm-1")),
+        );
+        supervisor.set_state(SupervisorState::Running {
+            container_id: "c".into(),
+            change: None,
+        });
+        drop(supervisor.begin_beside(true));
+        let change = supervisor.change().expect("the change stays on the state");
+        assert!(change.from_baseline);
+        assert!(!change.in_progress());
+        assert!(
+            supervisor
+                .logs_tail(10)
+                .iter()
+                .any(|l| l.contains("stopped before it finished")),
+            "the log says why"
+        );
+
+        let guard = supervisor.begin_beside(false);
+        assert!(
+            supervisor.change().unwrap().in_progress(),
+            "a new build replaces it"
+        );
+        *supervisor.offline.lock().unwrap() = Some("dial tcp: no route".into());
+        supervisor.beside_failed(&anyhow::anyhow!("pull failed"));
+        drop(guard);
+        assert_eq!(
+            supervisor.change().map(|c| c.phase),
+            Some(taste_core::event::ChangePhase::Offline {
+                line: "dial tcp: no route".into()
+            })
+        );
+        assert_eq!(supervisor.building_beside(), Some(false));
     }
 
     #[test]
@@ -9937,8 +10057,12 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
+        supervisor.set_state(SupervisorState::Running {
+            container_id: "c".into(),
+            change: None,
+        });
         runtime.block_on(async {
-            supervisor.begin_beside(false);
+            let _guard = supervisor.begin_beside(false);
             supervisor.set_turn_running(true);
             let waiting = {
                 let supervisor = supervisor.clone();
@@ -10533,6 +10657,7 @@ mod tests {
         let sup = make(dir.path());
         let running = SupervisorState::Running {
             container_id: "abc".into(),
+            change: None,
         };
         sup.set_state_for_tests(running.clone());
         sup.begin_move("moving: saving its uncommitted work");
@@ -10774,12 +10899,14 @@ mod tests {
         let sup = make(dir.path());
         sup.set_state(SupervisorState::Running {
             container_id: "deadbeef".into(),
+            change: None,
         });
         sup.start().await.unwrap();
         assert_eq!(
             sup.state(),
             SupervisorState::Running {
-                container_id: "deadbeef".into()
+                container_id: "deadbeef".into(),
+                change: None
             }
         );
         let log = sup.logs_tail(5).join("\n");
@@ -10807,6 +10934,7 @@ mod tests {
 
         sup.set_state(SupervisorState::Running {
             container_id: "deadbeef".into(),
+            change: None,
         });
         let refusal = sup.ensure_channel().await.err().unwrap().to_string();
         assert!(refusal.contains("has not wired"), "{refusal}");
@@ -10822,6 +10950,7 @@ mod tests {
         let sup = make(dir.path());
         sup.set_state(SupervisorState::Running {
             container_id: "deadbeef".into(),
+            change: None,
         });
         sup.set_vm_paused(Some("frozen for the disk".into()));
         let refusal = sup.ensure_channel().await.err().unwrap().to_string();
@@ -10931,6 +11060,7 @@ mod tests {
             Some(config_hash(&config, &sup.ide_mounts(&config)).unwrap());
         sup.set_state(SupervisorState::Running {
             container_id: "x".into(),
+            change: None,
         });
         sup.recheck().unwrap();
         assert!(!sup.pending_changes());

@@ -6746,7 +6746,11 @@ mod tests {
     #[test]
     fn a_rebuild_beside_is_pinned_until_it_ends() {
         crate::gtk_test::on_gtk_thread("rebuild beside: no display — skipped", || {
-            use taste_core::event::{BesidePhase, DevcontainerStateEvent as S};
+            use taste_core::event::{Change, ChangePhase, DevcontainerStateEvent as S};
+            let change = |phase| Change {
+                from_baseline: false,
+                phase,
+            };
             let dir = std::env::temp_dir().join(format!("taste-beside-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -6765,12 +6769,10 @@ mod tests {
             let page = crate::startup::StartupPage::new();
             let phases: [(&str, &dyn Fn()); 4] = [
                 ("building", &|| {
-                    page.on_build_beside(&BesidePhase::Building {
-                        from_baseline: false,
-                    })
+                    page.on_change(&change(ChangePhase::Building))
                 }),
                 ("built, waiting for the turn", &|| {
-                    page.on_build_beside(&BesidePhase::Built)
+                    page.on_change(&change(ChangePhase::Built))
                 }),
                 ("swapping: its teardown", &|| {
                     page.on_state(&S::Building, false)
@@ -6801,6 +6803,7 @@ mod tests {
             page.on_state(
                 &S::Running {
                     container_id: "c".into(),
+                    change: None,
                 },
                 false,
             );
@@ -6814,14 +6817,12 @@ mod tests {
 
             // A build that fails: unpinned, marked, and closable.
             let page = crate::startup::StartupPage::new();
-            page.on_build_beside(&BesidePhase::Building {
-                from_baseline: false,
-            });
+            page.on_change(&change(ChangePhase::Building));
             editor.offer_startup(&primary, page.clone());
             assert!(offered(&editor).unwrap().is_pinned());
-            page.on_build_beside(&BesidePhase::Failed {
+            page.on_change(&change(ChangePhase::Failed {
                 reason: "podman build failed: exit status: 1".into(),
-            });
+            }));
             assert!(page.offer_failed() && !page.holds_tab() && !page.runs_on());
             editor.offer_startup(&primary, page.clone());
             let tab = offered(&editor).unwrap();
@@ -6835,13 +6836,11 @@ mod tests {
             // A build that lost the network: unpinned, closable, and not
             // marked, since nothing failed that anyone has to read.
             let page = crate::startup::StartupPage::new();
-            page.on_build_beside(&BesidePhase::Building {
-                from_baseline: false,
-            });
+            page.on_change(&change(ChangePhase::Building));
             editor.offer_startup(&primary, page.clone());
-            page.on_build_beside(&BesidePhase::Offline {
+            page.on_change(&change(ChangePhase::Offline {
                 line: "Could not resolve host: mirrors.fedoraproject.org".into(),
-            });
+            }));
             assert!(!page.offer_failed() && !page.holds_tab() && !page.runs_on());
             editor.offer_startup(&primary, page.clone());
             let tab = offered(&editor).unwrap();

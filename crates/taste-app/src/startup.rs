@@ -168,7 +168,7 @@ impl Step {
 }
 
 /// Where a rebuild beside the running container is, as the page draws it
-/// ([`StartupPage::on_build_beside`]).
+/// ([`StartupPage::on_change`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rebuild {
     /// No rebuild: a start, a move, or nothing.
@@ -503,7 +503,7 @@ pub struct StartupPage {
     /// start or move.
     move_failed: Cell<bool>,
     /// What is drawn is a rebuild beside the running container
-    /// ([`StartupPage::on_build_beside`]), and whether it is out of the
+    /// ([`StartupPage::on_change`]), and whether it is out of the
     /// baseline into the project's own environment.
     rebuild: Cell<Rebuild>,
     rebuild_from_baseline: Cell<bool>,
@@ -1237,9 +1237,14 @@ impl StartupPage {
                 self.swap_rebuild();
                 self.activate(Step::Start, None)
             }
-            // Running on while its move gets ready, or while its new image
-            // builds, is no start's end.
-            DevcontainerStateEvent::Running { .. } => {
+            // Running on while its new image builds: the build drawn, from
+            // the state like everything else.
+            DevcontainerStateEvent::Running {
+                change: Some(change),
+                ..
+            } => self.on_change(change),
+            // Running on while its move gets ready is no start's end.
+            DevcontainerStateEvent::Running { change: None, .. } => {
                 if self.underway.get() && !self.runs_on() {
                     self.finish();
                     if self.rebuild.get() == Rebuild::Swapping {
@@ -1532,6 +1537,11 @@ impl StartupPage {
     /// Whether the environment runs on while the page draws what is getting
     /// ready for it — a move's download, or a rebuild's new image — so its
     /// `Running` is not the page's end.
+    /// Whether a rebuild's new image is building, not yet built.
+    pub fn rebuilding(&self) -> bool {
+        self.underway.get() && self.rebuild.get() == Rebuild::Building
+    }
+
     pub fn runs_on(&self) -> bool {
         self.preparing_move()
             || (self.underway.get()
@@ -1576,20 +1586,32 @@ impl StartupPage {
     }
 
     /// A rebuild of the running container, its new image built beside it
-    /// (`Supervisor::reload`, `Event::BuildBeside`): drawn as the start the
-    /// swap becomes, from the build on, under a heading and a note that
-    /// say the environment runs on meanwhile. The swap's own states take
-    /// over from where this leaves the page ([`Self::swap_rebuild`]), so
-    /// its steps and its log carry on rather than start over.
-    pub fn on_build_beside(self: &Rc<Self>, phase: &taste_core::event::BesidePhase) {
-        use taste_core::event::BesidePhase;
-        match phase {
-            BesidePhase::Building { from_baseline } => {
+    /// (`Supervisor::reload`; the `change` of the state's `Running`): drawn
+    /// as the start the swap becomes, from the build on, under a heading
+    /// and a note that say the environment runs on meanwhile. The swap's
+    /// own states take over from where this leaves the page
+    /// ([`Self::swap_rebuild`]), so its steps and its log carry on rather
+    /// than start over. Given every `Running` the state publishes, so a
+    /// phase already drawn is left as it is.
+    pub fn on_change(self: &Rc<Self>, change: &taste_core::event::Change) {
+        use taste_core::event::ChangePhase;
+        let drawn = match &change.phase {
+            ChangePhase::Building => Rebuild::Building,
+            ChangePhase::Built => Rebuild::Built,
+            ChangePhase::Failed { .. } => Rebuild::Failed,
+            ChangePhase::Offline { .. } => Rebuild::Offline,
+        };
+        if self.rebuild.get() == drawn {
+            return;
+        }
+        let from_baseline = change.from_baseline;
+        match &change.phase {
+            ChangePhase::Building => {
                 self.begin();
                 self.rebuild.set(Rebuild::Building);
-                self.rebuild_from_baseline.set(*from_baseline);
+                self.rebuild_from_baseline.set(from_baseline);
                 let subject = self.subject.borrow().clone();
-                if *from_baseline {
+                if from_baseline {
                     self.heading
                         .set_label(&format!("{subject} moving into its devcontainer"));
                     self.set_note(
@@ -1606,9 +1628,14 @@ impl StartupPage {
                 }
                 self.activate(Step::Build, None);
             }
-            BesidePhase::Built => {
+            ChangePhase::Built => {
+                // Built before the page saw it build — a window that opened
+                // on it — is drawn from its build's start.
                 if !self.underway.get() || self.rebuild.get() != Rebuild::Building {
-                    return;
+                    self.on_change(&taste_core::event::Change {
+                        from_baseline,
+                        phase: ChangePhase::Building,
+                    });
                 }
                 self.rebuild.set(Rebuild::Built);
                 self.set_note(
@@ -1620,7 +1647,8 @@ impl StartupPage {
                     Some("Waiting for the agent's turn to end before switching"),
                 );
             }
-            BesidePhase::Failed { reason } => {
+            ChangePhase::Failed { reason } => {
+                self.rebuild_from_baseline.set(from_baseline);
                 let first = reason.lines().next().unwrap_or(reason).trim().to_string();
                 if !self.underway.get() {
                     self.begin();
@@ -1655,10 +1683,11 @@ impl StartupPage {
                 self.end();
                 self.rebuild.set(Rebuild::Failed);
             }
-            BesidePhase::Offline { line } => {
+            ChangePhase::Offline { line } => {
                 if !self.underway.get() {
                     self.begin();
                 }
+                self.rebuild_from_baseline.set(from_baseline);
                 let waiting = format!("Waiting for the network: {}", line.trim());
                 for step in Step::ALL {
                     if self.row(step).status.get() == Status::Active {
@@ -2103,10 +2132,12 @@ impl StartupPage {
             // the build failing, nothing running touched; `beside-offline`
             // the build losing the network, which is waited out, not failed.
             "beside" | "beside-built" | "beside-swap" | "beside-failed" | "beside-offline" => {
-                use taste_core::event::BesidePhase;
-                self.on_build_beside(&BesidePhase::Building {
+                use taste_core::event::{Change, ChangePhase};
+                let change = |phase| Change {
                     from_baseline: false,
-                });
+                    phase,
+                };
+                self.on_change(&change(ChangePhase::Building));
                 self.expect_build(std::time::Duration::from_secs(250));
                 self.since
                     .set(std::time::Instant::now().checked_sub(std::time::Duration::from_secs(95)));
@@ -2136,19 +2167,19 @@ impl StartupPage {
                         let line = "Curl error (6): Could not resolve hostname for \
                                     https://mirrors.fedoraproject.org/metalink?repo=fedora-45";
                         self.on_build_line(&format!(">>> {line}"));
-                        self.on_build_beside(&BesidePhase::Offline { line: line.into() });
+                        self.on_change(&change(ChangePhase::Offline { line: line.into() }));
                     }
                     "beside-failed" => {
                         self.on_build_line(
                             "Error: building at STEP \"RUN dnf install -y python3-pip nodejs\": \
                              while running runtime: exit status 1",
                         );
-                        self.on_build_beside(&BesidePhase::Failed {
+                        self.on_change(&change(ChangePhase::Failed {
                             reason: "podman build failed: exit status: 1 — Error: building at \
                                      STEP \"RUN dnf install -y python3-pip nodejs\": while \
                                      running runtime: exit status 1"
                                 .into(),
-                        });
+                        }));
                     }
                     "beside-built" | "beside-swap" => {
                         for line in rest {
@@ -2158,7 +2189,7 @@ impl StartupPage {
                             "built; waiting for the agent's turn to end before switching (at \
                              most 5 min)",
                         );
-                        self.on_build_beside(&BesidePhase::Built);
+                        self.on_change(&change(ChangePhase::Built));
                         if kind == "beside-swap" {
                             self.on_state(&DevcontainerStateEvent::Building, false);
                             self.on_build_line(
@@ -2572,6 +2603,7 @@ mod tests {
             page.on_state(
                 &taste_core::event::DevcontainerStateEvent::Running {
                     container_id: "c".into(),
+                    change: None,
                 },
                 false,
             );

@@ -4765,34 +4765,6 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                             editor.offer_startup(&env, page);
                         }
                     }
-                    Event::BuildBeside { env, phase } => {
-                        if env == primary_env {
-                            banner.on_build_beside();
-                        }
-                        // A rebuild while the environment runs on: its page
-                        // offered and pinned until the rebuild ends, never
-                        // put in front. Not under a probe, which poses it.
-                        if !probe_mode {
-                            let page = startup_for(&env);
-                            page.on_build_beside(&phase);
-                            // The build's last time, read by the supervisor
-                            // before it began.
-                            if let (taste_core::event::BesidePhase::Building { .. }, Some(last)) = (
-                                &phase,
-                                environments_for_events
-                                    .get(&env)
-                                    .and_then(|s| s.last_build()),
-                            ) {
-                                page.expect_build(last);
-                            }
-                            if filetree.aimed_environment() == env {
-                                if *startup_shown.borrow() == env {
-                                    editor.hide_startup();
-                                }
-                                editor.offer_startup(&env, page);
-                            }
-                        }
-                    }
                     Event::ShowVmLog => open_log(primary_env.clone(), crate::logview::LogKind::Vm),
                     // The primary's working copy is in the VM now: the
                     // workspace's view root moves, and every pane that
@@ -4846,9 +4818,10 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         // Tasks are listed by `task` in the container: one
                         // that has just come up can say what the file alone
                         // could not.
+                        // A build beside it moving on is not that.
                         if matches!(
                             state,
-                            taste_core::event::DevcontainerStateEvent::Running { .. }
+                            taste_core::event::DevcontainerStateEvent::Running { change: None, .. }
                         ) && filetree.aimed_environment() == env
                             && !probe_mode
                         {
@@ -4891,11 +4864,15 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                             if let Some(s) = &supervisor {
                                 page.set_containers(s.containers());
                             }
+                            let rebuilding_before = page.rebuilding();
                             page.on_state(&state, baseline);
                             // The build's last time, read by the supervisor
-                            // before it said `Building`.
-                            if let (S::Building, Some(last)) =
-                                (&state, supervisor.as_ref().and_then(|s| s.last_build()))
+                            // before it said `Building`, or before the build
+                            // beside the running container began.
+                            let began = matches!(state, S::Building)
+                                || (!rebuilding_before && page.rebuilding());
+                            if let (true, Some(last)) =
+                                (began, supervisor.as_ref().and_then(|s| s.last_build()))
                             {
                                 page.expect_build(last);
                             }
@@ -4935,7 +4912,25 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                                 | S::Failed { .. } => {
                                     bring_forward();
                                 }
-                                S::Running { .. } => {
+                                // A build beside what runs, wherever it has
+                                // got: offered, never put in front, at every
+                                // state that carries it — so whatever else
+                                // came and went, the tab is there while it
+                                // builds, and its failure stays to be read
+                                // (David, 2026-12-21: "If it's still
+                                // building, then it's a fucking bug that
+                                // there's no env build tab").
+                                S::Running {
+                                    change: Some(_), ..
+                                } => {
+                                    if aimed {
+                                        if *startup_shown.borrow() == env {
+                                            editor.hide_startup();
+                                        }
+                                        editor.offer_startup(&env, page.clone());
+                                    }
+                                }
+                                S::Running { change: None, .. } => {
                                     // Running on while its move gets ready
                                     // is not the page's end.
                                     if page.underway() && !page.runs_on() {
@@ -4951,6 +4946,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                                         let editor = editor.clone();
                                         let shown = startup_shown.clone();
                                         let env = env.clone();
+                                        let supervisor = supervisor.clone();
                                         glib::timeout_add_local_once(
                                             crate::startup::READY_LINGER,
                                             move || {
@@ -4958,9 +4954,13 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                                                 // began in the meantime, or
                                                 // a step runs on beside it,
                                                 // whose conclusion ends it
-                                                // (`Event::StartupConcluded`).
+                                                // (`Event::StartupConcluded`),
+                                                // or a build began beside
+                                                // what is now up, whose
+                                                // page this is now.
                                                 if matches!(startup_state_now(&page), Some(true))
                                                     || page.beside_running()
+                                                    || changing(supervisor.as_deref())
                                                 {
                                                     return;
                                                 }
@@ -5086,9 +5086,11 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                             let editor = editor.clone();
                             let shown = startup_shown.clone();
                             let env = primary_env.clone();
+                            let supervisor = environments_for_events.get(&env);
                             glib::timeout_add_local_once(crate::startup::READY_LINGER, move || {
                                 if matches!(startup_state_now(&page), Some(true))
                                     || page.beside_running()
+                                    || changing(supervisor.as_deref())
                                 {
                                     return;
                                 }
@@ -7420,6 +7422,13 @@ fn ask_folder_conflict(
 /// page that is drawing the next start.
 fn startup_state_now(startup: &crate::startup::StartupPage) -> Option<bool> {
     Some(startup.underway() && !startup.settled())
+}
+
+/// Whether a change is on the environment's state — a build beside what
+/// runs, going or failed — whose page the startup page is, so a start's
+/// linger does not take it away.
+fn changing(supervisor: Option<&taste_devcontainer::Supervisor>) -> bool {
+    supervisor.is_some_and(|s| s.change().is_some())
 }
 
 /// A path as the task is given it: absolute in the container, so it names

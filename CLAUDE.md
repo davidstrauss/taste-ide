@@ -510,7 +510,7 @@ pinned while busy, and the selection left where it was
 (`Editor::offer_startup`) —, `premove-failed` — that download failing, the
 tab unpinned and marked for attention —, `beside` — a rebuild's image
 building beside the running container, offered and pinned
-(`Event::BuildBeside`) —, `beside-built` — built, waiting for the agent's
+(the `change` on the state's `Running`) —, `beside-built` — built, waiting for the agent's
 turn to end —, `beside-swap` — the swap under way, still pinned —,
 `beside-failed` — the build failing, nothing running touched, the tab
 unpinned and marked —, `beside-offline` — the build losing the network,

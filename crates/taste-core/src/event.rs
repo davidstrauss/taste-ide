@@ -219,15 +219,6 @@ pub enum Event {
         reason: String,
         retry_minutes: u64,
     },
-    /// `env`'s rebuild, its new image built beside the container that runs
-    /// on (`Supervisor::reload`), at `phase`. Its state stays `Running`
-    /// until the swap, so this is what draws the build on its startup page,
-    /// offered as a tab and pinned until the rebuild ends, never put in
-    /// front; the swap's own `Building` takes over from there.
-    BuildBeside {
-        env: EnvironmentId,
-        phase: BesidePhase,
-    },
     /// One environment's devcontainer lifecycle moved to a new state.
     DevcontainerState {
         env: EnvironmentId,
@@ -546,7 +537,6 @@ impl Event {
     pub fn activity_env(&self) -> Option<&EnvironmentId> {
         match self {
             Event::DevcontainerState { env, .. }
-            | Event::BuildBeside { env, .. }
             | Event::DevcontainerPendingChanges { env, .. }
             | Event::DevcontainerLog { env, .. }
             | Event::ContainerOutput { env, .. }
@@ -658,13 +648,34 @@ pub enum FlatpakStateEvent {
 /// failure and reach the button, short enough not to be furniture.
 pub const ACTION_TOAST_SECS: u32 = 30;
 
-/// Where a rebuild beside a running container has got
-/// ([`Event::BuildBeside`]).
+/// A change under way while the environment runs on: a new image built
+/// beside the container that runs (`Supervisor::reload`), which replaces
+/// it at the swap. Part of [`DevcontainerStateEvent::Running`], never an
+/// event of its own, so whatever draws the environment draws the build
+/// from the one state: a build is under way, or built, or it failed
+/// (David, 2026-12-21: "Either it's building or it isn't. Either it
+/// succeeded or it didn't").
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BesidePhase {
-    /// The new image is building; `from_baseline` when what runs is the
-    /// IDE's baseline and the build is the project's own environment.
-    Building { from_baseline: bool },
+pub struct Change {
+    /// What runs is the IDE's baseline, and the build is the project's
+    /// own environment; otherwise a rebuild of what runs.
+    pub from_baseline: bool,
+    pub phase: ChangePhase,
+}
+
+impl Change {
+    /// Still going: building, built and waiting for its swap, or waiting
+    /// for the network to build again. Not a failure.
+    pub fn in_progress(&self) -> bool {
+        !matches!(self.phase, ChangePhase::Failed { .. })
+    }
+}
+
+/// Where a [`Change`] has got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangePhase {
+    /// The new image is building.
+    Building,
     /// Built, and waiting for the agent's turn to end before the swap.
     Built,
     /// The build failed, and nothing running was touched: the
@@ -690,8 +701,11 @@ pub enum DevcontainerStateEvent {
     ConfigDetected,
     Building,
     Starting,
+    /// Up, and `change` what is under way beside it, if anything: the
+    /// only place a build beside a running container is said.
     Running {
         container_id: String,
+        change: Option<Change>,
     },
     Failed {
         message: String,

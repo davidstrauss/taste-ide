@@ -4317,6 +4317,7 @@ impl Console {
                 "i-0007",
                 SupervisorState::Running {
                     container_id: "9f2c1a".into(),
+                    change: None,
                 },
                 Some(("Orchestrator", true, false, true)),
                 EnvGit {
@@ -4375,6 +4376,7 @@ impl Console {
                 "i-0004",
                 SupervisorState::Running {
                     container_id: "3e7b04".into(),
+                    change: None,
                 },
                 Some(("Terminal roster", true, true, false)),
                 EnvGit {
@@ -4451,6 +4453,7 @@ impl Console {
             env,
             state: SupervisorState::Running {
                 container_id: "51d0ae".into(),
+                change: None,
             },
             authority: taste_core::ConfigAuthority::Project,
             pending_rebuild: false,
@@ -4925,6 +4928,7 @@ mod tests {
     fn running() -> SupervisorState {
         SupervisorState::Running {
             container_id: "9f2c1a".into(),
+            change: None,
         }
     }
 

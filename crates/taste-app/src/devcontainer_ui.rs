@@ -626,14 +626,20 @@ impl DevcontainerBanner {
         resolved: taste_core::ConfigAuthority,
         reason: Option<&str>,
     ) -> BaselineFace {
+        // What is under way beside the baseline is the state's, and the
+        // face follows it: building, or it failed.
+        let change = self.supervisor.change();
         match (resolved, reason) {
             // Already on its way: asking for a rebuild of what is being
             // built read as the IDE not knowing what it was doing (David,
             // 2026-12-21: "This is being dumb again").
             (taste_core::ConfigAuthority::Project, _)
-                if self.supervisor.building_beside().is_some() =>
+                if change.as_ref().is_some_and(|c| c.in_progress()) =>
             {
                 BaselineFace::Building
+            }
+            (taste_core::ConfigAuthority::Project, _) if change.is_some() => {
+                BaselineFace::BuildFailed
             }
             (taste_core::ConfigAuthority::Project, _) => BaselineFace::Ready,
             (taste_core::ConfigAuthority::Baseline, Some(_)) if self.supervisor.build_failed() => {
@@ -722,20 +728,6 @@ impl DevcontainerBanner {
             "failed" => self.show_baseline_face(BaselineFace::BuildFailed),
             "passed" => self.show_baseline_face(BaselineFace::ConfigRefused),
             _ => self.show_baseline_face(BaselineFace::NoConfig),
-        }
-    }
-
-    /// A build beside the baseline began, moved on, or ended, which the
-    /// state does not say: it stays `Running` until the swap.
-    pub fn on_build_beside(self: &Rc<Self>) {
-        if self.posed.get() || self.question.borrow().is_some() {
-            return;
-        }
-        if matches!(
-            self.supervisor.state(),
-            taste_devcontainer::SupervisorState::Running { .. }
-        ) {
-            self.sync_running();
         }
     }
 

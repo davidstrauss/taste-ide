@@ -1781,6 +1781,10 @@ pub struct ChatPane {
     /// whenever the environment settles into a new state, spent by the
     /// next send.
     orientation_due: Cell<bool>,
+    /// The state the agent was last oriented on, less what is building
+    /// beside it: a build's phases are its news (`Supervisor::post_news`),
+    /// and the container it is in has not changed.
+    oriented_on: RefCell<Option<taste_core::event::DevcontainerStateEvent>>,
     /// The agent's words this turn, the tail of them, for what only they
     /// say: a server refusing an image ([`taste_core::imageless`]).
     turn_text: RefCell<String>,
@@ -4422,6 +4426,7 @@ impl ChatPane {
             models_pending: Cell::new(false),
             container_wait: Cell::new(ContainerWait::Idle),
             orientation_due: Cell::new(true),
+            oriented_on: RefCell::new(None),
             turn_text: RefCell::new(String::new()),
             images_restarted: Cell::new(None),
             transcript_log: RefCell::new(std::collections::VecDeque::new()),
@@ -6271,7 +6276,9 @@ impl ChatPane {
         self.environments
             .get(&self.environment)
             .and_then(|s| match s.state() {
-                taste_devcontainer::SupervisorState::Running { container_id } => Some(container_id),
+                taste_devcontainer::SupervisorState::Running { container_id, .. } => {
+                    Some(container_id)
+                }
                 _ => None,
             })
     }
@@ -6956,7 +6963,16 @@ impl ChatPane {
         // ...and new facts the agent cannot see from inside its confinement
         // — its mode, what is writable, what failed — so the next prompt
         // carries them (`orientation`).
-        self.orientation_due.set(true);
+        let settled = match state {
+            S::Running { container_id, .. } => S::Running {
+                container_id: container_id.clone(),
+                change: None,
+            },
+            other => other.clone(),
+        };
+        if self.oriented_on.replace(Some(settled.clone())) != Some(settled) {
+            self.orientation_due.set(true);
+        }
         self.retopologize();
         // ...and the first moment an agent held back for its container can
         // start in it. Before the queue: the flush activates too, and this
@@ -20383,6 +20399,7 @@ mod tests {
         assert_eq!(waited_for(false, &failed), Waited::NotComing);
         let running = S::Running {
             container_id: "abc".into(),
+            change: None,
         };
         assert_eq!(waited_for(true, &running), Waited::Up);
         // Running without an exec target yet is still on its way.
@@ -21588,6 +21605,7 @@ mod tests {
         for state in [
             S::Running {
                 container_id: "abc123".into(),
+                change: None,
             },
             S::Building,
             S::Starting,

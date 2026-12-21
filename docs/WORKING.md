@@ -776,15 +776,30 @@ is down for the whole of a build is to be named here when found.
   set it says so in one line, with Show Build (`Editor::select_startup`)
   and no Prompt Agent (David, 2026-12-21: "At most, the safe mode banner
   during a build should show the highest-level summary of rebuild status
-  and a button to focus the tab"). Next in this stream: one published
-  lifecycle state per environment that the banner, the startup tab, and
-  the row all draw from, every build ending succeeded or failed.
+  and a button to focus the tab"). It reads the build from the state
+  since the entry below.
 - A remote checkout's config mirror is fetched beside itself and swapped
   in only when it differs (`refresh_config_mirror`, `same_tree`), under
   the lock a build's staging takes (`config_mirror`). It was deleted and
   refetched in place on every recheck, and a build staged in that window
   failed before podman ran, unlogged, leaving power-manager's banner on
   Ready (2026-12-21); a failed build beside now logs why.
+- A build beside a running container is part of its state:
+  `SupervisorState::Running` (and `DevcontainerStateEvent::Running`)
+  carries `change: Option<Change>`, its phase building, built, waiting
+  for the network, or failed, and `Event::BuildBeside`, `BesidePhase`,
+  and the supervisor's `beside` mutex are gone (David, 2026-12-21:
+  "Either it's building or it isn't. Either it succeeded or it didn't").
+  `begin_beside` returns a `ChangeGuard`; one dropped while the change is
+  building or built makes it a failure, logged. The window offers the
+  startup page at every `Running` that carries a change, and a start's
+  linger checks the state before withdrawing it (`changing`), which is
+  what took power-manager's build tab away. The chat orients its agent
+  once per state less the change. **For the others:** `Running` has a
+  second field (`..` in a pattern, `change: None` in a literal), and it
+  is republished at each of a build beside's phases — a subscriber that
+  acts on `Running` must be idempotent, as the hosting probe's republish
+  already required.
 
 ## Agents hold their credential, and their host stands in for the window
 
@@ -877,7 +892,8 @@ agent is told nothing. A chat whose relocated agent went with a container
 a rebuild replaced (`ChatPane::container_replaced`) says so in a note and
 reconnects, with no error row and no desktop notification.
 
-**For the others:** a match on `BesidePhase` needs `Offline`.
+**For the others:** a match on `ChangePhase` (once `BesidePhase`) needs
+`Offline`.
 
 **And (2026-12-19):** an agent waiting inside `devcontainer_reload`'s
 `wait_seconds` is a quiet point (`Supervisor::waiting_on_reload`): the

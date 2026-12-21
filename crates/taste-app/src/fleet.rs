@@ -663,6 +663,7 @@ mod tests {
     fn running() -> SupervisorState {
         SupervisorState::Running {
             container_id: "abc123".into(),
+            change: None,
         }
     }
 

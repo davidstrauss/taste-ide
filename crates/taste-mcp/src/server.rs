@@ -946,7 +946,7 @@ impl McpServer {
             "writable": situation.writable,
             "state": phase_word(&state),
             "container_id": match &state {
-                SupervisorState::Running { container_id } => Some(container_id.as_str()),
+                SupervisorState::Running { container_id, .. } => Some(container_id.as_str()),
                 _ => None,
             },
             // Each forwarded port and where it answers on the user's
@@ -9271,6 +9271,7 @@ mod tests {
                 .unwrap()
                 .set_state_for_tests(SupervisorState::Running {
                     container_id: format!("container-{n}"),
+                    change: None,
                 });
         }
         // The caller: an environment whose container was stopped. Its agent
@@ -9299,6 +9300,7 @@ mod tests {
         // it is not asking for a slot, it has one.
         supervisor.set_state_for_tests(SupervisorState::Running {
             container_id: "container-9".into(),
+            change: None,
         });
         let allowed = call_tool(&mut stream, "devcontainer_reload", json!({})).await;
         assert_eq!(allowed["started"], true, "{allowed}");
@@ -10491,6 +10493,7 @@ mod tests {
                 .unwrap()
                 .set_state_for_tests(SupervisorState::Running {
                     container_id: format!("container-{n}"),
+                    change: None,
                 });
         }
         let log = attach_fake_strip(&workspace);
@@ -10591,6 +10594,7 @@ mod tests {
             .unwrap()
             .set_state_for_tests(SupervisorState::Running {
                 container_id: "c".into(),
+                change: None,
             });
         environments
             .create(EnvironmentId::parse("e-quiet1").unwrap())
@@ -10736,6 +10740,7 @@ mod tests {
         // it is not asking for more disk, it is already on it.
         supervisor.set_state_for_tests(SupervisorState::Running {
             container_id: "container-9".into(),
+            change: None,
         });
         let allowed = call_tool(&mut stream, "devcontainer_reload", json!({})).await;
         assert_eq!(allowed["started"], true, "{allowed}");
@@ -10783,6 +10788,7 @@ mod tests {
         // The environment that already has one is not asking for room.
         supervisor.set_state_for_tests(SupervisorState::Running {
             container_id: "container-9".into(),
+            change: None,
         });
         let allowed = call_tool(&mut stream, "devcontainer_reload", json!({})).await;
         assert_eq!(allowed["started"], true, "{allowed}");
