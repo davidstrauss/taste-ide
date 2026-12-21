@@ -800,6 +800,12 @@ is down for the whole of a build is to be named here when found.
   is republished at each of a build beside's phases — a subscriber that
   acts on `Running` must be idempotent, as the hosting probe's republish
   already required.
+- A build's offered tab is the hammer at work rather than GTK's spinner:
+  six frames (`taste-hammering-N-symbolic`) swung on a 70 ms tick while
+  the image builds or the swap runs (`Editor::swing_hammer`,
+  `StartupPage::build_glyph`), the still hammer once built and waiting
+  (David, 2026-12-21: "Too subtle and generic"). A move getting ready
+  keeps the spinner.
 
 ## Agents hold their credential, and their host stands in for the window
 

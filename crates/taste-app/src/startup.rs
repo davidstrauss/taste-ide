@@ -1537,6 +1537,21 @@ impl StartupPage {
     /// Whether the environment runs on while the page draws what is getting
     /// ready for it — a move's download, or a rebuild's new image — so its
     /// `Running` is not the page's end.
+    /// The glyph a build's offered tab wears: `Some(true)` the hammer at
+    /// work, while the image builds or the swap runs; `Some(false)` the
+    /// hammer still, built and waiting for the agent's turn; `None` for
+    /// anything that is not a build under way.
+    pub fn build_glyph(&self) -> Option<bool> {
+        if !self.underway.get() {
+            return None;
+        }
+        match self.rebuild.get() {
+            Rebuild::Building | Rebuild::Swapping => Some(true),
+            Rebuild::Built => Some(false),
+            Rebuild::None | Rebuild::Failed | Rebuild::Offline => None,
+        }
+    }
+
     /// Whether a rebuild's new image is building, not yet built.
     pub fn rebuilding(&self) -> bool {
         self.underway.get() && self.rebuild.get() == Rebuild::Building

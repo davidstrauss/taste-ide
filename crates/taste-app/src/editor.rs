@@ -259,6 +259,23 @@ pub enum Focused {
 
 /// The startup page's tab glyph and its key among the surfaces.
 const STARTUP_ICON: &str = "emblem-synchronizing-symbolic";
+/// A build's tab, built and waiting: the Environment Build log's hammer.
+const BUILD_ICON: &str = "taste-build-symbolic";
+/// A build's tab while it builds: the same hammer at work, a frame at a
+/// time, and how many ticks of [`HAMMER_TICK`] each frame is held — raised,
+/// a quick strike, sparks, and back up. A pinned tab is one 16 pixel
+/// glyph, and the spinner GTK draws there said only that something was
+/// loading (David, 2026-12-21: "Too subtle and generic. It should show
+/// some sort of build/construction icon and a sign it's working").
+const HAMMERING: [(&str, u32); 6] = [
+    ("taste-hammering-0-symbolic", 3),
+    ("taste-hammering-1-symbolic", 1),
+    ("taste-hammering-2-symbolic", 2),
+    ("taste-hammering-3-symbolic", 2),
+    ("taste-hammering-4-symbolic", 2),
+    ("taste-hammering-5-symbolic", 2),
+];
+const HAMMER_TICK: std::time::Duration = std::time::Duration::from_millis(70);
 /// One view mode of the selected tab, as the view bar offers it.
 struct ViewMode {
     label: String,
@@ -777,6 +794,9 @@ pub struct Editor {
     awaiting: RefCell<(Vec<PathBuf>, Option<PathBuf>)>,
     /// The tabs that are not files: logs and ports (see [`SurfaceEntry`]).
     surfaces: RefCell<HashMap<PathBuf, Rc<SurfaceEntry>>>,
+    /// The offered startup tabs whose hammer is swinging
+    /// ([`Self::swing_hammer`]), so a second offer does not start another.
+    hammering: RefCell<std::collections::HashSet<PathBuf>>,
     /// Each open task tab's Prompt Agent, by the tab's key, for a run's
     /// state to show or hide (`set_task_failed`).
     task_prompts: RefCell<HashMap<PathBuf, gtk::Button>>,
@@ -988,6 +1008,7 @@ impl Editor {
             restore_modes: RefCell::new(HashMap::new()),
             awaiting: RefCell::new((Vec::new(), None)),
             surfaces: RefCell::new(HashMap::new()),
+            hammering: RefCell::new(std::collections::HashSet::new()),
             task_prompts: RefCell::new(HashMap::new()),
             on_prompt_task: RefCell::new(None),
             on_prompt_agent: RefCell::new(None),
@@ -2855,7 +2876,7 @@ impl Editor {
                 tab.set_title("Environment");
                 tab.set_icon(Some(&gtk::gio::ThemedIcon::new(STARTUP_ICON)));
                 self.surfaces.borrow_mut().insert(
-                    key,
+                    key.clone(),
                     Rc::new(SurfaceEntry {
                         tab: tab.clone(),
                         env: env.clone(),
@@ -2867,7 +2888,22 @@ impl Editor {
         };
         tab.set_tooltip(page.offer_tooltip());
         let busy = page.holds_tab();
-        tab.set_loading(busy);
+        // A build's tab is the hammer, at work while it builds; anything
+        // else offered — a move getting ready — keeps the spinner.
+        match page.build_glyph() {
+            Some(true) => {
+                tab.set_loading(false);
+                self.swing_hammer(&key, &tab, &page);
+            }
+            Some(false) => {
+                tab.set_loading(false);
+                tab.set_icon(Some(&gtk::gio::ThemedIcon::new(BUILD_ICON)));
+            }
+            None => {
+                tab.set_loading(busy);
+                tab.set_icon(Some(&gtk::gio::ThemedIcon::new(STARTUP_ICON)));
+            }
+        }
         if tab.is_pinned() != busy {
             if let Some(view) = self.view_of(&tab) {
                 view.set_page_pinned(&tab, busy);
@@ -2880,6 +2916,49 @@ impl Editor {
         if failed && !tab.is_selected() {
             tab.set_needs_attention(true);
         }
+    }
+
+    /// The hammer on `tab` swung a frame at a time for as long as `page`
+    /// builds; the next offer sets whatever glyph comes after. One timer
+    /// per tab, and none once the tab or the page is gone.
+    fn swing_hammer(
+        self: &Rc<Self>,
+        key: &std::path::Path,
+        tab: &adw::TabPage,
+        page: &Rc<crate::startup::StartupPage>,
+    ) {
+        if !self.hammering.borrow_mut().insert(key.to_path_buf()) {
+            return;
+        }
+        tab.set_icon(Some(&gtk::gio::ThemedIcon::new(HAMMERING[0].0)));
+        let editor = Rc::downgrade(self);
+        let tab = tab.downgrade();
+        let page = Rc::downgrade(page);
+        let key = key.to_path_buf();
+        let (mut frame, mut held) = (0usize, 0u32);
+        glib::timeout_add_local(HAMMER_TICK, move || {
+            let (Some(editor), Some(tab), Some(page)) =
+                (editor.upgrade(), tab.upgrade(), page.upgrade())
+            else {
+                return glib::ControlFlow::Break;
+            };
+            let offered = editor
+                .surfaces
+                .borrow()
+                .get(&key)
+                .is_some_and(|s| s.tab == tab);
+            if !offered || page.build_glyph() != Some(true) {
+                editor.hammering.borrow_mut().remove(&key);
+                return glib::ControlFlow::Break;
+            }
+            held += 1;
+            if held >= HAMMERING[frame].1 {
+                held = 0;
+                frame = (frame + 1) % HAMMERING.len();
+                tab.set_icon(Some(&gtk::gio::ThemedIcon::new(HAMMERING[frame].0)));
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     /// The startup's tab selected, a start's or a move's offered one, as a
@@ -6786,9 +6865,19 @@ mod tests {
                 assert!(page.runs_on() || phase.starts_with("swapping"));
                 editor.offer_startup(&primary, page.clone());
                 let tab = offered(&editor).expect("offered");
+                let icon = tab
+                    .icon()
+                    .and_then(|i| gtk::prelude::Cast::downcast::<gtk::gio::ThemedIcon>(i).ok())
+                    .map(|i| i.names()[0].to_string())
+                    .unwrap_or_default();
+                let at_work = if phase.starts_with("built") {
+                    icon == super::BUILD_ICON
+                } else {
+                    icon.starts_with("taste-hammering-")
+                };
                 assert!(
-                    tab.is_pinned() && tab.is_loading(),
-                    "{phase}: pinned, so it has no close button, and spinning"
+                    tab.is_pinned() && !tab.is_loading() && at_work,
+                    "{phase}: pinned, so it has no close button, and the hammer ({icon})"
                 );
                 assert!(
                     editor.startup_tab.borrow().is_none(),
