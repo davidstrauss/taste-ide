@@ -243,6 +243,38 @@ pub struct CheckoutWalk {
 /// Symlinks are skipped — the build stages from a copy that refuses them
 /// anyway — and the depth is capped, because a `.devcontainer/` that goes
 /// four levels deep is not one this reads.
+/// Whether two directories hold the same files with the same bytes, and
+/// nothing else. A missing directory is the same only as another missing.
+fn same_tree(a: &Path, b: &Path) -> bool {
+    fn listing(dir: &Path) -> Option<Vec<(std::ffi::OsString, std::fs::FileType)>> {
+        let mut entries = std::fs::read_dir(dir)
+            .ok()?
+            .map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?))))
+            .collect::<std::io::Result<Vec<_>>>()
+            .ok()?;
+        entries.sort_by(|x, y| x.0.cmp(&y.0));
+        Some(entries)
+    }
+    let (Some(left), Some(right)) = (listing(a), listing(b)) else {
+        return !a.exists() && !b.exists();
+    };
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(&right)
+            .all(|((name, kind), (other, other_kind))| {
+                name == other
+                    && kind.is_dir() == other_kind.is_dir()
+                    && if kind.is_dir() {
+                        same_tree(&a.join(name), &b.join(name))
+                    } else {
+                        kind.is_file()
+                            && other_kind.is_file()
+                            && std::fs::read(a.join(name)).ok() == std::fs::read(b.join(name)).ok()
+                    }
+            })
+}
+
 fn mirror_tree(
     files: &taste_core::files::Files,
     from: &Path,
@@ -1099,6 +1131,10 @@ pub struct Supervisor {
     /// A recheck the watch has asked for and not yet run: several events
     /// in a burst make one recheck.
     recheck_pending: Arc<AtomicBool>,
+    /// Held while the config mirror is refreshed (`refresh_config_mirror`)
+    /// and while a build's staging copies out of it, so a build never
+    /// stages a mirror half replaced.
+    config_mirror: Mutex<()>,
     /// A ref moved in the checkout in the VM — a commit, by whoever made
     /// it — and a snapshot is due once the writes settle.
     snapshot_pending: Arc<AtomicBool>,
@@ -1410,6 +1446,7 @@ impl Supervisor {
             remote_watch: Mutex::new(None),
             panes_watching: Arc::new(AtomicBool::new(env_is_primary)),
             recheck_pending: Arc::new(AtomicBool::new(false)),
+            config_mirror: Mutex::new(()),
             snapshot_pending: Arc::new(AtomicBool::new(false)),
             folder_changes: Arc::new(AtomicU64::new(0)),
             folder_settled: Arc::new(AtomicU64::new(u64::MAX)),
@@ -2178,6 +2215,12 @@ impl Supervisor {
             return Ok(());
         }
         let mirror = self.config_root();
+        // Fetched beside the mirror, never into it: the reads go over the
+        // network, and a mirror deleted and refilled in place was, for
+        // as long as they took, a config missing or half there to every
+        // reader — a build's staging among them, which failed and left
+        // the project's environment unbuilt (2026-12-21).
+        let next = mirror.with_file_name("config.next");
         let root = self.checkout().path().to_path_buf();
         self.with_files(|files| -> Result<()> {
             // Not connected yet — the VM still coming up — reads as a
@@ -2185,26 +2228,29 @@ impl Supervisor {
             if !files.is_connected() {
                 bail!("{}", files.describe());
             }
-            let _ = std::fs::remove_dir_all(&mirror);
-            std::fs::create_dir_all(&mirror)
-                .with_context(|| format!("creating the config mirror {}", mirror.display()))?;
+            // One refresh at a time, and no staging while one runs: a
+            // build waits for the mirror to be whole, then copies it.
+            let _mirror = self.config_mirror.lock().unwrap();
+            let _ = std::fs::remove_dir_all(&next);
+            std::fs::create_dir_all(&next)
+                .with_context(|| format!("creating the config mirror {}", next.display()))?;
             let single = root.join(".devcontainer.json");
             if files.is_file(&single) {
-                std::fs::write(mirror.join(".devcontainer.json"), files.read(&single)?)?;
+                std::fs::write(next.join(".devcontainer.json"), files.read(&single)?)?;
             }
             let dir = root.join(".devcontainer");
             if files.is_dir(&dir) {
-                mirror_tree(files, &dir, &mirror.join(".devcontainer"), 0)?;
+                mirror_tree(files, &dir, &next.join(".devcontainer"), 0)?;
             }
             // A Compose config's files, wherever in the checkout they are:
             // `../docker-compose.yml` at the repository's root is common,
             // and what is not copied here neither hashes nor validates.
-            if let Ok(Some(config)) = DevcontainerConfig::discover(&mirror) {
+            if let Ok(Some(config)) = DevcontainerConfig::discover(&next) {
                 for file in config.compose_files() {
-                    let Ok(relative) = file.strip_prefix(&mirror) else {
+                    let Ok(relative) = file.strip_prefix(&next) else {
                         continue;
                     };
-                    let copy = mirror.join(relative);
+                    let copy = next.join(relative);
                     if copy.exists() {
                         continue;
                     }
@@ -2216,6 +2262,23 @@ impl Supervisor {
                     }
                 }
             }
+            // The same files as before, which is nearly every recheck:
+            // nothing changes under anyone.
+            if same_tree(&next, &mirror) {
+                let _ = std::fs::remove_dir_all(&next);
+                return Ok(());
+            }
+            let old = mirror.with_file_name("config.old");
+            let _ = std::fs::remove_dir_all(&old);
+            if mirror.exists() {
+                std::fs::rename(&mirror, &old).with_context(|| {
+                    format!("setting the config mirror {} aside", mirror.display())
+                })?;
+            }
+            std::fs::rename(&next, &mirror).with_context(|| {
+                format!("putting the config mirror {} in place", mirror.display())
+            })?;
+            let _ = std::fs::remove_dir_all(&old);
             Ok(())
         })
     }
@@ -2903,6 +2966,12 @@ impl Supervisor {
             self.say_beside(taste_core::event::BesidePhase::Offline { line });
             return;
         }
+        // Said where the build's own lines are: a failure before podman
+        // ran — the staging, an image tag — once left the log ending on
+        // the step before it, as though the build were still going.
+        self.log(format!(
+            "the build beside the running container ended without an image: {error:#}"
+        ));
         let reason = beside_reason(&format!("{error:#}"));
         // The page quotes the reason this failure was remembered with,
         // which carries podman's own `Error:` line, where there is one; an
@@ -6484,7 +6553,10 @@ impl Supervisor {
                 "copying the build files from {}",
                 config.build_context().display()
             ));
-            let staged = stage_build_context(&config.build_context(), name)?;
+            let staged = {
+                let _mirror = self.config_mirror.lock().unwrap();
+                stage_build_context(&config.build_context(), name)
+            }?;
             let staged_dockerfile = dockerfile
                 .file_name()
                 .map(|f| staged.join(f))
@@ -10195,6 +10267,35 @@ mod tests {
         let reason = resolved.reason.expect("a refusal is worth explaining");
         assert!(reason.contains("refused"), "{reason}");
         assert!(reason.contains("security-opt"), "{reason}");
+    }
+
+    /// A refetched config mirror is swapped in only when it differs from
+    /// the one in place: any file's bytes, a file more or less, a file
+    /// turned folder.
+    #[test]
+    fn a_mirror_is_the_same_only_when_every_file_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        for side in [&a, &b] {
+            std::fs::create_dir_all(side.join(".devcontainer/sub")).unwrap();
+            std::fs::write(side.join(".devcontainer/devcontainer.json"), "{}").unwrap();
+            std::fs::write(side.join(".devcontainer/sub/x"), "x").unwrap();
+        }
+        assert!(same_tree(&a, &b));
+        std::fs::write(b.join(".devcontainer/sub/x"), "y").unwrap();
+        assert!(!same_tree(&a, &b), "a file's bytes");
+        std::fs::write(b.join(".devcontainer/sub/x"), "x").unwrap();
+        std::fs::write(b.join(".devcontainer/Containerfile"), "FROM x").unwrap();
+        assert!(!same_tree(&a, &b), "a file more");
+        std::fs::remove_file(b.join(".devcontainer/Containerfile")).unwrap();
+        std::fs::remove_file(b.join(".devcontainer/sub/x")).unwrap();
+        std::fs::create_dir(b.join(".devcontainer/sub/x")).unwrap();
+        assert!(!same_tree(&a, &b), "a file turned folder");
+        assert!(!same_tree(&a, &dir.path().join("missing")));
+        assert!(same_tree(
+            &dir.path().join("missing"),
+            &dir.path().join("gone")
+        ));
     }
 
     /// While its VM's files service is still connecting, an environment's

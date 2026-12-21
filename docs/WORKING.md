@@ -776,12 +776,15 @@ is down for the whole of a build is to be named here when found.
   set it says so in one line, with Show Build (`Editor::select_startup`)
   and no Prompt Agent (David, 2026-12-21: "At most, the safe mode banner
   during a build should show the highest-level summary of rebuild status
-  and a button to focus the tab"). Next in this stream: the config
-  mirror's rewrite and the build's staging copy race (the mirror is
-  deleted and refetched under a staging read, which fails unlogged and
-  leaves the banner on Ready), and one published lifecycle state per
-  environment that the banner, the startup tab, and the row all draw
-  from, every build ending succeeded or failed.
+  and a button to focus the tab"). Next in this stream: one published
+  lifecycle state per environment that the banner, the startup tab, and
+  the row all draw from, every build ending succeeded or failed.
+- A remote checkout's config mirror is fetched beside itself and swapped
+  in only when it differs (`refresh_config_mirror`, `same_tree`), under
+  the lock a build's staging takes (`config_mirror`). It was deleted and
+  refetched in place on every recheck, and a build staged in that window
+  failed before podman ran, unlogged, leaving power-manager's banner on
+  Ready (2026-12-21); a failed build beside now logs why.
 
 ## Agents hold their credential, and their host stands in for the window
 
