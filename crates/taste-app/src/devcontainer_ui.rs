@@ -49,6 +49,8 @@ const TOUCH_WINDOW_SECS: u64 = 30;
 enum ButtonAction {
     Reload,
     ViewLog,
+    /// Bring the build's own tab forward, where its steps and log are.
+    ShowBuild,
     CreateConfig,
     /// Send what is in the entry (or "yes") to the question being asked.
     Answer,
@@ -66,6 +68,9 @@ enum ButtonAction {
 enum BaselineFace {
     /// A usable config nobody has built into yet.
     Ready,
+    /// A usable config building beside the baseline, which it replaces
+    /// once built.
+    Building,
     /// The config's image would not build or pull.
     BuildFailed,
     /// The config was refused or could not be read.
@@ -98,6 +103,9 @@ pub struct DevcontainerBanner {
     /// Where Prompt Agent sends its text and the log it attaches: Dispatch,
     /// aimed at the primary's chat, wired by the window once both exist.
     on_prompt_agent: RefCell<Option<Rc<dyn Fn(String, Option<String>)>>>,
+    /// Where Show Build goes: the primary's startup tab put in front, wired
+    /// by the window; `false` when there is no tab to put there.
+    on_show_build: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     /// Where a passphrase or PIN is typed, hidden; and where a username
     /// is, in the clear. One shown at a time, and neither outside a question.
     secret: gtk::PasswordEntry,
@@ -224,6 +232,7 @@ impl DevcontainerBanner {
             secondary: secondary.clone(),
             secondary_action: Cell::new(ButtonAction::PromptAgent),
             on_prompt_agent: RefCell::new(None),
+            on_show_build: RefCell::new(None),
             secret: secret.clone(),
             text: text.clone(),
             supervisor,
@@ -307,6 +316,18 @@ impl DevcontainerBanner {
                 ButtonAction::ViewLog => {
                     this.events.publish(taste_core::Event::ShowDevcontainerLog);
                 }
+                ButtonAction::ShowBuild => {
+                    let shown = this
+                        .on_show_build
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|show| show());
+                    // No tab to bring forward: the log is the build's
+                    // other record.
+                    if !shown {
+                        this.events.publish(taste_core::Event::ShowDevcontainerLog);
+                    }
+                }
                 ButtonAction::CreateConfig => {
                     this.events
                         .publish(taste_core::Event::CreateDevcontainerConfig);
@@ -332,6 +353,11 @@ impl DevcontainerBanner {
     /// using the same path that Dispatch goes when it goes to chat").
     pub fn set_on_prompt_agent(&self, send: impl Fn(String, Option<String>) + 'static) {
         *self.on_prompt_agent.borrow_mut() = Some(Rc::new(send));
+    }
+
+    /// Where Show Build puts the build's tab in front.
+    pub fn set_on_show_build(&self, show: impl Fn() -> bool + 'static) {
+        *self.on_show_build.borrow_mut() = Some(Rc::new(show));
     }
 
     fn set_secondary(&self, label: Option<&str>, action: ButtonAction) {
@@ -601,6 +627,14 @@ impl DevcontainerBanner {
         reason: Option<&str>,
     ) -> BaselineFace {
         match (resolved, reason) {
+            // Already on its way: asking for a rebuild of what is being
+            // built read as the IDE not knowing what it was doing (David,
+            // 2026-12-21: "This is being dumb again").
+            (taste_core::ConfigAuthority::Project, _)
+                if self.supervisor.building_beside().is_some() =>
+            {
+                BaselineFace::Building
+            }
             (taste_core::ConfigAuthority::Project, _) => BaselineFace::Ready,
             (taste_core::ConfigAuthority::Baseline, Some(_)) if self.supervisor.build_failed() => {
                 BaselineFace::BuildFailed
@@ -624,6 +658,19 @@ impl DevcontainerBanner {
                 );
                 self.action.set(ButtonAction::Reload);
                 self.set_button(Some("Rebuild"));
+                self.set_secondary(None, ButtonAction::PromptAgent);
+            }
+            BaselineFace::Building => {
+                self.set_face("system-run-symbolic", false);
+                // The summary and the way to the build, and nothing else:
+                // its steps and log are on its tab, and nothing is broken
+                // to ask an agent about (David, 2026-12-21: "At most, the
+                // safe mode banner during a build should show the
+                // highest-level summary of rebuild status and a button to
+                // focus the tab").
+                self.set_title("Safe mode — building the project's environment");
+                self.action.set(ButtonAction::ShowBuild);
+                self.set_button(Some("Show Build"));
                 self.set_secondary(None, ButtonAction::PromptAgent);
             }
             BaselineFace::BuildFailed => {
@@ -671,9 +718,24 @@ impl DevcontainerBanner {
                 AskKind::Notice,
             ),
             "ready" => self.show_baseline_face(BaselineFace::Ready),
+            "building" => self.show_baseline_face(BaselineFace::Building),
             "failed" => self.show_baseline_face(BaselineFace::BuildFailed),
             "passed" => self.show_baseline_face(BaselineFace::ConfigRefused),
             _ => self.show_baseline_face(BaselineFace::NoConfig),
+        }
+    }
+
+    /// A build beside the baseline began, moved on, or ended, which the
+    /// state does not say: it stays `Running` until the swap.
+    pub fn on_build_beside(self: &Rc<Self>) {
+        if self.posed.get() || self.question.borrow().is_some() {
+            return;
+        }
+        if matches!(
+            self.supervisor.state(),
+            taste_devcontainer::SupervisorState::Running { .. }
+        ) {
+            self.sync_running();
         }
     }
 

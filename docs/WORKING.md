@@ -771,6 +771,17 @@ is down for the whole of a build is to be named here when found.
   Still to do, by likely gain: the adoption and probe beside the files
   service, node, and placement chain rather than after it; the probe's
   execs in one; and a remembered answer per container instance.
+- The safe-mode banner no longer offers a Rebuild of what is already
+  building beside the baseline: while `Supervisor::building_beside` is
+  set it says so in one line, with Show Build (`Editor::select_startup`)
+  and no Prompt Agent (David, 2026-12-21: "At most, the safe mode banner
+  during a build should show the highest-level summary of rebuild status
+  and a button to focus the tab"). Next in this stream: the config
+  mirror's rewrite and the build's staging copy race (the mirror is
+  deleted and refetched under a staging read, which fails unlogged and
+  leaves the banner on Ready), and one published lifecycle state per
+  environment that the banner, the startup tab, and the row all draw
+  from, every build ending succeeded or failed.
 
 ## Agents hold their credential, and their host stands in for the window
 

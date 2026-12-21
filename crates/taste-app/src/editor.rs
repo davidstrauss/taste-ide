@@ -2883,17 +2883,20 @@ impl Editor {
     }
 
     /// The startup's tab selected, a start's or a move's offered one, as a
-    /// click on it does: the probe's way to see the page.
-    #[doc(hidden)]
-    pub fn select_startup_for_probe(&self, env: &taste_core::environment::EnvironmentId) {
+    /// click on it does; `false` when `env` has no such tab.
+    pub fn select_startup(&self, env: &taste_core::environment::EnvironmentId) -> bool {
         let tab = self.startup_tab.borrow().clone().or_else(|| {
             self.surfaces
                 .borrow()
                 .get(&offered_startup_key(env))
                 .map(|s| s.tab.clone())
         });
-        if let Some(tab) = tab {
-            self.tabs().set_selected_page(&tab);
+        match tab {
+            Some(tab) => {
+                self.tabs().set_selected_page(&tab);
+                true
+            }
+            None => false,
         }
     }
 

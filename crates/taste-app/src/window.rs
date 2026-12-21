@@ -1771,7 +1771,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         if open {
             let editor = editor.clone();
             glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
-                editor.select_startup_for_probe(&primary);
+                editor.select_startup(&primary);
             });
         }
     }
@@ -1838,6 +1838,12 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                 prompt,
                 log.map(|log| ("environment-build.log".to_string(), log)),
             )
+        });
+    }
+    {
+        let editor = editor.clone();
+        banner.set_on_show_build(move || {
+            editor.select_startup(&taste_core::environment::EnvironmentId::primary())
         });
     }
     {
@@ -4760,6 +4766,9 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
                         }
                     }
                     Event::BuildBeside { env, phase } => {
+                        if env == primary_env {
+                            banner.on_build_beside();
+                        }
                         // A rebuild while the environment runs on: its page
                         // offered and pinned until the rebuild ends, never
                         // put in front. Not under a probe, which poses it.

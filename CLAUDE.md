@@ -482,8 +482,9 @@ asks with `mediation: "conditional"`);
 its failed requests, error statuses and script errors — on a spec of its
 own, since the tool reads ports from a resolved config a probe never has
 (`PortPage::check`; serve something on the port first);
-`TASTE_PROBE_BANNER=ready` (or `failed`, `passed`, `none`) poses the
-safe-mode banner's running-baseline face;
+`TASTE_PROBE_BANNER=ready` (or `building` — the project's config
+building beside the baseline, which it replaces once built —, `failed`,
+`passed`, `none`) poses the safe-mode banner's running-baseline face;
 `TASTE_PROBE_STARTUP=vm` (its ring and time left against the last
 boot; or `full` — the host with no room for the workspace's VM, the reconcile waiting on other projects' VMs, each with when it is stopped and its Stop Now (`Event::RoomWait`) —, `full-failed` — the refusal left when nothing else holds the room —, `image` — the guest image fetching inside
 the VM's bring-up, its rate's time left —, `verify` — the unpacked image's digest check partway,
