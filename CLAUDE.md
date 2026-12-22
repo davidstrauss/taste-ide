@@ -809,6 +809,15 @@ to.
   back); its `GUIDANCE_REVISION` is the high-water mark a conversation
   briefed under an older one is caught up to before its next prompt, and a
   test fails until the revision is raised with the text.
+- **One keeper, always wrapping the agents; never a switch at close.** The
+  keeper is every agent's client whether or not a window is open, and the
+  window is a client of the keeper that comes and goes (David, 2026-12-22,
+  having said it before: "I don't want a switch to the keeper when the IDE
+  closes. I want a keeper that always wraps the agent/loop and gracefully
+  handles the IDE being present or not"). The code is not there yet: the
+  window still serves agents itself and hands over at close. Don't extend
+  the handover, and don't design it back in; the plan is
+  docs/spikes/one-keeper.md.
 - **Supervision happens at the orchestrator level.** David works from the
   coordinator's chat by preference rather than habit (2026-09-13: "I
   mostly want to mostly work at the orchestrator/supervisor level"), so

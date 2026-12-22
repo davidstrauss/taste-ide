@@ -1,5 +1,13 @@
 # Spike: running the fleet from a phone
 
+**2026-12-22:** the keeper is to wrap the agents all the time
+([one-keeper.md](one-keeper.md)), and Path B's page is then one more client
+of it. A worked example of the same shape is thel's phone page
+(github.com/joaquimrocha/thel, branch `new-features`, docs/phone.md): it
+listens on the machine's Tailscale addresses only, accepts only the
+computer's owner by `tailscale whois`, and links each device once by QR code,
+with a passkey over HTTPS.
+
 David, 2026-12-02, asking for Remote Control in Claude Code (the main one, not
 Custom), on by default with a way to turn it off; and, once it turned out
 the IDE's auth rules it out: "Maybe we need our own remote control system."

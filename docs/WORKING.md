@@ -807,34 +807,27 @@ is down for the whole of a build is to be named here when found.
   (David, 2026-12-21: "Too subtle and generic"). A move getting ready
   keeps the spinner.
 
-## Agents hold their credential, and their host stands in for the window
+## One keeper, always wrapping the agents
 
-**Approved, 2026-12-13; ready to build once the open questions are
-answered.** The design is docs/spikes/always-served.md (ROADMAP → "Agents
-hold their project's credential, and outlive the window"). Claude Code
-agents get the project's own credential from `anthropic.json` and reach
-Anthropic themselves; the agent host in each container answers what lives
-there (terminals, `ide_exec` builds, and, with no window, file reads and
-writes and settled permissions), forwards the rest to an attached window,
-and logs what it stood in for. The keeper, the close's handover, the
-open's stand-down, the Anthropic route of the auth proxy, and
-`placeholders.json` go, in six batches; the first only stops the close
-waiting for the keeper. Its open questions are David's, and the batches
-that depend on one say which.
+**The shape is David's (2026-12-22); nothing is built yet.** The design is
+docs/spikes/one-keeper.md. The keeper becomes every agent's only client,
+with a window open or not, and the window becomes a client of the keeper.
+The handover at close, the stand-down at open, the standby, and the window's
+own auth proxy, MCP server, and environment channels go, in one batch. This
+replaces the stream that was to remove the keeper
+(docs/spikes/always-served.md).
 
-**Touching, once it starts:** `crates/taste-serve` (`keeper.rs`, `keep.rs`,
-and `queue.rs` go; `permission.rs` gains fixtures the host is held to),
-`crates/taste-devcontainer/src/channel.rs` (the host), `crates/taste-acp`
-(`authproxy.rs`, `relocate.rs`, `terminal.rs`, `session.rs`),
-`crates/taste-authproxy` (down to the custom route), `crates/taste-mcp`
-(`exec.rs`, the detached mode), and `crates/taste-app` (`window.rs`'s
-close and open, `chat.rs`'s usage and kept records, `console.rs`'s pool).
+**Touching, once it starts:** `crates/taste-serve` (all of it),
+`crates/taste-acp` (`session.rs`, `authproxy.rs`, `relocate.rs`),
+`crates/taste-mcp` (the detached mode), `crates/taste-devcontainer/src/
+channel.rs`, and `crates/taste-app` (`window.rs`'s close and open, `chat.rs`,
+`chats.rs`, and `main.rs`'s stand-down).
 
-**For the others:** do not build on the keeper, its queue, or the
-Anthropic route's placeholders, all of which this removes; anything new an
-agent reaches the IDE by goes through the agent host, which will answer
-for it while no window is attached, so say here what it needs from the
-host. Nothing is built yet.
+**For the others:** the keeper stays, so building on it is right again;
+building on the handover is not. Keep what a chat does with its agent behind
+`AgentClient`'s `Command`s and `SessionEvent`s, which are what will cross a
+socket: no new live handle in either, and nothing that reaches the session
+another way.
 
 ## Messages sent during a turn are steered into it
 

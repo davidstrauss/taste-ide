@@ -1,5 +1,9 @@
 # Design: an agent keeps working through an IDE restart
 
+**The handover between the window and the keeper (phase 5) is to be
+replaced** by one keeper that is always the agents' client: see
+[one-keeper.md](one-keeper.md) (David, 2026-12-22).
+
 David, 2026-12-02: "I explicitly want to allow an agent to continue working
 and builds to continue running through an IDE restart. The replacement IDE
 can re-inject/update/restart things as necessary after it's up." And: "Since

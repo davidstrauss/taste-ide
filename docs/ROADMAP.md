@@ -247,6 +247,14 @@ If A proves frictional in practice, C is the principled retreat, not B.
 Do not ship C without settling the trust question explicitly — it is a
 design change, not a fix.
 
+## One keeper, always wrapping the agents (David, 2026-12-22)
+
+"I want a keeper that always wraps the agent/loop and gracefully handles the
+IDE being present or not." The design is
+[spikes/one-keeper.md](spikes/one-keeper.md). It replaces what the entry
+below says of an always-on proxy in the VM and of there being no host-side
+process; where the credential lives is its first open question.
+
 ## Agents hold their project's credential, and outlive the window (approved 2026-12-13)
 
 David, 2026-12-13: "I mostly want long-running stuff to keep going and
