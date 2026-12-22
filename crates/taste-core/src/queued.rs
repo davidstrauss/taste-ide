@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 /// The most characters of the agent's own words a note quotes.
 pub const QUOTE_CHARS: usize = 120;
 
@@ -25,7 +27,7 @@ const OPEN: &str = "[Queued for ";
 
 /// Where in the conversation a queued message was written: the last thing
 /// the user could see.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reference {
     /// The agent's message being streamed then, as far as it had got.
     Writing(String),

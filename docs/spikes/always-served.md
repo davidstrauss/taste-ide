@@ -1,10 +1,10 @@
 # Design: agents hold their credential, and a proxy in the VM stands in for the window
 
-**Superseded in part, 2026-12-22, by [one-keeper.md](one-keeper.md):** the
-keeper stays, and wraps the agents all the time, with a window or without.
-What this says of removing it is not to be built. Agents holding their
-credential (batch 2) and Claude Code's Remote Control (batch 6) wait on that
-design's first open question.
+**Superseded, 2026-12-22, by [one-keeper.md](one-keeper.md):** the keeper
+stays, and wraps the agents all the time, with a window or without, and the
+credential stays in it. What this says of removing the keeper, of agents
+holding their credential (batch 2), and of Claude Code's Remote Control (batch
+6) is not to be built; a phone reaches the keeper over Tailscale instead.
 
 **Status: approved, 2026-12-13** (docs/ROADMAP.md → "Agents hold their
 project's credential, and outlive the window"). This is the plan of record.

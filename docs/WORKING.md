@@ -809,7 +809,9 @@ is down for the whole of a build is to be named here when found.
 
 ## One keeper, always wrapping the agents
 
-**The shape is David's (2026-12-22); nothing is built yet.** The design is
+**Approved (2026-12-22), all four batches; batch 1 is in** (`taste_acp::
+remote`: a hub that owns a session and an `AgentClient` over a socket, used by
+nothing yet). Batch 2, the change-over, is next. The design is
 docs/spikes/one-keeper.md. The keeper becomes every agent's only client,
 with a window open or not, and the window becomes a client of the keeper.
 The handover at close, the stand-down at open, the standby, and the window's
@@ -817,8 +819,8 @@ own auth proxy, MCP server, and environment channels go, in one batch. This
 replaces the stream that was to remove the keeper
 (docs/spikes/always-served.md).
 
-**Touching, once it starts:** `crates/taste-serve` (all of it),
-`crates/taste-acp` (`session.rs`, `authproxy.rs`, `relocate.rs`),
+**Touching:** `crates/taste-serve` (all of it),
+`crates/taste-acp` (`remote.rs`, `count.rs`, `session.rs`, `authproxy.rs`, `relocate.rs`),
 `crates/taste-mcp` (the detached mode), `crates/taste-devcontainer/src/
 channel.rs`, and `crates/taste-app` (`window.rs`'s close and open, `chat.rs`,
 `chats.rs`, and `main.rs`'s stand-down).
@@ -827,7 +829,8 @@ channel.rs`, and `crates/taste-app` (`window.rs`'s close and open, `chat.rs`,
 building on the handover is not. Keep what a chat does with its agent behind
 `AgentClient`'s `Command`s and `SessionEvent`s, which are what will cross a
 socket: no new live handle in either, and nothing that reaches the session
-another way.
+another way. A new variant of either needs its wire form in `remote.rs`, which
+the compiler says for an event and a command alike.
 
 ## Messages sent during a turn are steered into it
 

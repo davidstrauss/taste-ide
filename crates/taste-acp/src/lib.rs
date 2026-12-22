@@ -26,10 +26,12 @@
 
 pub mod aim;
 pub mod authproxy;
+mod count;
 pub mod escape;
 mod hosted;
 pub mod registry;
 pub mod relocate;
+pub mod remote;
 pub mod sandbox;
 pub mod session;
 pub mod terminal;

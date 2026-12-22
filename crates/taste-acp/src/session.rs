@@ -227,10 +227,60 @@ pub struct AgentClient {
     /// the client detaches and leaves the agent working; [`Self::stop`]
     /// ends it.
     hosted: Option<crate::hosted::HostedHandle>,
-    /// Whether the agent said, in its `initialize`, that it takes a message
-    /// into a running turn ([`advertises_steering`]); set once that answer
-    /// is in.
-    steering: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the session says of itself as it goes.
+    live: std::sync::Arc<Live>,
+    /// The session runs in the keeper, and this is a connection to it
+    /// ([`crate::remote`]).
+    remote: Option<RemoteHandle>,
+}
+
+/// What a session says of itself as it goes, read by its client at any
+/// moment.
+#[derive(Default)]
+pub(crate) struct Live {
+    /// Whether the agent takes a message into a running turn
+    /// ([`advertises_steering`]); set once its `initialize` is answered.
+    pub steers: std::sync::atomic::AtomicBool,
+    /// When the running turn began, in milliseconds since the epoch; 0
+    /// between turns. Cleared before the turn's end is said.
+    pub turn: std::sync::atomic::AtomicU64,
+    /// How far the agent has got.
+    pub count: tracing_mutex::stdsync::Mutex<crate::count::Counter>,
+}
+
+impl Live {
+    fn count(&self) -> tracing_mutex::stdsync::MutexGuard<'_, crate::count::Counter> {
+        self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A turn under way, in [`Live::turn`] for as long as this lives. Its end
+/// ends the message being written.
+struct TurnUnderWay<'a>(&'a Live);
+
+impl<'a> TurnUnderWay<'a> {
+    fn begin(live: &'a Live) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |since| since.as_millis() as u64);
+        live.turn.store(now, std::sync::atomic::Ordering::SeqCst);
+        Self(live)
+    }
+}
+
+impl Drop for TurnUnderWay<'_> {
+    fn drop(&mut self) {
+        self.0.count().message_over();
+        self.0.turn.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// What a client of a session in another process keeps beside its channels.
+pub(crate) struct RemoteHandle {
+    /// [`AgentClient::hosted`], as the session's own process says it.
+    pub hosted: bool,
+    /// [`AgentClient::stop`], sent there.
+    pub stop: Box<dyn Fn() + Send + Sync>,
 }
 
 /// A session's terminals do not outlive it.
@@ -298,7 +348,26 @@ impl From<String> for Restore {
 }
 
 impl AgentClient {
-    fn send(&self, command: Command) -> Result<()> {
+    /// A client of a session that runs elsewhere, over its channels.
+    pub(crate) fn remote(
+        spec: AgentSpec,
+        commands: async_channel::Sender<Command>,
+        events: async_channel::Receiver<SessionEvent>,
+        live: std::sync::Arc<Live>,
+        remote: RemoteHandle,
+    ) -> Self {
+        Self {
+            spec,
+            commands,
+            events,
+            terminals: None,
+            hosted: None,
+            live,
+            remote: Some(remote),
+        }
+    }
+
+    pub(crate) fn send(&self, command: Command) -> Result<()> {
         self.commands
             .try_send(command)
             .map_err(|_| anyhow::anyhow!("agent connection is closed"))
@@ -382,6 +451,9 @@ impl AgentClient {
     /// client alone detaches and leaves it running. Nothing for an agent
     /// the IDE runs itself, which ends with its client.
     pub fn stop(&self) {
+        if let Some(remote) = &self.remote {
+            (remote.stop)();
+        }
         if let Some(hosted) = &self.hosted {
             hosted.stop();
         }
@@ -389,7 +461,7 @@ impl AgentClient {
 
     /// Whether the agent runs under its container's agent host.
     pub fn hosted(&self) -> bool {
-        self.hosted.is_some()
+        self.hosted.is_some() || self.remote.as_ref().is_some_and(|remote| remote.hosted)
     }
 
     /// Whether a prompt sent while a turn runs goes into that turn, which
@@ -398,7 +470,21 @@ impl AgentClient {
     /// ([`advertises_steering`]), as the pinned Claude Code adapter does.
     /// False until the agent's `initialize` is answered.
     pub fn steers(&self) -> bool {
-        self.steering.load(std::sync::atomic::Ordering::Relaxed)
+        self.live.steers.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// When the turn under way began, in milliseconds since the epoch; none
+    /// between turns.
+    pub fn turn_since(&self) -> Option<u64> {
+        match self.live.turn.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => None,
+            since => Some(since),
+        }
+    }
+
+    /// The session's count of the agent's messages and steps.
+    pub(crate) fn progress(&self) -> taste_core::queued::Progress {
+        self.live.count().progress().clone()
     }
 
     /// Cancel the in-flight turn (no-op when idle).
@@ -741,8 +827,8 @@ impl AgentClient {
     ) -> Self {
         let (command_tx, command_rx) = async_channel::unbounded::<Command>();
         let (event_tx, event_rx) = async_channel::unbounded::<SessionEvent>();
-        let steering: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
-        let steering_for_session = steering.clone();
+        let live: std::sync::Arc<Live> = Default::default();
+        let live_for_session = live.clone();
         // Why a hosted agent's session ended, when the host said: its exit,
         // or the host gone. Said in `Closed` in place of the transport's
         // own reading.
@@ -802,6 +888,7 @@ impl AgentClient {
         let exit_for_close = hosted_exit.clone();
 
         let events_for_notify = event_tx.clone();
+        let live_for_notify = live.clone();
         // Weak, so the session still ends when the UI drops its client: a
         // turn the host began is followed through the command loop.
         let commands_for_notify = command_tx.downgrade();
@@ -946,6 +1033,7 @@ impl AgentClient {
                         let began = notification.meta.as_ref().and_then(|meta| {
                             meta.get(taste_core::agent_host::TURN_BEGAN_META)?.as_u64()
                         });
+                        live_for_notify.count().hear(&notification.update);
                         let _ = events_for_notify
                             .send(SessionEvent::Update(notification.update, numbered))
                             .await;
@@ -1181,7 +1269,7 @@ impl AgentClient {
                         serves_terminals,
                         hosting,
                         hosted_exit,
-                        steering_for_session,
+                        live_for_session,
                     )
                     .await
                 })
@@ -1210,7 +1298,8 @@ impl AgentClient {
             events: event_rx,
             terminals,
             hosted,
-            steering,
+            live,
+            remote: None,
         }
     }
 }
@@ -1358,7 +1447,7 @@ async fn run_session(
     serves_terminals: bool,
     hosting: Option<crate::hosted::HostedSession>,
     hosted_exit: std::sync::Arc<tracing_mutex::stdsync::Mutex<Option<String>>>,
-    steering: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    live: std::sync::Arc<Live>,
 ) -> Result<(), agent_client_protocol::Error> {
     // Under the agent host: attached to an agent already running, the
     // session takes its `initialize` and its session from the host and is
@@ -1380,7 +1469,7 @@ async fn run_session(
                     command_rx,
                     event_tx,
                     (cwd, mcp_bridge),
-                    &steering,
+                    &live,
                 )
                 .await;
             }
@@ -1472,7 +1561,8 @@ async fn run_session(
         }
     };
     let steers = advertises_steering(&init);
-    steering.store(steers, std::sync::atomic::Ordering::Relaxed);
+    live.steers
+        .store(steers, std::sync::atomic::Ordering::Relaxed);
     let auth_methods = init.auth_methods;
     let can_load = init.agent_capabilities.load_session;
     let can_resume = init
@@ -1485,6 +1575,7 @@ async fn run_session(
         mcp_bridge: mcp_bridge.clone(),
         can_resume,
         steers,
+        live: live.clone(),
     };
     // Commands that arrive before the session exists (the user's first
     // prompt racing the sign-in round-trip) are deferred, never dropped.
@@ -1649,7 +1740,7 @@ async fn attach_session(
     command_rx: async_channel::Receiver<Command>,
     event_tx: async_channel::Sender<SessionEvent>,
     (cwd, mcp_bridge): (PathBuf, Option<(String, Vec<String>)>),
-    steering: &std::sync::atomic::AtomicBool,
+    live: &std::sync::Arc<Live>,
 ) -> Result<(), agent_client_protocol::Error> {
     let wanted = resume_session.map(|restore| restore.session);
     let Some(session) = answer
@@ -1672,7 +1763,8 @@ async fn attach_session(
     // `initialize` says whether it can, and whether it steers — the same
     // answer the window that started it was given, kept by the host.
     let steers = init.as_ref().is_some_and(advertises_steering);
-    steering.store(steers, std::sync::atomic::Ordering::Relaxed);
+    live.steers
+        .store(steers, std::sync::atomic::Ordering::Relaxed);
     let revive = Revive {
         cwd,
         mcp_bridge,
@@ -1683,6 +1775,7 @@ async fn attach_session(
                 .is_some()
         }),
         steers,
+        live: live.clone(),
     };
     let auth_methods = init.map(|init| init.auth_methods).unwrap_or_default();
     let modes = session
@@ -1887,7 +1980,7 @@ async fn serve_commands(
                         &command_rx,
                         &event_tx,
                         &auth_methods,
-                        revive.steers,
+                        revive,
                     )
                     .await?
                     {
@@ -2085,7 +2178,7 @@ async fn follow_host_turn(
         command_rx,
         event_tx,
         auth_methods,
-        revive.steers,
+        revive,
     )
     .await?
     {
@@ -2127,6 +2220,7 @@ struct Revive {
     mcp_bridge: Option<(String, Vec<String>)>,
     can_resume: bool,
     steers: bool,
+    live: std::sync::Arc<Live>,
 }
 
 /// Whether `error`, answering a prompt, says the agent no longer holds
@@ -2411,9 +2505,10 @@ async fn drive_turn(
     command_rx: &async_channel::Receiver<Command>,
     event_tx: &async_channel::Sender<SessionEvent>,
     auth_methods: &[AuthMethod],
-    steers: bool,
+    revive: &Revive,
 ) -> Result<Turned, agent_client_protocol::Error> {
     use futures::StreamExt as _;
+    let _under_way = TurnUnderWay::begin(&revive.live);
     let mut steering = Steering::default();
     // Keep serving Cancel while the turn runs; the prompt then resolves
     // with StopReason::Cancelled on its own.
@@ -2461,7 +2556,7 @@ async fn drive_turn(
                 // A message written during the turn, to an agent that takes
                 // one into it: offered there, and queued only if declined.
                 Ok(prompt @ Command::Prompt { queued: Some(_), .. })
-                    if steers
+                    if revive.steers
                         && matches!(&prompt, Command::Prompt { blocks, .. } if steerable_blocks(blocks)) =>
                 {
                     steering.offer(connection, session_id, prompt);

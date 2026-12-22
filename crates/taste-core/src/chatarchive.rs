@@ -111,7 +111,7 @@ pub struct Entry {
 
 /// A host's number for an update: the agent process's epoch, and the
 /// number within it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Numbered {
     pub epoch: String,
     pub seq: u64,

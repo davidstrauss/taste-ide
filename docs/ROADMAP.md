@@ -253,7 +253,9 @@ design change, not a fix.
 IDE being present or not." The design is
 [spikes/one-keeper.md](spikes/one-keeper.md). It replaces what the entry
 below says of an always-on proxy in the VM and of there being no host-side
-process; where the credential lives is its first open question.
+process, and what it says of agents holding their credential: it stays in the
+keeper (David, 2026-12-22: "Yes."). A phone reaches the keeper over
+Tailscale, which takes the place of Claude Code's Remote Control.
 
 ## Agents hold their project's credential, and outlive the window (approved 2026-12-13)
 

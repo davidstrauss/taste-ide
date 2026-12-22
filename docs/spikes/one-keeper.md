@@ -1,7 +1,7 @@
 # Design: one keeper, always wrapping the agents
 
-**Status: the shape is David's, 2026-12-22; nothing here is built yet.**
-What he has not settled is under "Open questions".
+**Status: approved, 2026-12-22, all four batches; batch 1 is built.** What he
+decided is under "Settled", and what he has not is under "Open questions".
 
 David, 2026-12-22: "I like the keeper, and I keep telling you […] that I
 don't want a switch to the keeper when the IDE closes. I want a keeper that
@@ -64,11 +64,14 @@ types, which serialize. Three carry a live reply handle, which cannot cross:
 - `SessionEvent::Permission` and `SessionEvent::Elicitation`: the keeper
   keeps the handle under an id, and the answer comes back as a command
   naming it. An answer to an id already answered changes nothing, which is
-  what lets two clients show one card.
+  what lets two clients show one card. A reply dropped unanswered means
+  `cancel` to the agent, and a window that closes drops all of its own, so a
+  drop counts only while its client stays connected.
 - `Command::HandOver`: it goes, with the handover.
 
 Every event carries the keeper's number. A client that connects says the
-last one it has and gets what lies above it, as a chat attaching to an agent
+last one it has, and which keeper numbered it, since one started again counts
+from the start; it gets what lies above it, as a chat attaching to an agent
 host does now, so a returning window's transcript is caught up by the same
 path that draws it live.
 
@@ -102,21 +105,44 @@ since what happened while no window was open is in the record.
 
 ## Batches
 
-1. **The protocol and a remote client.** `Command` and `SessionEvent` in a
-   form that serializes, replies by id, and an `AgentClient` over a socket.
-   The session tests run against both and must agree. Nothing uses it yet.
+1. **The protocol and a remote client.** Built, 2026-12-22:
+   `taste_acp::remote`, whose `Hub` owns a session and serves any number of
+   clients, and whose `connect` returns an `AgentClient` over a socket.
+   Every session test runs both ways and must agree. Nothing uses it yet.
+   One count moved with it: how far the agent had got since a waiting message
+   was written is kept by the session now (`taste_acp`'s `count.rs`), because
+   the note goes out the moment a turn ends, before whoever draws the
+   conversation has counted that turn's last message. A chat still brings its
+   own count, one short in that case, until batch 2 takes it away.
+   For batch 2: the listener with its check of the peer's uid, a hello that
+   names which chat, and a prompt one client sends shown to the others.
 2. **The change-over.** The window starts the keeper and every chat goes
    through it; the window's own serving and the list above are deleted in the
    same batch, because two ways to serve an agent is the fault. The
    conversation's record moves with it. Checked live: a window killed
    mid-turn, closed mid-turn, and reopened, with the turn's updates each in
    the record once and the agent's host reporting one client throughout.
+   *What it has to carry, read from the code (2026-12-22).* A chat starts its
+   agent in one place (`ChatPane::ensure_client`, `AgentClient::spawn_aimed`),
+   so that is the join. Of what it passes, two are live handles of the
+   window's: the lookup of unsaved buffers, and the console's terminals. The
+   keeper asks the window for the first when there is one and reads the
+   checkout otherwise; the second is only for an agent outside a container.
+   The rest the keeper works out itself, as it does today (`keeper::
+   target_for`).
+   The window still starts, stops, and rebuilds containers in this batch,
+   while the keeper opens the channels into them, so the window tells the
+   keeper when an environment is up and before one goes. The folder's lock
+   then means supervising, which is the window's, and serving gets a lock of
+   its own, which is the keeper's for its whole life.
 3. **Supervision.** The registry, the VMs, and the folder's sync stay the
    window's in batch 2, and the environment tools with them, so those still
-   need a window. This batch moves them. A close then waits for nothing,
-   where today it waits for the sync; until this batch, that wait stays.
-4. **The phone page**, another client of the same socket: remote.md's Path B
-   served by the keeper, over Tailscale.
+   need a window. This batch moves them. The sync then runs in the keeper,
+   and a close still waits for it: the window shows the closing page, follows
+   the keeper's progress, and goes once the folder and the checkout agree, or
+   at once on Close Now. After Close Now the keeper finishes the sync.
+4. **The phone page over Tailscale**, another client of the same hub
+   ("Tailscale", below).
 
 ## Costs and risks
 
@@ -128,14 +154,105 @@ since what happened while no window was open is in the record.
 - **Agents on cloud hosts** are not attached to by the keeper today, and in
   batch 2 they must be, or they lose the client they have.
 
+## Tailscale
+
+David, 2026-12-22, of the plan before this section was in it: "What I don't
+see mentiond is the Tailscale integration, which I want." It is how a phone
+reaches the keeper: the user's own private network, with nothing listening on
+the internet and no relay of ours or anyone's in the middle.
+
+**It comes with the IDE.** Nothing is installed on the machine (David,
+2026-12-22, of having to install Tailscale: "Can we not put that into the
+keeper?"). Tailscale publishes `tsnet`, a library that makes one program a
+device of the tailnet by itself, with no root, no `tailscaled`, and a
+userspace network stack. It is Go, so it is a small helper program beside the
+keeper, as the embedding model and the confined parsers are, pinned and built
+with the IDE. Tailscale's Rust library (`tailscale` 0.8.1) would do without
+the helper, but it lists HTTPS certificates as unsupported and promises no
+compatibility yet; it is the one to move to when that changes.
+
+**How it is reached.** While the user has the remote on, the helper listens
+with HTTPS inside the tailnet (`Server.ListenTLS`) and passes each connection
+to the keeper over a socket only the two of them hold. There is no port on
+this machine for a container, a VM, or another program to reach, which an
+installed Tailscale would have needed: `tailscale serve` forwards to a
+loopback port. HTTPS matters because a browser gives passkeys and push
+notifications only to a secure context. Off means the helper is not running.
+Funnel, which publishes to the internet, is never used.
+
+**One device for each project** (David, 2026-12-22: "I want separate
+keepers."). Each keeper runs its own helper, so nothing is shared between
+projects and nothing routes between them. A device's name is public once it
+has a certificate, and Tailscale has one name for a device, which its apps,
+its admin page, and the address all show. So the name says nothing: two random
+words, chosen once for the project and kept with its state, never the
+project's name or the IDE's. The project's own name is put on where only the
+user sees it, which is all inside the page:
+
+- its title, and the name in its web manifest, so a project added to the
+  phone's home screen is an icon with the project's name under it;
+- a list of the user's other projects that have the remote on, each a link to
+  its own address. Keepers read it from one file in the user's state
+  directory, where each writes its own line;
+- the IDE, which shows a project's address beside its name and its QR code.
+
+In Tailscale's own apps it stays the two words, since there is no alias there.
+
+**Who gets in.** Two checks, and both must pass:
+
+1. **The device is linked**, once each: the IDE shows a QR code, the phone
+   opens it, the IDE names the device and asks, and the phone makes a passkey.
+   Every later visit signs in with it. The IDE lists linked devices, each with
+   its last visit and a Remove. One link does for every project: `ts.net` is
+   on the Public Suffix List, so the tailnet's own domain is one a passkey can
+   belong to, and each keeper checks it against the same list of devices,
+   and that it was used on its own address.
+2. **The tailnet identity is the owner's**, which the helper asks Tailscale of
+   the connection itself (`WhoIs`), so there is no header to forge.
+
+**What the page is.** One more client of the same hub: it lists the project's
+chats, follows one live, sends to it, and answers a permission or a question,
+whose first answer is the answer wherever it came from. Its commands are a
+short list of their own, checked by the keeper, and changing a security
+setting, an agent's credential, or a standing answer is not on it.
+
+**What only a person can do**, once, with the IDE saying which step is
+missing: have a Tailscale account, and its app on the phone; and turn on
+MagicDNS and HTTPS for the tailnet, which `ListenTLS` refuses to start
+without. And once for each project: open the sign-in link the IDE shows as the
+remote is turned on, which adds that project to the tailnet. The IDE says
+first which name the certificate logs will hold.
+
+**To settle in building it:**
+
+- **A project whose keeper has ended** cannot be reached. *Recommendation:* a
+  keeper whose project has the remote on does not end for being idle.
+- How often a project's sign-in to Tailscale expires, and how the IDE says so
+  before it does.
+- **`tsnet` uploads its logs to Tailscale** (log.tailscale.com) unless built
+  without that. Ours is built without it, and a test holds it to that.
+- What the helper adds to the download, and to the devcontainer, which has to
+  build Go for it.
+
+From Tailscale's published documentation and the source of `tsnet`, read
+2026-12-22. None of it has been run yet.
+
+## Settled
+
+1. **The credential lives in the keeper** (David, 2026-12-22, asked whether to
+   keep it there: "Yes."). The 2026-12-13 approval had put it in the
+   containers so that agents work with no window and Claude Code's Remote
+   Control can run. An always-present keeper gives the first, and the phone
+   page replaces the second, without repository code being able to read the
+   credential.
+2. **A close still waits for the sync, unless the user skips the wait**
+   (David, 2026-12-22: "I still want closing to wait on the sync unless the
+   user skips the wait. It can run in the keeper, but I usually want to know
+   data has settled as I close a project.").
+
 ## Open questions
 
-1. **Where the credential lives.** *Recommendation:* in the keeper. The
-   2026-12-13 approval put it in the containers so that agents work with no
-   window and Claude Code's Remote Control can run. An always-present keeper
-   gives the first, and the phone page replaces the second, without repository
-   code being able to read the credential.
-2. **A question nobody is there to answer.** Today it is held ten seconds,
+1. **A question nobody is there to answer.** Today it is held ten seconds,
    declined, and kept for the user, so the turn goes on (David's choice,
    2026-12-02). *Recommendation:* keep that until the phone page exists, then
    hold it for as long as a phone is linked.

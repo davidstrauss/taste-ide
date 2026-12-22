@@ -8,12 +8,72 @@
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate, StopReason};
+use taste_acp::remote::{connect, Connected, Hub, Mark};
 use taste_acp::{AgentClient, AgentSpec, SessionEvent};
 
 fn fake_agent_spec() -> AgentSpec {
     let script = format!("{}/tests/fake_agent.py", env!("CARGO_MANIFEST_DIR"));
     AgentSpec::new("fake", "Fake Agent", "python3", &[&script], &[])
 }
+
+/// How a test reaches its agent: as the process that runs the session, or
+/// as a client of that process over a socket (`taste_acp::remote`). Every
+/// test here runs both ways, since a chat must not be able to tell.
+#[derive(Clone, Copy)]
+enum Way {
+    Direct,
+    Socket,
+}
+
+impl Way {
+    async fn reach(self, client: AgentClient) -> AgentClient {
+        match self {
+            Way::Direct => client,
+            Way::Socket => {
+                let spec = client.spec.clone();
+                let hub = Hub::new(client);
+                let (here, there) = tokio::net::UnixStream::pair().unwrap();
+                tokio::spawn(async move { hub.serve(there).await });
+                connect(here, spec, None).await.unwrap().client
+            }
+        }
+    }
+}
+
+macro_rules! both_ways {
+    ($($name:ident),* $(,)?) => {
+        mod direct {
+            $(#[tokio::test(flavor = "multi_thread")]
+            async fn $name() {
+                super::$name(super::Way::Direct).await;
+            })*
+        }
+        mod over_a_socket {
+            $(#[tokio::test(flavor = "multi_thread")]
+            async fn $name() {
+                super::$name(super::Way::Socket).await;
+            })*
+        }
+    };
+}
+
+both_ways!(
+    full_session_roundtrip,
+    a_session_the_agent_lost_is_resumed_and_the_prompt_sent_again,
+    agent_file_reads_come_from_the_editor_then_the_disk,
+    agent_file_writes_go_through_the_client,
+    a_resumed_session_replays_its_history_and_keeps_its_id,
+    a_session_with_its_history_here_resumes_without_a_replay,
+    an_unresolvable_session_falls_back_and_admits_it,
+    the_agents_questions_come_to_the_chat_and_the_answer_goes_back,
+    a_question_the_agent_takes_back_is_withdrawn,
+    a_prompt_sent_during_a_turn_goes_after_it_with_a_note,
+    a_waiting_prompt_is_withdrawn_or_sent_next_alone,
+    a_cancelled_turn_says_so,
+    a_prompt_sent_during_a_turn_goes_into_it_when_the_agent_steers,
+    a_steer_the_agent_declines_goes_after_the_turn,
+    a_command_sent_during_a_turn_waits_even_when_the_agent_steers,
+);
 
 async fn next_event(client: &AgentClient) -> SessionEvent {
     tokio::time::timeout(Duration::from_secs(10), client.events.recv())
@@ -22,11 +82,14 @@ async fn next_event(client: &AgentClient) -> SessionEvent {
         .expect("event channel closed unexpectedly")
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn full_session_roundtrip() {
+async fn full_session_roundtrip(way: Way) {
     let workspace = tempfile::tempdir().unwrap();
-    let client =
-        AgentClient::spawn_unconfined_for_tests(fake_agent_spec(), workspace.path().to_path_buf());
+    let client = way
+        .reach(AgentClient::spawn_unconfined_for_tests(
+            fake_agent_spec(),
+            workspace.path().to_path_buf(),
+        ))
+        .await;
 
     // Session comes up and reports the agent's modes.
     let ready = next_event(&client).await;
@@ -101,11 +164,14 @@ async fn full_session_roundtrip() {
 /// loss before reaching anything is sent again once the session is back
 /// (2026-12-08: thirteen prompts to zanjero's agent refused one after
 /// another, "Resource not found", its Claude process killed mid-turn).
-#[tokio::test(flavor = "multi_thread")]
-async fn a_session_the_agent_lost_is_resumed_and_the_prompt_sent_again() {
+async fn a_session_the_agent_lost_is_resumed_and_the_prompt_sent_again(way: Way) {
     let workspace = tempfile::tempdir().unwrap();
-    let client =
-        AgentClient::spawn_unconfined_for_tests(fake_agent_spec(), workspace.path().to_path_buf());
+    let client = way
+        .reach(AgentClient::spawn_unconfined_for_tests(
+            fake_agent_spec(),
+            workspace.path().to_path_buf(),
+        ))
+        .await;
     assert!(matches!(
         next_event(&client).await,
         SessionEvent::Ready { .. }
@@ -168,8 +234,7 @@ async fn a_session_the_agent_lost_is_resumed_and_the_prompt_sent_again() {
 /// file the editor knows nothing about falls back to it. The other half of
 /// what this proves is that the exchange COMPLETES — an unanswered client
 /// request is an agent that hangs mid-tool-call, forever.
-#[tokio::test(flavor = "multi_thread")]
-async fn agent_file_reads_come_from_the_editor_then_the_disk() {
+async fn agent_file_reads_come_from_the_editor_then_the_disk(way: Way) {
     use taste_core::ui_probe::{UiProbe, UiReply, UiRequest};
 
     let workspace = tempfile::tempdir().unwrap();
@@ -194,11 +259,13 @@ async fn agent_file_reads_come_from_the_editor_then_the_disk() {
         }
     });
 
-    let client = AgentClient::spawn_unconfined_with_ui_for_tests(
-        fake_agent_spec(),
-        root.clone(),
-        probe.clone(),
-    );
+    let client = way
+        .reach(AgentClient::spawn_unconfined_with_ui_for_tests(
+            fake_agent_spec(),
+            root.clone(),
+            probe.clone(),
+        ))
+        .await;
     assert!(matches!(
         next_event(&client).await,
         SessionEvent::Ready { .. }
@@ -245,8 +312,7 @@ async fn agent_file_reads_come_from_the_editor_then_the_disk() {
 /// refusal comes back as an error the agent can read — a write that
 /// silently no-ops is how an agent ends up confidently reporting work it
 /// never did.
-#[tokio::test(flavor = "multi_thread")]
-async fn agent_file_writes_go_through_the_client() {
+async fn agent_file_writes_go_through_the_client(way: Way) {
     use taste_core::ui_probe::{UiProbe, UiReply, UiRequest};
 
     let workspace = tempfile::tempdir().unwrap();
@@ -267,11 +333,13 @@ async fn agent_file_writes_go_through_the_client() {
         }
     });
 
-    let client = AgentClient::spawn_unconfined_with_ui_for_tests(
-        fake_agent_spec(),
-        root.clone(),
-        probe.clone(),
-    );
+    let client = way
+        .reach(AgentClient::spawn_unconfined_with_ui_for_tests(
+            fake_agent_spec(),
+            root.clone(),
+            probe.clone(),
+        ))
+        .await;
     assert!(matches!(
         next_event(&client).await,
         SessionEvent::Ready { .. }
@@ -326,14 +394,15 @@ async fn agent_file_writes_go_through_the_client() {
 /// CONVERSATION, and it does because the session id is persisted by the
 /// IDE while the history lives with the agent, keyed by cwd under its own
 /// home. `session/load` is the seam that puts them back together.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_resumed_session_replays_its_history_and_keeps_its_id() {
+async fn a_resumed_session_replays_its_history_and_keeps_its_id(way: Way) {
     let workspace = tempfile::tempdir().unwrap();
-    let client = AgentClient::spawn_unconfined_resuming_for_tests(
-        fake_agent_spec(),
-        workspace.path().to_path_buf(),
-        "sess-1".to_string(),
-    );
+    let client = way
+        .reach(AgentClient::spawn_unconfined_resuming_for_tests(
+            fake_agent_spec(),
+            workspace.path().to_path_buf(),
+            "sess-1".to_string(),
+        ))
+        .await;
 
     // History replays as ordinary updates, and arrives BEFORE Ready — the
     // pane draws the old conversation, then goes live.
@@ -381,20 +450,21 @@ async fn a_resumed_session_replays_its_history_and_keeps_its_id() {
 /// A session whose history the IDE holds is resumed rather than loaded:
 /// nothing replays, `Ready` says so, and the session goes on taking
 /// prompts. One it cannot resume is loaded instead, history and all.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_session_with_its_history_here_resumes_without_a_replay() {
+async fn a_session_with_its_history_here_resumes_without_a_replay(way: Way) {
     use taste_acp::Restore;
     let workspace = tempfile::tempdir().unwrap();
-    let client = AgentClient::spawn_unconfined_resuming_for_tests(
-        fake_agent_spec(),
-        workspace.path().to_path_buf(),
-        Restore {
-            session: "sess-1".into(),
-            history_here: true,
-            have: None,
-            attach_only: false,
-        },
-    );
+    let client = way
+        .reach(AgentClient::spawn_unconfined_resuming_for_tests(
+            fake_agent_spec(),
+            workspace.path().to_path_buf(),
+            Restore {
+                session: "sess-1".into(),
+                history_here: true,
+                have: None,
+                attach_only: false,
+            },
+        ))
+        .await;
     loop {
         match next_event(&client).await {
             SessionEvent::Update(update, _) => panic!("a resume replays nothing: {update:?}"),
@@ -426,14 +496,15 @@ async fn a_session_with_its_history_here_resumes_without_a_replay() {
 /// A session id that no longer resolves must not cost the user their pane.
 /// The client falls back to a fresh session and SAYS the old one did not
 /// come back — silently presenting a blank would read as amnesia.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unresolvable_session_falls_back_and_admits_it() {
+async fn an_unresolvable_session_falls_back_and_admits_it(way: Way) {
     let workspace = tempfile::tempdir().unwrap();
-    let client = AgentClient::spawn_unconfined_resuming_for_tests(
-        fake_agent_spec(),
-        workspace.path().to_path_buf(),
-        "expired-session".to_string(),
-    );
+    let client = way
+        .reach(AgentClient::spawn_unconfined_resuming_for_tests(
+            fake_agent_spec(),
+            workspace.path().to_path_buf(),
+            "expired-session".to_string(),
+        ))
+        .await;
     loop {
         match next_event(&client).await {
             SessionEvent::Ready {
@@ -460,14 +531,17 @@ async fn an_unresolvable_session_falls_back_and_admits_it() {
 /// answer goes back as the agent reads it: the client says it takes forms
 /// (or the adapter switches AskUserQuestion off), forwards the request, and
 /// returns what the reply carries — `cancel` when nobody answers.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_agents_questions_come_to_the_chat_and_the_answer_goes_back() {
+async fn the_agents_questions_come_to_the_chat_and_the_answer_goes_back(way: Way) {
     use agent_client_protocol::v1::schema::{
         CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
     };
     let workspace = tempfile::tempdir().unwrap();
-    let client =
-        AgentClient::spawn_unconfined_for_tests(fake_agent_spec(), workspace.path().to_path_buf());
+    let client = way
+        .reach(AgentClient::spawn_unconfined_for_tests(
+            fake_agent_spec(),
+            workspace.path().to_path_buf(),
+        ))
+        .await;
     assert!(matches!(
         next_event(&client).await,
         SessionEvent::Ready { .. }
@@ -516,11 +590,14 @@ async fn the_agents_questions_come_to_the_chat_and_the_answer_goes_back() {
 /// the chat: the client says so, the reply it was holding is closed — which
 /// is how the pane tells which card to take down — and the agent is
 /// answered `cancelled` without anybody having refused it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_question_the_agent_takes_back_is_withdrawn() {
+async fn a_question_the_agent_takes_back_is_withdrawn(way: Way) {
     let workspace = tempfile::tempdir().unwrap();
-    let client =
-        AgentClient::spawn_unconfined_for_tests(fake_agent_spec(), workspace.path().to_path_buf());
+    let client = way
+        .reach(AgentClient::spawn_unconfined_for_tests(
+            fake_agent_spec(),
+            workspace.path().to_path_buf(),
+        ))
+        .await;
     assert!(matches!(
         next_event(&client).await,
         SessionEvent::Ready { .. }
@@ -566,11 +643,14 @@ async fn a_question_the_agent_takes_back_is_withdrawn() {
 /// client's note — how long it waited, and where in the conversation it was
 /// written — in the order it was sent; one sent to an idle session goes as
 /// it is.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_prompt_sent_during_a_turn_goes_after_it_with_a_note() {
+async fn a_prompt_sent_during_a_turn_goes_after_it_with_a_note(way: Way) {
     let workspace = tempfile::tempdir().unwrap();
-    let client =
-        AgentClient::spawn_unconfined_for_tests(fake_agent_spec(), workspace.path().to_path_buf());
+    let client = way
+        .reach(AgentClient::spawn_unconfined_for_tests(
+            fake_agent_spec(),
+            workspace.path().to_path_buf(),
+        ))
+        .await;
     assert!(matches!(
         next_event(&client).await,
         SessionEvent::Ready { .. }
@@ -651,11 +731,14 @@ async fn a_prompt_sent_during_a_turn_goes_after_it_with_a_note() {
 
 /// A prompt waiting behind a turn can be withdrawn before the agent sees
 /// it, or sent next on its own, every other waiting prompt dropped.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_waiting_prompt_is_withdrawn_or_sent_next_alone() {
+async fn a_waiting_prompt_is_withdrawn_or_sent_next_alone(way: Way) {
     let workspace = tempfile::tempdir().unwrap();
-    let client =
-        AgentClient::spawn_unconfined_for_tests(fake_agent_spec(), workspace.path().to_path_buf());
+    let client = way
+        .reach(AgentClient::spawn_unconfined_for_tests(
+            fake_agent_spec(),
+            workspace.path().to_path_buf(),
+        ))
+        .await;
     assert!(matches!(
         next_event(&client).await,
         SessionEvent::Ready { .. }
@@ -707,11 +790,14 @@ async fn a_waiting_prompt_is_withdrawn_or_sent_next_alone() {
 /// Every way a turn is cancelled says so to the chat (`TurnCancelled`),
 /// which is what ends the turn's IDE tool calls with it: Stop, Ctrl+Stop,
 /// and a message fast-forwarded past it. Nothing in flight, nothing said.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_turn_says_so() {
+async fn a_cancelled_turn_says_so(way: Way) {
     let workspace = tempfile::tempdir().unwrap();
-    let client =
-        AgentClient::spawn_unconfined_for_tests(fake_agent_spec(), workspace.path().to_path_buf());
+    let client = way
+        .reach(AgentClient::spawn_unconfined_for_tests(
+            fake_agent_spec(),
+            workspace.path().to_path_buf(),
+        ))
+        .await;
     assert!(matches!(
         next_event(&client).await,
         SessionEvent::Ready { .. }
@@ -821,13 +907,14 @@ fn written() -> taste_core::queued::Queued {
 /// turn, the chat hears it was taken before the turn ends, and nothing is
 /// left to go after the turn. This is the turn the adapter holds open for
 /// background subagents, which a steer resumes.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_prompt_sent_during_a_turn_goes_into_it_when_the_agent_steers() {
+async fn a_prompt_sent_during_a_turn_goes_into_it_when_the_agent_steers(way: Way) {
     let workspace = tempfile::tempdir().unwrap();
-    let client = AgentClient::spawn_unconfined_for_tests(
-        steering_agent_spec(),
-        workspace.path().to_path_buf(),
-    );
+    let client = way
+        .reach(AgentClient::spawn_unconfined_for_tests(
+            steering_agent_spec(),
+            workspace.path().to_path_buf(),
+        ))
+        .await;
     assert!(matches!(
         next_event(&client).await,
         SessionEvent::Ready { .. }
@@ -854,13 +941,14 @@ async fn a_prompt_sent_during_a_turn_goes_into_it_when_the_agent_steers() {
 /// A steer that finds the turn already over (`promptRequired`, the opt-in
 /// the client asks for) is the queue's again: the message goes after the
 /// turn, with its note, as it would to an agent that does not steer.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_steer_the_agent_declines_goes_after_the_turn() {
+async fn a_steer_the_agent_declines_goes_after_the_turn(way: Way) {
     let workspace = tempfile::tempdir().unwrap();
-    let client = AgentClient::spawn_unconfined_for_tests(
-        steering_agent_spec(),
-        workspace.path().to_path_buf(),
-    );
+    let client = way
+        .reach(AgentClient::spawn_unconfined_for_tests(
+            steering_agent_spec(),
+            workspace.path().to_path_buf(),
+        ))
+        .await;
     assert!(matches!(
         next_event(&client).await,
         SessionEvent::Ready { .. }
@@ -881,13 +969,14 @@ async fn a_steer_the_agent_declines_goes_after_the_turn() {
 /// A command is never steered, since the adapter runs one only as a turn
 /// of its own: it waits behind the turn even when the agent steers, and a
 /// message steered after it does not jump it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_command_sent_during_a_turn_waits_even_when_the_agent_steers() {
+async fn a_command_sent_during_a_turn_waits_even_when_the_agent_steers(way: Way) {
     let workspace = tempfile::tempdir().unwrap();
-    let client = AgentClient::spawn_unconfined_for_tests(
-        steering_agent_spec(),
-        workspace.path().to_path_buf(),
-    );
+    let client = way
+        .reach(AgentClient::spawn_unconfined_for_tests(
+            steering_agent_spec(),
+            workspace.path().to_path_buf(),
+        ))
+        .await;
     assert!(matches!(
         next_event(&client).await,
         SessionEvent::Ready { .. }
@@ -905,4 +994,252 @@ async fn a_command_sent_during_a_turn_waits_even_when_the_agent_steers() {
     assert_eq!(heard.said[0], "steered go on");
     assert!(heard.said[1].starts_with("noted [Queued for "), "{heard:?}");
     assert!(heard.said[1].ends_with(" | /echo later"), "{heard:?}");
+}
+
+/// Another client of `hub`'s session, which last heard event `have`.
+async fn join(hub: &Hub, have: Option<Mark>) -> Connected {
+    let (here, there) = tokio::net::UnixStream::pair().unwrap();
+    let serving = hub.clone();
+    tokio::spawn(async move { serving.serve(there).await });
+    connect(here, fake_agent_spec(), have).await.unwrap()
+}
+
+/// The fake agent behind a hub, and a first client of it, ready.
+async fn served(workspace: &tempfile::TempDir) -> (Hub, Connected) {
+    let hub = Hub::new(AgentClient::spawn_unconfined_for_tests(
+        fake_agent_spec(),
+        workspace.path().to_path_buf(),
+    ));
+    let first = join(&hub, None).await;
+    assert!(matches!(
+        next_event(&first.client).await,
+        SessionEvent::Ready { .. }
+    ));
+    (hub, first)
+}
+
+/// The agent's questions, as this client is asked them.
+async fn asked(client: &AgentClient) -> taste_acp::ElicitationReply {
+    loop {
+        match next_event(client).await {
+            SessionEvent::Elicitation { reply, .. } => return reply,
+            SessionEvent::Closed(error) => panic!("closed: {error:?}"),
+            _ => {}
+        }
+    }
+}
+
+fn choose(what: &str) -> agent_client_protocol::v1::schema::CreateElicitationResponse {
+    use agent_client_protocol::v1::schema::{
+        CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
+    };
+    let content = std::collections::BTreeMap::from([("question_0".to_string(), what.into())]);
+    CreateElicitationResponse::new(ElicitationAction::Accept(
+        ElicitationAcceptAction::new().content(content),
+    ))
+}
+
+/// A window that closes drops every reply it holds, and that is no answer:
+/// the question stays open, and the next window is asked it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_answers_nothing() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (hub, first) = served(&workspace).await;
+    first.client.prompt("/ask").unwrap();
+    let reply = asked(&first.client).await;
+    let heard = first.heard();
+    drop(reply);
+    drop(first);
+    // Well past the grace a dropped reply is given.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let second = join(&hub, Some(heard)).await;
+    assert_eq!(second.behind, None);
+    let _ = asked(&second.client).await.send(choose("Separate"));
+    assert_eq!(
+        hear(&second.client, 1).await.said,
+        [r#"ask {"action": "accept", "content": {"question_0": "Separate"}}"#]
+    );
+}
+
+/// Two clients are asked the same question. The first answer is the answer,
+/// the other client's card comes down, and an answer it sends anyway
+/// changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_answer_is_the_answer() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (hub, first) = served(&workspace).await;
+    let second = join(&hub, None).await;
+    first.client.prompt("/ask").unwrap();
+    let mine = asked(&first.client).await;
+    let theirs = asked(&second.client).await;
+    let _ = mine.send(choose("Separate"));
+    let answered = [r#"ask {"action": "accept", "content": {"question_0": "Separate"}}"#];
+    assert_eq!(hear(&first.client, 1).await.said, answered);
+    assert!(matches!(
+        next_event(&second.client).await,
+        SessionEvent::Withdrawn
+    ));
+    assert!(theirs.is_closed(), "the other client's reply is closed");
+    assert!(theirs.send(choose("Replace")).is_err());
+    assert_eq!(hear(&second.client, 1).await.said, answered);
+
+    // One that starts now is not asked what is settled.
+    let third = join(&hub, None).await;
+    loop {
+        match next_event(&third.client).await {
+            SessionEvent::Elicitation { .. } => panic!("asked a settled question"),
+            SessionEvent::TurnEnded { .. } => break,
+            _ => {}
+        }
+    }
+}
+
+/// A client that comes back is told what it missed once, in order, and that
+/// a turn is running when one is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_returns_hears_what_it_missed() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (hub, first) = served(&workspace).await;
+    first.client.prompt("/echo one").unwrap();
+    assert_eq!(hear(&first.client, 1).await.said, ["echo /echo one"]);
+    let heard = first.heard();
+    first.client.prompt("/echo two").unwrap();
+    first.client.prompt("/slow 1").unwrap();
+    // The prompts are on their way before the client goes.
+    assert_eq!(hear(&first.client, 1).await.said, ["echo /echo two"]);
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let second = join(&hub, Some(heard)).await;
+    let mut told = Vec::new();
+    while told.last().map(String::as_str) != Some("ended: slow") {
+        match next_event(&second.client).await {
+            SessionEvent::Ready { .. } => told.push("ready".to_string()),
+            SessionEvent::TurnRunning { .. } => told.push("running".into()),
+            SessionEvent::Update(SessionUpdate::AgentMessageChunk(chunk), _) => {
+                if let ContentBlock::Text(text) = chunk.content {
+                    told.push(text.text);
+                }
+            }
+            SessionEvent::TurnEnded { .. } => {
+                let which = if told.iter().any(|t| t == "slow done") {
+                    "ended: slow"
+                } else {
+                    "ended: two"
+                };
+                told.push(which.into());
+            }
+            SessionEvent::Closed(error) => panic!("closed: {error:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        told,
+        [
+            "ready",
+            "echo /echo two",
+            "ended: two",
+            "running",
+            "slow done",
+            "ended: slow"
+        ]
+    );
+}
+
+/// A client further behind than is kept is told where its events start,
+/// so it knows to read the rest from the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_too_far_behind_is_told_so() {
+    let workspace = tempfile::tempdir().unwrap();
+    let hub = Hub::keeping(
+        AgentClient::spawn_unconfined_for_tests(fake_agent_spec(), workspace.path().to_path_buf()),
+        600,
+    );
+    let first = join(&hub, None).await;
+    for _ in 0..8 {
+        first.client.prompt("/echo again").unwrap();
+    }
+    hear(&first.client, 8).await;
+    let early = Mark {
+        n: 1,
+        ..first.heard()
+    };
+    let second = join(&hub, Some(early)).await;
+    assert!(second.behind.is_some_and(|from| from > 2));
+    // What it is, it is told all the same.
+    assert!(matches!(
+        next_event(&second.client).await,
+        SessionEvent::Ready { .. }
+    ));
+}
+
+/// The keeper started again numbers its events from the start: a client that
+/// heard many from the one before is told everything this one has, and that
+/// it is not the whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_of_the_keeper_before_starts_over() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (_before, first) = served(&workspace).await;
+    for _ in 0..4 {
+        first.client.prompt("/echo again").unwrap();
+    }
+    hear(&first.client, 4).await;
+    let heard = first.heard();
+
+    let (hub, other) = served(&workspace).await;
+    let second = join(&hub, Some(heard)).await;
+    assert_eq!(second.behind, Some(1));
+    assert!(matches!(
+        next_event(&second.client).await,
+        SessionEvent::Ready { .. }
+    ));
+    other.client.prompt("/echo now").unwrap();
+    assert_eq!(hear(&second.client, 1).await.said, ["echo /echo now"]);
+}
+
+/// A waiting message's note counts what the agent did since it was written,
+/// though the chat that wrote it is another process, or gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_message_is_placed_by_the_hub() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (hub, first) = served(&workspace).await;
+    first.client.prompt("/echo one").unwrap();
+    hear(&first.client, 1).await;
+    first.client.prompt("/slow 0.5").unwrap();
+    first.client.prompt("/echo between").unwrap();
+    let after = taste_core::queued::Reference::Message("echo /echo one".into());
+    first
+        .client
+        .prompt_blocks_queued(
+            text("then this"),
+            taste_core::queued::Queued::new(after.clone(), &Default::default()),
+            None,
+        )
+        .unwrap();
+    let heard = first.heard();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(first);
+    let second = join(&hub, Some(heard)).await;
+    let said = hear(&second.client, 3).await.said;
+    // "slow done" and "echo /echo between" came since.
+    let since = taste_core::queued::note(Duration::ZERO, &after, 2);
+    let since = since.split_once(". ").unwrap().1;
+    assert!(said[2].contains(since), "{since:?} in {said:?}");
+}
+
+/// A client of another version is refused, saying why.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_version_is_refused() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let workspace = tempfile::tempdir().unwrap();
+    let (hub, _first) = served(&workspace).await;
+    let (mut here, there) = tokio::net::UnixStream::pair().unwrap();
+    tokio::spawn(async move { hub.serve(there).await });
+    here.write_all(b"{\"hello\":{\"protocol\":0,\"have\":null}}\n")
+        .await
+        .unwrap();
+    let mut answer = String::new();
+    here.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("{\"refused\":"), "{answer}");
 }
