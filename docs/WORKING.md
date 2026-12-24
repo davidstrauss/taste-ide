@@ -979,10 +979,11 @@ after the keeper's stretch did (`ChatPane::away_from`).
 
 ## Proposed, not approved
 
-- **A workspace kept in a bucket** (2026-12-24, asked for by David as a plan,
-  its questions his to answer): docs/spikes/workspace-in-a-bucket.md. One
+- **A workspace kept in a bucket** (2026-12-24, asked for by David as a plan;
+  he has answered its questions, and has not yet said to build it): docs/spikes/workspace-in-a-bucket.md. One
   environment holds the workspace at a time and saves to GCS or an
-  S3-compatible store behind its work, and another machine can break the lock.
+  S3-compatible store behind its work, encrypted to the user's own security
+  keys, and another machine can break the lock.
 
 Ideas the review of 2026-12-06 raised that David has NOT approved
 ("Put 4 as unapproved"). Do not build them; they are here so nobody
