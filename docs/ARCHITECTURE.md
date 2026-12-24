@@ -1091,7 +1091,15 @@ no-op at every other width.
   and the Environments list too, whose actions follow on its row
   (David, 2026-09-06: "Logs, Ports, and Backlog should all use the same
   design"). Each folds when its header is clicked, with no disclosure
-  arrow announcing it (David, same day). **The flank follows the
+  arrow announcing it (David, same day), or on Enter or Space with the
+  keyboard on its title; what is folded is kept with the workspace
+  (`WorkspaceState::folded_sections`), and the search's stop opens a
+  folded section for as long as it is on it. **One grid**: a shape — a
+  lit row, a filter, a button's hover — starts four pixels from the
+  pane's edge, its glyph is centred at 27, its text starts at 52, and a
+  trailing glyph ends fourteen from the other edge, from the folder's
+  name down to the last environment (`SIDEBAR_ROW_MARGIN`, `ROW_INSET`,
+  `LEAD_WIDTH`, `ROW_GAP`). **The flank follows the
   strip**: whichever tab is in front in the editor, its row is the
   selected one here — a file's in the tree (folders above it expanded,
   the row scrolled into view as the listing arrives), a log's or a port's

@@ -148,7 +148,7 @@ pub struct Composer {
     /// The action row itself, for a home that rearranges it
     /// ([`Composer::trail_actions`]).
     row: gtk::Box,
-    chips: gtk::FlowBox,
+    chips: adw::WrapBox,
     placeholder: gtk::Label,
     /// The speech model's download meter, beside the microphone; shown
     /// only while the model is being fetched.
@@ -302,12 +302,12 @@ impl Composer {
             .hexpand(true)
             .build();
 
-        let chips = gtk::FlowBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .homogeneous(false)
-            .max_children_per_line(12)
-            .column_spacing(6)
-            .row_spacing(4)
+        // A wrap box, not a flow box, which lines its rows' children up in
+        // columns: a second chip started wherever the row below's second
+        // one did, with a gap after the first.
+        let chips = adw::WrapBox::builder()
+            .child_spacing(6)
+            .line_spacing(4)
             .margin_top(6)
             .visible(false)
             .build();

@@ -268,7 +268,7 @@ impl Presentation {
         match until {
             Some(_) => {
                 let end = crate::cloud_form::menu_item(
-                    "media-playback-stop-symbolic",
+                    "window-close-symbolic",
                     "End Presentation Mode",
                     "Let the machine sleep again, and the IDE get on with what it held",
                 );

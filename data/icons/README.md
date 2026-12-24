@@ -28,5 +28,7 @@ page. Three files had drifted to `#2e3436` and were brought back (David,
 2026-09-08: "these icons are not the same color right now. Is that
 intentional in the SVG itself?").
 
-The `#fff` and `#000` inside a `<mask>` are not ink. They are luminance,
-they are what makes the mask a mask, and they stay.
+No `<mask>`. GTK recolours a mask's white along with the ink, so on a light
+theme a masked shape is masked away: the Taste IDE log's icon was invisible
+there until 2026-12-24. Cut a gap into the path itself; a test in
+`file_icons.rs` refuses a symbolic icon with a mask.

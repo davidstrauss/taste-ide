@@ -20,28 +20,27 @@
      — 93.1 by 93.1 — so it fills the slot in both directions and carries
      the weight of the glyphs beside it.
 
-     THE GAPS are cut by the mask. The full icon separates the three leaves
+     THE GAPS are in the shapes. The full icon separates the three leaves
      from each other and from the body by hue; in one colour they close
-     into a single lump, so a hairline is carved along each leaf's edge and
-     along the body's crown. The negative space is what says "carrot" here
-     — it is doing the job the greens do in the original. -->
+     into a single lump, so a hairline five units wide is cut along each
+     leaf's edge and along the body's crown, and the negative space is what
+     says "carrot" here. They were cut by an SVG mask, and GTK recolours a
+     mask's white with everything else: on a light theme the white came out
+     dark, and the whole icon was masked away. -->
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="9.7 13.7 93.1 93.1">
-  <defs>
-    <mask id="leaf-gaps" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
-      <rect width="128" height="128" fill="#fff"/>
-      <g fill="none" stroke="#000" stroke-width="5" stroke-linecap="round">
-        <path d="M64 48 C 58 35, 57 21, 64 8"/>
-        <path d="M64 48 C 70 35, 71 21, 64 8"/>
-        <path d="M46 52 Q 64 40, 82 52"/>
-      </g>
-    </mask>
-  </defs>
-  <g transform="rotate(-45 64 68)">
-    <g fill="#241f31" mask="url(#leaf-gaps)">
-      <path d="M64 46 C 50 41, 41 31, 42 16 C 55 19, 62 31, 64 46 Z"/>
-      <path d="M64 46 C 78 41, 87 31, 86 16 C 73 19, 66 31, 64 46 Z"/>
-      <path d="M64 48 C 58 35, 57 21, 64 8 C 71 21, 70 35, 64 48 Z"/>
-      <path d="M64 120 C 53 102, 44 76, 46 52 Q 64 40, 82 52 C 84 76, 75 102, 64 120 Z"/>
-    </g>
+  <g fill="#241f31">
+    <path fill-rule="evenodd" d="M50.5 47.4 L51.8 42.4 L52.4 37.5 L52.2 32.7 L51.7 29.6 L50.1 25.2 L48.5 22.3 L45.4
+      18.2 L42.8 15.7 L40.6 20 L39.4 24.5 L39 29.1 L39.4 33 L42.2 35.9 L45.5 40 L47.5 43.1
+      L50 47.8 Z"/>
+    <path fill-rule="evenodd" d="M29 43.4 L23.6 43.1 L19 43.7 L14.5 45.2 L11.7 46.8 L14.2 49.4 L18.3 52.5 L21.2 54.1
+      L25.6 55.7 L30.3 56.4 L35.1 56.3 L40.1 55.5 L43.5 54.5 L43.8 54 L39.1 51.5 L36.1
+      49.5 L31.9 46.2 Z"/>
+    <path fill-rule="evenodd" d="M41.6 71.3 L46.2 76 L53.1 82 L60.6 87.4 L68.5 92.1 L76.6 96.3 L84.8 99.7 L92.9 102.6
+      L100.8 104.8 L98.6 96.9 L95.7 88.8 L92.3 80.6 L88.1 72.5 L83.4 64.6 L78 57.1 L72
+      50.2 L67.3 45.6 L66.2 46.3 L62.7 47.2 L59.7 48.2 L55.7 50.1 L52 52.6 L52.3 53.4
+      L52.3 54.3 L52 55.1 L51.5 55.7 L50.2 56.3 L48.6 56 L46.8 58.5 L44.8 62.3 L43.2 66.7
+      L42.3 70.2 Z"/>
+    <path fill-rule="evenodd" d="M45.1 49.1 L43.2 45.7 L41.4 42.9 L39.5 40.4 L37.4 38 L35.1 35.8 L32.6 33.8 L30 32
+      L25.8 29.8 L28 34 L29.8 36.6 L31.8 39.1 L34 41.4 L36.4 43.5 L38.9 45.4 L41.7 47.2 Z"/>
   </g>
 </svg>

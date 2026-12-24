@@ -1521,7 +1521,7 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     app_icon.set_margin_start(6);
     header.pack_start(&app_icon);
     // Another window, which asks for its folder (`open_new_window`), is
-    // the folder menu's "Open folder in new window…", the main menu's, and
+    // the folder menu's "Open Folder in New Window…", the main menu's, and
     // Ctrl+O — not a title-bar button (David, 2026-10-20: "drop the +
     // button in the header and offer 'Open folder in new window...' in the
     // folder menu").
@@ -2098,6 +2098,12 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
         // cloud beside the search, the bar wanted 413px of this rung's 400
         // and cut off the close button and the panel's right edge.
         breakpoint.add_setter(&app_icon, "visible", Some(&false.to_value()));
+        // Nor for the two toggles that shape what the panes list, with no
+        // panes to list it: beside the presentation button they brought the
+        // bar's minimum to 421, and the close button was off the window.
+        for toggle in search.toggles() {
+            breakpoint.add_setter(toggle, "visible", Some(&false.to_value()));
+        }
         // Seven lozenges are wider than the 400px window this rung is for.
         breakpoint.add_setter(search.bar(), "visible", Some(&false.to_value()));
         breakpoint.add_setter(&title, "subtitle", Some(&"fleet monitor".to_value()));
@@ -5633,6 +5639,25 @@ pub fn build_window(app: &adw::Application, root: PathBuf) -> adw::ApplicationWi
     // The fleet renders the names the user gave their environments, and
     // this is where the state file has just been read.
     console.set_workspace_state(persisted.clone());
+    // The left pane's sections as they were folded, and each fold after
+    // written as it is made — by the window that supervises, whose state
+    // file it is.
+    {
+        let root = root.clone();
+        filetree.restore_folds(&persisted.folded_sections, move |folded| {
+            if !supervising || probe_mode {
+                return;
+            }
+            let root = root.clone();
+            runtime().spawn_blocking(move || {
+                if let Err(e) =
+                    taste_core::state::update(&root, |state| state.folded_sections = folded)
+                {
+                    tracing::warn!("saving the folded sections: {e:#}");
+                }
+            });
+        });
+    }
     // Saved as paths in the folder the user opened (see the close handler),
     // opened where the checkout is now — the folder itself at this point;
     // `Event::CheckoutMoved` carries the tabs into the VM when the primary

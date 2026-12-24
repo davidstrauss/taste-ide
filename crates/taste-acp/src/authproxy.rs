@@ -273,7 +273,7 @@ pub async fn provision_custom_model(
     Ok(facts)
 }
 
-/// What the settings shade's "Save and test connection" comes to for the
+/// What the settings shade's "Save and Test Connection" comes to for the
 /// account: the identity's label, if the user named one, and what the
 /// API said when asked with the saved credential — or why it could not
 /// be asked. The save itself succeeding is the `Ok`; the test's outcome

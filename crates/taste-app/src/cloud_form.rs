@@ -167,11 +167,10 @@ impl CloudForm {
         actions.append(&test);
         actions.append(&request_quota);
 
-        // The verdict line the IDE's other forms use: a light in a square
-        // slot, the sentence in the wide column beside it.
+        // The verdict line the IDE's other forms use: a light in its
+        // own column, the sentence in the wide one beside it.
         let status_dot = gtk::Box::builder().css_classes(["env-dot", "off"]).build();
-        let status_slot = crate::filetree::leading_slot(&status_dot);
-        status_slot.set_valign(gtk::Align::Center);
+        status_dot.set_valign(gtk::Align::Center);
         let status_text = gtk::Label::builder()
             .css_classes(["caption", "dim-label"])
             .wrap(true)
@@ -183,10 +182,10 @@ impl CloudForm {
             .build();
         let status = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
+            .spacing(8)
             .visible(false)
             .build();
-        status.append(&status_slot);
+        status.append(&status_dot);
         status.append(&status_text);
 
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);

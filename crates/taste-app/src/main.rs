@@ -528,8 +528,13 @@ fn main() -> glib::ExitCode {
                  .review-bar button.log-bar-action { min-height: 20px; \
                    padding: 0 10px; margin: -2px 0; font-size: 0.85em; \
                    border-radius: 9999px; }\n\
+                 /* AdwBanner's own surface. Its `--banner-color` is \
+                    stated on the `banner` node alone, and this strip is a \
+                    box, so the variable named here came to nothing and the \
+                    whole declaration with it: the banner had no surface at \
+                    all. The value is libadwaita's. */\n\
                  .taste-banner { background-color: \
-                   color-mix(in srgb, var(--banner-color) 30%, \
+                   color-mix(in srgb, #7d7d83 30%, \
                    var(--window-bg-color)); }\n\
                  /* The one face that wants a hand rather than a reading — a \
                     security key waiting for its touch — wears the warning \
@@ -941,15 +946,35 @@ fn main() -> glib::ExitCode {
                     shrunken buttons reads as a toolbar that does not want \
                     to be pressed (David, 2026-09-09: \"these should \
                     be normal-sized toolbar buttons\"). */\n\
-                 .intervention-bar button.intervention-button { \
-                   border-radius: 6px; }\n\
+                 button.intervention-button { border-radius: 6px; }\n\
                  /* ...and packed as one cluster: the platform's 34px \
                     each put a button's width of air between glyphs, and \
                     the row read as five scattered controls (David, \
                     2026-09-23: \"Pull these buttons closer together\"). \
                     Narrower, not shorter: the target keeps its height. */\n\
-                 .intervention-bar button.intervention-button { \
-                   min-width: 28px; padding-left: 4px; padding-right: 4px; }\n\
+                 button.intervention-button { min-width: 28px; \
+                   padding-left: 4px; padding-right: 4px; }\n\
+                 /* ...and narrower again on a VM's row in Resources, which \
+                    has its graphs to show beside them. */\n\
+                 button.intervention-button.resource-control { \
+                   min-width: 20px; }\n\
+                 /* A section's header, titled by the one part of it the \
+                    keyboard reaches: Enter or Space folds the section, as \
+                    a click anywhere on the header does (filetree.rs). */\n\
+                 .section-title { border-radius: 6px; }\n\
+                 .section-title:focus-visible { outline: 2px solid \
+                   alpha(@accent_color, 0.5); outline-offset: 3px; }\n\
+                 /* The flank's header rows: buttons whose shape is a \
+                    list row's (4 from the pane's edge) and whose icon and \
+                    text stand in the rows' columns, which takes the \
+                    rows' own 10 inside the button (filetree.rs, \
+                    `ROW_INSET`). */\n\
+                 button.flank-row, menubutton.flank-row > button { \
+                   padding-left: 10px; padding-right: 10px; }\n\
+                 /* A header's small buttons end where the rows' trailing \
+                    glyphs do: the glyph is sixteen pixels in a button of \
+                    twenty. */\n\
+                 .header-actions { margin-right: -2px; }\n\
                  /* The Logs and Ports sections' rows (filetree.rs) share \
                     the backlog's column and wear its exact row geometry, \
                     so a dot in one list sits over a dot in the other. */\n\
@@ -965,7 +990,8 @@ fn main() -> glib::ExitCode {
                     apart is the near-miss this column keeps being caught \
                     at. Their height is their own: an AdwActionRow lays out \
                     a title, a subtitle and three controls. */\n\
-                 .change-list > row { margin: 0 4px; border-radius: 6px; }\n\
+                 .change-list > row { margin: 0 4px; border-radius: 6px; \
+                   padding-left: 0; padding-right: 0; }\n\
                  /* The chat's face row is a strip beside two AdwTabBars \
                     and is judged against them: same first-item inset \
                     (chat.rs) and same height. 47px is what AdwTabBar \
@@ -1409,8 +1435,15 @@ fn theme_conditional_css(display: &gtk::gdk::Display) {
     // tall as what is in it. Measured: the content is 17px, so 3px either
     // side is the 23px pitch this listing already had — the smaller face
     // buys the air rather than a shorter column.
+    //
+    // The expander's own gap is 2 rather than the theme's 4, and the row's
+    // between icon and name 4 rather than 6 (`filetree::build_row`), which
+    // lands a top-level name at 52 with the arrow still at 14: the column
+    // every other row's text in this pane starts in.
     const TREE_TYPE: &str = "listview.files-tree > row { margin: 0 4px; \
-                               padding: 3px 10px; min-height: 0; }\n";
+                               padding: 3px 10px; min-height: 0; }\n\
+                             listview.files-tree treeexpander { \
+                               border-spacing: 2px; }\n";
     // The panels' softer text (`palette::PANEL_FG_DARK`). Set on each pane's
     // root and inherited, so anything that states no colour of its own
     // takes it and anything that does — an accent, a traffic light, a
@@ -1488,7 +1521,8 @@ fn whole_font_css(settings: &gtk::Settings) -> String {
     let Some(px) = px else {
         return ".file-row { font-size: 0.92em; }\n\
                 listview.transcript, .pinned-prompt { font-size: 0.92em; }\n\
-                listview.transcript label.monospace, \
+                listview.transcript label.monospace, .permission-card label.monospace, \
+                .permission-card textview.diff-side, \
                 listview.transcript textview.diff-side { font-size: 0.9em; }\n\
                 listview.transcript label.step-summary.monospace { font-size: 0.82em; }\n"
             .to_string();
@@ -1499,7 +1533,8 @@ fn whole_font_css(settings: &gtk::Settings) -> String {
         ".file-row {{ font-size: {body}px; }}\n\
          listview.transcript, .pinned-prompt {{ font-size: {body}px; }}\n\
          listview.transcript .caption, .pinned-prompt .caption {{ font-size: {caption}px; }}\n\
-         listview.transcript label.monospace, \
+         listview.transcript label.monospace, .permission-card label.monospace, \
+         .permission-card textview.diff-side, \
          listview.transcript textview.diff-side {{ font-size: {code}px; }}\n\
          listview.transcript label.step-summary.monospace {{ font-size: {caption}px; }}\n"
     )
@@ -1615,7 +1650,7 @@ fn search_css(dark: bool) -> String {
             highlights the files-by-meaning banner to highlight results in \
             listings when they are focused). */\n\
          .results-list > row:selected {{ background-color: {bg}; color: {fg}; }}\n\
-         .results-list > row:selected label {{ color: {fg}; }}\n\
+         .results-list > row:selected label {{ color: {fg}; opacity: 1; }}\n\
          .search-hit {{ background-color: alpha({fill}, {hit}); }}\n\
          levelbar.search-rule block {{ background-color: {ink}; }}"
     )

@@ -2001,6 +2001,12 @@ type ControlsSignature = Vec<(String, Vec<String>)>;
 /// groups built with no spacing of their own say it on the heading, so the
 /// shade's headings all stand the same distance off their lists.
 const HEADING_GAP: i32 = 6;
+/// Where a caption over a boxed list in the shade starts, and the light of
+/// a verdict under one: the column the rows' own titles are in.
+const SHADE_INSET: i32 = 12;
+/// The shade's one boxed list for the agent's own settings
+/// ([`ChatPane::append_control`]), told apart from a radio group's.
+const CONTROLS_LIST: &str = "agent-controls";
 
 /// The agent's permission modes as a labelled row — "Permissions", the
 /// way "Model" labels its own — with the mode names as the values (they
@@ -2467,7 +2473,7 @@ struct CustomForm {
     chooser_search: gtk::SearchEntry,
     context: adw::EntryRow,
     save: adw::ButtonRow,
-    /// The verdict row: a traffic light in a square slot, and the sentence
+    /// The verdict row: a traffic light, and the sentence
     /// beside it in a column of its own, wrapping under itself rather than
     /// under the light.
     status: gtk::Box,
@@ -2540,7 +2546,7 @@ impl CustomForm {
             .label("Custom model")
             .css_classes(["dim-label", "caption-heading"])
             .xalign(0.0)
-            .margin_start(8)
+            .margin_start(SHADE_INSET)
             .margin_top(12)
             .margin_bottom(HEADING_GAP)
             .build();
@@ -2555,7 +2561,7 @@ impl CustomForm {
             .wrap_mode(gtk::pango::WrapMode::WordChar)
             .max_width_chars(40)
             .xalign(0.0)
-            .margin_start(8)
+            .margin_start(SHADE_INSET)
             .margin_bottom(6)
             .build();
         let endpoint = adw::EntryRow::builder()
@@ -2686,7 +2692,7 @@ impl CustomForm {
         // a working one, and the first place a wrong host or key would
         // otherwise surface is a turn failing mid-conversation.
         let save = adw::ButtonRow::builder()
-            .title("Save and test connection")
+            .title("Save and Test Connection")
             .start_icon_name("document-save-symbolic")
             .tooltip_text(
                 "Store these settings for the project, then send the server one short \
@@ -2709,19 +2715,16 @@ impl CustomForm {
         }
         // What the last save came to, or why it did not. Hidden while it
         // has nothing to say, so the group ends at its list. Two columns,
-        // not a glyph at the start of the text: the light sits in a square
-        // slot of its own and the sentence wraps in the wide column beside
+        // not a glyph at the start of the text: the light sits in a column
+        // of its own and the sentence wraps in the wide column beside
         // it, so a second line starts under the first line's words and
         // never under the light (David, 2026-09-16: "have a structure like
         // <indicator> <wrapping text>, each in its own column").
         let status_dot = gtk::Box::builder().css_classes(["env-dot", "off"]).build();
-        let status_slot = crate::filetree::leading_slot(&status_dot);
         // Centred against the whole of the text, however many lines it
         // wraps to (David, 2026-09-16: "vertically centered against the
-        // text part of the row"). `leading_slot` already asks for Center;
-        // said again here because it is the one thing about this row that
-        // was decided the other way once.
-        status_slot.set_valign(gtk::Align::Center);
+        // text part of the row").
+        status_dot.set_valign(gtk::Align::Center);
         let status_text = gtk::Label::builder()
             .css_classes(["caption", "dim-label"])
             .wrap(true)
@@ -2732,12 +2735,12 @@ impl CustomForm {
             .build();
         let status = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
-            .margin_start(8)
+            .spacing(8)
+            .margin_start(SHADE_INSET)
             .margin_top(6)
             .visible(false)
             .build();
-        status.append(&status_slot);
+        status.append(&status_dot);
         status.append(&status_text);
         let group = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -2910,7 +2913,7 @@ impl CredentialForm {
             .label("Anthropic account")
             .css_classes(["dim-label", "caption-heading"])
             .xalign(0.0)
-            .margin_start(8)
+            .margin_start(SHADE_INSET)
             .margin_top(12)
             .margin_bottom(HEADING_GAP)
             .build();
@@ -2933,7 +2936,7 @@ impl CredentialForm {
         // sign-in works: the auth terminal. Hidden for an agent with no
         // such command.
         let get_token = adw::ButtonRow::builder()
-            .title("Get a token in a console tab")
+            .title("Get a Token in a Console Tab")
             .start_icon_name("utilities-terminal-symbolic")
             .tooltip_text(GET_TOKEN_TOOLTIP)
             .build();
@@ -2942,7 +2945,7 @@ impl CredentialForm {
         // what is reported is the credential as the proxy now holds it,
         // and a bad token is caught here rather than mid-conversation.
         let save = adw::ButtonRow::builder()
-            .title("Save and test connection")
+            .title("Save and Test Connection")
             .start_icon_name("document-save-symbolic")
             .tooltip_text(
                 "Store the credential for this project, then ask the API which models it \
@@ -2963,11 +2966,10 @@ impl CredentialForm {
         ] {
             list.append(&row);
         }
-        // The verdict line, built as the custom model's is: a light in a
-        // square slot, the sentence in the wide column beside it.
+        // The verdict line, built as the custom model's is: a light in
+        // its own column, the sentence in the wide one beside it.
         let status_dot = gtk::Box::builder().css_classes(["env-dot", "off"]).build();
-        let status_slot = crate::filetree::leading_slot(&status_dot);
-        status_slot.set_valign(gtk::Align::Center);
+        status_dot.set_valign(gtk::Align::Center);
         let status_text = gtk::Label::builder()
             .css_classes(["caption", "dim-label"])
             .wrap(true)
@@ -2978,12 +2980,12 @@ impl CredentialForm {
             .build();
         let status = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
-            .margin_start(8)
+            .spacing(8)
+            .margin_start(SHADE_INSET)
             .margin_top(6)
             .visible(false)
             .build();
-        status.append(&status_slot);
+        status.append(&status_dot);
         status.append(&status_text);
         let group = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -3287,7 +3289,7 @@ impl ChatPane {
                 .label("Standing answers")
                 .css_classes(["dim-label", "caption-heading"])
                 .xalign(0.0)
-                .margin_start(8)
+                .margin_start(SHADE_INSET)
                 .margin_top(12)
                 .build();
             let scope = gtk::Label::builder()
@@ -3662,15 +3664,6 @@ impl ChatPane {
             .css_classes(["pill-action"])
             .visible(false)
             .build();
-
-        // A chip is a label with a close button, and it should be as wide
-        // as that and no wider. A FlowBox is homogeneous by default, so
-        // two attachments were becoming two half-pane lozenges — the pill
-        // styling reading as a button bar rather than as a list of small
-        // things. Non-homogeneous cells plus a start-aligned chip inside
-        // each (see `refresh_chips`) is what makes them hug: the row grows
-        // rightwards from the composer's left edge and wraps when it runs
-        // out of room, which is what a set of attachments looks like.
 
         // Context-window fill, graphically; the numbers live in the
         // tooltip. `crate::gauge`'s bar in its neutral fill
@@ -5617,7 +5610,7 @@ impl ChatPane {
         });
     }
 
-    /// The settings shade's "Save and test connection" for the account's
+    /// The settings shade's "Save and Test Connection" for the account's
     /// credential: write the project's file, have the proxy read it, and
     /// ask the Models API with it. The answer is the verdict under the
     /// rows AND the listing that brings the top tier into every Claude
@@ -11955,7 +11948,7 @@ impl ChatPane {
                         .unwrap_or(0);
                     // Ordered sets read best as a compact slider.
                     if option.id.to_string().eq_ignore_ascii_case("effort") {
-                        let scale = self.append_slider_card(&option.name, &names, current);
+                        let scale = self.append_slider_row(&option.name, &names, current);
                         let weak = Rc::downgrade(self);
                         let config_id = option.id.clone();
                         let values: Vec<String> = choices.iter().map(|(v, _)| v.clone()).collect();
@@ -12229,22 +12222,43 @@ impl ChatPane {
         }
     }
 
-    /// A compact ordered-choice slider in a card: title, live value label,
+    /// One of the agent's settings, as a row of the boxed list they share:
+    /// permissions, model, fast mode, and effort are one group, so they are
+    /// one list, as the account's and the custom model's rows are. A radio
+    /// group is a heading and a list of its own, and what comes after one
+    /// starts another.
+    fn append_control(&self, row: &impl IsA<gtk::Widget>) {
+        let list = self
+            .controls
+            .last_child()
+            .filter(|last| last.widget_name() == CONTROLS_LIST)
+            .and_downcast::<gtk::ListBox>()
+            .unwrap_or_else(|| {
+                let list = gtk::ListBox::builder()
+                    .selection_mode(gtk::SelectionMode::None)
+                    .css_classes(["boxed-list"])
+                    .name(CONTROLS_LIST)
+                    .build();
+                self.controls.append(&list);
+                list
+            });
+        list.append(row);
+    }
+
+    /// A compact ordered-choice slider as a row: title, live value label,
     /// and a snapping scale with one stop per option.
-    fn append_slider_card(&self, title: &str, names: &[String], selected: usize) -> gtk::Scale {
+    fn append_slider_row(&self, title: &str, names: &[String], selected: usize) -> gtk::Scale {
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        header.set_margin_top(8);
-        header.set_margin_start(12);
-        header.set_margin_end(12);
+        header.set_margin_top(10);
+        header.set_margin_start(SHADE_INSET);
+        header.set_margin_end(SHADE_INSET);
         let heading = gtk::Label::builder()
             .label(title)
             .xalign(0.0)
             .hexpand(true)
-            .css_classes(["caption-heading", "dim-label"])
             .build();
         let value_label = gtk::Label::builder()
             .label(names.get(selected).map(String::as_str).unwrap_or(""))
-            .css_classes(["caption"])
             .build();
         header.append(&heading);
         header.append(&value_label);
@@ -12257,9 +12271,10 @@ impl ChatPane {
         scale.set_round_digits(0);
         scale.set_draw_value(false);
         scale.set_hexpand(true);
-        scale.set_margin_start(6);
-        scale.set_margin_end(6);
+        // The scale pads its trough by twelve itself, which is the row's
+        // own inset.
         scale.set_margin_bottom(4);
+        scale.update_property(&[gtk::accessible::Property::Label(title)]);
         for index in 0..names.len() {
             scale.add_mark(index as f64, gtk::PositionType::Bottom, None);
         }
@@ -12276,11 +12291,16 @@ impl ChatPane {
                 }
             });
         }
-        let card = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        card.add_css_class("card");
-        card.append(&header);
-        card.append(&scale);
-        self.controls.append(&card);
+        let lines = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        lines.append(&header);
+        lines.append(&scale);
+        self.append_control(
+            &gtk::ListBoxRow::builder()
+                .child(&lines)
+                .activatable(false)
+                .focusable(false)
+                .build(),
+        );
         scale
     }
 
@@ -12315,7 +12335,7 @@ impl ChatPane {
             .label("Model and security")
             .xalign(0.0)
             .css_classes(["dim-label", "caption-heading"])
-            .margin_start(8)
+            .margin_start(SHADE_INSET)
             .margin_top(6)
             .build();
         self.controls.append(&heading);
@@ -12387,12 +12407,7 @@ impl ChatPane {
                 }
             });
         }
-        let list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["boxed-list"])
-            .build();
-        list.append(&dropdown);
-        self.controls.append(&list);
+        self.append_control(&dropdown);
         *self.mode_sync.borrow_mut() = Some(ModeControls {
             dropdown,
             ids,
@@ -12548,12 +12563,7 @@ impl ChatPane {
                 }
             }
         }
-        let list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["boxed-list"])
-            .build();
-        list.append(&row);
-        self.controls.append(&list);
+        self.append_control(&row);
         {
             let weak = Rc::downgrade(self);
             let config_id = option.id.clone();
@@ -12644,10 +12654,6 @@ impl ChatPane {
 
     /// A boolean option as the switch row it always should be.
     fn append_switch_row(&self, title: &str, active: bool) -> adw::SwitchRow {
-        let list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["boxed-list"])
-            .build();
         let row = adw::SwitchRow::builder()
             // Text from the agent, the repository, or an adapter:
             // never parsed as markup.
@@ -12657,8 +12663,7 @@ impl ChatPane {
         self.syncing.set(true);
         row.set_active(active);
         self.syncing.set(false);
-        list.append(&row);
-        self.controls.append(&list);
+        self.append_control(&row);
         row
     }
 

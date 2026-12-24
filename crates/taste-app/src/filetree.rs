@@ -190,8 +190,13 @@ const TASK_INDENT: i32 = 16;
 /// clicked, and the row reads better without a control announcing it
 /// (David, later that day). A section with more to say on its header (the
 /// backlog's count and actions) appends it after the title.
+///
+/// The glyph is centred in the rows' leading slot and the title starts
+/// where the rows' text does, so a section reads as one column from its
+/// header down. The title is the header's keyboard: focusable, a button to
+/// a screen reader, folding on Enter or Space (`wire_collapse`).
 pub(crate) fn section_header(icon: &str, title: &str) -> gtk::Box {
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, ROW_GAP);
     // The pane's own column, which is the column of the rows this header
     // titles: a two-pixel difference is the kind an eye catches without
     // knowing what it caught (near-miss.py).
@@ -199,33 +204,81 @@ pub(crate) fn section_header(icon: &str, title: &str) -> gtk::Box {
     header.set_margin_bottom(4);
     header.set_margin_start(CHROME_INSET);
     header.set_margin_end(CHROME_INSET);
-    header.append(&gtk::Image::from_icon_name(icon));
+    header.append(&leading_slot(&gtk::Image::from_icon_name(icon)));
     // The title does not ellipsize: it is one short word, and the header's
     // slack is the count's to give up (the backlog's five actions left
     // "Bac…" beside a whole "4 · 3 active" once).
     header.append(
         &gtk::Label::builder()
             .label(title)
-            .css_classes(["heading"])
+            .css_classes(["heading", "section-title"])
             .xalign(0.0)
+            .focusable(true)
+            .accessible_role(gtk::AccessibleRole::Button)
             .build(),
     );
     header
 }
 
-/// A click on a section's header folds its body. Visibility, not a
+/// A click on a section's header folds its body, and so does Enter or
+/// Space with the keyboard on its title. Visibility, not a
 /// `GtkRevealer`: a revealer around the backlog's list allocated it at its
 /// natural width in the gadget (rows ran 250px past a 400px window), and a
 /// fold that hides is a fold.
 pub(crate) fn wire_collapse(header: &gtk::Box, body: &impl IsA<gtk::Widget>) {
+    let body = body.clone().upcast::<gtk::Widget>();
+    body.add_css_class(SECTION_BODY);
     let click = gtk::GestureClick::new();
     {
-        let body = body.clone().upcast::<gtk::Widget>();
+        let body = body.clone();
         click.connect_released(move |_, _, _, _| {
             body.set_visible(!body.is_visible());
         });
     }
     header.add_controller(click);
+    let Some(title) = section_title(header) else {
+        return;
+    };
+    let keys = gtk::EventControllerKey::new();
+    {
+        let body = body.clone();
+        keys.connect_key_pressed(move |_, key, _, _| match key {
+            gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter | gtk::gdk::Key::space => {
+                body.set_visible(!body.is_visible());
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        });
+    }
+    title.add_controller(keys);
+    let say = move |body: &gtk::Widget| {
+        title.update_state(&[gtk::accessible::State::Expanded(Some(body.get_visible()))]);
+    };
+    say(&body);
+    body.connect_visible_notify(say);
+}
+
+/// The class on what a section's header folds.
+pub(crate) const SECTION_BODY: &str = "section-body";
+/// The class on a folded one that is open only while the search's stop is
+/// on it ([`show_for_search`]), so its fold is still the user's.
+const SHOWN_FOR_SEARCH: &str = "shown-for-search";
+
+/// Open a folded section while the search's stop is on it, and fold it
+/// again after.
+pub(crate) fn show_for_search(body: &gtk::Widget, on: bool) {
+    if on && !body.get_visible() {
+        body.add_css_class(SHOWN_FOR_SEARCH);
+        body.set_visible(true);
+    } else if !on && body.has_css_class(SHOWN_FOR_SEARCH) {
+        body.set_visible(false);
+        body.remove_css_class(SHOWN_FOR_SEARCH);
+    }
+}
+
+/// A [`section_header`]'s title, whatever else is on its row.
+pub(crate) fn section_title(header: &gtk::Box) -> Option<gtk::Label> {
+    header.first_child()?.next_sibling().and_downcast()
 }
 
 /// A section under the file list — `[icon] Logs`, `[icon] Ports` — in the
@@ -234,8 +287,11 @@ pub(crate) fn wire_collapse(header: &gtk::Box, body: &impl IsA<gtk::Widget>) {
 fn section(icon: &str, title: &str) -> (gtk::Box, gtk::ListBox, gtk::Box) {
     let header = section_header(icon, title);
     // The title takes the slack here; nothing else is on the row.
-    if let Some(title) = header.last_child() {
+    if let Some(title) = section_title(&header) {
         title.set_hexpand(true);
+        // The pane's floor is the rows', never a long title's.
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        crate::hover::full_text_on_hover(&title);
     }
     let list = gtk::ListBox::builder()
         // Single, so the row whose tab is in front can be shown selected
@@ -283,8 +339,10 @@ pub(crate) const LEAD_WIDTH: i32 = 26;
 /// in that column has to add it too.
 pub(crate) const SIDEBAR_ROW_MARGIN: i32 = 4;
 
-/// The column the pane's own chrome stands in: the branch bar, the
-/// filters, the project-folder row, and every section header.
+/// The column the pane's own chrome stands in: every section header, and
+/// what is inside the branch bar's, the filters', and the project-folder
+/// row's buttons, whose shapes start at the rows' own edge
+/// ([`SIDEBAR_ROW_MARGIN`]) as the rows' do.
 ///
 /// Stated as the section rows' column rather than as a second number.
 /// The two had drifted to 12 against the rows' 14, so every header sat
@@ -473,7 +531,7 @@ struct FileNode {
     /// A suggested-but-not-yet-created file (allowlisted config the
     /// workspace could have). Activating it creates the real file.
     ghost: bool,
-    /// The New file… and New folder… rows at the end of every folder's
+    /// The New File… and New Folder… rows at the end of every folder's
     /// listing (a ghost, never on disk): activating one asks for a name and
     /// creates it there (David, 2026-10-20: "I think all directories should
     /// get ghost entries for new subfolders and files for consistency").
@@ -831,6 +889,9 @@ pub struct FileTree {
     files_results: Rc<crate::results::ResultsPanel>,
     ports_results: Rc<crate::results::ResultsPanel>,
     logs_results: Rc<crate::results::ResultsPanel>,
+    /// What each section's header folds, by the name the workspace's state
+    /// has it under ([`FileTree::restore_folds`]).
+    section_bodies: Vec<(&'static str, gtk::Widget)>,
     /// The files' literal hit count as last reported, so the banner can be
     /// redrawn with the meaning note when the index answers.
     files_hits: Cell<usize>,
@@ -1283,9 +1344,36 @@ impl Showing {
 
 /// A git filter's face: `icon` and its count beside it, the count the label
 /// returned. Replaces the button's own label, whose words are its tooltip.
+/// What the files area says when it has no rows: a title and a dim line,
+/// at the top. Not a status page — the area can be a handful of rows tall,
+/// where a page's icon alone filled it and its words were cut off.
+fn short_page(title: &str, note: &str) -> (gtk::Box, gtk::Label, gtk::Label) {
+    let title = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["heading"])
+        .build();
+    let note = gtk::Label::builder()
+        .label(note)
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["dim-label", "caption"])
+        .build();
+    let page = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .valign(gtk::Align::Start)
+        .margin_top(12)
+        .margin_start(CHROME_INSET)
+        .margin_end(CHROME_INSET)
+        .build();
+    page.append(&title);
+    page.append(&note);
+    (page, title, note)
+}
+
 fn icon_and_count(button: &gtk::ToggleButton, icon: &str) -> gtk::Label {
-    // Six, as the folder's and the branch's rows part their icon and
-    // name, so the counts start where those names do.
     let face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     face.append(&gtk::Image::from_icon_name(icon));
     let count = gtk::Label::new(Some("0"));
@@ -1707,8 +1795,8 @@ impl FileTree {
             .css_classes(["caption", "accent"])
             .visible(false)
             .build();
-        let branch_face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        branch_face.append(&git_glyph);
+        let branch_face = gtk::Box::new(gtk::Orientation::Horizontal, ROW_GAP);
+        branch_face.append(&leading_slot(&git_glyph));
         branch_face.append(&branch_child);
         branch_face.append(&branch_count);
         // No arrow. The glyph and the branch name already read as a
@@ -1718,7 +1806,7 @@ impl FileTree {
         // clearly a button, that's enough") — the same argument the
         // section headers were given when theirs went.
         let branch_label = gtk::MenuButton::builder()
-            .css_classes(["flat"])
+            .css_classes(["flat", "flank-row"])
             .direction(gtk::ArrowType::Down)
             .child(&branch_face)
             .build();
@@ -1819,6 +1907,16 @@ impl FileTree {
         let dirty_face = icon_and_count(&dirty_toggle, "document-edit-symbolic");
         let staged_face = icon_and_count(&staged_toggle, "checkbox-checked-symbolic");
         let conflicts_face = icon_and_count(&conflicts_toggle, "dialog-warning-symbolic");
+        // All leads the row, so its icon and count stand in the folder's
+        // and the branch's columns above it.
+        all_toggle.add_css_class("flank-row");
+        if let Some(face) = all_toggle.child().and_downcast::<gtk::Box>() {
+            if let Some(icon) = face.first_child() {
+                face.remove(&icon);
+                face.prepend(&leading_slot(&icon));
+                face.set_spacing(ROW_GAP);
+            }
+        }
         // search_delay debounces keystrokes; run_search additionally drops
         // stale results, so typing never staggers the UI.
 
@@ -1834,8 +1932,8 @@ impl FileTree {
         // to say that commits get created through the universal
         // composer"). The sparkle stays: it drafts a message into that box.
         let commit_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        commit_row.set_margin_start(10);
-        commit_row.set_margin_end(10);
+        commit_row.set_margin_start(CHROME_INSET);
+        commit_row.set_margin_end(CHROME_INSET);
         commit_row.set_margin_top(4);
         commit_row.set_margin_bottom(4);
         commit_row.append(&suggest_button);
@@ -1949,8 +2047,11 @@ impl FileTree {
         let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
         header.set_margin_top(6);
         header.set_margin_bottom(6);
-        header.set_margin_start(CHROME_INSET);
-        header.set_margin_end(CHROME_INSET);
+        // The rows' edge, not their content's: what is in here is buttons,
+        // whose own padding brings their icons and names to the columns
+        // the rows below have theirs in.
+        header.set_margin_start(SIDEBAR_ROW_MARGIN);
+        header.set_margin_end(SIDEBAR_ROW_MARGIN);
         let branch_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let branch_popover = gtk::Popover::new();
         branch_label.set_popover(Some(&branch_popover));
@@ -2128,6 +2229,7 @@ impl FileTree {
             .orientation(gtk::Orientation::Horizontal)
             .spacing(2)
             .valign(gtk::Align::Center)
+            .css_classes(["header-actions"])
             .build();
         tasks_broom.set_sensitive(false);
         tasks_broom_count.set_visible(false);
@@ -2225,8 +2327,10 @@ impl FileTree {
         // the branch switcher"). Being a button also stands its icon and
         // name in the column the branch's and the filters' do: as a plain
         // row they stood ten pixels left of them (TASTE_PROBE_ALIGN).
-        let root_face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        root_face.append(&gtk::Image::from_icon_name("folder-open-symbolic"));
+        let root_face = gtk::Box::new(gtk::Orientation::Horizontal, ROW_GAP);
+        root_face.append(&leading_slot(&gtk::Image::from_icon_name(
+            "folder-open-symbolic",
+        )));
         let root_label = gtk::Label::builder()
             .label(
                 workspace
@@ -2243,7 +2347,7 @@ impl FileTree {
         root_face.append(&root_label);
         let root_button = gtk::Button::builder()
             .child(&root_face)
-            .css_classes(["flat"])
+            .css_classes(["flat", "flank-row"])
             .halign(gtk::Align::Start)
             .hexpand(true)
             .tooltip_text("New file, new folder, and more")
@@ -2254,28 +2358,7 @@ impl FileTree {
         // its counts, then the filters.
         root_row.append(&sync_button);
         header.prepend(&root_row);
-        // A few lines at the top, not a status page: the files area can be
-        // a handful of rows tall, and a page's icon alone filled it.
-        let pending_title = gtk::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .css_classes(["heading"])
-            .build();
-        let pending_note = gtk::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .css_classes(["dim-label", "caption"])
-            .build();
-        let pending_page = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(4)
-            .valign(gtk::Align::Start)
-            .margin_top(12)
-            .margin_start(12)
-            .margin_end(12)
-            .build();
-        pending_page.append(&pending_title);
-        pending_page.append(&pending_note);
+        let (pending_page, pending_title, pending_note) = short_page("", "");
         let files_face = gtk::Stack::builder()
             .vexpand(true)
             .transition_type(gtk::StackTransitionType::None)
@@ -2411,6 +2494,12 @@ impl FileTree {
             files_results,
             ports_results,
             logs_results,
+            section_bodies: vec![
+                ("ports", ports_body.clone().upcast()),
+                ("tasks", tasks_body.clone().upcast()),
+                ("logs", logs_body.clone().upcast()),
+                ("environments", backlog.body.clone().upcast()),
+            ],
             log_hits: RefCell::new(Vec::new()),
             files_hits: Cell::new(0),
             pending_select: RefCell::new(None),
@@ -3292,6 +3381,37 @@ impl FileTree {
 
     /// Is the backlog on screen right now?
     ///
+    /// Fold the sections the user had folded, and call `changed` with the
+    /// folded ones' names whenever they fold or open one after.
+    pub fn restore_folds(
+        &self,
+        folded: &std::collections::BTreeSet<String>,
+        changed: impl Fn(std::collections::BTreeSet<String>) + 'static,
+    ) {
+        for (name, body) in &self.section_bodies {
+            body.set_visible(!folded.contains(*name));
+        }
+        let changed = Rc::new(changed);
+        for (_, body) in &self.section_bodies {
+            let changed = changed.clone();
+            let bodies = self.section_bodies.clone();
+            body.connect_visible_notify(move |body| {
+                if body.has_css_class(SHOWN_FOR_SEARCH) {
+                    return;
+                }
+                changed(
+                    bodies
+                        .iter()
+                        .filter(|(_, body)| {
+                            !body.get_visible() || body.has_css_class(SHOWN_FOR_SEARCH)
+                        })
+                        .map(|(name, _)| name.to_string())
+                        .collect(),
+                );
+            });
+        }
+    }
+
     /// The notifier's "do not tell them what they can already see" test for
     /// the two fleet-shaped notices — a build that failed, an environment
     /// asking for review. Each is a row here, with its own light and its
@@ -5872,12 +5992,9 @@ impl FileTree {
             }
             *tree.search_view.borrow_mut() = Some(Rc::new(fresh));
             if empty && by_name.is_empty() && !tree.query.borrow().ghost {
-                let status = adw::StatusPage::builder()
-                    .icon_name("system-search-symbolic")
-                    .title("No Matches")
-                    .css_classes(["compact"])
-                    .build();
-                tree.list_holder.set_child(Some(&status));
+                let (page, _, _) =
+                    short_page("No Matches", "No file’s name or contents match the search");
+                tree.list_holder.set_child(Some(&page));
             } else {
                 tree.rebuild();
             }
@@ -6055,7 +6172,7 @@ impl FileTree {
     }
 
     /// Ask for a name and make a file or a folder of it in `dir`: what the
-    /// New file… and New folder… rows at a folder's end do, and the same
+    /// New File… and New Folder… rows at a folder's end do, and the same
     /// items on a row's menu, through this one function.
     ///
     /// The selection is held while the name is asked for: a cancel gives it
@@ -6408,10 +6525,10 @@ impl FileTree {
         };
 
         let create_section = gio::Menu::new();
-        create_section.append(Some("New file…"), Some("row.new-file"));
-        create_section.append(Some("New folder…"), Some("row.new-folder"));
+        create_section.append(Some("New File…"), Some("row.new-file"));
+        create_section.append(Some("New Folder…"), Some("row.new-folder"));
         menu.append_section(None, &create_section);
-        // The same ask as the New file… and New folder… rows at a folder's
+        // The same ask as the New File… and New Folder… rows at a folder's
         // end, from the same function (`ask_create`).
         for (name, create) in [("new-file", Create::File), ("new-folder", Create::Folder)] {
             let tree = self.clone();
@@ -6560,7 +6677,7 @@ impl FileTree {
         // through the window's action; David, 2026-10-20).
         if node.is_dir && node.path == self.view_root() {
             let window_section = gio::Menu::new();
-            window_section.append(Some("Open folder in new window…"), Some("win.open-folder"));
+            window_section.append(Some("Open Folder in New Window…"), Some("win.open-folder"));
             menu.append_section(None, &window_section);
         }
 
@@ -7695,10 +7812,9 @@ impl FileTree {
             if matches!(self.pane.get(), PaneKind::Selection | PaneKind::Staged) {
                 self.close_intervention();
             }
-            let empty = adw::StatusPage::builder()
-                .icon_name("object-select-symbolic")
-                .title("No Matching Files")
-                .description(if conflicts_on {
+            let (empty, _, _) = short_page(
+                "No Matching Files",
+                if conflicts_on {
                     if self.abort_button.is_visible() {
                         "All conflicts resolved — Continue the rebase above"
                     } else {
@@ -7710,9 +7826,8 @@ impl FileTree {
                     "Nothing is dirty right now"
                 } else {
                     "Nothing is stashed right now"
-                })
-                .css_classes(["compact"])
-                .build();
+                },
+            );
             self.list_holder.set_child(Some(&empty));
             return;
         }
@@ -10280,7 +10395,9 @@ impl FileTree {
             return self.build_ghost_row(node);
         }
         let state = self.state_of(node);
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        // Four, not six: a top-level name starts at 52, the column the
+        // rest of the pane's text is in (`TREE_TYPE` in main.rs).
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         // The listing's own type: smaller, softer, and with the leading
         // the smaller face gives back spent on air instead
         // (`main.rs::theme_conditional_css`).
@@ -10740,8 +10857,8 @@ impl FileTree {
         row.add_css_class("file-row");
         if let Some(create) = node.create {
             let (icon, words) = match create {
-                Create::File => ("document-new-symbolic", "New file…"),
-                Create::Folder => ("folder-new-symbolic", "New folder…"),
+                Create::File => ("document-new-symbolic", "New File…"),
+                Create::Folder => ("folder-new-symbolic", "New Folder…"),
             };
             let icon = gtk::Image::from_icon_name(icon);
             icon.add_css_class("dim-label");
@@ -10974,7 +11091,9 @@ impl FileTree {
             );
             glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
                 for (name, label) in [("root", root), ("branch", branch), ("all", all)] {
-                    let icon = label.prev_sibling();
+                    // In its slot, so the icon's own edge and not the
+                    // slot's.
+                    let icon = label.prev_sibling().and_then(|slot| slot.first_child());
                     let x = |w: &gtk::Widget| w.compute_bounds(&pane).map(|b| b.x());
                     println!(
                         "align {name}: icon {:?} text {:?}",
@@ -11082,7 +11201,7 @@ impl FileTree {
                         while let Some(widget) = stack.pop() {
                             if widget
                                 .downcast_ref::<gtk::Label>()
-                                .is_some_and(|label| label.label() == "New file…")
+                                .is_some_and(|label| label.label() == "New File…")
                             {
                                 return widget.ancestor(glib::Type::from_name("GtkModelButton")?);
                             }
@@ -11098,7 +11217,7 @@ impl FileTree {
                         Some(item) => {
                             item.activate();
                         }
-                        None => println!("name prompt: no New file… item on the menu"),
+                        None => println!("name prompt: no New File… item on the menu"),
                     }
                 } else {
                     tree.prompt_name_or("New File", "Create", "", |_, _| {}, |_| {});
@@ -11353,7 +11472,7 @@ impl FileTree {
             });
         }
         // `TASTE_PROBE_TREE_END=1`: the listing scrolled to its end, where
-        // New file… and New folder… are, which a short pane hides.
+        // New File… and New Folder… are, which a short pane hides.
         if std::env::var("TASTE_PROBE_TREE_END").is_ok() {
             let adjustment = self.list_holder.vadjustment();
             glib::timeout_add_local_once(std::time::Duration::from_millis(800), move || {
@@ -12691,6 +12810,44 @@ fn ghost_template(file_name: Option<&str>) -> &'static str {
 #[cfg(test)]
 mod tests {
 
+    /// A section folds from the keyboard and tells a screen reader so; the
+    /// search's stop opens a folded one only while it is there.
+    #[test]
+    fn a_section_folds_by_key_and_opens_for_the_search() {
+        crate::gtk_test::on_gtk_thread("section folding: no display — skipped", || {
+            let header = section_header("folder-symbolic", "Logs");
+            let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            wire_collapse(&header, &body);
+            let title = section_title(&header).unwrap();
+            assert_eq!(title.label(), "Logs");
+            assert!(title.is_focusable());
+            let keys = title
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .filter_map(|c| c.unwrap().downcast::<gtk::EventControllerKey>().ok())
+                .next()
+                .unwrap();
+            let press = |key: gtk::gdk::Key| {
+                use gtk::glib::translate::IntoGlib;
+                keys.emit_by_name::<bool>(
+                    "key-pressed",
+                    &[&key.into_glib(), &0u32, &gtk::gdk::ModifierType::empty()],
+                )
+            };
+            assert!(!press(gtk::gdk::Key::a) && body.get_visible());
+            assert!(press(gtk::gdk::Key::Return) && !body.get_visible());
+            let body = body.upcast::<gtk::Widget>();
+            show_for_search(&body, true);
+            assert!(body.get_visible());
+            show_for_search(&body, false);
+            assert!(!body.get_visible(), "folded again when the stop moves on");
+            assert!(press(gtk::gdk::Key::space) && body.get_visible());
+            show_for_search(&body, true);
+            show_for_search(&body, false);
+            assert!(body.get_visible(), "one the user has open stays open");
+        });
+    }
+
     /// A folded heading's lights are what is under it — every task in the
     /// namespace and deeper, the heading's own run aside — in a traffic
     /// light's order, each counted.
@@ -12895,7 +13052,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Every folder the tree lists ends with New file… and New folder…; a
+    /// Every folder the tree lists ends with New File… and New Folder…; a
     /// search's does not.
     #[test]
     fn every_folder_ends_with_a_new_file_and_a_new_folder() {

@@ -550,6 +550,8 @@ const LISTENER_BUDGET: std::time::Duration = std::time::Duration::from_millis(12
 pub struct Search {
     pub widget: gtk::Box,
     entry: gtk::SearchEntry,
+    /// "Hide non-matching items" (`toggles`).
+    hide_unmatched: gtk::ToggleButton,
     meaning: gtk::ToggleButton,
     /// The Tab strip: the keycap and one lozenge per stop, hidden with the
     /// query (and by the rungs that have no room — `Search::summary`).
@@ -765,6 +767,7 @@ impl Search {
         let search = Rc::new(Self {
             widget,
             entry: entry.clone(),
+            hide_unmatched: hide_unmatched.clone(),
             meaning: meaning.clone(),
             bar,
             strip,
@@ -908,6 +911,11 @@ impl Search {
     /// a query: the window adds it as a top bar, ahead of every banner.
     pub fn bar(&self) -> &gtk::Revealer {
         &self.bar
+    }
+
+    /// The toggles before the box, which the fleet monitor's width hides.
+    pub fn toggles(&self) -> [&gtk::ToggleButton; 2] {
+        [&self.hide_unmatched, &self.meaning]
     }
 
     /// A section's "No matches" banner: what is lit when the stop is the

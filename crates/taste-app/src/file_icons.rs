@@ -186,4 +186,24 @@ mod tests {
             .collect();
         assert!(missing.is_empty(), "no SVG for {missing:?}");
     }
+
+    /// GTK recolours a mask's white along with the ink, so on a light theme
+    /// a masked shape is masked away (data/icons/README.md).
+    #[test]
+    fn no_symbolic_icon_is_masked() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/icons/hicolor/scalable/status");
+        let masked: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| path.to_string_lossy().ends_with("-symbolic.svg"))
+            .filter(|path| {
+                std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains("mask=\"url(")
+            })
+            .map(|path| path.display().to_string())
+            .collect();
+        assert!(masked.is_empty(), "masked: {masked:?}");
+    }
 }

@@ -364,13 +364,11 @@ impl Compose {
         // (`near-miss.py`).
         header.set_margin_start(COLUMN_INSET);
         header.set_margin_end(COLUMN_INSET);
-        if let Some(title) = header.last_child() {
+        if let Some(title) = crate::filetree::section_title(&header) {
             title.set_hexpand(true);
             // The title yields first at the chat column's floor.
-            if let Ok(label) = title.downcast::<gtk::Label>() {
-                label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                crate::hover::full_text_on_hover(&label);
-            }
+            title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            crate::hover::full_text_on_hover(&title);
         }
         // The buttons, in the composer's action row: Commit between the
         // microphone and the pill, Send to Chat the pill itself, rightmost.

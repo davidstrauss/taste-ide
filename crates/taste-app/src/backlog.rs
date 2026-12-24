@@ -552,6 +552,8 @@ struct Listed {
 
 pub struct BacklogPanel {
     pub widget: gtk::Box,
+    /// What the header folds: the list and all under it.
+    pub body: gtk::Box,
     /// The one query (search.rs) as last broadcast, and how many hits sit
     /// inside each environment — its chat, its terminals — which
     /// keep a row that did not match itself (reachability).
@@ -820,7 +822,10 @@ impl BacklogPanel {
         // what the subject is. They live on the intervention bar at the
         // panel's foot, which appears only when there is something for them
         // to act on and names it (David, 2026-09-09).
-        let actions_cluster = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        // Six apart: the two glyphs fill their small buttons, and at none
+        // they stood touching.
+        let actions_cluster = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        actions_cluster.add_css_class("header-actions");
         // New environment: a checkout and container stack of its own. It
         // asks for a name in the slot under the list, as Rename does. Not about the selected row, so it sits with
         // Refresh rather than on the intervention bar.
@@ -983,7 +988,7 @@ impl BacklogPanel {
                 gtk::ToggleButton::builder()
                     .label(filter.label())
                     .tooltip_text(filter.tooltip())
-                    .css_classes(["flat", "caption"])
+                    .css_classes(["flat", "caption", "flank-row"])
                     .active(*filter == StatusFilter::All)
                     .build()
             })
@@ -991,8 +996,10 @@ impl BacklogPanel {
         let filter_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .css_classes(["linked"])
-            .margin_start(10)
-            .margin_end(10)
+            // The rows' edge, as the file tree's own filters: the lit
+            // toggle's shape starts where the lit row's does.
+            .margin_start(crate::filetree::SIDEBAR_ROW_MARGIN)
+            .margin_end(crate::filetree::SIDEBAR_ROW_MARGIN)
             .margin_bottom(4)
             .build();
         for toggle in &filter_toggles {
@@ -1012,6 +1019,7 @@ impl BacklogPanel {
 
         let panel = Rc::new(Self {
             widget,
+            body: body.clone(),
             query: RefCell::new(crate::search::Query::default()),
             search: RefCell::new(None),
             inner_hits: RefCell::new(HashMap::new()),

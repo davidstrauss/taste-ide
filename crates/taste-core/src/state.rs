@@ -121,6 +121,12 @@ pub struct WorkspaceState {
     /// [`crate::imageless::ImagelessModels`].
     #[serde(default)]
     pub imageless_models: Vec<crate::imageless::ImagelessEntry>,
+    /// The left pane's sections the user folded: `ports`, `tasks`, `logs`,
+    /// and `environments`. Two sections folded is most of a short window's
+    /// file list, and folding them again at each launch was the cost of
+    /// having them so.
+    #[serde(default)]
+    pub folded_sections: std::collections::BTreeSet<String>,
 }
 
 /// One standing answer, as the state file carries it.
@@ -372,6 +378,7 @@ impl Default for WorkspaceState {
             environments: Vec::new(),
             standing: Vec::new(),
             imageless_models: Vec::new(),
+            folded_sections: Default::default(),
         }
     }
 }
@@ -663,6 +670,7 @@ mod tests {
             open_modes: [(root.join("README.md"), crate::ide_state::TabMode::Preview)]
                 .into_iter()
                 .collect(),
+            folded_sections: ["logs".to_string()].into(),
             ..Default::default()
         };
         state.set_chat(chat("claude-code", "sess-abc"));

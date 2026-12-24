@@ -345,7 +345,7 @@ a probe otherwise reads its folder's status unconfined;
 `TASTE_PROBE_ALIGN=1` prints where the file tree header's folder, branch,
 and All rows start their icon and text, which stand in one column;
 `TASTE_PROBE_TREE_END=1` scrolls the file tree to the end of its listing,
-where every folder's New file… and New folder… rows are;
+where every folder's New File… and New Folder… rows are;
 `TASTE_PROBE_SEARCH_CLEAR=<query>` opens a folder, poses that query, and
 clears it, printing the folders open before, while it stands, and after —
 after must be before, since a query's end puts back the folders its tree

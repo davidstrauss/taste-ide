@@ -2742,6 +2742,8 @@ impl Console {
         // Flat, like the plain buttons on the row, so the set reads as
         // one; and kept, so the hold has something to happen to.
         button.widget.add_css_class("flat");
+        button.widget.add_css_class("intervention-button");
+        button.widget.add_css_class("resource-control");
         button.widget.set_valign(gtk::Align::Center);
         self.held_buttons.borrow_mut().push(button.clone());
         {
@@ -2973,6 +2975,8 @@ impl Console {
         if resources.is_empty() {
             let empty = gtk::Label::builder()
                 .label("Nothing yet — start an environment to bring up its VM and containers.")
+                .wrap(true)
+                .justify(gtk::Justification::Center)
                 .css_classes(["dim-label"])
                 .margin_top(8)
                 .margin_bottom(8)
@@ -3171,7 +3175,9 @@ impl Console {
                 }
             }
             if resource.kind == ResourceKind::Substrate {
-                let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                // One cluster, packed as the Environments bar's is: spread
+                // out, the four took the trash can off the end of the row.
+                let controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 self.append_vm_controls(&controls, resource);
                 row.append(&controls);
                 vm_controls.add_widget(&controls);
@@ -3270,7 +3276,7 @@ impl Console {
         let action_button = |icon: &str, tip: &str, action: &'static str| {
             let button = gtk::Button::builder()
                 .child(&gtk::Image::builder().icon_name(icon).pixel_size(16).build())
-                .css_classes(["flat"])
+                .css_classes(["flat", "intervention-button", "resource-control"])
                 .tooltip_text(tip)
                 .valign(gtk::Align::Center)
                 .build();
@@ -3347,6 +3353,9 @@ impl Console {
             "Remove this volume — its cached contents are lost",
         );
         delete.widget.add_css_class("flat");
+        // The VM row's trash can stands over these.
+        delete.widget.add_css_class("intervention-button");
+        delete.widget.add_css_class("resource-control");
         delete.widget.set_valign(gtk::Align::Center);
         self.held_buttons.borrow_mut().push(delete.clone());
         {

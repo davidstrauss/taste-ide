@@ -1098,7 +1098,7 @@ impl Handle {
 
     /// Speak to the account once, the way the proxy does for itself: the
     /// Models API, with the credential in force. The settings shade's
-    /// "Save and test connection" — a saved token nobody has used is a
+    /// "Save and Test Connection" — a saved token nobody has used is a
     /// setting, not a working one, and the first place a bad token would
     /// otherwise surface is a turn failing mid-conversation. The listing
     /// read here is kept, cached, and announced exactly as a background

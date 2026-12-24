@@ -978,6 +978,26 @@ after the keeper's stretch did (`ChatPane::away_from`).
 `DirWatches`, never `RecursiveMode::Recursive` (configwatch's over
 `.devcontainer/` alone is small); a match on `Event` needs `NewsWaiting`.
 
+## The panes' look
+
+**Touching:** `crates/taste-app/src/{main,filetree,backlog,chat,composer,
+console,results,search}.rs`, for spacing, wording, and styles.
+
+**Landed (2026-12-24):**
+- The left pane is one grid (ARCHITECTURE → "One grid"). A section's
+  header is `section_header` and its title `section_title(&header)`, no
+  longer the header's last child; a header row's button wears `flank-row`.
+- The sections' folds are kept (`WorkspaceState::folded_sections`), and
+  their titles take the keyboard.
+- The files area's empty states are `short_page`, never an AdwStatusPage,
+  whose icon alone filled a short pane.
+- The agent's settings in the shade are one boxed list: a new control goes
+  through `ChatPane::append_control`.
+- Menu items and button rows are in header capitalization, as the HIG has
+  them: "New File…", "Save and Test Connection".
+- No symbolic icon uses an SVG mask, which a light theme masks away whole;
+  a test refuses one (data/icons/README.md).
+
 ## Proposed, not approved
 
 - **A workspace kept in a bucket** (2026-12-24, asked for by David as a plan;

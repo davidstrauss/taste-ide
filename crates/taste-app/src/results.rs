@@ -56,6 +56,10 @@ pub struct Group {
 
 type ActivateHook = Box<dyn Fn(&Target)>;
 
+/// Where the header's words start: the rows' column, their list's margin
+/// and their own ten.
+const INSET: i32 = crate::filetree::CHROME_INSET;
+
 pub struct ResultsPanel {
     pub widget: gtk::Revealer,
     title: gtk::Label,
@@ -103,14 +107,14 @@ impl ResultsPanel {
         // query does (Escape in the search box). A dismissal of its own
         // made a panel Tab then skipped and a count the box still showed
         // (David, 2026-09-06: "remove the 'close' button from them all").
-        // The header's insets are the rows' (10), and it carries its own
+        // The header's insets are the rows' (`INSET`), and it carries its own
         // bottom margin because it is the whole panel when nothing is
         // listed.
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         header.set_margin_top(6);
         header.set_margin_bottom(6);
-        header.set_margin_start(10);
-        header.set_margin_end(10);
+        header.set_margin_start(INSET);
+        header.set_margin_end(INSET);
         header.append(&title);
         header.append(&rule);
 
@@ -191,8 +195,19 @@ impl ResultsPanel {
     /// seen to have been taken (David, 2026-09-07: "add in a placeholder
     /// 'no results' that's selected to have consistency with the tab
     /// advancement").
+    ///
+    /// A section folded away opens for as long as the stop is on it, and
+    /// folds again when the stop moves on: a stop on what cannot be seen
+    /// reads as a Tab that did nothing.
     pub fn set_current(&self, current: bool) {
         self.current.set(current);
+        if let Some(body) = self
+            .widget
+            .parent()
+            .filter(|body| body.has_css_class(crate::filetree::SECTION_BODY))
+        {
+            crate::filetree::show_for_search(&body, current);
+        }
         self.sync_placeholder();
     }
 

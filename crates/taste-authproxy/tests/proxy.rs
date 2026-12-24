@@ -1107,7 +1107,7 @@ async fn the_listing_is_read_on_the_first_turn_that_goes_through() {
     assert_eq!(heard.lock().unwrap().len(), 1);
 }
 
-/// The account probe behind "Save and test connection": the Models API
+/// The account probe behind "Save and Test Connection": the Models API
 /// asked with the credential in force, the listing kept and announced as
 /// a background read's is, and an unprovisioned project a refusal that
 /// names its file.

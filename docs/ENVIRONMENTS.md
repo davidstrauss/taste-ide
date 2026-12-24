@@ -1144,7 +1144,7 @@ moves to the IDE:
 - **Provisioning is the settings shade's.** A plain Claude Code chat's
   Settings carry an **Anthropic account** group: the token, which kind it
   is (a `claude setup-token` token or a Console API key), and an optional
-  name for the identity. **Get a token in a console tab** runs the agent's
+  name for the identity. **Get a Token in a Console Tab** runs the agent's
   own `claude setup-token` in the auth terminal — the same tab and
   confinement as a sign-in, because that is where the CLI's browser bridge
   works (`AgentSpec::token`, registry.rs). The token it prints is taken
@@ -1157,7 +1157,7 @@ moves to the IDE:
   package,
   pinned beside the adapter: the adapter runs on the Agent SDK, which
   bundles no `claude` command, so running `claude` out of the adapter's
-  tree was "command not found". **Save and test connection** writes this
+  tree was "command not found". **Save and Test Connection** writes this
   project's file, mode 600, and nothing else ever does
   (`taste_authproxy::credentials::store`; a blank token keeps the one on
   file, so renaming the identity does not ask for it again). The proxy
@@ -1259,7 +1259,7 @@ is the boundary this codebase defends.
 — never the checkout, never an environment variable the agent sees. The
 user configures it from a Claude Code (Custom) chat's Settings, where a
 Custom model group of rows — endpoint, key header, key, model name,
-context window, Save and test connection — is shown on that variant only,
+context window, Save and Test Connection — is shown on that variant only,
 filled from what is on file, the key included, or with the README's own
 defaults when nothing is (a key left blank keeps the stored one);
 saving writes the file `0600`, refreshes the proxy without restarting the
