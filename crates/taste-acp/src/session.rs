@@ -1285,10 +1285,14 @@ impl AgentClient {
                 observed.release_all();
             }
             let said = exit_for_close.lock().ok().and_then(|mut slot| slot.take());
-            let error = match said {
-                Some(said) => Some(describe_close_error(&said)),
-                None => result.err().map(|e| describe_close_error(&e.to_string())),
-            };
+            // Whole in the log, where the dead agent's own log lines are
+            // some use; the reader is told only what happened.
+            let error = said
+                .or_else(|| result.err().map(|e| e.to_string()))
+                .map(|raw| {
+                    tracing::info!("agent connection ended: {raw}");
+                    describe_close_error(&raw)
+                });
             let _ = events_for_close.send(SessionEvent::Closed(error)).await;
         });
 
@@ -1377,6 +1381,16 @@ fn describe_close_error(raw: &str) -> String {
             );
         }
     }
+    // Ended by a signal: the signal is what happened, and the stderr after
+    // it is whatever the agent had last logged. The adapter's whole log tail
+    // once stood in a transcript's note for a SIGTERM (2026-12-24).
+    if let Some(rest) = text.strip_prefix("Process exited with exit status: signal ") {
+        let signal = rest
+            .split(|c: char| c == ':' || c.is_whitespace())
+            .next()
+            .unwrap_or_default();
+        return format!("ended by {signal}");
+    }
     // The exit, then the dead process's stderr: the adapter's own log
     // lines (`[session/models] sessionId=… phase=…`) ride in it beside
     // the line that says what happened, which is podman's or the
@@ -1402,12 +1416,15 @@ fn describe_close_error(raw: &str) -> String {
     text.trim_end().to_string()
 }
 
-/// `Process exited with exit status: N: <stderr>` split at the stderr.
+/// `Process exited with exit status: N: <stderr>` split at the stderr, N a
+/// code or the agent host's `unknown` (`taste_core::agent_host::Exited`).
 fn exit_and_stderr(text: &str) -> Option<(&str, &str)> {
     let rest = text.strip_prefix("Process exited with exit status: ")?;
-    let code_end = rest.find(|c: char| !c.is_ascii_digit() && c != '-')?;
-    let stderr = rest[code_end..].strip_prefix(": ")?;
-    let exit = &text[..text.len() - rest.len() + code_end];
+    let (status, stderr) = rest.split_once(": ")?;
+    if status != "unknown" && status.parse::<i32>().is_err() {
+        return None;
+    }
+    let exit = &text[..text.len() - rest.len() + status.len()];
     Some((exit, stderr))
 }
 
@@ -3171,6 +3188,31 @@ mod tests {
         assert_eq!(
             describe_close_error(raw),
             "Process exited with exit status: 1: TypeError: boom"
+        );
+    }
+
+    /// An agent ended by a signal, or with no status known, as the agent
+    /// host says it: its log tail is not the reason there either.
+    #[test]
+    fn a_signals_end_is_the_signal_not_the_adapters_log() {
+        let exited = |signal: Option<&str>, stderr: &str| {
+            describe_close_error(
+                &taste_core::agent_host::Exited {
+                    code: None,
+                    signal: signal.map(str::to_string),
+                    stderr: stderr.into(),
+                }
+                .describe(),
+            )
+        };
+        let log = "[session/create] sessionId=c1 phase=register durationMs=3\n\
+                   [authStatus] session account carries no identity signal; keeping probe\n\
+                   [idle-compaction] skip: cache TTL is 5m, not 1h";
+        assert_eq!(exited(Some("SIGTERM"), log), "ended by SIGTERM");
+        assert_eq!(exited(Some("SIGKILL"), ""), "ended by SIGKILL");
+        assert_eq!(
+            exited(None, log),
+            "Process exited with exit status: unknown"
         );
     }
 
