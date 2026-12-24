@@ -9,7 +9,7 @@ off (`TASTE_ACP_V2=1`); "As built" says how.
 ## Where v2 stands
 
 - **The adapter calls it Preview.** The pinned Claude Code adapter
-  (`@agentclientprotocol/claude-agent-acp` 0.117.1) speaks both, chosen by
+  (`@agentclientprotocol/claude-agent-acp` 0.119.2) speaks both, chosen by
   `CLAUDE_AGENT_ACP_PROTOCOL=v1|v2|auto`; its README marks v2 as Preview,
   not frozen.
 - **The Rust schema calls it an unstable draft.** It is behind the
@@ -22,7 +22,7 @@ off (`TASTE_ACP_V2=1`); "As built" says how.
 - **One connection speaks one version.** Falling back from v2 to v1 means
   closing the connection and opening a v1 client. The process can stay.
 - **No other agent the IDE ships is known to speak it.** Gemini
-  (`@google/gemini-cli` 0.72.0) and Copilot (`@github/copilot` 1.0.121)
+  (`@google/gemini-cli` 0.74.1) and Copilot (`@github/copilot` 1.0.129)
   show no sign of v2. The IDE speaks both versions for as long as that
   holds, and v1 is not legacy.
 

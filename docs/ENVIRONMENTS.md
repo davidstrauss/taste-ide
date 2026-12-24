@@ -1188,14 +1188,14 @@ moves to the IDE:
   "I'm okay with the terminal sign-in for now"). VS Code's native sign-in
   is Anthropic's own extension on Claude Code's private OAuth client, which
   no documented surface offers anyone else. The adapter's ACP logins
-  (`claude-ai-login`, `console-login`, 0.117.1) are `claude auth login`
+  (`claude-ai-login`, `console-login`, 0.119.2) are `claude auth login`
   run in a terminal, and leave a short-lived, refreshing credential in the
   agent's home, past the proxy, which the IDE could move only by reading
   the CLI's undocumented credentials file. What remains possible is a
   native face on `setup-token` itself: run it in a hidden terminal, open
   the URL it prints through the portal, and take the code in a field of
   the IDE's own (with `NO_BROWSER` set it prints the URL and waits at
-  "Paste code here if prompted", checked on 2.1.333). That reads one more
+  "Paste code here if prompted", checked on 2.1.355). That reads one more
   thing off its screen than the token, and is not built.
 
 ### A custom model, as the proxy's second upstream
@@ -5167,8 +5167,8 @@ Detailed sequencing lives in ROADMAP.md. In outline:
    VTE tabs for a while; it does not any more (see above) — the transcript
    was already saying it, and the roster remains as the data half.
    **One assumption did not survive contact.** The pinned Claude Code
-   adapter (`@agentclientprotocol/claude-agent-acp` 0.117.1, as 0.73.0,
-   0.81.0, 0.99.1, 0.107.0, 0.113.0, 0.115.0, and 0.116.0 before it) never sends `terminal/create` — the string is not
+   adapter (`@agentclientprotocol/claude-agent-acp` 0.119.2, as 0.73.0,
+   0.81.0, 0.99.1, 0.107.0, 0.113.0, 0.115.0, 0.116.0, and 0.117.1 before it) never sends `terminal/create` — the string is not
    in the package. It runs Bash in its
    own process and *reports* what it ran, as
    `ToolCallContent::Terminal { terminal_id }` plus `_meta.terminal_info` /

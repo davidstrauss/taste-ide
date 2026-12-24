@@ -513,7 +513,7 @@ fn signal_name(signal: i32) -> String {
 /// # Why this exists at all
 ///
 /// The pinned Claude Code adapter (`@agentclientprotocol/claude-agent-acp`
-/// 0.117.1, as 0.73.0, 0.81.0, 0.99.1, 0.107.0, 0.113.0, 0.115.0, and 0.116.0 before it) **never sends `terminal/create`** — the
+/// 0.119.2, as 0.73.0, 0.81.0, 0.99.1, 0.107.0, 0.113.0, 0.115.0, 0.116.0, and 0.117.1 before it) **never sends `terminal/create`** — the
 /// string does not appear in the package. It runs Bash inside its own
 /// process and, when the client advertises
 /// `clientCapabilities._meta["terminal_output"]`, *reports* what it ran:
@@ -546,7 +546,10 @@ fn signal_name(signal: i32) -> String {
 /// **Output arrives once, at the end.** The adapter emits the whole capture
 /// with the tool result, not as it is produced, so these tabs fill in when
 /// the command completes. A row appears at tool-call time, so a long
-/// command is at least *visible* while it runs.
+/// command is at least *visible* while it runs. A command that went to the
+/// background has two such moments: its tool result says where it went, and
+/// when it ends the adapter sends what it wrote, then its exit (since
+/// 0.119.2, on a line of its own, for a client that appends).
 pub struct AgentOwnedTerminals {
     host: TerminalHost,
     rows: Mutex<HashMap<String, ShellSink>>,
@@ -1000,7 +1003,7 @@ mod tests {
 
     /// The pinned Claude Code adapter's shape, replayed exactly as it
     /// emits it (`toolInfoFromToolUse` → `toolUpdateFromToolResult` in
-    /// `@agentclientprotocol/claude-agent-acp` 0.81.0, unchanged in 0.99.1, 0.107.0, 0.113.0, 0.115.0, 0.116.0, and 0.117.1's
+    /// `@agentclientprotocol/claude-agent-acp` 0.81.0, unchanged in 0.99.1, 0.107.0, 0.113.0, 0.115.0, 0.116.0, 0.117.1, and 0.119.2's
     /// `tool-calls/renderer.js` for a client without `terminal_output_delta`, but
     /// for 0.117.0's longer fence around output that holds one): a Bash tool call
     /// whose content is a terminal reference and whose title is the
@@ -1067,6 +1070,59 @@ mod tests {
         // 4. ...and it goes with the session.
         observed.release_all();
         assert!(roster.list(None).is_empty());
+    }
+
+    /// A background command's ending, as `claude-agent-acp` 0.119.2 sends
+    /// it (`v1/background-work.js`, `taskEnded`): the tool result with what
+    /// it said of going to the background and no exit, then, once it has
+    /// ended, what it wrote and an exit with no code. The row runs until
+    /// then and holds both.
+    #[test]
+    fn a_background_commands_output_arrives_when_it_ends() {
+        use agent_client_protocol::v1::schema::{
+            SessionUpdate, ToolCall, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
+            ToolKind,
+        };
+
+        let roster = ShellRoster::new();
+        let observed = AgentOwnedTerminals::new(host(&roster));
+        let call = ToolCall::new("toolu_03", "make all")
+            .kind(ToolKind::Execute)
+            .content(vec![ToolCallContent::Terminal(
+                agent_client_protocol::v1::schema::Terminal::new("toolu_03"),
+            )]);
+        observed.observe(&SessionUpdate::ToolCall(call));
+        let row = roster.list(None)[0].id;
+        let (_, updates) = roster.watch(row).unwrap();
+        let said = |meta: serde_json::Value| {
+            let serde_json::Value::Object(meta) = meta else {
+                unreachable!()
+            };
+            SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new("toolu_03", ToolCallUpdateFields::new()).meta(meta),
+            )
+        };
+
+        observed.observe(&said(serde_json::json!({"terminal_output":
+            {"terminal_id": "toolu_03", "data": "Command running in background"}})));
+        assert!(roster.get(row).unwrap().state.is_running());
+
+        observed.observe(&said(serde_json::json!({"terminal_output":
+            {"terminal_id": "toolu_03", "data": "\nbuilt\n[exited with code 0]\n"}})));
+        observed.observe(&said(serde_json::json!({"terminal_exit":
+            {"terminal_id": "toolu_03", "exit_code": null, "signal": null}})));
+        assert!(!roster.get(row).unwrap().state.is_running());
+        let mut seen = String::new();
+        while let Ok(update) = updates.try_recv() {
+            if let taste_core::ShellUpdate::Output(bytes) = update {
+                seen.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        assert_eq!(
+            seen,
+            "Command running in background\nbuilt\n[exited with code 0]\n"
+        );
+        assert_eq!(roster.list(None).len(), 1);
     }
 
     /// A command the agent says it can stop (`tasteTerminalCancel`, the

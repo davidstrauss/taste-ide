@@ -13300,9 +13300,11 @@ impl ChatPane {
         if self.restoring() {
             return;
         }
-        // Progress, while it is happening. On Claude Fable 5 and 5.1 the
-        // model's between-tool-call notes — what it just found, what it
-        // will do next — arrive as thinking blocks, and a long turn that
+        // Progress, while it is happening. The model's between-tool-call
+        // notes — what it just found, what it will do next — came as
+        // thinking blocks until claude-agent-acp 0.119, which sends the ones
+        // it can tell from reasoning as reply text; the rest, and other
+        // agents', still arrive here, and a long turn that
         // produces nothing else looked silent for minutes: the block landed
         // in a collapsed expander nobody was going to open mid-turn. So the
         // working line below the transcript carries the latest line of it,

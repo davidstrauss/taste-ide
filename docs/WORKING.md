@@ -846,7 +846,8 @@ the MCP waits in `crates/taste-mcp/src/server.rs`, and the Claude settings
 merge in `crates/taste-acp/src/relocate.rs`.
 
 **Landed:**
-- claude-agent-acp is pinned at 0.117.1.
+- claude-agent-acp is pinned at 0.119.2. Copilot, pinned at 1.0.129,
+  advertises the same steering extension, so its messages are steered too.
 - A prompt sent during a turn of an agent whose `initialize` answer has
   `_meta.steering.supported` goes as `_session/steering`, with
   `idleBehavior: "promptRequired"`, rather than waiting behind the turn.
