@@ -811,7 +811,11 @@ is down for the whole of a build is to be named here when found.
 
 **Approved (2026-12-22), all four batches; batch 1 is in** (`taste_acp::
 remote`: a hub that owns a session and an `AgentClient` over a socket, used by
-nothing yet). Batch 2, the change-over, is next. The design is
+nothing yet). **Batch 2, the change-over, is parked** (2026-12-24, for other
+work) part way and uncompiled, on the branch `one-keeper-batch-2`, which is
+only on the machine it was written on until David pushes it; that branch's
+docs/spikes/one-keeper.md says what is written and what is left. Until it
+resumes, nobody is in the files below. The design is
 docs/spikes/one-keeper.md. The keeper becomes every agent's only client,
 with a window open or not, and the window becomes a client of the keeper.
 The handover at close, the stand-down at open, the standby, and the window's
@@ -975,6 +979,10 @@ after the keeper's stretch did (`ChatPane::away_from`).
 
 ## Proposed, not approved
 
+- **A workspace kept in a bucket** (2026-12-24, asked for by David as a plan,
+  its questions his to answer): docs/spikes/workspace-in-a-bucket.md. One
+  environment holds the workspace at a time and saves to GCS or an
+  S3-compatible store behind its work, and another machine can break the lock.
 
 Ideas the review of 2026-12-06 raised that David has NOT approved
 ("Put 4 as unapproved"). Do not build them; they are here so nobody
