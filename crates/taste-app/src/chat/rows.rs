@@ -1438,7 +1438,7 @@ impl ChatPane {
         content.iter().find_map(|item| match item {
             ToolCallContent::Diff(diff) => Some(Document::Edit(edit_from(diff))),
             ToolCallContent::Content(block) => {
-                content_text(&block.content).map(|text| Document::Text {
+                result_text(&block.content).map(|text| Document::Text {
                     title: single_line(&Self::step_shown_title(step), 60),
                     body: text,
                     markdown: false,
@@ -1465,7 +1465,7 @@ impl ChatPane {
                     summary = Some(format!("+{added} −{removed}"));
                 }
                 ToolCallContent::Content(block) => {
-                    if let Some(fields) = content_text(&block.content).and_then(|t| json_fields(&t))
+                    if let Some(fields) = result_text(&block.content).and_then(|t| json_fields(&t))
                     {
                         summary.get_or_insert_with(|| {
                             fields
@@ -1477,7 +1477,7 @@ impl ChatPane {
                                     n => format!("{n} fields"),
                                 })
                         });
-                    } else if let Some(text) = content_text(&block.content) {
+                    } else if let Some(text) = result_text(&block.content) {
                         summary.get_or_insert_with(|| {
                             let lines = text.lines().count();
                             format!("{lines} line{}", if lines == 1 { "" } else { "s" })
@@ -1542,7 +1542,7 @@ impl ChatPane {
                     into.append(&view.widget);
                 }
                 ToolCallContent::Content(block) => {
-                    let Some(text) = content_text(&block.content) else {
+                    let Some(text) = result_text(&block.content) else {
                         continue;
                     };
                     let key = format!("{}/result-{index}", step.call);
@@ -1794,7 +1794,7 @@ fn step_command_output(step: &Step, content: &[ToolCallContent]) -> String {
     let mut output = content
         .iter()
         .filter_map(|item| match item {
-            ToolCallContent::Content(block) => content_text(&block.content),
+            ToolCallContent::Content(block) => result_text(&block.content),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -1808,6 +1808,38 @@ fn step_command_output(step: &Step, content: &[ToolCallContent]) -> String {
         .filter(|name| is_ide_command_tool(name))
         .and_then(|_| command_console_text(&output))
         .unwrap_or(output)
+}
+
+/// The text of a step's result as it is drawn, which is as itself and not
+/// as Markdown: out of the code fence the adapter puts a failure's words
+/// in, and the tag Claude Code puts its own in, which were drawn as three
+/// backticks above and below "Unable to verify if domain …" (2026-12-24).
+fn result_text(block: &ContentBlock) -> Option<String> {
+    content_text(block).map(|text| unwrapped(&text).to_string())
+}
+
+/// `text` from inside the one fence, and the `<tool_use_error>`, that hold
+/// all of it, or as it is when nothing does.
+fn unwrapped(text: &str) -> &str {
+    let fenced = || {
+        let (open, rest) = text.trim().split_once('\n')?;
+        let ticks = open.len() - open.trim_start_matches('`').len();
+        let (inner, close) = rest.rsplit_once('\n')?;
+        let closes = |line: &str| {
+            let line = line.trim_end();
+            line.len() >= ticks && line.bytes().all(|b| b == b'`')
+        };
+        let one = ticks >= 3
+            && !open[ticks..].contains('`')
+            && closes(close)
+            && !inner.lines().any(closes);
+        one.then_some(inner)
+    };
+    let text = fenced().unwrap_or(text);
+    text.trim()
+        .strip_prefix("<tool_use_error>")
+        .and_then(|rest| rest.strip_suffix("</tool_use_error>"))
+        .unwrap_or(text)
 }
 
 /// Whether a step has anything to open onto.
@@ -1875,6 +1907,32 @@ fn draw_answer(doc: &crate::markdown_view::Incremental, head: &str, whole: Optio
 
 #[cfg(test)]
 mod tests {
+    /// A failure's words are drawn out of what wraps them; a result that
+    /// only has a fence in it, or two, is left as it is.
+    #[test]
+    fn a_results_wrapping_is_not_drawn() {
+        use super::unwrapped;
+        assert_eq!(
+            unwrapped("```\nUnable to verify if domain x is safe to fetch.\n```"),
+            "Unable to verify if domain x is safe to fetch."
+        );
+        assert_eq!(
+            unwrapped("```\n<tool_use_error>This call has not run.</tool_use_error>\n```"),
+            "This call has not run."
+        );
+        assert_eq!(unwrapped("````\na\n```\nb\n````\n"), "a\n```\nb");
+        for whole in [
+            "plain",
+            "",
+            "```",
+            "```\na\n```\nthen\n```\nb\n```",
+            "before\n```\na\n```",
+            "```\nnever closed",
+        ] {
+            assert_eq!(unwrapped(whole), whole);
+        }
+    }
+
     /// Words that begin inside a code block get its fence back; words that
     /// begin in prose, however many blocks follow, are left as they are.
     #[test]
