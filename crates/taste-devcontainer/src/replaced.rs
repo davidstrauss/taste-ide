@@ -124,7 +124,10 @@ pub(crate) fn apart(peer: &Path, files: &Files, path: &Path) -> Result<Option<Ap
 const LISTS_FN: &str = r#"set -eu
 export LC_ALL=C
 new="$1"; theirs="$2"; mine="$3"; snapshot="$4"
-lists=$(mktemp -d)
+# Beside the new repository: the files service these run in cannot write
+# in /tmp, nor can sort spill there, and the git directory itself is moved.
+lists=$(mktemp -d "$new.XXXXXX")
+export TMPDIR="$lists"
 trap 'rm -rf "$lists"' EXIT
 new() { env -u GIT_ATTR_SOURCE git --git-dir="$new" "$@"; }
 files() { sed -z -n '/^160000 /!s/^[^\t]*\t//p' | sort -z; }
@@ -366,7 +369,7 @@ pub(crate) fn take_the_folders(
         files,
         path,
         "making Personal's new repository",
-        "rm -rf \"$1\" && git init -q --bare --object-format=\"$2\" \"$1\"",
+        "rm -rf \"$1\" \"$1\".* && git init -q --bare --object-format=\"$2\" \"$1\"",
         &[&at, &apart.folder],
     )?;
     // The folder's uncommitted work travels as a snapshot, as a fresh

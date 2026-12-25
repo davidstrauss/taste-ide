@@ -263,6 +263,16 @@ removals emptied stayed in the checkout until 096b680 (P11).
   the VM was already marked as safe to delete"). A VM whose record was
   taken back (the re-check before the shutdown found something moved)
   keeps the rules above.
+- **What the VM's scripts may assume.** The sync's scripts run in the files
+  service's container, whose label refuses it any write in `/tmp`. A bare
+  `mktemp` there fails, and `mktemp -d` makes a directory nothing can be
+  written in. So a scratch file goes in the git directory, or beside it.
+  Two scripts did otherwise. The folder's win asks for Personal's tree
+  (`disposable::WORKTREE_TREE_FN`), got nothing, and read that as "Personal
+  changed", so from 2026-12-20 the win never landed; the exchange below
+  failed at its first step (2026-12-24). The keeper the tests start has a
+  `TMPDIR` that does not exist, so such a script fails in an ordinary
+  `cargo test`.
 - **A repository replaced.** The folder's `.git` made again in git's other
   object format — a history started over with `git init
   --object-format=sha256` — can push nothing into Personal's checkout, nor

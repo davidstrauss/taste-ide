@@ -719,6 +719,20 @@ taste-devcontainer --lib a_few_seeded -- --nocapture`) fails P4 at `a`,
 carried by the first pass ("sent 2"); what fails is later, both sides
 taking `tpl` out around a stash of the checkout's — the edit only moved
 the seed onto that schedule. The other 199 of 1000 to 1199 pass.
+**Seed 2013**, found 2026-12-24, is the same ground and also open: "conflicts
+left after answering: d/x", with the same "rm: cannot remove 'tpl'" on the
+way there. It fails alike at `5cd6ba35`, before the replaced-repository work;
+the other 29 of 2000 to 2029 pass.
+
+**For the sync stream, 2026-12-24:** the simulation runs every pass with
+`Files::Local`, so it covers neither the files service's container and its
+label, nor a close and relaunch, nor a repository made again. Both failures
+on hetchy were there. The sync's tests run under the real label by adding
+`--security-opt label=level:s0-s0:c0.c1023` to the `podman run`, with
+`TMPDIR` and `XDG_STATE_HOME` on the checkout's own disk; run them so after
+touching any script the keeper runs. All pass but
+`channel::tests::an_outdated_host_is_replaced_once_no_turn_runs_under_it`,
+which writes in the environment container's `/tmp`, not the files service's.
 
 **Batch 2, prepare beside and swap: in progress on David's main machine,
 2026-12-13.** In the tree so far: `reload_locked_with` builds or pulls

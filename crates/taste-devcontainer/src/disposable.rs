@@ -378,9 +378,13 @@ worktree_tree() {
   GIT_ATTR_SOURCE=$(env -u GIT_ATTR_SOURCE git -C "$1" hash-object -t tree --stdin </dev/null) \
     || GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
   export GIT_ATTR_SOURCE
-  idx=$(mktemp) || return 1
   real=$(git -C "$1" rev-parse --git-path index)
-  case "$real" in /*) ;; *) real="$1/$real" ;; esac
+  # From the root, since each git below runs in DIR and reads it from there.
+  case "$real" in /*) ;; *) real="$(cd "$1" && pwd)/$real" ;; esac
+  # Beside the index, never in /tmp: the files service, where the folder's
+  # win asks this, cannot write there, so the win took every Personal for
+  # one that had changed, and never landed (2026-12-24).
+  idx=$(mktemp "$(dirname "$real")/taste-tree-index.XXXXXX") || return 1
   # The checkout's index to start from; none, and the scratch one goes too:
   # an empty file is not an index, and git refuses it.
   if [ -f "$real" ]; then cp "$real" "$idx"; else rm -f "$idx"; fi

@@ -343,6 +343,10 @@ impl Keeper {
     pub fn local_node_for_tests() -> Result<Arc<Self>> {
         let mut command = Command::new("node");
         command.args(["-e", KEEPER]);
+        // The files service's container cannot write in its /tmp, by its
+        // label: a script that relies on one fails here as it does there,
+        // where the sync's stood failing on every pass (2026-12-24).
+        command.env("TMPDIR", "/no-tmp-in-the-files-service");
         Self::start(command, "a local node keeper (test)".into())
     }
 

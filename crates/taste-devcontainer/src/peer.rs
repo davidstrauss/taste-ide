@@ -4794,6 +4794,64 @@ mod tests {
         assert_eq!(pair.git("checkout", &["status", "--porcelain"]), "");
     }
 
+    /// The folder's win as it is made in the VM, through the files
+    /// service: a folder whose history was rewritten since a clean close
+    /// takes Personal whole, held to what the close's look saw of it.
+    #[test]
+    fn the_folders_win_lands_through_the_files_service() {
+        let mut whole = Whole::new("win-served");
+        match crate::keeper::Keeper::local_node_for_tests() {
+            Ok(keeper) => whole.files = Files::Remote(keeper),
+            Err(e) => {
+                eprintln!("SKIP: {e:#}");
+                return;
+            }
+        }
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        // The close's look runs over ssh, in the VM itself.
+        let look = std::process::Command::new("sh")
+            .current_dir(pair.dir.join("checkout"))
+            .args([
+                "-c",
+                &format!("{}worktree_tree .", crate::disposable::WORKTREE_TREE_FN),
+            ])
+            .output()
+            .unwrap();
+        let seen = crate::disposable::Seen {
+            head: pair.git("checkout", &["rev-parse", "HEAD"]),
+            tree: String::from_utf8_lossy(&look.stdout).trim().to_string(),
+        };
+        assert_eq!(seen.tree.len(), 40, "{look:?}");
+        remake(pair, "folder", "sha1", false);
+        pair.write("folder", "a.txt", "rewritten\n");
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "started over");
+        pair.write("folder", "b.txt", "not committed\n");
+        let done = give_checkout_the_folder(
+            &pair.dir.join("folder"),
+            &whole.vm,
+            &whole.keys,
+            &whole.files,
+            &pair.dir.join("checkout"),
+            &seen,
+            &|_| {},
+        )
+        .unwrap()
+        .expect("it did something");
+        assert!(
+            done.starts_with("Personal was made this folder's"),
+            "{done}"
+        );
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "HEAD"]),
+            pair.git("folder", &["rev-parse", "HEAD"])
+        );
+        assert_eq!(whole.read("checkout/a.txt").as_deref(), Some("rewritten\n"));
+        assert_eq!(pair.git("checkout", &["status", "--porcelain"]), "?? b.txt");
+        whole.settle("after");
+    }
+
     /// After a clean close, the folder's win over a Personal of the other
     /// format is the same exchange, made at the bring-up.
     #[test]
