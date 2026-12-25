@@ -343,11 +343,17 @@ impl Keeper {
     pub fn local_node_for_tests() -> Result<Arc<Self>> {
         let mut command = Command::new("node");
         command.args(["-e", KEEPER]);
-        // The files service's container cannot write in its /tmp, by its
-        // label: a script that relies on one fails here as it does there,
-        // where the sync's stood failing on every pass (2026-12-24).
-        command.env("TMPDIR", "/no-tmp-in-the-files-service");
         Self::start(command, "a local node keeper (test)".into())
+    }
+
+    /// The keeper as a VM has it: it may write beneath `mounted` and
+    /// nowhere else, and inherits nothing of this process's environment
+    /// ([`in_the_vm_for_tests`]).
+    #[cfg(test)]
+    pub(crate) fn in_a_vm_for_tests(mounted: &Path) -> Arc<Self> {
+        let mut command = in_the_vm_for_tests("node", mounted);
+        command.args(["-e", KEEPER]);
+        Self::start(command, "a keeper as a VM has it (test)".into()).expect("the keeper starts")
     }
 
     fn start(mut command: Command, describe: String) -> Result<Arc<Self>> {
@@ -990,6 +996,28 @@ pub fn ensure_container(
 /// the old ones is made again.
 const KEEPER_LABEL: &str = "taste.keeper";
 const KEEPER_REVISION: &str = "6";
+
+/// `program` as the files service's container runs it, on this machine: it
+/// writes beneath `mounted`, the workspace's directory there, and nowhere
+/// else — not `/tmp`, which that container's label refuses it — with none of
+/// this process's environment. What runs in the container is tested through
+/// this and never plainly: the sync's scripts passed every test for as long
+/// as the tests let them write in `/tmp`, and failed on every pass where
+/// they run (2026-12-24, docs/SYNC.md → "Tested where it runs").
+///
+/// A kernel that cannot refuse the writes fails the test: one that could
+/// not be run is not one that passed.
+#[cfg(test)]
+pub(crate) fn in_the_vm_for_tests(program: &str, mounted: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", "/home/agent");
+    taste_confine::writes_only_beneath(&mut command, &[mounted])
+        .expect("the files service's container, stood in for by Landlock");
+    command
+}
 
 fn podman_capture(substrate: &crate::substrate::Substrate, args: &[String]) -> Result<String> {
     let output = substrate

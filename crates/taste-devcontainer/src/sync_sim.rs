@@ -36,7 +36,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use taste_core::files::Files;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+
+use taste_core::files::{Entry, ExecOutput, Files, RemoteFiles, Stat};
 
 use crate::keys::Keys;
 use crate::peer::{sync_primary_peer_with, PeerSync, Resolve, Side};
@@ -120,6 +124,189 @@ fn bytes_of(version: Version) -> Version {
     version.map(|(text, _)| (text, false))
 }
 
+/// How an operation of a pass fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// That one fails, having done nothing, and the next work.
+    Once,
+    /// The VM is out of reach from here to the end of the pass.
+    Dead,
+    /// It is done, and the word of it lost.
+    Unsaid,
+    /// A script is killed at one of its gits.
+    Killed,
+    /// One git of a script's fails, having done nothing, and its next work.
+    Failed,
+}
+
+/// What an operation is asked of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    HostGit,
+    Files,
+    Script,
+}
+
+/// The fault a pass is to meet: the `left`th operation it makes from now —
+/// a git of the host's, or anything asked of the files service — fails by
+/// `kind`. One a pass, so a schedule that breaks names what broke it.
+#[derive(Debug, Default)]
+struct Faults {
+    left: AtomicI64,
+    kind: tracing_mutex::stdsync::Mutex<Option<Fault>>,
+    dead: AtomicBool,
+    /// A file whose being there tells the stand-in ssh the same.
+    dead_mark: PathBuf,
+    /// What failed, for the schedule's log.
+    met: tracing_mutex::stdsync::Mutex<Option<String>>,
+}
+
+impl Faults {
+    fn arm(&self, kind: Fault, left: i64) {
+        *self.kind.lock().unwrap() = Some(kind);
+        self.left.store(left, Ordering::SeqCst);
+    }
+
+    /// Off, and what was met, if anything was.
+    fn disarm(&self) -> Option<String> {
+        *self.kind.lock().unwrap() = None;
+        self.dead.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&self.dead_mark);
+        self.met.lock().unwrap().take()
+    }
+
+    fn due(&self, asked: Asked, what: impl FnOnce() -> String) -> Option<Fault> {
+        let kind = (*self.kind.lock().unwrap())?;
+        // Counted among those it can happen to.
+        match kind {
+            Fault::Killed | Fault::Failed if asked != Asked::Script => return None,
+            Fault::Unsaid if asked == Asked::HostGit => return None,
+            _ => {}
+        }
+        if self.left.fetch_sub(1, Ordering::SeqCst) != 1 {
+            return None;
+        }
+        *self.met.lock().unwrap() = Some(format!("{kind:?}: {}", what()));
+        if kind == Fault::Dead {
+            self.dead.store(true, Ordering::SeqCst);
+            let _ = std::fs::write(&self.dead_mark, "");
+        }
+        Some(kind)
+    }
+}
+
+/// The files service, failing as [`Faults`] says.
+#[derive(Debug)]
+struct Faulty {
+    keeper: Arc<crate::keeper::Keeper>,
+    faults: Arc<Faults>,
+    /// Where the git that kills its script is, and the count it reads.
+    killer: PathBuf,
+    count: PathBuf,
+}
+
+impl Faulty {
+    fn meet<T>(
+        &self,
+        what: &str,
+        path: &Path,
+        ask: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let gone = || io::Error::new(io::ErrorKind::ConnectionReset, "the files service is gone");
+        if self.faults.dead.load(Ordering::SeqCst) {
+            return Err(gone());
+        }
+        match self
+            .faults
+            .due(Asked::Files, || format!("{what} {}", path.display()))
+        {
+            None => ask(),
+            Some(Fault::Unsaid) => ask().and(Err(gone())),
+            Some(_) => Err(gone()),
+        }
+    }
+}
+
+impl RemoteFiles for Faulty {
+    fn describe(&self) -> String {
+        self.keeper.describe()
+    }
+    fn stat(&self, path: &Path) -> io::Result<Stat> {
+        self.meet("stat", path, || self.keeper.stat(path))
+    }
+    fn list(&self, path: &Path) -> io::Result<Vec<Entry>> {
+        self.meet("list", path, || self.keeper.list(path))
+    }
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.meet("read", path, || self.keeper.read(path))
+    }
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.meet("write", path, || self.keeper.write(path, bytes))
+    }
+    fn mkdir_all(&self, path: &Path) -> io::Result<()> {
+        self.meet("mkdir", path, || self.keeper.mkdir_all(path))
+    }
+    fn remove(&self, path: &Path, recursive: bool) -> io::Result<()> {
+        self.meet("remove", path, || self.keeper.remove(path, recursive))
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.meet("rename", from, || self.keeper.rename(from, to))
+    }
+    fn exec(&self, cwd: &Path, argv: &[String]) -> io::Result<ExecOutput> {
+        let gone = || io::Error::new(io::ErrorKind::ConnectionReset, "the files service is gone");
+        if self.faults.dead.load(Ordering::SeqCst) {
+            return Err(gone());
+        }
+        let name = argv.get(3).filter(|_| argv[0] == "sh").unwrap_or(&argv[0]);
+        match self.faults.due(Asked::Script, || {
+            format!("exec {name} in {}", cwd.display())
+        }) {
+            None => self.keeper.exec(cwd, argv),
+            Some(Fault::Unsaid) => self.keeper.exec(cwd, argv).and(Err(gone())),
+            Some(kind @ (Fault::Killed | Fault::Failed)) => {
+                // In a session of its own, which is what the kill ends.
+                let mut killed: Vec<String> = ["setsid", "-w", "env"].map(String::from).into();
+                killed.push(format!(
+                    "PATH={}:{}",
+                    self.killer.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ));
+                killed.push(format!("TASTE_KILL_COUNT={}", self.count.display()));
+                if kind == Fault::Failed {
+                    killed.push("TASTE_GIT_FAILS=1".into());
+                }
+                killed.extend(argv.iter().cloned());
+                let out = self.keeper.exec(cwd, &killed);
+                // A script with fewer gits than the count met nothing.
+                let left = std::fs::read_to_string(&self.count).unwrap_or_default();
+                if left.trim().parse::<i64>().is_ok_and(|n| n >= 0) {
+                    *self.faults.met.lock().unwrap() = None;
+                }
+                out
+            }
+            Some(_) => Err(gone()),
+        }
+    }
+}
+
+/// A git at `at` that stops the script it is run by at the run
+/// `$TASTE_KILL_COUNT` holds, counted from 0: killed with its whole
+/// session, as a VM stopped under a script leaves it, or — with
+/// `$TASTE_GIT_FAILS` — that one failing, having done nothing. The real
+/// git is the next in PATH.
+pub(crate) fn a_git_that_stops(at: &Path) {
+    std::fs::write(
+        at,
+        "#!/bin/sh\nn=$(cat \"$TASTE_KILL_COUNT\")\necho $((n-1)) >\"$TASTE_KILL_COUNT\"\n\
+         if [ \"$n\" = 0 ]; then\n\
+         [ -n \"${TASTE_GIT_FAILS:-}\" ] || kill -9 0\n\
+         echo \"fatal: failed by the simulation: git $*\" >&2; exit 128\nfi\n\
+         PATH=${PATH#*:} exec git \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// Marks a pass stopped on purpose; raised with `resume_unwind`, which
 /// skips the panic hook, so a deliberate crash prints nothing.
 struct Crash;
@@ -130,6 +317,14 @@ struct World {
     seed: u64,
     vm: Vm,
     keys: Keys,
+    /// The checkout as the sync reaches it: through the files service, held
+    /// to what its container may do.
+    files: Files,
+    /// The fault the pass under way is to meet.
+    faults: Arc<Faults>,
+    /// Drawn from a stream of its own, so a seed's schedule of acts is the
+    /// same with faults and without.
+    fault_rng: Rng,
     /// For each path, each version an actor wrote there and the versions it
     /// replaced.
     replaced: RefCell<HashMap<(PathBuf, Version), HashSet<Version>>>,
@@ -158,7 +353,9 @@ impl World {
         let ssh = root.path().join("ssh");
         std::fs::write(
             &ssh,
-            "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+            // Out of reach while the files service is ([`Fault::Dead`]).
+            "#!/bin/sh\n[ ! -e \"${0%/*}/dead\" ] || exit 255\n\
+             for last; do :; done\nexec sh -c \"$last\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -170,12 +367,31 @@ impl World {
             state: VmState::Running,
             cloud: None,
         };
+        // The VM's side: the directory the files service's container mounts.
+        let mounted = root.path().join("vm");
+        std::fs::create_dir_all(&mounted).unwrap();
+        let faults = Arc::new(Faults {
+            dead_mark: root.path().join("dead"),
+            ..Faults::default()
+        });
+        let killer = root.path().join("killer");
+        std::fs::create_dir_all(&killer).unwrap();
+        a_git_that_stops(&killer.join("git"));
+        let files = Files::Remote(Arc::new(Faulty {
+            keeper: crate::keeper::Keeper::in_a_vm_for_tests(&mounted),
+            faults: faults.clone(),
+            killer,
+            count: mounted.join("kill-count"),
+        }));
         let world = World {
             root,
             rng: Rng(Cell::new(seed)),
             seed,
             vm,
             keys,
+            files,
+            faults,
+            fault_rng: Rng(Cell::new(seed ^ 0xfa17_0000_0000_0001)),
             replaced: RefCell::new(HashMap::new()),
             written: RefCell::new(Vec::new()),
             ignored: RefCell::new(HashMap::new()),
@@ -225,8 +441,12 @@ impl World {
         let checkout = world.side(Where::Checkout).display().to_string();
         world.git_at(world.root.path(), &["clone", "-q", &folder, &checkout]);
         for side in [Where::Folder, Where::Checkout] {
-            world.git(side, &["config", "user.name", "sim"]);
-            world.git(side, &["config", "user.email", "sim@sim"]);
+            // A project that names no author, for half the seeds: the
+            // actors name themselves, and the sync must not need to.
+            if seed.is_multiple_of(2) {
+                world.git(side, &["config", "user.name", "sim"]);
+                world.git(side, &["config", "user.email", "sim@sim"]);
+            }
             world.git(side, &["config", "protocol.file.allow", "always"]);
         }
         world.git(
@@ -237,7 +457,10 @@ impl World {
     }
 
     fn side(&self, side: Where) -> PathBuf {
-        self.root.path().join(side.dir())
+        match side {
+            Where::Folder => self.root.path().join("folder"),
+            Where::Checkout => self.root.path().join("vm/checkout"),
+        }
     }
 
     fn say(&self, line: impl Into<String>) {
@@ -776,20 +999,67 @@ impl World {
                 &self.side(Where::Folder),
                 &self.vm,
                 &self.keys,
-                &Files::Local,
+                &self.files,
                 &self.side(Where::Checkout),
                 resolve,
                 &on_send,
                 &say,
             )
         };
+        let faulty = chaos && self.fault_rng.chance(40);
+        if faulty {
+            let kind = *self.fault_rng.pick(&[
+                Fault::Once,
+                Fault::Once,
+                Fault::Dead,
+                Fault::Unsaid,
+                Fault::Killed,
+                Fault::Failed,
+                Fault::Failed,
+            ]);
+            // A script to kill is one operation in many, so the count of
+            // its gits is drawn as well.
+            let killed_at = self.fault_rng.below(25);
+            std::fs::write(
+                self.root.path().join("vm/kill-count"),
+                format!("{killed_at}\n"),
+            )
+            .unwrap();
+            let among = match kind {
+                Fault::Once | Fault::Dead => 110,
+                Fault::Unsaid => 20,
+                Fault::Killed | Fault::Failed => 6,
+            };
+            self.faults
+                .arm(kind, 1 + self.fault_rng.below(among) as i64);
+        }
+        let faults = self.faults.clone();
+        // A git of the host's outlives the VM; any other fault is that it
+        // failed.
+        let host_git = move |args: &str| {
+            faults
+                .due(Asked::HostGit, || format!("git {args}"))
+                .is_some_and(|fault| fault != Fault::Dead)
+        };
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if n % 3 == 2 && !self.reopened.get() {
-                crate::peer::full_passes(run)
-            } else {
-                run()
-            }
+            taste_git::cli::faults::during(host_git, || {
+                if n % 3 == 2 && !self.reopened.get() {
+                    crate::peer::full_passes(run)
+                } else {
+                    run()
+                }
+            })
         }));
+        if let Some(met) = self.faults.disarm() {
+            let said = match &ran {
+                Ok(Ok(sync)) => sync.note.is_some() || sync.missed > 0,
+                _ => true,
+            };
+            self.say(format!(
+                "  a fault met{}: {met}",
+                if said { "" } else { ", and nothing said" }
+            ));
+        }
         // Wherever the locked directory went: an actor may have renamed it
         // during the pass.
         if locked.is_some() {
@@ -1047,6 +1317,16 @@ impl World {
         .is_some()
     }
 
+    /// Told that `.gitmodules` names the submodule and the index does not,
+    /// the user does what the note says.
+    fn user_adds(&self, note: Option<&str>) -> bool {
+        if !note.is_some_and(|note| note.contains(&format!("git add {SUB}"))) {
+            return false;
+        }
+        self.say(format!("the user adds {SUB} in the folder"));
+        self.try_git(Where::Folder, &["add", "--", SUB]).is_some()
+    }
+
     /// Where each side's submodule stands: its clone's HEAD, `None` with
     /// no clone — never what git finds above an empty directory, which is
     /// the parent's.
@@ -1213,7 +1493,7 @@ impl World {
                     continue;
                 }
             }
-            if self.user_clones() {
+            if self.user_clones() || self.user_adds(sync.note.as_deref()) {
                 sync = self.settle(None);
                 continue;
             }
@@ -1556,7 +1836,7 @@ fn git_in(dir: &Path) -> std::process::Command {
 /// What a pass over a pair passed over as quiet says (`peer::quiet_print`).
 const QUIET_SKIP: &str = "unchanged on both sides since the last pass";
 
-const COVERAGE: [(&str, &str); 21] = [
+const COVERAGE: [(&str, &str); 27] = [
     ("saves during placement", "during placement:"),
     ("links made", ": link "),
     ("rules changed", ": rules:"),
@@ -1565,6 +1845,11 @@ const COVERAGE: [(&str, &str); 21] = [
     ("commits", ": commit"),
     ("directories renamed", ": rename directory"),
     ("passes stopped", "the pass stopped"),
+    ("operations failed", ": Once: "),
+    ("VMs out of reach", ": Dead: "),
+    ("replies lost", ": Unsaid: "),
+    ("scripts killed", ": Killed: "),
+    ("a script's git failed", ": Failed: "),
     ("divergences", "have diverged"),
     ("Personal followed a switch", "moving Personal to"),
     ("both moved", "since they last agreed on"),
@@ -1576,6 +1861,7 @@ const COVERAGE: [(&str, &str); 21] = [
     ("removal crossed", "taking the submodule tpl out of"),
     ("the user took one out too", "the user takes tpl out"),
     ("the user cloned it back", "the user clones tpl"),
+    ("the user added it back", "the user adds tpl"),
     ("quiet pairs passed over", QUIET_SKIP),
     ("edits while no IDE ran", "while no IDE runs:"),
 ];
@@ -1587,6 +1873,10 @@ fn run_seed(seed: u64, steps: usize) {
     let ran = std::panic::catch_unwind(|| {
         let world = World::new(seed);
         world.run(steps);
+        // `TASTE_SYNC_SIM_LOG=1` prints a schedule that held, too.
+        if std::env::var_os("TASTE_SYNC_SIM_LOG").is_some() {
+            eprintln!("{}", world.log.borrow().join("\n"));
+        }
         let mut tally = TALLY.lock().unwrap();
         for line in world.log.borrow().iter() {
             for (i, (_, needle)) in COVERAGE.iter().enumerate() {

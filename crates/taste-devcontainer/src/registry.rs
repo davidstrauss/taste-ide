@@ -2756,7 +2756,12 @@ impl EnvironmentRegistry {
                 "an unfinished checkout from an earlier placement was set aside; placing anew",
             );
         }
-        let sync = if files.exists(&path.join(".git")) {
+        // Not knowing is not "no": read as absent, a checkout the files
+        // service could not be asked about was placed over.
+        let placed = files
+            .there(&path.join(".git"))
+            .context("looking for the primary's checkout")?;
+        let sync = if placed {
             harden_checkout(&files, &path);
             self.note_vm(
                 &vm.domain,
@@ -3680,7 +3685,10 @@ impl EnvironmentRegistry {
                 format!("{id}: an unfinished checkout from an earlier placement was set aside"),
             );
         }
-        if files.exists(&path) {
+        if files
+            .there(&path)
+            .with_context(|| format!("looking for {}", path.display()))?
+        {
             bail!(
                 "{} already exists in VM {}; it is not this environment's",
                 path.display(),
@@ -3810,7 +3818,10 @@ impl EnvironmentRegistry {
             }
             Ok(())
         };
-        if files.exists(&path) {
+        if files
+            .there(&path)
+            .with_context(|| format!("looking for {}", path.display()))?
+        {
             bail!(
                 "{} already exists in VM {}; an environment's checkout is made once",
                 path.display(),
@@ -7328,7 +7339,10 @@ fn staging_path(path: &Path) -> PathBuf {
 /// built where it was. It was never anyone's checkout: nothing of the
 /// user's is in it that its source does not still have.
 fn clear_staging(files: &Files, staging: &Path) -> Result<()> {
-    if files.exists(staging) {
+    if files
+        .there(staging)
+        .with_context(|| format!("looking for {}", staging.display()))?
+    {
         files
             .remove(staging, true)
             .with_context(|| format!("clearing {}", staging.display()))?;
@@ -7405,7 +7419,10 @@ fn put_in_place(files: &Files, staging: &Path, path: &Path) -> Result<()> {
 /// A repository whose refs git cannot list is left where it is: what it
 /// is cannot be said, so it is not moved.
 fn set_aside_partial(files: &Files, path: &Path) -> Result<bool> {
-    if !files.exists(&path.join(".git")) {
+    if !files
+        .there(&path.join(".git"))
+        .with_context(|| format!("looking for {}", path.display()))?
+    {
         return Ok(false);
     }
     let argv: Vec<String> = ["git", "for-each-ref", "--count=1", "--format=%(refname)"]

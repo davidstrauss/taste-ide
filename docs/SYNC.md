@@ -270,9 +270,25 @@ removals emptied stayed in the checkout until 096b680 (P11).
   Two scripts did otherwise. The folder's win asks for Personal's tree
   (`disposable::WORKTREE_TREE_FN`), got nothing, and read that as "Personal
   changed", so from 2026-12-20 the win never landed; the exchange below
-  failed at its first step (2026-12-24). The keeper the tests start has a
-  `TMPDIR` that does not exist, so such a script fails in an ordinary
-  `cargo test`.
+  failed at its first step (2026-12-24). The keeper the tests start is held
+  to the same, so such a script fails in an ordinary `cargo test` (below,
+  "Tested where it runs").
+- **Set aside, and put back.** Personal's uncommitted changes go into a
+  stash while the folder's commits move its branch, and come back out. A
+  script stopped between the two left them there, the files reverted, and
+  the next pass read that as Personal reverting them and reverted the
+  folder's to match. So the script says what it is about to do first
+  (`taste-set-aside` in the git directory), and the next look at Personal
+  puts them back before it takes anything for how Personal stands. Only a
+  stash the script made is put back: git makes none, and exits 0, where the
+  only change is inside a submodule, and the pop then took out whatever
+  stash the agent had last made (2026-12-24).
+- **Nothing is made in a repository that has gone.** An agent takes a
+  submodule out in the middle of a pass. What the pass writes in its git
+  directory is written from within that directory, never by a path that
+  would make it again: a `.git` holding an excludes file and nothing else
+  is a broken repository to git, and every snapshot of Personal failed on
+  it from then on (seed 1287, and the open note of 2026-12-11).
 - **A repository replaced.** The folder's `.git` made again in git's other
   object format — a history started over with `git init
   --object-format=sha256` — can push nothing into Personal's checkout, nor
@@ -366,6 +382,47 @@ In order, each building on the one before.
    proves the design rather than the code; the simulation ties the code to
    it.
 
+## A question that fails is not an answer
+
+Most of what the sync does it decides by asking: is there a commit, is the
+tree clean, does the other side have this file. A question has three
+outcomes — yes, no, and could not tell — and shell and Rust alike make it
+easy to write only two. `[ -z "$(git status --porcelain)" ]` is true when
+git fails. So is every loop over the output of a git that printed nothing,
+and `.unwrap_or_default()` on a read. Each of these was in the sync until
+2026-12-24, and what the third outcome was read as:
+
+| The question | Failing, it was read as | And so |
+|---|---|---|
+| Personal's tree, at the folder's win | "Personal changed" | the win never landed |
+| the pointers the folder's commit records | none | a submodule could be taken out of Personal |
+| the files a stash holds | none | the stash, "in history already", was dropped |
+| whether HEAD has a path | no | the file was removed |
+| a submodule's uncommitted changes | none | its directory was removed |
+| the ignored files that sync | none | each was one that side had deleted |
+| the objects a tidy keeps | those read so far | the packs of the rest were deleted |
+| the submodules on a VM being closed | none | the VM was called synced, and disposable |
+
+The rule: **could not tell is an error.** It ends the pass, or the part of
+it that asked, and says why; the next pass asks again. In practice:
+
+- git's "no" is exit 1, and nothing else is. `cli::Git::ask` gives it as
+  `None` and any other failure as an error; the scripts' `named` prints
+  `none` for it, and `x=$(git …) || [ "$?" = 1 ]` does the same where the
+  answer is empty.
+- A script never puts git in a pipe or inside a test. The answer goes in a
+  variable or a file, on a line of its own, where a failure ends the script.
+- A file that is not there is `NotFound`, and any other failure to read one
+  is not (`Files::there`, `peer::read_or_absent`).
+- A list that would be cut short is refused, never shortened.
+
+Two tests hold it. `the_sync_script_stopped_at_any_of_its_gits_loses_nothing`
+runs the script that moves Personal's branch once for each git it makes,
+in six situations, with that git failing and again with the script killed
+there: nothing Personal held may be lost, and the next look and pass must
+end where an undisturbed one does. And the simulation makes 40% of its
+disturbed passes meet one fault (below).
+
 ## A submodule's presence
 
 The mirror carries files, and a submodule is no file: its pointer is an
@@ -425,7 +482,9 @@ sent to the checkout.
 
 `crates/taste-devcontainer/src/sync_sim.rs` runs the real sync, both ways,
 between two repositories on one machine — the VM's end stood in for by an
-ssh that runs git's far end locally — under a seeded schedule. The actors
+ssh that runs git's far end locally, and the files service by the keeper's
+own server, held to what its container may do (below, "Tested where it
+runs") — under a seeded schedule. The actors
 write, remove, and rename files; rename a directory whole; make a file a
 directory and back; make and replace symbolic links; flip the executable
 bit; write and commit inside a submodule (a pair of its own), take it out
@@ -438,6 +497,14 @@ at every step a pass reports — before it observes the checkout, during the
 fetch, while it moves Personal's branch, before each write it sends — and a
 pass may be stopped at any of those steps, or have a directory in the
 folder refuse its writes.
+
+Two disturbed passes in five also meet one fault, at an operation the seed
+picks: a git of the host's or a request of the files service fails; the VM
+goes out of reach for the rest of the pass; a request is done and the word
+of it lost; a script is killed at one of its gits, with all it started; or
+one git inside a script fails and the script goes on. The schedule's log
+says which, and whether the pass said anything of it. Half the seeds'
+projects name no git author.
 
 Then the two sides are left quiet, and the simulation's user does what a
 person reading the sync's notes would: answers every conflict (a side the
@@ -467,6 +534,12 @@ actors did:
   files, modes, and links at every path in scope under the rules both sides
   end with, and a further pass that writes nothing.
 - **P7**: an always-ignored file on each side is that side's own.
+
+**`build-aux/sync-gate.sh [FROM [COUNT]]` is the gate for any change to the
+sync**, and no such change is committed over a seed that fails, however old
+the seed or the bug: a known failure left open hid two others behind it
+for two weeks. CI runs it on every push, over 60 seeds no run has had
+before and the ones that once failed.
 
 `cargo test -p taste-devcontainer sync_sim` runs three seeds;
 `cargo test -p taste-devcontainer sim_ -- --ignored` runs
@@ -550,6 +623,22 @@ Not in its schedule: a detached HEAD, a link where a directory is (an
 actor's later write would travel through it, which is the actor's doing,
 not the sync's), and `info/exclude` or a global excludes file differing
 between the sides.
+
+### Tested where it runs
+
+What the sync runs in the VM runs in the files service's container: uid
+1000, able to write beneath the workspace's directory and nowhere else,
+`/tmp` included, with none of the IDE's environment, no git identity, and
+the baseline image's tools. Tests that ran those scripts in an ordinary
+process passed for as long as the scripts failed in the VM (2026-12-24). So:
+
+- In every `cargo test`, the keeper and the scripts run under Landlock,
+  held to write only beneath a directory standing in for that mount, with
+  the environment cleared (`keeper::in_a_vm_for_tests`,
+  `taste_confine::writes_only_beneath`). A kernel that cannot do it fails
+  the test. `Files::Local` is left to the tests of what is not the VM's.
+- `sync-gate.sh` runs the same tests in the real image, under the real
+  SELinux label where the machine has one.
 
 ## The model, as built
 

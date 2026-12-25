@@ -444,8 +444,7 @@ out. Changes you might trip on:
 - P4 checks the submodule only while the folder declares it.
 
 Seeds 1000 to 1199 of the simulation pass (`sim_many_seeded_schedules_hold_the_specification`)
-— all but 1124 since 2026-12-11, when the bring-up stream added edits
-during placement (see "Bring-up in the background" for its schedule).
+— 1124, which failed from 2026-12-11, since 2026-12-24.
 
 A fifth, 2026-12-10, in ground the environments stream shares. Our own
 conventions (`taste_core::conventions::VS_CODE`, and the setup prompt in
@@ -704,35 +703,23 @@ revision 37 says git commits through `ide_exec` as usual, and nothing
 agent-facing says "but its .git". Say what an agent may do, not the
 exception a tool makes.
 
-**For the sync stream, found 2026-12-11:** a schedule the simulation
-reaches fails every pass after it with "snapshotting …/checkout: fatal:
-'tpl/.git' not recognized as a git repository": mid-pass, the checkout
-takes `tpl` out (`git rm`) while the pass is bringing tpl's working copy
-into the folder, then writes `tpl/n.txt`, then switches branch. It came
-up as seed 1023 while this batch's interleaving drew from the main
-stream (since moved to its own, so 1023 replays its old, passing schedule
-again); the schedule is the one above, read off the run. And one that
-does replay: **seed 1124** (`TASTE_SYNC_SIM_SEED=1124 cargo test -p
-taste-devcontainer --lib a_few_seeded -- --nocapture`) fails P4 at `a`,
-`a~Updated upstream_0`, and `b~Stashed changes`, its last pass saying
-"rm: cannot remove 'tpl': Is a directory". Its edit during placement is
-carried by the first pass ("sent 2"); what fails is later, both sides
-taking `tpl` out around a stash of the checkout's — the edit only moved
-the seed onto that schedule. The other 199 of 1000 to 1199 pass.
-**Seed 2013**, found 2026-12-24, is the same ground and also open: "conflicts
-left after answering: d/x", with the same "rm: cannot remove 'tpl'" on the
-way there. It fails alike at `5cd6ba35`, before the replaced-repository work;
-the other 29 of 2000 to 2029 pass.
-
-**For the sync stream, 2026-12-24:** the simulation runs every pass with
-`Files::Local`, so it covers neither the files service's container and its
-label, nor a close and relaunch, nor a repository made again. Both failures
-on hetchy were there. The sync's tests run under the real label by adding
-`--security-opt label=level:s0-s0:c0.c1023` to the `podman run`, with
-`TMPDIR` and `XDG_STATE_HOME` on the checkout's own disk; run them so after
-touching any script the keeper runs. All pass but
-`channel::tests::an_outdated_host_is_replaced_once_no_turn_runs_under_it`,
-which writes in the environment container's `/tmp`, not the files service's.
+**For every stream that touches the sync, 2026-12-24:** no simulation seed
+is known to fail, and none may be left failing: `build-aux/sync-gate.sh`
+before a commit, and CI runs it over new seeds on every push. Fixed that
+day, each open since it was first noted: seeds 1124 and 2013 (a stash's
+cleanup asked for a submodule's commit as if the parent had it, and
+ended with "rm: cannot remove 'tpl'"), and the "'tpl/.git' not recognized
+as a git repository" schedule of 2026-12-11 (an excludes file written into
+a submodule an agent had just taken out). What to know when you write there:
+- Every question git or the files service can fail to answer has a third
+  outcome, and it is an error (docs/SYNC.md, "A question that fails is not
+  an answer"). `sync_rules`, `synced_ignored_files`, `checkout_git_dir`,
+  `index_pointer`, and `submodules_seen` return `Result` now; use
+  `standing()` over `branch_name()`, `unborn_branch()`, and
+  `checked_out()`, `read_submodules()` over `submodules()`, and
+  `Files::there` over `exists`, wherever the answer decides something.
+- Run a script of the VM's in a test with `vm_sh` or the keeper from
+  `Keeper::in_a_vm_for_tests`, never `Files::Local`.
 
 **Batch 2, prepare beside and swap: in progress on David's main machine,
 2026-12-13.** In the tree so far: `reload_locked_with` builds or pulls

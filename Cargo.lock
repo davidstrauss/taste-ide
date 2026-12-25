@@ -4270,6 +4270,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "taste-acp",
+ "taste-confine",
  "taste-core",
  "taste-gcp",
  "taste-git",

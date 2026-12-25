@@ -704,7 +704,10 @@ to.
   commit once a batch passes the gate (`cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, and a probe or a walk when the change is
-  visual). The remote is the user's: nothing is ever pushed.
+  visual; and for any change to the sync between the folder and Personal,
+  `build-aux/sync-gate.sh`, over seeds it has not run before — it runs the
+  sync's scripts where the VM runs them, and no sync change is committed
+  over a seed that fails, however old the bug: docs/SYNC.md). The remote is the user's: nothing is ever pushed.
   **Rebase on `origin` before every new commit, wherever it can be done**
   — `git fetch`, then rebase the local work onto `origin/main` — since
   the user pushes from other machines and a commit made on a stale base

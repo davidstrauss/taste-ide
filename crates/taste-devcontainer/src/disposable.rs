@@ -390,6 +390,7 @@ worktree_tree() {
   if [ -f "$real" ]; then cp "$real" "$idx"; else rm -f "$idx"; fi
   # Word-split on purpose: one `-c` pair per word; a driver's name with a
   # space in it is not one git would take either.
+  git -C "$1" config --name-only --get-regexp '^filter\..*' >/dev/null 2>&1 || [ "$?" = 1 ] || return 1
   safe=$(passthrough "$1")
   # shellcheck disable=SC2086
   if GIT_INDEX_FILE="$idx" git $safe -C "$1" add -A >/dev/null 2>&1 \
@@ -414,13 +415,30 @@ export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=fal
 export GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null
 {tree_fn}report() {{
   echo "CHECKOUT $2"
-  if h=$(git -C "$1" rev-parse -q --verify HEAD); then echo "OBJ $h"; echo "HEAD $h"; fi
+  # Exit 1 is a branch with no commit yet; any other failure is one, and
+  # a commit HEAD alone holds must not go unreported.
+  h=$(git -C "$1" rev-parse -q --verify HEAD) || [ "$?" = 1 ] || echo "FAIL $2: its HEAD could not be read"
+  [ -z "$h" ] || {{ echo "OBJ $h"; echo "HEAD $h"; }}
   git -C "$1" for-each-ref --format='OBJ %(objectname)' || echo "FAIL $2: its refs could not be listed"
   if t=$(worktree_tree "$1"); then
     echo "TREE $t"
   else
     echo "FAIL $2: its working tree could not be read"
   fi
+}}
+# The submodules cloned in one checkout, and in each of those, by the
+# index's own record of them: `git submodule foreach` needs a .gitmodules
+# that names each, and one it stopped at left the rest unreported, their
+# work with them, on a VM then called synced.
+below() {{
+  if ! subs=$(git -C "$1" -c core.quotePath=false ls-files --stage); then
+    echo "FAIL $1: its submodules could not be listed"; return 0
+  fi
+  printf '%s\n' "$subs" | sed -n 's/^160000 [^	]*	//p' | while IFS= read -r s; do
+    [ -e "$1/$s/.git" ] || continue
+    report "$1/$s" "$1/$s"
+    below "$1/$s"
+  done
 }}
 for c in */; do
   c=${{c%/}}
@@ -430,8 +448,7 @@ for c in */; do
   case "$c" in *.placing|*.partial-*) continue ;; esac
   [ -e "$c/.git" ] || continue
   report "$c" "$c"
-  git -C "$c" submodule foreach --quiet --recursive 'echo "$displaypath"' 2>/dev/null \
-    | while IFS= read -r s; do report "$c/$s" "$c/$s"; done
+  below "$c"
 done
 echo END
 "#,

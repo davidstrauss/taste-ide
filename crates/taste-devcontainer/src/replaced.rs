@@ -96,13 +96,22 @@ fn format_name(format: &str) -> &str {
 pub(crate) fn apart(peer: &Path, files: &Files, path: &Path) -> Result<Option<Apart>> {
     let git = taste_git::GitWorkspace::discover(peer)
         .with_context(|| format!("{} is not a git working tree", peer.display()))?;
-    if !files.exists(&path.join(".git")) {
+    if !files
+        .there(&path.join(".git"))
+        .context("looking for Personal's repository")?
+    {
         return Ok(None);
     }
     let folder = git.git().object_format()?;
     let out = files.exec(path, &words(&["git", "rev-parse", "--show-object-format"]))?;
     let personal = out.stdout_utf8().trim().to_string();
-    if !out.success() || personal.is_empty() || personal == folder {
+    if !out.success() || personal.is_empty() {
+        bail!(
+            "reading Personal's object format: {}",
+            out.stderr_utf8().trim()
+        );
+    }
+    if personal == folder {
         return Ok(None);
     }
     let which = match git.read_ref(taste_git::mirror::MIRROR_REF)? {
@@ -145,10 +154,12 @@ list() {
 # for all of them, the same while nothing moves.
 pin() {
   sh -c "$snapshot" >/dev/null
-  if head=$(git rev-parse -q --verify 'HEAD^{commit}'); then
-    git update-ref refs/taste/kept/head "$head"
-  fi
-  n=$(git stash list | wc -l)
+  # Git's "there is none" is exit 1; any other failure ends this, since
+  # what is not pinned here is not copied, and goes with the repository.
+  head=$(git rev-parse -q --verify 'HEAD^{commit}') || [ "$?" = 1 ]
+  [ -z "$head" ] || git update-ref refs/taste/kept/head "$head"
+  git stash list >"$lists/stashes"
+  n=$(wc -l <"$lists/stashes")
   i=0
   while [ "$i" -lt "$n" ]; do
     git update-ref "refs/taste/stashes/$(printf %04d "$i")" "stash@{$i}"
@@ -186,7 +197,8 @@ const PIN_SCRIPT: &str = "pin\n";
 /// submodules' repositories go over to the new repository. A file the two
 /// have alike is not written again, so a build does not start over.
 const EXCHANGE_SCRIPT: &str = r#"branch="$5"; tip="$6"; seen="$7"
-[ "$(pin)" = "$seen" ] || exit 3
+now=$(pin)
+[ "$now" = "$seen" ] || exit 3
 old=$(git rev-parse --absolute-git-dir)
 if [ -n "$branch" ]; then new symbolic-ref HEAD "refs/heads/$branch"
 else new update-ref --no-deref HEAD "$tip"; fi
@@ -195,8 +207,8 @@ comm -z -23 "$lists/mine" "$lists/theirs" >"$lists/gone"
 
 # The config is the checkout's own; the format and the ref storage are
 # the new repository's.
-format=$(new config --get extensions.objectformat || true)
-refs=$(new config --get extensions.refstorage || true)
+format=$(new config --get extensions.objectformat) || [ "$?" = 1 ]
+refs=$(new config --get extensions.refstorage) || [ "$?" = 1 ]
 cp "$old/config" "$new/config"
 new_config() { env -u GIT_ATTR_SOURCE git config -f "$new/config" "$@"; }
 new_config --unset-all extensions.objectformat || true
@@ -213,32 +225,41 @@ xargs -0 -r rm -f -- <"$lists/gone"
 xargs -0 -r dirname -z -- <"$lists/gone" | sort -zu >"$lists/dirs"
 xargs -0 -r rmdir -p --ignore-fail-on-non-empty -- <"$lists/dirs" 2>/dev/null || true
 
-[ ! -d "$old/modules" ] || { rm -rf "$new/modules"; mv "$old/modules" "$new/modules"; }
-# In one step where this mv can, so there is never no repository.
+# The files, through the new repository and an index of its own: those
+# already as they should be are not written. Then HEAD's index, so what the
+# folder has not committed is uncommitted here. The attributes are read
+# from the empty tree the caller has git read them from, in this format: a
+# repository of one refuses the other's name for it.
+[ -z "${GIT_ATTR_SOURCE:-}" ] || GIT_ATTR_SOURCE=$(new hash-object -t tree --stdin </dev/null)
+work() { git --git-dir="$new" --work-tree=. "$@"; }
+if [ -n "$theirs" ]; then
+  export GIT_INDEX_FILE="$lists/index"
+  work read-tree "$theirs"
+  work update-index -q --refresh >/dev/null 2>&1 || true
+  work checkout-index -q -f -a
+  unset GIT_INDEX_FILE
+fi
+first=$(new rev-parse -q --verify 'HEAD^{commit}') || [ "$?" = 1 ]
+if [ -n "$first" ]; then
+  work read-tree HEAD
+  work update-index -q --refresh >/dev/null 2>&1 || true
+fi
+
+# The exchange last, and in one step where this mv can, so there is never
+# no repository. Stopped anywhere before it, Personal's own is still in
+# place, the two still differ in format, and the next pass begins again;
+# stopped after it, all is done. The submodules' repositories are linked
+# into the new one, not moved: a script stopped between left them in the
+# staging the next attempt starts by removing.
+if [ -d "$old/modules" ]; then
+  rm -rf "$new/modules"
+  cp -al "$old/modules" "$new/modules" 2>/dev/null \
+    || { rm -rf "$new/modules"; cp -a "$old/modules" "$new/modules"; }
+fi
 if ! mv --exchange -T "$new" "$old" 2>/dev/null; then
   mv -T "$old" "$new.old"
   mv -T "$new" "$old"
   mv -T "$new.old" "$new"
-fi
-# The empty tree the caller has git read attributes from, in this format:
-# a repository of one refuses the other's name for it.
-if [ -n "${GIT_ATTR_SOURCE:-}" ]; then
-  GIT_ATTR_SOURCE=$(env -u GIT_ATTR_SOURCE git hash-object -t tree --stdin </dev/null)
-  export GIT_ATTR_SOURCE
-fi
-# The files, through an index of their own: those already as they should be
-# are not written. Then HEAD's index, so what the folder has not committed
-# is uncommitted here.
-if [ -n "$theirs" ]; then
-  export GIT_INDEX_FILE="$lists/index"
-  git read-tree "$theirs"
-  git update-index -q --refresh >/dev/null 2>&1 || true
-  git checkout-index -q -f -a
-  unset GIT_INDEX_FILE
-fi
-if git rev-parse -q --verify 'HEAD^{commit}' >/dev/null; then
-  git read-tree HEAD
-  git update-index -q --refresh >/dev/null 2>&1 || true
 fi
 rm -rf "$new"
 "#;
@@ -291,7 +312,7 @@ fn copy_here(
     let parent = into.parent().context("a place to keep it")?;
     std::fs::create_dir_all(parent).with_context(|| format!("making {}", parent.display()))?;
     let branch = files
-        .read_to_string(&peer::checkout_git_dir(files, path).join("HEAD"))
+        .read_to_string(&peer::checkout_git_dir(files, path)?.join("HEAD"))
         .ok()
         .and_then(|head| match Head::parse(&head) {
             Some(Head::Branch(branch)) => Some(branch),
@@ -353,14 +374,16 @@ pub(crate) fn take_the_folders(
     };
     let staging = staging_beside(path, Path::new(&there));
     let at = staging.display().to_string();
-    let (branch, tip) = match git.checked_out() {
+    let standing = git.standing()?;
+    let (branch, tip) = match standing.head {
         Some(Head::Commit(oid)) => (String::new(), oid.to_string()),
         Some(Head::Branch(branch)) => {
             let tip = git.read_ref(&format!("refs/heads/{branch}"))?;
             (branch, tip.map(|oid| oid.to_string()).unwrap_or_default())
         }
         None => (
-            git.unborn_branch()
+            standing
+                .unborn
                 .context("the folder's HEAD names neither a branch nor a commit")?,
             String::new(),
         ),

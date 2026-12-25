@@ -56,3 +56,33 @@ jobs:
               cargo clippy --workspace --all-targets -- -D warnings
               cargo test --workspace
             '
+
+  sync:
+    # The sync's gate (docs/SYNC.md): its scripts' tests and its simulation,
+    # in the files service's own image. New seeds each run, so the ground
+    # covered grows with every push, and those that once failed.
+    name: the sync's gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build the devcontainer image
+        run: podman build -t taste-ide-devcontainer .devcontainer
+
+      - name: Restore the cargo cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-sync-${{ runner.os }}-${{ hashFiles('Cargo.lock', '.devcontainer/Containerfile') }}
+          restore-keys: cargo-sync-${{ runner.os }}-
+
+      - name: The gate
+        env:
+          RUN: ${{ github.run_number }}
+        run: |
+          mkdir -p ~/.cargo/registry ~/.cargo/git
+          export CARGO_MOUNTS="-v $HOME/.cargo/registry:/home/dev/.cargo/registry:z -v $HOME/.cargo/git:/home/dev/.cargo/git:z"
+          build-aux/sync-gate.sh $((100000 + RUN * 60)) 60

@@ -806,9 +806,9 @@ const SUBMODULE_STAGING: &str = "taste/submodules";
 /// Without its `..`s, since it is said in the log and kept as the
 /// submodule's URL in Personal's config; a submodule's path is never
 /// beneath a symbolic link, which git refuses, so the two name one place.
-fn submodule_staging(files: &Files, path: &Path) -> PathBuf {
+fn submodule_staging(files: &Files, path: &Path) -> Result<PathBuf> {
     let mut out = PathBuf::new();
-    for part in checkout_git_dir(files, path)
+    for part in checkout_git_dir(files, path)?
         .join(SUBMODULE_STAGING)
         .components()
     {
@@ -820,7 +820,7 @@ fn submodule_staging(files: &Files, path: &Path) -> PathBuf {
             other => out.push(other),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Run in Personal's checkout for one submodule (name, path, staging,
@@ -850,7 +850,8 @@ fn submodule_staging(files: &Files, path: &Path) -> PathBuf {
 /// came whole from its remote — and only when that leaves nothing its
 /// refs, its index, and its history reach missing do they unmark it as
 /// partial or shallow. One that still lacks something (a ref of its own
-/// the folder has never had) stays as it was, exit 9, and is said. Lazy
+/// the folder has never had) stays as it was, exit 9, and is said. Exit 10 is git
+/// failing at a question: nothing is concluded from it. Lazy
 /// fetching is off throughout: nothing here reaches for the network.
 pub const SUBMODULE_SCRIPT: &str = r#"set -e
 name="$1"; path="$2"; staging="$3"; mode="$4"; head="$5"; staged="$6"; committed="$7"
@@ -892,23 +893,30 @@ complete() {
 # Either way Personal's index takes the folder's pointer before the clone
 # — once the mirror has brought the folder's .gitmodules, without which
 # git cannot name the submodule to absorb it (exit 7: a later pass).
-if ! git ls-files --stage -- "$path" | grep -q '^160000 '; then
+listed=$(git ls-files --stage -- "$path") || exit 10
+if ! printf '%s\n' "$listed" | grep -q '^160000 '; then
   [ -n "$staged" ] || exit 6
-  if [ -n "$committed" ] && ! git ls-tree HEAD -- "$path" | grep -q '^160000 '; then
-    exit 6
+  if [ -n "$committed" ]; then
+    recorded=$(git ls-tree HEAD -- "$path") || exit 10
+    printf '%s\n' "$recorded" | grep -q '^160000 ' || exit 6
   fi
   [ "$(git config -f .gitmodules --get "submodule.$name.path" 2>/dev/null)" = "$path" ] || exit 7
   [ "$mode" = check ] && exit 1
   git update-index --add --cacheinfo "160000,$staged,$path"
 fi
 if [ -e "$path/.git" ]; then
-  if git -C "$path" rev-parse -q --verify HEAD >/dev/null; then
+  old=$(git -C "$path" rev-parse -q --verify HEAD) || [ "$?" = 1 ] || exit 10
+  if [ -n "$old" ]; then
     if incomplete; then
       [ "$mode" = check ] && exit 8
       complete || exit 9
     fi
     [ "$mode" = meet ] || exit 0
-    [ -z "$(git -C "$path" status --porcelain)" ] || exit 4
+    # A status that failed is not one that found nothing.
+    edits=$(git -C "$path" status --porcelain) || exit 10
+    [ -z "$edits" ] || exit 4
+    # Commits made there before the two met: moved off below, and kept.
+    git -C "$path" update-ref "refs/taste/kept/met-$old" "$old"
   else
     # Cloned and never checked out: a share that stopped between the two
     # left one, which counted as there and so stayed empty (2026-10-13).
@@ -936,7 +944,10 @@ else
   fi
 fi
 case "$head" in
-  branch:*) b="${head#branch:}"; git -C "$path" checkout -q -B "$b" "origin/$b" ;;
+  branch:*) b="${head#branch:}"
+    old=$(git -C "$path" rev-parse -q --verify "refs/heads/$b") || [ "$?" = 1 ] || exit 10
+    [ -z "$old" ] || git -C "$path" update-ref "refs/taste/kept/met-$old" "$old"
+    git -C "$path" checkout -q -B "$b" "origin/$b" ;;
   *) git -C "$path" checkout -q --detach origin/taste-folder-head ;;
 esac
 "#;
@@ -983,12 +994,12 @@ fn share_submodules(
     present: &std::collections::HashMap<PathBuf, bool>,
 ) -> Result<()> {
     let mut failed = Vec::new();
-    let submodules = git.submodules();
+    let submodules = git.read_submodules()?;
     if submodules.is_empty() {
         return Ok(());
     }
     let count = submodules.len();
-    let staging_root = submodule_staging(files, path);
+    let staging_root = submodule_staging(files, path)?;
     for (index, (name, sub)) in submodules.into_iter().enumerate() {
         if held.contains(&sub) {
             continue;
@@ -1064,6 +1075,8 @@ fn settle_presence(
         Ok(None) => return,
         Err(e) => {
             tracing::warn!("reading which submodules each side holds: {e:#}");
+            sync.note
+                .get_or_insert_with(|| format!("which submodules each side holds: {e:#}"));
             return;
         }
     };
@@ -1104,7 +1117,19 @@ fn settle_presence(
             sub.display()
         ));
         let name = name_of(sub);
-        let staging = submodule_staging(files, path).join(format!("{}.git", staging_name(&name)));
+        let staging = submodule_staging(files, path)
+            .map(|root| root.join(format!("{}.git", staging_name(&name))));
+        let staging = match staging {
+            Ok(staging) => staging,
+            Err(e) => {
+                left.push(format!(
+                    "the submodule {} was taken out in this folder and could not be taken out \
+                     there: {e:#}; it stays in Personal",
+                    sub.display()
+                ));
+                continue;
+            }
+        };
         let out = files.exec(
             path,
             &[
@@ -1161,6 +1186,8 @@ fn settle_presence(
     );
     if let Err(e) = git.record_submodule_archive(&next) {
         tracing::warn!("recording the submodules both sides hold: {e:#}");
+        sync.note
+            .get_or_insert_with(|| format!("recording the submodules both sides hold: {e:#}"));
     }
     if !left.is_empty() {
         for line in &left {
@@ -1185,8 +1212,8 @@ fn settle_presence(
 /// detached HEAD — the way `git submodule update` leaves every submodule —
 /// so the script ran `checkout -B HEAD`, which git refuses, after the clone
 /// and before anything was checked out (2026-10-13).
-fn submodule_head_arg(git: Option<&taste_git::GitWorkspace>) -> String {
-    match git.and_then(|g| g.checked_out()) {
+fn submodule_head_arg(head: Option<&taste_git::mirror::Head>) -> String {
+    match head {
         Some(taste_git::mirror::Head::Branch(branch)) => format!("branch:{branch}"),
         _ => "detached".to_string(),
     }
@@ -1202,10 +1229,12 @@ fn submodule_head_arg(git: Option<&taste_git::GitWorkspace>) -> String {
 /// before — unless Personal's commit records it already, which only
 /// [`SUBMODULE_SCRIPT`] can see. `None` when the index has no pointer
 /// there.
-fn index_pointer(peer: &Path, sub: &Path) -> Option<(String, bool)> {
+fn index_pointer(peer: &Path, sub: &Path) -> Result<Option<(String, bool)>> {
     let git = taste_git::cli::Git::exactly(peer, None);
     let spec = format!(":(literal){}", sub.display());
-    let want = sub.to_str()?;
+    let Some(want) = sub.to_str() else {
+        return Ok(None);
+    };
     // The entry at `sub` itself, never one beneath it, which a pathspec
     // naming a folder matches too.
     let pointer = |out: Vec<u8>| -> Option<String> {
@@ -1221,13 +1250,13 @@ fn index_pointer(peer: &Path, sub: &Path) -> Option<(String, bool)> {
                 .map(str::to_string)
         })
     };
-    let staged = pointer(git.run(&["ls-files", "--stage", "-z", "--", &spec]).ok()?)?;
-    let committed = git
-        .run(&["ls-tree", "-z", "HEAD", "--", &spec])
-        .ok()
-        .and_then(pointer)
-        .is_some();
-    Some((staged, committed))
+    let Some(staged) = pointer(git.run(&["ls-files", "--stage", "-z", "--", &spec])?) else {
+        return Ok(None);
+    };
+    // A branch with no commit yet records none.
+    let committed = git.ask(&["rev-parse", "--verify", "-q", "HEAD"])?.is_some()
+        && pointer(git.run(&["ls-tree", "-z", "HEAD", "--", &spec])?).is_some();
+    Ok(Some((staged, committed)))
 }
 
 /// [`share_submodules`] for one: `name` and `sub` as `.gitmodules` gives
@@ -1250,9 +1279,11 @@ fn share_submodule(
     if !clone.join(".git").exists() {
         return Ok(());
     }
-    let folder_git = taste_git::GitWorkspace::discover(&clone);
-    let head = submodule_head_arg(folder_git.as_ref());
-    let (staged, committed) = index_pointer(peer, sub)
+    let folder_git = taste_git::GitWorkspace::discover(&clone)
+        .with_context(|| format!("{} is not a git working tree", clone.display()))?;
+    let here = folder_git.standing()?.head;
+    let head = submodule_head_arg(here.as_ref());
+    let (staged, committed) = index_pointer(peer, sub)?
         .map(|(oid, committed)| (oid, if committed { "1" } else { "" }.to_string()))
         .unwrap_or_default();
     let script = |mode: &str| {
@@ -1293,6 +1324,18 @@ fn share_submodule(
         ));
         return Ok(());
     }
+    if checked == 6 && staged.is_empty() {
+        // Nothing records it on either side: git merges `.gitmodules` and
+        // the pointer apart, and one that keeps the entry and drops the
+        // pointer leaves the clone untracked. No commit is on its way, so
+        // the wait below would be for ever and unsaid (the sync's
+        // simulation, seed 1373).
+        bail!(
+            "this folder's .gitmodules names it and its index does not, so git tracks no such \
+             submodule: git add {} records it, and it syncs",
+            sub.display()
+        );
+    }
     if checked == 6 {
         // Not recorded in Personal's commit yet: the next pass, once the
         // parent's commit has arrived.
@@ -1301,6 +1344,12 @@ fn share_submodule(
             sub.display()
         ));
         return Ok(());
+    }
+    if checked == 10 {
+        bail!(
+            "Personal's git could not say whether {} is there",
+            sub.display()
+        );
     }
     // There, and holding less than its history: completed from the
     // folder's clone, whatever else is due ([`SUBMODULE_SCRIPT`]).
@@ -1312,15 +1361,14 @@ fn share_submodule(
     // was read on every pass, two round trips a submodule for nothing.
     let meet = present && {
         let first_meeting = folder_git
-            .as_ref()
-            .is_some_and(|g| matches!(g.read_ref(taste_git::mirror::MIRROR_REF), Ok(None)));
-        let here = folder_git.as_ref().and_then(|g| g.checked_out());
+            .read_ref(taste_git::mirror::MIRROR_REF)?
+            .is_none();
         first_meeting && here.is_some() && {
+            let head = checkout_git_dir(files, &path.join(sub))?.join("HEAD");
             let there = files
-                .read_to_string(&checkout_git_dir(files, &path.join(sub)).join("HEAD"))
-                .ok()
-                .and_then(|h| taste_git::mirror::Head::parse(&h));
-            here != there
+                .read_to_string(&head)
+                .with_context(|| format!("reading where Personal's {} is", sub.display()))?;
+            here != taste_git::mirror::Head::parse(&there)
         }
     };
     if present && !incomplete && !meet {
@@ -1685,10 +1733,26 @@ fn sync_primary_peer_pass(
     }
     // The two sides' own excludes made one, before either is looked at,
     // so both judge what is ignored alike in this pass.
+    let mut aside: Option<String> = None;
     if let Err(e) = share_excludes(git.git_dir(), files, path) {
         tracing::info!("the folder's and Personal's .git/info/exclude not shared: {e:#}");
+        aside = Some(format!(
+            "this folder's and Personal's .git/info/exclude could not be made one: {e:#}"
+        ));
     }
-    let submodules: Vec<PathBuf> = git.submodules().into_iter().map(|(_, sub)| sub).collect();
+    // A `.gitmodules` that cannot be read — git refuses one partway
+    // through a merge — says nothing of which submodules there are, so all
+    // that is done about them waits, and the rest of the pass goes on.
+    let submodules: Option<Vec<PathBuf>> = match git.read_submodules() {
+        Ok(submodules) => Some(submodules.into_iter().map(|(_, sub)| sub).collect()),
+        Err(e) => {
+            tracing::warn!("this folder's submodules: {e:#}");
+            aside = Some(format!("the submodules wait: {e:#}"));
+            None
+        }
+    };
+    let submodules_known = submodules.is_some();
+    let submodules = submodules.unwrap_or_default();
     let look = look_in_checkout(
         files,
         path,
@@ -1703,7 +1767,7 @@ fn sync_primary_peer_pass(
     if let Some(busy) = busy {
         say(&format!("waiting: {busy}"));
         return Ok(PeerSync {
-            branch: git.branch_name(),
+            branch: git.standing()?.shown,
             note: Some(format!("{busy}; the two are compared once it is over")),
             ..PeerSync::default()
         });
@@ -1735,7 +1799,7 @@ fn sync_primary_peer_pass(
     // A whole pass ([`full_passes`]) still keeps the marks, so the passes
     // after it skip as they would have.
     let answering = resolve.is_some_and(|r| !r.paths.is_empty());
-    let print = if fetch || answering {
+    let print = if fetch || answering || aside.is_some() {
         None
     } else {
         Some(quiet_print(&git, &look, &submodules)?)
@@ -1744,7 +1808,7 @@ fn sync_primary_peer_pass(
         if quiet_mark(&git) == Some((true, print.clone())) {
             say("unchanged on both sides since the last pass");
             let mut sync = PeerSync {
-                branch: git.branch_name().or_else(|| git.unborn_branch()),
+                branch: git.standing()?.shown,
                 mirrored: true,
                 ..PeerSync::default()
             };
@@ -1787,9 +1851,11 @@ fn sync_primary_peer_pass(
     // A folder whose branch has no commit yet is still on that branch: the
     // name HEAD gives it is the one to follow, or its first commit is taken
     // for a branch checked out elsewhere and only the ref moves.
-    let unborn = git.unborn_branch();
+    let standing = git.standing()?;
+    let unborn = standing.unborn;
     let mut sync = PeerSync {
-        branch: git.branch_name().or_else(|| unborn.clone()),
+        branch: standing.shown,
+        note: aside,
         ..PeerSync::default()
     };
     // The branch the checkout is on, when it is on one.
@@ -1804,7 +1870,7 @@ fn sync_primary_peer_pass(
     // branch is to be fast-forwarded without the mirror: a whole status of
     // the folder, which every pass paid for and almost none read
     // (docs/spikes/sync-cost.md).
-    let clean = || git.status().map(|s| s.is_empty()).unwrap_or(false);
+    let clean = || git.status().map(|s| s.is_empty());
     for (name, oid) in git.refs_under(VM_BRANCH_NAMESPACE)? {
         let branch = &name[VM_BRANCH_NAMESPACE.len()..];
         let local = format!("refs/heads/{branch}");
@@ -1891,7 +1957,7 @@ fn sync_primary_peer_pass(
             // working tree together, when the checkout is on it.
             (0, behind) if behind > 0 && checkout_branch.is_some() => {}
             (0, behind) if behind > 0 => {
-                if clean() {
+                if clean()? {
                     git.fast_forward_branch(&name)
                         .with_context(|| format!("fast-forwarding {branch}"))?;
                     sync.fast_forwarded = true;
@@ -1921,7 +1987,7 @@ fn sync_primary_peer_pass(
                 say(&format!(
                     "sending this folder's {ahead} new commit(s) on {branch} to Personal"
                 ));
-                let folder_tree = working_tree_id(peer);
+                let folder_tree = working_tree_id(peer)?;
                 match push_ahead_into_checkout(
                     peer,
                     vm,
@@ -1972,7 +2038,7 @@ fn sync_primary_peer_pass(
                 say(&format!(
                     "sending this folder's rewritten {branch} to Personal"
                 ));
-                let folder_tree = working_tree_id(peer);
+                let folder_tree = working_tree_id(peer)?;
                 match push_ahead_into_checkout(
                     peer,
                     vm,
@@ -2024,7 +2090,7 @@ fn sync_primary_peer_pass(
             say(&format!(
                 "sending this folder's {branch} to Personal, where it has no commit yet"
             ));
-            let folder_tree = working_tree_id(peer);
+            let folder_tree = working_tree_id(peer)?;
             match push_ahead_into_checkout(
                 peer,
                 vm,
@@ -2056,7 +2122,7 @@ fn sync_primary_peer_pass(
     // on the other. The only exception is a conflict"). Both having moved
     // is that conflict, and is said rather than settled.
     let follow = match (
-        git.checked_out(),
+        git.standing()?.head,
         checkout_head,
         git.mirror_recorded_head()?,
     ) {
@@ -2103,16 +2169,19 @@ fn sync_primary_peer_pass(
     // Not one Personal took out, or one taken out on one side and changed
     // on the other: the folder's clone would put it back
     // (`taste_git::submodule_presence`).
-    let held = match submodule_presence(&git) {
-        Ok(presence) => presence
-            .map(|p| p.decision.held_from_share())
-            .unwrap_or_default(),
-        Err(e) => {
-            tracing::warn!("reading which submodules each side holds: {e:#}");
-            Default::default()
+    // Not knowing which, none is given: read as "none is held", a failure
+    // here would put back what Personal took out.
+    let shared = match submodule_presence(&git) {
+        _ if !submodules_known => Ok(()),
+        Ok(presence) => {
+            let held = presence
+                .map(|p| p.decision.held_from_share())
+                .unwrap_or_default();
+            share_submodules(&git, peer, vm, keys, files, path, say, &held, &look.subs)
         }
+        Err(e) => Err(e.context("reading which submodules each side holds")),
     };
-    if let Err(e) = share_submodules(&git, peer, vm, keys, files, path, say, &held, &look.subs) {
+    if let Err(e) = shared {
         tracing::warn!("submodules not given to Personal: {e:#}");
         sync.note
             .get_or_insert_with(|| format!("submodules not given to Personal: {e:#}"));
@@ -2137,7 +2206,7 @@ fn sync_primary_peer_pass(
             // A submodule taken out on one side, out of the other: only
             // after a pass that mirrored, so both sides stand on one
             // commit and Personal's snapshot is the current one.
-            if sync.mirrored {
+            if sync.mirrored && submodules_known {
                 settle_presence(&git, files, path, say, &mut sync);
             }
         }
@@ -2199,7 +2268,14 @@ fn sync_submodules(
 ) {
     // Which one of how many, said with each: the startup page draws the
     // pass's progress and its time left from it (`crate::catch_up`).
-    let submodules = git.submodules();
+    let submodules = match git.read_submodules() {
+        Ok(submodules) => submodules,
+        Err(e) => {
+            sync.note
+                .get_or_insert_with(|| format!("the submodules wait: {e:#}"));
+            return;
+        }
+    };
     let total = submodules.len();
     for (index, (_, sub)) in submodules.into_iter().enumerate() {
         let clone = peer.join(&sub);
@@ -2210,10 +2286,20 @@ fn sync_submodules(
         }
         // In Personal by the pass's look, or — one it did not see, which
         // this pass may have placed — by asking.
-        if !clone.join(".git").exists()
-            || !(present.contains_key(&sub) || files.exists(&there.join(".git")))
-        {
+        if !clone.join(".git").exists() {
             continue;
+        }
+        if !present.contains_key(&sub) {
+            match files.there(&there.join(".git")) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    sync.note.get_or_insert_with(|| {
+                        format!("the submodule {} did not sync: {e}", sub.display())
+                    });
+                    continue;
+                }
+            }
         }
         let prefixed = |done: usize, of: usize, p: &Path| on_send(done, of, &sub.join(p));
         let within = |line: &str| say(&format!("{}: {line}", sub.display()));
@@ -2307,14 +2393,45 @@ fn operation_in_progress(exists: impl Fn(&str) -> bool) -> Option<&'static str> 
         .map(|(_, op)| *op)
 }
 
-pub(crate) fn checkout_git_dir(files: &Files, path: &Path) -> PathBuf {
+pub(crate) fn checkout_git_dir(files: &Files, path: &Path) -> Result<PathBuf> {
+    use std::io::ErrorKind;
     let dot_git = path.join(".git");
     match files.read_to_string(&dot_git) {
-        Ok(text) => match text.trim().strip_prefix("gitdir: ") {
+        Ok(text) => Ok(match text.trim().strip_prefix("gitdir: ") {
             Some(dir) => path.join(dir),
             None => dot_git,
-        },
-        Err(_) => dot_git,
+        }),
+        // The repository itself. None there is an error like any other: an
+        // agent takes a submodule out in the middle of a pass, and what was
+        // then written under a `.git` taken to be a directory made one, a
+        // repository of nothing that failed every snapshot after (the
+        // sync's simulation, seed 1287).
+        Err(e) if e.kind() == ErrorKind::IsADirectory => Ok(dot_git),
+        Err(e) => Err(e).with_context(|| format!("reading {}", dot_git.display())),
+    }
+}
+
+/// The directory `rel` in a git directory in the VM, made from within it,
+/// so that one an agent has just removed is never made again by it.
+fn make_in_git_dir(files: &Files, git_dir: &Path, rel: &str) -> Result<()> {
+    let made = files.exec(git_dir, &["mkdir".into(), "-p".into(), rel.into()])?;
+    if !made.success() {
+        bail!(
+            "making {}: {}",
+            git_dir.join(rel).display(),
+            made.stderr_utf8().trim()
+        );
+    }
+    Ok(())
+}
+
+/// A file of the folder's own, none when there is none: any other failure
+/// to read one is a failure, not an empty file.
+fn read_or_absent(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 
@@ -2334,15 +2451,15 @@ const EXCLUDES_AGREED: &str = "taste-exclude-agreed";
 fn share_excludes(folder_git_dir: &Path, files: &Files, path: &Path) -> Result<()> {
     let folder_file = folder_git_dir.join("info/exclude");
     let agreed_file = folder_git_dir.join(EXCLUDES_AGREED);
-    let checkout_dir = checkout_git_dir(files, path).join("info");
-    let checkout_file = checkout_dir.join("exclude");
-    let folder = std::fs::read_to_string(&folder_file).unwrap_or_default();
+    let checkout_git = checkout_git_dir(files, path)?;
+    let checkout_file = checkout_git.join("info/exclude");
+    let folder = read_or_absent(&folder_file)?.unwrap_or_default();
     let checkout = match files.read(&checkout_file) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).context("reading Personal's .git/info/exclude"),
     };
-    let agreed = std::fs::read_to_string(&agreed_file).ok();
+    let agreed = read_or_absent(&agreed_file)?;
     let merged = merge_excludes(agreed.as_deref(), &folder, &checkout);
     if merged != folder {
         std::fs::create_dir_all(folder_git_dir.join("info"))?;
@@ -2351,7 +2468,7 @@ fn share_excludes(folder_git_dir: &Path, files: &Files, path: &Path) -> Result<(
         std::fs::rename(&staged, &folder_file).context("writing the folder's .git/info/exclude")?;
     }
     if merged != checkout {
-        files.mkdir_all(&checkout_dir)?;
+        make_in_git_dir(files, &checkout_git, "info")?;
         files
             .write(&checkout_file, merged.as_bytes())
             .context("writing Personal's .git/info/exclude")?;
@@ -2456,13 +2573,24 @@ pub(crate) fn share_fetched_refs(
     if let Some(dir) = mark.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&mark, if pushed.is_ok() { &print } else { &failed });
-    pushed.map_err(|e| {
+    // Only a refusal is remembered as one: a connection that dropped was
+    // too, and Personal's fetched refs then stayed where they were until
+    // the next fetch moved them.
+    let refused = |e: &anyhow::Error| {
         let said = format!("{e:#}");
-        if ["promisor", "quarantine", "missing necessary objects"]
+        ["promisor", "quarantine", "missing necessary objects"]
             .iter()
             .any(|word| said.contains(word))
-        {
+    };
+    match &pushed {
+        Ok(()) => drop(std::fs::write(&mark, &print)),
+        Err(e) if refused(e) || format!("{e:#}").contains("rejected") => {
+            drop(std::fs::write(&mark, &failed))
+        }
+        Err(_) => {}
+    }
+    pushed.map_err(|e| {
+        if refused(&e) {
             e.context(
                 "Personal's copy looks like a partial clone, which takes no ref whose history \
                  it says it has without the objects it lacks; tried again when these refs move",
@@ -2482,7 +2610,12 @@ pub fn share_submodules_remotes(peer: &Path, vm: &Vm, keys: &Keys, files: &Files
     for (_, sub) in git.submodules() {
         let clone = peer.join(&sub);
         let there = path.join(&sub);
-        if !clone.join(".git").exists() || !files.exists(&there.join(".git")) {
+        let placed = clone.join(".git").exists()
+            && files.there(&there.join(".git")).unwrap_or_else(|e| {
+                tracing::warn!("looking for Personal's {}: {e}", sub.display());
+                false
+            });
+        if !placed {
             continue;
         }
         if let Err(e) = share_fetched_refs(&clone, vm, keys, &there, false) {
@@ -2520,6 +2653,164 @@ fn snapshot_in_checkout_avoiding(
     Ok(())
 }
 
+/// What the sync's scripts in the checkout share: how Personal's own
+/// uncommitted changes are set aside and put back.
+macro_rules! set_aside_fns {
+    () => {
+        r#"# The object a name names, or `none`. Git's "there is none" is exit 1; any
+# other failure is one, and never "none" (docs/SYNC.md, "A question that
+# fails is not an answer").
+named() { git rev-parse -q --verify "$1" || { [ "$?" = 1 ] && echo none; }; }
+# Written before Personal's changes are stashed and removed once they are
+# back in the files: what refs/stash was, and who is at it. A script
+# stopped between the two left them in the stash, reverted in the files,
+# and the folder's then reverted to match; the next look finds this, and
+# puts them back first ([`LOOK_SCRIPT`]).
+aside="$(git rev-parse --git-dir)/taste-set-aside"
+# A file removed, and the directories that removing it emptied: git sees
+# no empty directory, so a snapshot does not either, and one left behind
+# stood where the folder's file of that name was to go (the sync's
+# simulation, 2026-10-12).
+remove() {
+  # A directory is a submodule's, or holds files git was not asked about:
+  # its files are not this script's to delete.
+  if [ -d "$1" ] && [ ! -L "$1" ]; then rmdir -- "$1" 2>/dev/null || true
+  else rm -f -- "$1"; fi
+  d=$(dirname -- "$1")
+  [ "$d" = . ] || rmdir -p --ignore-fail-on-non-empty -- "$d" 2>/dev/null || true
+}
+# A path a stash could not settle, back to its commit. Asked of the tree,
+# never of the object: the commit a submodule's entry names is not in this
+# repository, so "does HEAD have it" read as no, the submodule's directory
+# was removed, and that failing ended the script with the branch moved and
+# the rest of the stash's conflicts left in the files (2026-12-24). One
+# path git will not put back, said on stderr, does not keep the next; and
+# a git that could not say is not one that said "HEAD has none".
+put_back() {
+  entry=$(git --literal-pathspecs ls-tree HEAD -- "$1") || return 1
+  case "$entry" in
+    '') remove "$1" ;;
+    160000*) ;;
+    *) git --literal-pathspecs checkout -q HEAD -- "$1" || return 1 ;;
+  esac
+}
+# Every taste-ide-sync stash whose every file, as stashed, is the file as
+# some commit since the stash's base has it: work that reached history, so
+# the stash only holds a copy of it. Dropped, newest index last so the
+# indices below stay put.
+prune_superseded() {
+  n=$(git stash list | wc -l)
+  i=$((n - 1))
+  while [ "$i" -ge 0 ]; do
+    s="stash@{$i}"
+    if git log -1 --format=%gs -g "$s" 2>/dev/null | grep -q 'taste-ide-sync$'; then
+      base=$(git rev-parse "$s^1") || return 0
+      if superseded "$s" "$base"; then git stash drop -q "$s"; fi
+    fi
+    i=$((i - 1))
+  done
+}
+superseded() {
+  s="$1"; base="$2"
+  # Each list and each answer asked for on its own: read off a pipe, a git
+  # that failed was a stash with nothing in it, which was then dropped.
+  held=$(git diff --name-only "$s^1" "$s") || return 1
+  new=$(named "$s^3") || return 1
+  if [ "$new" != none ]; then
+    more=$(git ls-tree -r --name-only "$s^3") || return 1
+    held=$(printf '%s\n%s' "$held" "$more")
+  fi
+  printf '%s\n' "$held" | while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    want=none
+    [ "$new" = none ] || want=$(named "$s^3:$p") || exit 1
+    [ "$want" != none ] || want=$(named "$s:$p") || exit 1
+    commits=$(git rev-list "$base..HEAD" -- "$p") || exit 1
+    found=0
+    for c in $commits; do
+      got=$(named "$c:$p") || exit 1
+      if [ "$got" = "$want" ]; then found=1; break; fi
+    done
+    [ "$found" = 1 ] || exit 1
+  done
+}
+# The changes `$aside` says were set aside, back in the files; `kept=1`
+# when they do not apply over what is there now, the files clean of them
+# and the stash holding them. Failing, `$aside` is still there, and the
+# next look tries again.
+take_back() {
+  kept=0
+  # Conflicted already: a pop stopped before what follows it here.
+  halfway=$(git ls-files -u)
+  [ -z "$halfway" ] || kept=1
+  # An untracked file of the stash's that is there: its own copy, from a
+  # pop stopped partway, makes way for it, and any other is someone's,
+  # which git will not restore over.
+  new=$(named 'stash@{0}^3')
+  if [ "$kept" = 0 ] && [ "$new" != none ]; then
+    git ls-tree -r --name-only 'stash@{0}^3' >"$aside.new"
+    while IFS= read -r p; do
+      if [ -e "$p" ] || [ -L "$p" ]; then
+        want=$(named "stash@{0}^3:$p")
+        here=other
+        if [ -f "$p" ] && [ ! -L "$p" ]; then here=$(git hash-object --no-filters -- "$p"); fi
+        if [ "$here" = "$want" ]; then remove "$p"; else kept=1; fi
+      fi
+    done <"$aside.new"
+    rm -f "$aside.new"
+  fi
+  if [ "$kept" = 0 ] && ! git stash pop -q 2>/dev/null; then
+    halfway=$(git ls-files -u)
+    # Not conflicted: tried once more, since a git that failed for a reason
+    # of its own says it no other way. One that will not go twice is kept.
+    if [ -n "$halfway" ] || ! git stash pop -q 2>/dev/null; then kept=1; fi
+  fi
+  if [ "$kept" = 1 ]; then
+    # The stash is kept; what the failed pop put in the working tree goes,
+    # and nothing else does. Only the paths the stash touched, and of those
+    # only one holding the stash's own version or git's conflict markers:
+    # a `reset --hard` here reverted every tracked file, among them one the
+    # agent had just edited — after the stash, before the pop — which no
+    # stash or commit held (TLC, docs/models/SyncGit.tla, 2026-10-12).
+    conflicted=$(git diff --name-only --diff-filter=U)
+    touched=$(git diff --name-only 'stash@{0}^1' 'stash@{0}')
+    # The index last, and only once every path is back: until then it says
+    # which are conflicted, which the next pass takes from here.
+    printf '%s\n' "$touched" | {
+      left=0
+      while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        want=$(named "stash@{0}:$p") || { left=1; continue; }
+        if [ -f "$p" ] && [ ! -L "$p" ]; then here=$(git hash-object --no-filters -- "$p") || here=unread; else here=none; fi
+        if printf '%s\n' "$conflicted" | grep -qxF -- "$p" || [ "$here" = "$want" ]; then
+          put_back "$p" || left=1
+        fi
+      done
+      exit "$left"
+    }
+    git reset -q
+    # Untracked files likewise: only what the failed pop itself put back,
+    # each exactly as the stash holds it. A `git clean` here removed every
+    # untracked file, among them one the stash never held: ignored when the
+    # stash was made, and no longer once the commits it moved to changed the
+    # rules (the sync's simulation, 2026-10-12).
+    if [ "$new" != none ]; then
+      untracked=$(git ls-tree -r --name-only 'stash@{0}^3')
+      printf '%s\n' "$untracked" | while IFS= read -r p; do
+        if [ -f "$p" ] && [ ! -L "$p" ]; then
+          here=$(git hash-object --no-filters -- "$p") || exit 1
+          want=$(named "stash@{0}^3:$p") || exit 1
+          [ "$here" != "$want" ] || remove "$p"
+        fi
+      done
+    fi
+  fi
+  rm -f "$aside"
+}
+"#
+    };
+}
+
 /// What a pass learns of Personal's checkout in one round trip, before it
 /// does anything else: whether git is partway through an operation there,
 /// the checkout's snapshot, taken, its HEAD (a detached one pinned to
@@ -2541,8 +2832,10 @@ fn snapshot_in_checkout_avoiding(
 /// neither a shallow nor a partial clone, which the check completes),
 /// `there` the `.git` alone. A failure says itself on stderr and exits non-zero:
 /// 3 the snapshot, 4 the pin.
-const LOOK_SCRIPT: &str = r#"set -u
-snap="$1"; mode="$2"; shift 2
+const LOOK_SCRIPT: &str = concat!(
+    "set -u\n",
+    set_aside_fns!(),
+    r#"snap="$1"; mode="$2"; shift 2
 gd=$(git rev-parse --absolute-git-dir) || exit 1
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
   if [ -e "$gd/$1" ]; then echo "busy $1"; exit 0; fi
@@ -2550,6 +2843,26 @@ while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
 done
 [ "$#" -gt 0 ] && shift
 [ "$mode" = look ] || exit 0
+# What a script stopped partway set aside goes back before anything here is
+# taken for how Personal stands. One still at it — its connection lost, not
+# it — is left to finish.
+if [ -e "$aside" ]; then
+  read -r before by <"$aside" || { before=none; by=; }
+  if [ -n "$by" ] && [ -r "/proc/$by/cmdline" ] && tr '\0' ' ' <"/proc/$by/cmdline" | grep -q taste-sync; then
+    echo "the last sync into it is still finishing" >&2; exit 1
+  fi
+  (
+    set -e
+    now=$(named refs/stash)
+    subject=$(git log -1 --format=%gs -g refs/stash 2>/dev/null || true)
+    case "$now $subject" in
+      "none "* | "$before "*) rm -f "$aside" ;;
+      *taste-ide-sync) take_back ;;
+      *) rm -f "$aside" ;;
+    esac
+  )
+  [ "$?" = 0 ] || { echo "its own changes, set aside by a sync that was stopped, could not be put back" >&2; exit 1; }
+fi
 out=$(sh -c "$snap") || exit 3
 echo "snapshot $out"
 IFS= read -r head < "$gd/HEAD" || exit 1
@@ -2564,7 +2877,7 @@ for p in "$@"; do
   if [ -e "$p/.git" ]; then
     if git ls-files --stage -- "$p" | grep -q '^160000 ' && git -C "$p" rev-parse -q --verify HEAD >/dev/null 2>&1 \
        && [ "$(git -C "$p" rev-parse --is-shallow-repository)" = false ] \
-       && ! git -C "$p" config --local --name-only --get-regexp "$promised" >/dev/null 2>&1; then
+       && { git -C "$p" config --local --name-only --get-regexp "$promised" >/dev/null 2>&1; [ "$?" = 1 ]; }; then
       echo "sub ok $p"
     else
       echo "sub there $p"
@@ -2573,7 +2886,8 @@ for p in "$@"; do
     echo "sub none $p"
   fi
 done
-"#;
+"#
+);
 
 thread_local! {
     /// Set while [`focusing`] runs: the paths in the folder its pass is for.
@@ -2742,7 +3056,18 @@ fn quiet_print(
         );
         git.git().text(&args)?
     };
-    let read = |name: &str| std::fs::read(git.git_dir().join(name)).unwrap_or_default();
+    let read = |name: &str| -> Result<Vec<u8>> {
+        match std::fs::read(git.git_dir().join(name)) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e).with_context(|| format!("reading {name}")),
+        }
+    };
+    let (head, excludes, attributes) = (
+        read("HEAD")?,
+        read("info/exclude")?,
+        read("info/attributes")?,
+    );
     let clones: Vec<bool> = submodules
         .iter()
         .map(|sub| git.workdir().join(sub).join(".git").exists())
@@ -2753,11 +3078,11 @@ fn quiet_print(
     for seed in ["folder and checkout", "checkout and folder"] {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         seed.hash(&mut hasher);
-        read("HEAD").hash(&mut hasher);
+        head.hash(&mut hasher);
         refs.hash(&mut hasher);
         tree.as_str().hash(&mut hasher);
-        read("info/exclude").hash(&mut hasher);
-        read("info/attributes").hash(&mut hasher);
+        excludes.hash(&mut hasher);
+        attributes.hash(&mut hasher);
         links.hash(&mut hasher);
         submodules.hash(&mut hasher);
         clones.hash(&mut hasher);
@@ -3067,11 +3392,12 @@ fn mirror_into_folder(
         // otherwise the folder's first commit is on its way there
         // (`sync_primary_peer_with`), and until it lands this says why
         // nothing moves, where it once said nothing at all.
-        let here = git.unborn_branch();
+        let standing = git.standing()?;
+        let here = standing.unborn;
         if here.as_deref() != Some(branch) {
             let here = here
                 .map(|other| format!("{other}, with no commit yet either"))
-                .or_else(|| git.checked_out().map(|head| head.describe()))
+                .or_else(|| standing.head.map(|head| head.describe()))
                 .unwrap_or_else(|| "something else".into());
             sync.note = Some(format!(
                 "Personal is on {branch}, with no commit yet, and this folder on {here}; the \
@@ -3164,7 +3490,7 @@ struct FilesCheckout<'a> {
 
 impl taste_git::mirror::CheckoutWriter for FilesCheckout<'_> {
     fn apply(&self, sends: &[taste_git::mirror::Send]) -> Result<Vec<bool>> {
-        let git_dir = checkout_git_dir(self.files, self.path);
+        let git_dir = checkout_git_dir(self.files, self.path)?;
         let stamp = format!(
             "{}-{}",
             std::process::id(),
@@ -3187,7 +3513,7 @@ impl taste_git::mirror::CheckoutWriter for FilesCheckout<'_> {
                 (false, true) => std::cmp::Ordering::Greater,
             }
         });
-        self.files.mkdir_all(&incoming)?;
+        make_in_git_dir(self.files, &git_dir, &format!("taste-apply-{stamp}"))?;
         let mut ops: Vec<u8> = Vec::new();
         let mut field = |bytes: &[u8]| {
             ops.extend_from_slice(bytes);
@@ -3341,90 +3667,60 @@ rm -rf -- "$incoming" "$ops"
 /// last agreed on, which the checkout's branch must still be at. Exits 0
 /// moved, 4 moved with the checkout's own changes kept in a stash,
 /// anything else refused with the reason on stderr.
-const SYNC_SCRIPT: &str = r#"set -e
-staging="$1"
+const SYNC_SCRIPT: &str = concat!(
+    "set -e\n",
+    set_aside_fns!(),
+    r#"staging="$1"
 branch="$2"
 folder_tree="$3"
 expected="$4"
 cleanup() { git update-ref -d "$staging" 2>/dev/null || true; }
-# A file removed, and the directories that removing it emptied: git sees
-# no empty directory, so a snapshot does not either, and one left behind
-# stood where the folder's file of that name was to go (the sync's
-# simulation, 2026-10-12).
-remove() {
-  rm -f -- "$1"
-  d=$(dirname -- "$1")
-  [ "$d" = . ] || rmdir -p --ignore-fail-on-non-empty -- "$d" 2>/dev/null || true
-}
-# Every taste-ide-sync stash whose every file, as stashed, is the file as
-# some commit since the stash's base has it: work that reached history, so
-# the stash only holds a copy of it. Dropped, newest index last so the
-# indices below stay put.
-prune_superseded() {
-  n=$(git stash list | wc -l)
-  i=$((n - 1))
-  while [ "$i" -ge 0 ]; do
-    s="stash@{$i}"
-    if git log -1 --format=%gs -g "$s" 2>/dev/null | grep -q 'taste-ide-sync$'; then
-      base=$(git rev-parse "$s^1")
-      if superseded "$s" "$base"; then git stash drop -q "$s"; fi
-    fi
-    i=$((i - 1))
-  done
-}
-superseded() {
-  s="$1"; base="$2"
-  { git diff --name-only "$s^1" "$s"
-    git rev-parse -q --verify "$s^3" >/dev/null && git ls-tree -r --name-only "$s^3"
-  } | while IFS= read -r p; do
-    if git rev-parse -q --verify "$s^3:$p" >/dev/null 2>&1; then want=$(git rev-parse "$s^3:$p")
-    else want=$(git rev-parse -q --verify "$s:$p" 2>/dev/null || echo none); fi
-    found=0
-    for c in $(git rev-list "$base..HEAD" -- "$p"); do
-      got=$(git rev-parse -q --verify "$c:$p" 2>/dev/null || echo none)
-      if [ "$got" = "$want" ]; then found=1; break; fi
-    done
-    [ "$found" = 1 ] || exit 1
-  done
-}
 # The checkout's branch with no commit yet: the folder's first arrives
 # whole, as the folder takes Personal's (`adopt_first_commit`) — the index
 # set to it and each of its files the checkout lacks written, and none it
 # has overwritten, so a version of the checkout's own shows as a change.
 # Moving the branch alone would read every file the commit has and the
-# checkout lacks as one the checkout deleted.
-if ! git rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
-  git update-ref "refs/heads/$branch" "$staging" ""
-  if [ "$(git symbolic-ref -q HEAD)" = "refs/heads/$branch" ]; then
-    git reset -q
-    git ls-files -z --deleted | git checkout-index -q -z --stdin
+# checkout lacks as one the checkout deleted, so it is moved last.
+at=$(git symbolic-ref --short -q HEAD) || [ "$?" = 1 ]
+tip=$(named "refs/heads/$branch")
+if [ "$tip" = none ]; then
+  if [ "$at" = "$branch" ]; then
+    git read-tree "$staging"
+    gone="$aside.gone"
+    git ls-files -z --deleted >"$gone"
+    git checkout-index -q -z --stdin <"$gone"
+    rm -f "$gone"
   fi
+  git update-ref "refs/heads/$branch" "$staging" ""
   cleanup; exit 0
 fi
 if [ -n "$expected" ]; then
   # A rewrite is taken only from where the two last agreed: a checkout that
   # has moved since holds work of its own, and this would drop it.
-  if [ "$(git rev-parse -q --verify "refs/heads/$branch")" != "$expected" ]; then
+  if [ "$tip" != "$expected" ]; then
     cleanup; echo "the checkout's $branch has moved since it last agreed with the folder" >&2; exit 2
   fi
 elif ! git merge-base --is-ancestor "refs/heads/$branch" "$staging"; then
   cleanup; echo "the checkout's $branch is not behind the folder's" >&2; exit 2
 fi
-if [ "$(git symbolic-ref --short -q HEAD)" != "$branch" ]; then
+if [ "$at" != "$branch" ]; then
   if [ -n "$expected" ]; then git update-ref "refs/heads/$branch" "$staging" "$expected"
   else git update-ref "refs/heads/$branch" "$staging"; fi
   cleanup; exit 0
 fi
-if git ls-files -u | grep -q .; then
-  if git stash list | grep -q taste-ide-sync && ! git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+unmerged=$(git ls-files -u)
+if [ -n "$unmerged" ]; then
+  merging=$(named MERGE_HEAD)
+  if [ "$merging" = none ] && git stash list | grep -q taste-ide-sync; then
     # The leftovers of a taste-ide-sync stash that did not apply, from
     # before the sync learned to leave the tree clean: the stash holds the
     # changes, so the conflicted paths go back to their commit — those
     # alone, since their markers are git's and every other path may hold
     # someone's edit (a reset --hard here took those too; see the cleanup
     # below).
-    git diff --name-only --diff-filter=U | while IFS= read -r p; do
-      if git cat-file -e "HEAD:$p" 2>/dev/null; then git checkout -q HEAD -- "$p"; else remove "$p"; fi
+    conflicted=$(git diff --name-only --diff-filter=U)
+    printf '%s\n' "$conflicted" | while IFS= read -r p; do
+      [ -z "$p" ] || put_back "$p" || exit 1
     done
     git reset -q
   else
@@ -3450,9 +3746,20 @@ if [ -n "$folder_tree" ]; then
     exit 0
   fi
 fi
+# Whether a stash was made is asked of the stash, not of the push's exit:
+# with only a submodule's own files changed, git says "No local changes to
+# save", exits 0, and makes none, and the pop below then took the agent's
+# own latest stash out and put it in the files (2026-12-24).
 stashed=0
-if [ -n "$(git status --porcelain)" ]; then
-  git stash push --include-untracked -q -m taste-ide-sync && stashed=1
+dirty=$(git status --porcelain)
+if [ -n "$dirty" ]; then
+  before=$(named refs/stash)
+  echo "$before $$" >"$aside"
+  if ! git stash push --include-untracked -q -m taste-ide-sync; then
+    cleanup; echo "the checkout's uncommitted changes could not be set aside" >&2; exit 3
+  fi
+  after=$(named refs/stash)
+  if [ "$after" = "$before" ]; then rm -f "$aside"; else stashed=1; fi
 fi
 # Neither move overwrites a file of the checkout's own that git is not
 # tracking. A stash leaves an ignored file where it is, and git's own
@@ -3464,53 +3771,31 @@ fi
 # and the user moves it.
 if [ -n "$expected" ]; then
   if ! git read-tree -m -u HEAD "$staging"; then
-    [ "$stashed" = 1 ] && git stash pop -q || true
-    cleanup; echo "the checkout would not move to the folder's rewritten $branch" >&2; exit 3
+    cleanup; [ "$stashed" = 0 ] || take_back
+    echo "the checkout would not move to the folder's rewritten $branch" >&2; exit 3
   fi
   git update-ref "refs/heads/$branch" "$staging"
 elif ! git merge --ff-only --no-overwrite-ignore -q "$staging"; then
-  [ "$stashed" = 1 ] && git stash pop -q || true
-  cleanup; echo "the checkout would not fast-forward to the folder's $branch" >&2; exit 3
+  cleanup; [ "$stashed" = 0 ] || take_back
+  echo "the checkout would not fast-forward to the folder's $branch" >&2; exit 3
 fi
+# Moved: whatever fails from here on, the folder's commits are in, and the
+# reason is said as that (4), never as a checkout that would not take them.
+trap 'rc=$?; [ "$rc" = 0 ] || exit 4' EXIT
 cleanup
-if [ "$stashed" = 1 ] && ! git stash pop -q 2>/dev/null; then
-  # The stash is kept; what the failed pop put in the working tree goes,
-  # and nothing else does. Only the paths the stash touched, and of those
-  # only one holding the stash's own version or git's conflict markers:
-  # a `reset --hard` here reverted every tracked file, among them one the
-  # agent had just edited — after the stash, before the pop — which no
-  # stash or commit held (TLC, docs/models/SyncGit.tla, 2026-10-12).
-  conflicted=$(git diff --name-only --diff-filter=U)
-  git reset -q
-  git diff --name-only 'stash@{0}^1' 'stash@{0}' | while IFS= read -r p; do
-    want=$(git rev-parse -q --verify "stash@{0}:$p" 2>/dev/null || echo none)
-    if [ -f "$p" ] && [ ! -L "$p" ]; then here=$(git hash-object --no-filters -- "$p"); else here=none; fi
-    if printf '%s\n' "$conflicted" | grep -qxF -- "$p" || [ "$here" = "$want" ]; then
-      if git cat-file -e "HEAD:$p" 2>/dev/null; then git checkout -q HEAD -- "$p"; else remove "$p"; fi
-    fi
-  done
-  # Untracked files likewise: only what the failed pop itself put back,
-  # each exactly as the stash holds it. A `git clean` here removed every
-  # untracked file, among them one the stash never held: ignored when the
-  # stash was made, and no longer once the commits it moved to changed the
-  # rules (the sync's simulation, 2026-10-12).
-  if git rev-parse -q --verify 'stash@{0}^3' >/dev/null; then
-    git ls-tree -r --name-only 'stash@{0}^3' | while IFS= read -r p; do
-      if [ -f "$p" ] && [ ! -L "$p" ] \
-         && [ "$(git hash-object -- "$p")" = "$(git rev-parse "stash@{0}^3:$p")" ]; then
-        remove "$p"
-      fi
-    done
-  fi
+[ "$stashed" = 0 ] || take_back
+if [ "$stashed" = 1 ] && [ "$kept" = 1 ]; then
   prune_superseded
-  if git stash list | grep -q 'taste-ide-sync$'; then
+  stashes=$(git stash list)
+  if printf '%s\n' "$stashes" | grep -q 'taste-ide-sync$'; then
     echo "its uncommitted changes do not apply over them and are kept in its stash (taste-ide-sync), for the file tree's Unstash" >&2
     exit 4
   fi
   exit 0
 fi
 prune_superseded
-"#;
+"#
+);
 
 /// The checkout's side of [`switch_checkout`], run in the checkout with
 /// `$1` the staging ref holding the folder's branch, `$2` that branch, and
@@ -3518,6 +3803,7 @@ prune_superseded
 /// on. Personal's own uncommitted changes, or its own commits on the branch
 /// it is switching to, are work this would drop: refused, with the reason.
 const SWITCH_SCRIPT: &str = r#"set -e
+named() { git rev-parse -q --verify "$1" || { [ "$?" = 1 ] && echo none; }; }
 staging="$1"
 branch="$2"
 from="$3"
@@ -3543,7 +3829,8 @@ if [ -z "$branch" ]; then
   fi
   cleanup; exit 0
 fi
-if git rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
+tip=$(named "refs/heads/$branch")
+if [ "$tip" != none ]; then
   if ! git merge-base --is-ancestor "refs/heads/$branch" "$staging"; then
     cleanup; echo "Personal's $branch has commits the folder's does not" >&2; exit 4
   fi
@@ -3624,17 +3911,17 @@ const FOLDER_WINS_STAGING: &str = "refs/taste/folder-wins";
 
 /// Whether Personal already is the folder: on the same branch (or the same
 /// detached commit), at the same tip, with the same working tree. Exit 0
-/// when it is, 1 when it is not. Arguments: the branch (empty for a
+/// when it is, 1 when it is not, 2 when it could not be read. Arguments: the branch (empty for a
 /// detached folder), the tip, and the folder's working-tree id.
 const SAME_AS_FOLDER_SCRIPT: &str = r#"set -u
 branch="$1"; tip="$2"; tree="$3"
-here=$(git symbolic-ref -q HEAD || true)
+here=$(git symbolic-ref -q HEAD) || [ "$?" = 1 ] || exit 2
 [ "$here" = "${branch:+refs/heads/$branch}" ] || exit 1
-[ "$(git rev-parse -q --verify HEAD)" = "$tip" ] || exit 1
-index=$(mktemp "$(git rev-parse --git-dir)/taste-same-index.XXXXXX")
-GIT_INDEX_FILE="$index" git read-tree HEAD
-GIT_INDEX_FILE="$index" git add -A
-mine=$(GIT_INDEX_FILE="$index" git write-tree)
+at=$(git rev-parse -q --verify HEAD) || [ "$?" = 1 ] || exit 2
+[ "$at" = "$tip" ] || exit 1
+index=$(mktemp "$(git rev-parse --git-dir)/taste-same-index.XXXXXX") || exit 2
+mine=$(GIT_INDEX_FILE="$index" git read-tree HEAD && GIT_INDEX_FILE="$index" git add -A \
+  && GIT_INDEX_FILE="$index" git write-tree) || { rm -f "$index"; exit 2; }
 rm -f "$index"
 [ "$mine" = "$tree" ]
 "#;
@@ -3651,20 +3938,23 @@ rm -f "$index"
 /// its window's close saw: then it exits 3. Run with
 /// `disposable::WORKTREE_TREE_FN` before it.
 const FOLDER_WINS_SCRIPT: &str = r#"set -eu
+named() { git rev-parse -q --verify "$1" || { [ "$?" = 1 ] && echo none; }; }
 branch="$1"; tip="$2"; kept="$3"; head="$4"; tree="$5"
 staged="refs/taste/folder-wins/heads"
 # Only over Personal as its window's close saw it, checked as the win is
 # made: what ran on after the close — an agent in its turn — and changed
 # it keeps it, and the staged branches go (`disposable::Seen`).
-if [ "$(git rev-parse -q --verify HEAD || true)" != "$head" ] \
-   || [ "$(worktree_tree .)" != "$tree" ]; then
+# A look that fails says nothing of whether it changed: the win fails with
+# it, and is tried again.
+here=$(worktree_tree .) || { echo "Personal's files could not be read" >&2; exit 1; }
+old=$(named HEAD)
+if [ "$old" != "$head" ] || [ "$here" != "$tree" ]; then
   git for-each-ref --format='%(refname)' refs/taste/folder-wins | while IFS= read -r ref; do
     git update-ref -d "$ref"
   done
   exit 3
 fi
-old=$(git rev-parse -q --verify HEAD || true)
-[ -z "$old" ] || git update-ref "$kept" "$old"
+git update-ref "$kept" "$old"
 gitdir=$(git rev-parse --git-dir)
 rm -rf "$gitdir/rebase-merge" "$gitdir/rebase-apply"
 rm -f "$gitdir/MERGE_HEAD" "$gitdir/MERGE_MSG" "$gitdir/CHERRY_PICK_HEAD" "$gitdir/REVERT_HEAD"
@@ -3674,18 +3964,24 @@ else
   git checkout -q -f --detach "$tip"
 fi
 git clean -q -fd
-git for-each-ref --format='%(refname:strip=2)' refs/heads | while IFS= read -r b; do
+heads=$(git for-each-ref --format='%(refname:strip=2)' refs/heads)
+printf '%s\n' "$heads" | while IFS= read -r b; do
+  [ -n "$b" ] || continue
   case "$b" in agents/*) continue ;; esac
   [ "$b" = "$branch" ] && continue
-  if git rev-parse -q --verify "$staged/$b" >/dev/null; then
-    git update-ref "refs/heads/$b" "$staged/$b"
+  given=$(named "$staged/$b") || exit 1
+  if [ "$given" != none ]; then
+    git update-ref "refs/heads/$b" "$given"
   else
     git update-ref -d "refs/heads/$b"
   fi
 done
-git for-each-ref --format='%(refname)' "$staged" | while IFS= read -r ref; do
+given=$(git for-each-ref --format='%(refname)' "$staged")
+printf '%s\n' "$given" | while IFS= read -r ref; do
+  [ -n "$ref" ] || continue
   b=${ref#"$staged/"}
-  git rev-parse -q --verify "refs/heads/$b" >/dev/null || git update-ref "refs/heads/$b" "$ref"
+  have=$(named "refs/heads/$b") || exit 1
+  [ "$have" != none ] || git update-ref "refs/heads/$b" "$ref"
   git update-ref -d "$ref"
 done
 "#;
@@ -3728,7 +4024,7 @@ pub fn give_checkout_the_folder(
         return crate::replaced::take_the_folders(peer, vm, keys, files, path, &apart, say)
             .map(Some);
     }
-    let Some(head) = git.checked_out() else {
+    let Some(head) = git.standing()?.head else {
         return Ok(None);
     };
     let (branch, tip) = match &head {
@@ -3742,7 +4038,7 @@ pub fn give_checkout_the_folder(
     };
     // A private repository's working tree is not compared (`working_tree_id`):
     // the ordinary sync takes it.
-    let Some(tree) = working_tree_id(peer) else {
+    let Some(tree) = working_tree_id(peer)? else {
         return Ok(None);
     };
     let run = |script: &str, args: &[&str]| {
@@ -3757,8 +4053,10 @@ pub fn give_checkout_the_folder(
     };
     let tip_hex = tip.to_string();
     let same = run(SAME_AS_FOLDER_SCRIPT, &[&branch, &tip_hex, &tree])?;
-    if same.success() {
-        return Ok(None);
+    match same.status {
+        0 => return Ok(None),
+        1 => {}
+        _ => bail!("comparing Personal: {}", same.stderr_utf8().trim()),
     }
     say("this VM was marked as holding nothing this folder lacks; making Personal this folder's");
     // The folder's uncommitted work travels as a snapshot, as a fresh
@@ -3870,9 +4168,9 @@ pub(crate) fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn working_tree_id(peer: &Path) -> Option<String> {
+fn working_tree_id(peer: &Path) -> Result<Option<String>> {
     if taste_git::private::find_private(peer).is_some() {
-        return None;
+        return Ok(None);
     }
     let index = std::env::temp_dir().join(format!(
         "taste-worktree-{}-{:x}.index",
@@ -3882,24 +4180,30 @@ fn working_tree_id(peer: &Path) -> Option<String> {
             .map(|d| d.as_nanos())
             .unwrap_or_default()
     ));
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
+    let git = |args: &[&str]| -> Result<String> {
+        let out = std::process::Command::new("git")
             .arg("-C")
             .arg(peer)
             .args(args)
             .env("GIT_INDEX_FILE", &index)
             .stdin(std::process::Stdio::null())
             .output()
-            .ok()
-            .filter(|out| out.status.success())
+            .context("running git")?;
+        if !out.status.success() {
+            bail!(
+                "git {}: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     let tree = git(&["read-tree", "HEAD"])
         .and_then(|_| git(&["add", "-A"]))
-        .and_then(|_| git(&["write-tree"]))
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        .filter(|tree| !tree.is_empty());
+        .and_then(|_| git(&["write-tree"]));
     let _ = std::fs::remove_file(&index);
-    tree
+    tree.map(Some)
+        .with_context(|| format!("reading {}'s files", peer.display()))
 }
 
 /// Bring the checkout in the VM up to the folder's `branch`, which is
@@ -3993,6 +4297,20 @@ fn push_ahead_into_checkout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The files service over a VM's directory at `mounted`, held to what
+    /// its container may do ([`crate::keeper::in_the_vm_for_tests`]).
+    fn in_the_vm(mounted: &Path) -> Files {
+        Files::Remote(crate::keeper::Keeper::in_a_vm_for_tests(mounted))
+    }
+
+    /// A shell in the checkout at `checkout`, as the files service runs a
+    /// script there.
+    fn vm_sh(checkout: &Path) -> std::process::Command {
+        let mut sh = crate::keeper::in_the_vm_for_tests("sh", checkout.parent().unwrap());
+        sh.current_dir(checkout);
+        sh
+    }
 
     /// The two sides' excludes made one: the first time, everything either
     /// has; after, a line either added is in both and a line either took
@@ -4097,8 +4415,7 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         let sh = |cwd: &Path, script: &str, args: &[&str]| {
-            std::process::Command::new("sh")
-                .current_dir(cwd)
+            vm_sh(cwd)
                 .arg("-c")
                 .arg(script)
                 .arg("taste-folder-wins")
@@ -4335,6 +4652,28 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         }
 
+        /// [`Pair::git`] where failing is an answer.
+        fn try_git(&self, side: &str, args: &[&str]) -> Option<String> {
+            let out = std::process::Command::new("git")
+                .current_dir(self.dir.join(side))
+                .args(args)
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            out.status.success().then_some(said)
+        }
+
+        /// The folder's branch where the sync's push puts it.
+        fn fetch_staging(&self) {
+            let folder = self.dir.join("folder").display().to_string();
+            self.git(
+                "checkout",
+                &["fetch", "-q", &folder, "+main:refs/taste/staging/main"],
+            );
+        }
+
         fn commit(&self, side: &str, message: &str) {
             self.git(side, &["commit", "-q", "-m", message]);
         }
@@ -4348,8 +4687,7 @@ mod tests {
                 "checkout",
                 &["fetch", "-q", &folder, &format!("+{branch}:{staging}")],
             );
-            std::process::Command::new("sh")
-                .current_dir(self.dir.join("checkout"))
+            vm_sh(&self.dir.join("checkout"))
                 .args(["-c", SWITCH_SCRIPT, "taste-switch", &staging, branch, from])
                 .output()
                 .unwrap()
@@ -4376,14 +4714,11 @@ mod tests {
         /// The sync, told what the folder has sent since the two last
         /// agreed (`sent_lines`'s format).
         fn sync_with(&self, agreed: &str, sent: &str) -> i32 {
-            let folder = self.dir.join("folder").display().to_string();
-            self.git(
-                "checkout",
-                &["fetch", "-q", &folder, "+main:refs/taste/staging/main"],
-            );
-            let tree = working_tree_id(&self.dir.join("folder")).unwrap_or_default();
-            let out = std::process::Command::new("sh")
-                .current_dir(self.dir.join("checkout"))
+            self.fetch_staging();
+            let tree = working_tree_id(&self.dir.join("folder"))
+                .unwrap()
+                .unwrap_or_default();
+            let out = vm_sh(&self.dir.join("checkout"))
                 .args([
                     "-c",
                     SYNC_SCRIPT,
@@ -4518,11 +4853,12 @@ mod tests {
                 state: crate::provision::VmState::Running,
                 cloud: None,
             };
+            let files = in_the_vm(&pair.dir);
             Whole {
                 pair,
                 vm,
                 keys,
-                files: Files::Local,
+                files,
             }
         }
 
@@ -4613,17 +4949,12 @@ mod tests {
     /// attribute source named in the repository's own format.
     #[test]
     fn a_folder_whose_repository_was_replaced_gives_personal_the_new_one() {
-        let keeper = crate::keeper::Keeper::local_node_for_tests();
         for (from, to) in [("sha1", "sha256"), ("sha256", "sha1")] {
-            let mut whole = Whole::new(&format!("replaced-{to}"));
+            let whole = Whole::new(&format!("replaced-{to}"));
             let _ = std::fs::remove_dir_all(taste_core::environment::env_dir(
                 &whole.vm.workspace_root,
                 &taste_core::environment::EnvironmentId::primary(),
             ));
-            match &keeper {
-                Ok(keeper) => whole.files = Files::Remote(keeper.clone()),
-                Err(e) => eprintln!("without the keeper: {e:#}"),
-            }
             let pair = &whole.pair;
             if from == "sha256" {
                 remake(pair, "folder", from, true);
@@ -4799,19 +5130,11 @@ mod tests {
     /// takes Personal whole, held to what the close's look saw of it.
     #[test]
     fn the_folders_win_lands_through_the_files_service() {
-        let mut whole = Whole::new("win-served");
-        match crate::keeper::Keeper::local_node_for_tests() {
-            Ok(keeper) => whole.files = Files::Remote(keeper),
-            Err(e) => {
-                eprintln!("SKIP: {e:#}");
-                return;
-            }
-        }
+        let whole = Whole::new("win-served");
         let pair = &whole.pair;
         whole.settle("agreed");
         // The close's look runs over ssh, in the VM itself.
-        let look = std::process::Command::new("sh")
-            .current_dir(pair.dir.join("checkout"))
+        let look = vm_sh(&pair.dir.join("checkout"))
             .args([
                 "-c",
                 &format!("{}worktree_tree .", crate::disposable::WORKTREE_TREE_FN),
@@ -5057,7 +5380,10 @@ mod tests {
     /// post-merge hook, which git runs between the fast-forward and the pop.
     #[test]
     fn an_edit_during_a_failed_pop_is_kept() {
-        let whole = Whole::new("pop-race");
+        let mut whole = Whole::new("pop-race");
+        // The race is reached by a hook, which the files service's git runs
+        // none of: this one runs the script as this machine does.
+        whole.files = Files::Local;
         let pair = &whole.pair;
         pair.write("folder", "b.txt", "b\n");
         pair.git("folder", &["add", "-A"]);
@@ -5098,6 +5424,318 @@ mod tests {
                 .contains("taste-ide-sync"),
             "Personal's own change is kept in the stash"
         );
+    }
+
+    /// Personal took a submodule out and edited a file, neither committed,
+    /// and the folder's commits move the submodule and change the same
+    /// file: the stash conflicts at both, and both are put back to the
+    /// commit, with Personal's changes kept in the stash.
+    #[test]
+    fn a_failed_pop_over_a_submodule_clears_the_rest_too() {
+        let pair = Pair::new("pop-submodule");
+        for side in ["folder", "checkout"] {
+            pair.git(
+                side,
+                &["update-index", "--add", "--cacheinfo", &gitlink('1')],
+            );
+            pair.write(
+                side,
+                ".gitmodules",
+                "[submodule \"tpl\"]\n\tpath = tpl\n\turl = ../tpl\n",
+            );
+            std::fs::create_dir_all(pair.dir.join(side).join("tpl")).unwrap();
+        }
+        pair.git("folder", &["add", ".gitmodules"]);
+        pair.commit("folder", "tpl");
+        pair.git("checkout", &["reset", "-q"]);
+        std::fs::remove_file(pair.dir.join("checkout/.gitmodules")).unwrap();
+        assert_eq!(pair.sync(), 0);
+        // Personal's own: tpl out, and a.txt edited.
+        pair.git("checkout", &["rm", "-q", "tpl"]);
+        pair.write("checkout", "a.txt", "Personal's\n");
+        // The folder's: tpl moved, and a.txt changed.
+        pair.git("folder", &["update-index", "--cacheinfo", &gitlink('2')]);
+        pair.write("folder", "a.txt", "the folder's\n");
+        pair.git("folder", &["add", "a.txt"]);
+        pair.commit("folder", "both");
+        assert_eq!(pair.sync(), 4, "moved, its own changes in the stash");
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "HEAD"]),
+            pair.git("folder", &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(pair.dir.join("checkout/a.txt")).unwrap(),
+            "the folder's\n",
+            "no conflict markers are left to sync"
+        );
+        assert_eq!(pair.git("checkout", &["ls-files", "-u"]), "");
+        assert_eq!(pair.stashes(), 1);
+    }
+
+    /// [`SYNC_SCRIPT`] stopped at each of its gits in turn: that git
+    /// failing, having done nothing, and that git killed with the whole
+    /// script. After every one, all Personal held is still in a file or a
+    /// stash, and the next pass — the look, then the script again — ends
+    /// where one nothing stopped does. A git's failure read as an answer
+    /// dropped a stash that was the only copy of an edit, and removed a
+    /// file `ls-tree` could not be asked about (2026-12-24).
+    #[test]
+    fn the_sync_script_stopped_at_any_of_its_gits_loses_nothing() {
+        // Each sets the pair up, and says the tip a rewrite is taken from.
+        type Setup = fn(&Pair) -> String;
+        let each: [(&str, Setup); 6] = [
+            ("apply", |pair| {
+                pair.write("checkout", "b.txt", "agent: kept beside\n");
+                pair.write("folder", "a.txt", "the folder's\n");
+                pair.git("folder", &["add", "-A"]);
+                pair.commit("folder", "ahead");
+                String::new()
+            }),
+            ("conflict", |pair| {
+                pair.write("checkout", "a.txt", "agent: another line\n");
+                pair.write("checkout", "new.txt", "agent: untracked\n");
+                pair.write("folder", "a.txt", "the folder's\n");
+                pair.git("folder", &["add", "-A"]);
+                pair.commit("folder", "ahead");
+                String::new()
+            }),
+            ("stashes", |pair| {
+                // One of an earlier sync's, holding what no commit does, and
+                // one of the agent's own.
+                pair.write("checkout", "a.txt", "agent: set aside before\n");
+                pair.git("checkout", &["stash", "push", "-q", "-m", "taste-ide-sync"]);
+                pair.write("checkout", "a.txt", "agent: stashed by hand\n");
+                pair.git("checkout", &["stash", "push", "-q", "-m", "mine"]);
+                pair.write("checkout", "a.txt", "agent: now\n");
+                pair.write("folder", "a.txt", "the folder's\n");
+                pair.git("folder", &["add", "-A"]);
+                pair.commit("folder", "ahead");
+                String::new()
+            }),
+            ("rewritten", |pair| {
+                let agreed = pair.git("checkout", &["rev-parse", "HEAD"]);
+                pair.write("checkout", "b.txt", "agent: beside a rewrite\n");
+                pair.write("folder", "a.txt", "the folder's\n");
+                pair.git("folder", &["add", "-A"]);
+                pair.git("folder", &["commit", "-q", "--amend", "-m", "amended"]);
+                agreed
+            }),
+            ("left conflicted", |pair| {
+                pair.write("checkout", "a.txt", "agent: in the stash\n");
+                pair.git("checkout", &["stash", "push", "-q", "-m", "taste-ide-sync"]);
+                pair.write("folder", "a.txt", "the folder's\n");
+                pair.git("folder", &["add", "-A"]);
+                pair.commit("folder", "ahead");
+                assert_eq!(pair.sync(), 0);
+                let _ = pair.try_git("checkout", &["stash", "pop", "-q"]);
+                assert_ne!(pair.git("checkout", &["ls-files", "-u"]), "");
+                pair.write("folder", "a.txt", "the folder's again\n");
+                pair.git("folder", &["add", "-A"]);
+                pair.commit("folder", "ahead again");
+                String::new()
+            }),
+            ("first commit", |pair| {
+                pair.git("checkout", &["update-ref", "-d", "refs/heads/main"]);
+                pair.git("checkout", &["rm", "-rq", "--cached", "."]);
+                std::fs::remove_file(pair.dir.join("checkout/a.txt")).unwrap();
+                pair.write("checkout", "c.txt", "agent: before any commit\n");
+                String::new()
+            }),
+        ];
+        std::thread::scope(|scope| {
+            for (name, set) in each {
+                scope.spawn(move || stop_at_each(name, set));
+            }
+        });
+    }
+
+    /// One case of [`the_sync_script_stopped_at_any_of_its_gits_loses_nothing`]:
+    /// `set` makes it, and says the tip a rewrite is taken from.
+    fn stop_at_each(name: &str, set: fn(&Pair) -> String) {
+        // What the checkout stands at: each file, and each stash's.
+        fn stands(pair: &Pair) -> (String, Vec<String>, Vec<String>) {
+            let mut files: Vec<String> = std::fs::read_dir(pair.dir.join("checkout"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().is_file())
+                .map(|e| {
+                    let text = std::fs::read_to_string(e.path()).unwrap();
+                    format!("{}: {text}", e.file_name().to_string_lossy())
+                })
+                .collect();
+            files.sort();
+            let stashes = pair
+                .git("checkout", &["stash", "list", "--format=%gd"])
+                .lines()
+                .map(|s| pair.git("checkout", &["stash", "show", "-p", "-u", s]))
+                .collect();
+            // A run's commits are its own, so where it stands is said
+            // against its own folder.
+            let head = pair.try_git("checkout", &["rev-parse", "-q", "--verify", "HEAD"]);
+            let folders = head == pair.try_git("folder", &["rev-parse", "HEAD"]);
+            let head = if folders { "the folder's" } else { "its own" };
+            (head.to_string(), files, stashes)
+        }
+        // One keeper for the case, its mount the directory every run is in.
+        let case = format!("stop-{}", name.replace(' ', "-"));
+        let mounted = std::env::temp_dir().join(format!("taste-sync-{case}"));
+        std::fs::create_dir_all(&mounted).unwrap();
+        let files = Files::Remote(crate::keeper::Keeper::in_a_vm_for_tests(&mounted));
+        let run = |stop: Option<(usize, bool)>| {
+            let pair = Pair::new(&format!(
+                "{case}/{}",
+                stop.map_or("none".into(), |(n, killed)| format!("{n}-{killed}"))
+            ));
+            let agreed = set(&pair);
+            let held = {
+                let (_, files, stashes) = stands(&pair);
+                let all = files.join("\n") + &stashes.join("\n");
+                let mut held: Vec<String> = all
+                    .lines()
+                    .filter_map(|l| l.find("agent: ").map(|at| l[at..].to_string()))
+                    .collect();
+                held.sort();
+                held.dedup();
+                held
+            };
+            assert!(!held.is_empty(), "{name} poses something to lose");
+            let count = pair.dir.join("count");
+            let bin = pair.dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            crate::sync_sim::a_git_that_stops(&bin.join("git"));
+            let at = stop.map_or(-1, |(n, _)| n as i64);
+            std::fs::write(&count, format!("{at}\n")).unwrap();
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            let script = |stopping: bool| {
+                pair.fetch_staging();
+                let tree = working_tree_id(&pair.dir.join("folder")).unwrap().unwrap();
+                let mut sh = crate::keeper::in_the_vm_for_tests("setsid", &pair.dir);
+                sh.current_dir(pair.dir.join("checkout"))
+                    .args(["-w", "sh", "-c", SYNC_SCRIPT, "taste-sync"])
+                    .args(["refs/taste/staging/main", "main", &tree, &agreed, ""])
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@t");
+                if stopping {
+                    sh.env("PATH", &path).env("TASTE_KILL_COUNT", &count);
+                    if stop.is_some_and(|(_, killed)| !killed) {
+                        sh.env("TASTE_GIT_FAILS", "1");
+                    }
+                }
+                sh.output().unwrap()
+            };
+            let out = script(true);
+            let left: i64 = std::fs::read_to_string(&count)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let kept = |when: &str| {
+                let (_, files, stashes) = stands(&pair);
+                let all = files.join("\n") + &stashes.join("\n");
+                for line in &held {
+                    assert!(
+                        all.contains(line.as_str()),
+                        "{name}, stopped at {stop:?}: {line:?} is gone {when}\n{}\n{all}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            };
+            kept("at once");
+            if stop.is_some() {
+                look_in_checkout(&files, &pair.dir.join("checkout"), None, true, &[])
+                    .unwrap_or_else(|e| panic!("{name}, stopped at {stop:?}: the look: {e:#}"));
+                kept("after the next look");
+                let _ = script(false);
+                kept("after the next sync");
+            }
+            assert!(
+                !pair.dir.join("checkout/.git/taste-set-aside").exists(),
+                "{name}, stopped at {stop:?}: nothing is left set aside"
+            );
+            (stands(&pair), left)
+        };
+        let (whole, left) = run(None);
+        // The count starts at -1 and goes down one a git.
+        let gits = (-1 - left) as usize;
+        assert!(gits > 3, "{name}: {gits} gits");
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if at >= gits * 2 {
+                        break;
+                    }
+                    let (n, killed) = (at / 2, at % 2 == 1);
+                    let (after, _) = run(Some((n, killed)));
+                    assert_eq!(after.0, whole.0, "{name}, stopped at {n}, killed {killed}");
+                    assert_eq!(after.1, whole.1, "{name}, stopped at {n}, killed {killed}");
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(&mounted);
+    }
+
+    /// A repository an agent takes out of Personal in the middle of a pass
+    /// is not made again by what the pass writes in its git directory: an
+    /// excludes file written there left a `.git` of nothing else, which
+    /// git took for a broken repository, and every snapshot of Personal
+    /// failed on it from then on (the sync's simulation, seed 1287).
+    #[test]
+    fn nothing_is_written_into_a_repository_that_has_gone() {
+        let pair = Pair::new("gone-mid-pass");
+        pair.write("folder", ".git/info/exclude", "/out/\n");
+        let checkout = pair.dir.join("checkout");
+        std::fs::remove_dir_all(checkout.join(".git")).unwrap();
+        let files = in_the_vm(&pair.dir);
+        let folder_git = pair.dir.join("folder/.git");
+        assert!(share_excludes(&folder_git, &files, &checkout).is_err());
+        assert!(make_in_git_dir(&files, &checkout.join(".git"), "taste-apply").is_err());
+        assert!(!checkout.join(".git").exists());
+        assert_eq!(
+            std::fs::read_to_string(folder_git.join("info/exclude")).unwrap(),
+            "/out/\n",
+            "and the folder's rules are not taken for ones Personal dropped"
+        );
+    }
+
+    /// A stash of the agent's own is never the sync's to take out: with
+    /// only a submodule's own files changed git makes no stash and exits 0,
+    /// and the pop then put the agent's work back in the files and dropped
+    /// its stash.
+    #[test]
+    fn a_stash_the_sync_did_not_make_is_left_alone() {
+        let pair = Pair::new("stash-not-ours");
+        pair.git("checkout", &["init", "-q", "-b", "main", "tpl"]);
+        pair.write("checkout", "tpl/f", "x\n");
+        pair.git("checkout/tpl", &["add", "f"]);
+        pair.commit("checkout/tpl", "f");
+        let at = pair.git("checkout/tpl", &["rev-parse", "HEAD"]);
+        let entry = format!("160000,{},tpl", at.trim());
+        // Both have the submodule at that commit; the folder's is not cloned.
+        std::fs::create_dir_all(pair.dir.join("folder/tpl")).unwrap();
+        pair.git("folder", &["update-index", "--add", "--cacheinfo", &entry]);
+        pair.commit("folder", "tpl");
+        assert_eq!(pair.sync(), 0);
+        pair.write("checkout", "a.txt", "the agent's\n");
+        pair.git("checkout", &["stash", "push", "-q", "-m", "mine"]);
+        pair.write("checkout", "tpl/f", "edited there\n");
+        assert_ne!(pair.git("checkout", &["status", "--porcelain"]), "");
+        pair.write("folder", "b.txt", "the folder's\n");
+        pair.git("folder", &["add", "b.txt"]);
+        pair.commit("folder", "b");
+        assert_eq!(pair.sync(), 0);
+        assert_eq!(pair.stashes(), 1, "the agent's stash stays");
+        assert_ne!(
+            std::fs::read_to_string(pair.dir.join("checkout/a.txt")).unwrap(),
+            "the agent's\n",
+            "and its work is not put in the files"
+        );
+    }
+
+    /// An index entry for a submodule at `tpl`, at a commit of one digit.
+    fn gitlink(digit: char) -> String {
+        format!("160000,{},tpl", String::from(digit).repeat(40))
     }
 
     /// An edit the folder sent, then committed and reverted in the folder
@@ -5143,7 +5781,7 @@ mod tests {
         // stand-in for the checkout's side lands nothing it did not check,
         // which a write in this window is how a test reaches.
         let checkout = pair.dir.join("checkout");
-        let files = Files::Local;
+        let files = in_the_vm(&pair.dir);
         let late = std::cell::Cell::new(false);
         let on_send = |_: usize, _: usize, path: &Path| {
             if path == Path::new("a.txt") && !late.replace(true) {
@@ -5347,8 +5985,7 @@ mod tests {
         pair.git(".", &["init", "-q", "-b", "main", "checkout2"]);
         let checkout = pair.dir.join("checkout2");
         let run = |args: &[&str]| {
-            let out = std::process::Command::new("sh")
-                .current_dir(&checkout)
+            let out = vm_sh(&checkout)
                 .arg("-c")
                 .arg(TRACKING_SCRIPT)
                 .arg("share-tracking")
@@ -5426,8 +6063,7 @@ mod tests {
             let upstream = upstream_share_refspec(&folder);
             args.extend(upstream.as_deref());
             pair.git("folder", &args);
-            let out = std::process::Command::new("sh")
-                .current_dir(pair.dir.join("env"))
+            let out = vm_sh(&pair.dir.join("env"))
                 .args(["-c", PERSONAL_REMOTE_SCRIPT])
                 .output()
                 .unwrap();
@@ -5534,8 +6170,7 @@ mod tests {
             ],
         );
         for mode in ["check", "update"] {
-            let out = std::process::Command::new("sh")
-                .current_dir(pair.dir.join("checkout"))
+            let out = vm_sh(&pair.dir.join("checkout"))
                 .args([
                     "-c",
                     SUBMODULE_SCRIPT,
@@ -5584,12 +6219,12 @@ mod tests {
         let folder = pair.dir.join("folder");
         let commit = pair.git("folder/ext/tpl", &["rev-parse", "HEAD"]);
         assert_eq!(
-            index_pointer(&folder, Path::new("ext/tpl")),
+            index_pointer(&folder, Path::new("ext/tpl")).unwrap(),
             Some((commit.clone(), false)),
             "staged, not committed"
         );
         assert_eq!(
-            index_pointer(&folder, Path::new("ext")),
+            index_pointer(&folder, Path::new("ext")).unwrap(),
             None,
             "no pointer there"
         );
@@ -5609,8 +6244,7 @@ mod tests {
             ],
         );
         let run = |mode: &str, staged: &str| {
-            std::process::Command::new("sh")
-                .current_dir(pair.dir.join("checkout"))
+            vm_sh(&pair.dir.join("checkout"))
                 .args([
                     "-c",
                     SUBMODULE_SCRIPT,
@@ -5668,7 +6302,7 @@ mod tests {
         );
         pair.commit("folder", "add the template");
         assert_eq!(
-            index_pointer(&folder, Path::new("ext/tpl")),
+            index_pointer(&folder, Path::new("ext/tpl")).unwrap(),
             Some((commit.clone(), true)),
             "committed: the commit carries it"
         );
@@ -5721,8 +6355,7 @@ mod tests {
                 "+refs/heads/*:refs/heads/*",
             ],
         );
-        let out = std::process::Command::new("sh")
-            .current_dir(pair.dir.join("checkout"))
+        let out = vm_sh(&pair.dir.join("checkout"))
             .args([
                 "-c",
                 SUBMODULE_SCRIPT,
@@ -5787,8 +6420,7 @@ mod tests {
             ],
         );
         let run = |mode: &str| {
-            std::process::Command::new("sh")
-                .current_dir(pair.dir.join("checkout"))
+            vm_sh(&pair.dir.join("checkout"))
                 .args([
                     "-c",
                     SUBMODULE_SCRIPT,
@@ -5868,10 +6500,13 @@ mod tests {
         );
         pair.commit("folder", "add the template");
         pair.git("folder/tpl", &["checkout", "-q", "--detach"]);
-        let folder_tpl = taste_git::GitWorkspace::discover(&pair.dir.join("folder/tpl"));
-        assert_eq!(submodule_head_arg(folder_tpl.as_ref()), "detached");
-        let folder = taste_git::GitWorkspace::discover(&pair.dir.join("folder"));
-        assert_eq!(submodule_head_arg(folder.as_ref()), "branch:main");
+        let head = |rel: &str| {
+            taste_git::GitWorkspace::discover(&pair.dir.join(rel))
+                .unwrap()
+                .checked_out()
+        };
+        assert_eq!(submodule_head_arg(head("folder/tpl").as_ref()), "detached");
+        assert_eq!(submodule_head_arg(head("folder").as_ref()), "branch:main");
 
         pair.git("checkout", &["pull", "-q"]);
         let staging = pair.dir.join("checkout/.git/taste/submodules/tpl.git");
@@ -5911,8 +6546,7 @@ mod tests {
             &["symbolic-ref", "HEAD", "refs/heads/master"],
         );
         let run = |mode: &str| {
-            std::process::Command::new("sh")
-                .current_dir(pair.dir.join("checkout"))
+            vm_sh(&pair.dir.join("checkout"))
                 .args([
                     "-c",
                     SUBMODULE_SCRIPT,
@@ -6041,6 +6675,7 @@ mod tests {
     fn a_nested_submodule_cloned_in_the_folder_is_checked_out_in_personal() {
         let pair = nested_pair("subnested", |inner| inner.display().to_string());
         let (vm, keys) = loopback_vm(&pair);
+        let files = in_the_vm(&pair.dir);
         let folder = pair.dir.join("folder");
         let checkout = pair.dir.join("checkout");
         let said = std::cell::RefCell::new(Vec::<String>::new());
@@ -6052,7 +6687,7 @@ mod tests {
                 &folder,
                 &vm,
                 &keys,
-                &Files::Local,
+                &files,
                 &checkout,
                 None,
                 &|_, _, _| {},
@@ -6099,6 +6734,7 @@ mod tests {
     fn a_quiet_pair_is_skipped_until_either_side_changes() {
         let pair = nested_pair("subquiet", |inner| inner.display().to_string());
         let (vm, keys) = loopback_vm(&pair);
+        let files = in_the_vm(&pair.dir);
         let folder = pair.dir.join("folder");
         let checkout = pair.dir.join("checkout");
         let pass = || {
@@ -6107,7 +6743,7 @@ mod tests {
                 &folder,
                 &vm,
                 &keys,
-                &Files::Local,
+                &files,
                 &checkout,
                 None,
                 &|_, _, _| {},
@@ -6158,6 +6794,7 @@ mod tests {
     fn a_focused_pass_and_what_each_side_holds_at_a_path() {
         let pair = nested_pair("focus", |inner| inner.display().to_string());
         let (vm, keys) = loopback_vm(&pair);
+        let files = in_the_vm(&pair.dir);
         let folder = pair.dir.join("folder");
         let checkout = pair.dir.join("checkout");
         let pass = || {
@@ -6166,7 +6803,7 @@ mod tests {
                 &folder,
                 &vm,
                 &keys,
-                &Files::Local,
+                &files,
                 &checkout,
                 None,
                 &|_, _, _| {},
@@ -6306,6 +6943,7 @@ mod tests {
             &["update-ref", "refs/remotes/origin/feature", &feature],
         );
         let (vm, keys) = loopback_vm(&pair);
+        let files = in_the_vm(&pair.dir);
         let clone = pair.dir.join("folder/tpl/deep");
         let there = pair.dir.join("checkout/tpl/deep");
         // As it went before the share completed anything, remembered as a
@@ -6320,7 +6958,7 @@ mod tests {
                 &folder,
                 &vm,
                 &keys,
-                &Files::Local,
+                &files,
                 &checkout,
                 None,
                 &|_, _, _| {},
@@ -6402,7 +7040,7 @@ mod tests {
             state: crate::provision::VmState::Running,
             cloud: None,
         };
-        let files = Files::Local;
+        let files = in_the_vm(&pair.dir);
         let folder = pair.dir.join("folder");
         let checkout = pair.dir.join("checkout");
         let said = std::cell::RefCell::new(Vec::<String>::new());
@@ -6561,7 +7199,7 @@ mod tests {
             state: crate::provision::VmState::Running,
             cloud: None,
         };
-        let files = Files::Local;
+        let files = in_the_vm(&pair.dir);
         let folder = pair.dir.join("folder");
         let checkout = pair.dir.join("checkout");
         let sync = |step: &str| {
@@ -6642,7 +7280,7 @@ mod tests {
             state: crate::provision::VmState::Running,
             cloud: None,
         };
-        let files = Files::Local;
+        let files = in_the_vm(&pair.dir);
         let folder = pair.dir.join("folder");
         let checkout = pair.dir.join("checkout");
         let said = std::cell::RefCell::new(Vec::<String>::new());
@@ -6784,7 +7422,7 @@ mod tests {
             state: crate::provision::VmState::Running,
             cloud: None,
         };
-        let files = Files::Local;
+        let files = in_the_vm(&pair.dir);
         let folder = pair.dir.join("folder");
         let checkout = pair.dir.join("checkout");
         let sync = |step: &str| {
@@ -6857,7 +7495,7 @@ mod tests {
             state: crate::provision::VmState::Running,
             cloud: None,
         };
-        let files = Files::Local;
+        let files = in_the_vm(&pair.dir);
         let folder = pair.dir.join("folder");
         let checkout = pair.dir.join("checkout");
         let sync = || {
@@ -6949,7 +7587,7 @@ mod tests {
             state: crate::provision::VmState::Running,
             cloud: None,
         };
-        let files = Files::Local;
+        let files = in_the_vm(&pair.dir);
         let folder = pair.dir.join("folder");
         let checkout = pair.dir.join("checkout");
         let sync = || {
@@ -7024,8 +7662,7 @@ mod tests {
                     &format!("+{source}:refs/taste/staging/switch"),
                 ],
             );
-            std::process::Command::new("sh")
-                .current_dir(pair.dir.join("checkout"))
+            vm_sh(&pair.dir.join("checkout"))
                 .args([
                     "-c",
                     SWITCH_SCRIPT,

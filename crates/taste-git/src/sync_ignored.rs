@@ -37,7 +37,7 @@ use std::collections::BTreeSet;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::Match;
 
@@ -508,12 +508,16 @@ pub fn snapshot_lines() -> String {
     format!(
         r#"taste_sync_roots='{awk}'
 roots="$GIT_INDEX_FILE.roots"
-{{ git -c core.quotePath=false ls-files -- ':(glob)**/.gitattributes' | while IFS= read -r attrs; do
+# Through files, not pipes: an ls-files that failed was a checkout that
+# syncs nothing ignored, and each such file then read as deleted there.
+git -c core.quotePath=false ls-files -- ':(glob)**/.gitattributes' > "$roots.files"
+{{ while IFS= read -r attrs; do
     base=${{attrs%.gitattributes}}; base=${{base%/}}
     awk -v base="$base" "$taste_sync_roots" "$attrs"
-  done
+  done < "$roots.files"
   if [ -f "$gitdir/info/attributes" ]; then awk -v base= "$taste_sync_roots" "$gitdir/info/attributes"; fi
 }} | sort -u > "$roots"
+rm -f "$roots.files"
 set --
 while IFS= read -r root; do set -- "$@" ":(attr:{ATTR},literal)${{root:-.}}"; done < "$roots"
 if [ $# -gt 0 ]; then
@@ -522,14 +526,16 @@ if [ $# -gt 0 ]; then
     git ls-files -z -o -i --exclude-standard -- "$@"
     set --
     while IFS= read -r root; do set -- "$@" ":(literal)${{root:-.}}"; done < "$roots"
-    git ls-files -z -o -i --exclude-standard --directory -- "$@" \
-      | git check-attr -z --stdin {ATTR} \
-      | awk '{SET_AWK}'
-  ) | LC_ALL=C sort -z -u > "$synced"
+    git ls-files -z -o -i --exclude-standard --directory -- "$@" > "$synced.ignored"
+    git check-attr -z --stdin {ATTR} < "$synced.ignored" > "$synced.attrs"
+    awk '{SET_AWK}' "$synced.attrs"
+  ) > "$synced.all"
+  LC_ALL=C sort -z -u "$synced.all" > "$synced"
   own="$GIT_INDEX_FILE.own"
   cp -p "$gitdir/taste-synced-index" "$own" 2>/dev/null || rm -f "$own"
   LC_ALL=C sort -z "$synced" > "$synced.now"
-  GIT_INDEX_FILE="$own" git ls-files -z | LC_ALL=C sort -z > "$synced.had"
+  GIT_INDEX_FILE="$own" git ls-files -z > "$synced.all"
+  LC_ALL=C sort -z "$synced.all" > "$synced.had"
   LC_ALL=C comm -z -23 "$synced.had" "$synced.now" \
     | GIT_INDEX_FILE="$own" git update-index -z --force-remove --stdin
   if ! GIT_INDEX_FILE="$own" git update-index --add --remove -z --stdin < "$synced" 2>/dev/null; then
@@ -538,10 +544,11 @@ if [ $# -gt 0 ]; then
       for f; do git update-index --add --remove -- "$f" 2>/dev/null || printf "%s\0" "$f"; done' sh \
       < "$synced" > "$kept" || true
   fi
-  GIT_INDEX_FILE="$own" git ls-files -z -s | git update-index -z --index-info
+  GIT_INDEX_FILE="$own" git ls-files -z -s > "$synced.all"
+  git update-index -z --index-info < "$synced.all"
   if [ -n "$prev" ] && [ -s "${{kept:-/dev/null}}" ]; then
-    xargs -0 sh -c 'GIT_LITERAL_PATHSPECS=1 git ls-tree -z "$0" -- "$@"' "$prev" < "$kept" \
-      | git update-index -z --index-info
+    xargs -0 sh -c 'GIT_LITERAL_PATHSPECS=1 git ls-tree -z "$0" -- "$@"' "$prev" < "$kept" > "$synced.all"
+    git update-index -z --index-info < "$synced.all"
   fi
   # Nothing to write, and update-index wrote no index: there is none to keep.
   if [ -f "$own" ]; then mv -f "$own" "$gitdir/taste-synced-index"; else rm -f "$gitdir/taste-synced-index"; fi
@@ -730,35 +737,48 @@ pub fn ignores_in_tree(git: &cli::Git, tree: Oid) -> Result<Ignores> {
 impl crate::GitWorkspace {
     /// This working copy's rules: its `info/attributes` and each
     /// `.gitattributes` it has — the index's, and new ones git would show
-    /// as untracked — listed by one `git ls-files`.
-    pub fn sync_rules(&self) -> Rules {
-        let listed = self.git().run(&[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-            ":(glob)**/.gitattributes",
-        ]);
-        let found: BTreeSet<PathBuf> = match listed {
-            Ok(out) => crate::mirror::records(&out)
-                .map(crate::mirror::path_of)
-                .collect(),
-            Err(e) => {
-                tracing::warn!(
-                    "{}: listing the .gitattributes files: {e:#}",
-                    self.workdir.display()
-                );
-                BTreeSet::new()
+    /// as untracked — listed by one `git ls-files`. Rules that could not
+    /// be read are an error, never none: read as none, every ignored file
+    /// that syncs was one this side had deleted.
+    pub fn sync_rules(&self) -> Result<Rules> {
+        let listed = self
+            .git()
+            .run(&[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                ":(glob)**/.gitattributes",
+            ])
+            .context("listing the .gitattributes files")?;
+        let found: BTreeSet<PathBuf> = crate::mirror::records(&listed)
+            .map(crate::mirror::path_of)
+            .collect();
+        // One in the index and removed from the files says nothing.
+        let read = |path: &Path| -> Result<Option<String>> {
+            match std::fs::read(path) {
+                Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::NotADirectory
+                            | std::io::ErrorKind::IsADirectory
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
             }
         };
         let mut files: Vec<(PathBuf, String)> = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(self.git_dir.join("info/attributes")) {
+        if let Some(text) = read(&self.git_dir.join("info/attributes"))? {
             files.push((PathBuf::new(), text));
         }
         for path in found {
-            if let Ok(text) = std::fs::read_to_string(self.workdir.join(&path)) {
+            if let Some(text) = read(&self.workdir.join(&path))? {
                 files.push((
                     path.parent().map(Path::to_path_buf).unwrap_or_default(),
                     text,
@@ -767,16 +787,16 @@ impl crate::GitWorkspace {
         }
         let mut rules = Rules::default();
         rules.add_set(files);
-        rules
+        Ok(rules)
     }
 
     /// The ignored files `rules` sync, relative: what they add to this
     /// working copy. At most [`MAX_SYNCED_FILES`]. One `git ls-files` of
     /// what is ignored under each of the rules' roots, every file named
     /// rather than an ignored directory whole.
-    pub(crate) fn synced_ignored_files(&self, rules: &Rules) -> Vec<PathBuf> {
+    pub(crate) fn synced_ignored_files(&self, rules: &Rules) -> Result<Vec<PathBuf>> {
         if rules.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut args: Vec<String> = [
             "ls-files",
@@ -793,16 +813,10 @@ impl crate::GitWorkspace {
                 args.push(format!(":(literal){}", root.to_string_lossy()));
             }
         }
-        let out = match self.git().run(&args) {
-            Ok(out) => out,
-            Err(e) => {
-                tracing::warn!(
-                    "{}: listing the ignored files that sync: {e:#}",
-                    self.workdir.display()
-                );
-                return Vec::new();
-            }
-        };
+        let out = self
+            .git()
+            .run(&args)
+            .context("listing the ignored files that sync")?;
         let mut found = Vec::new();
         for record in crate::mirror::records(&out) {
             // A directory git did not enter — another repository inside
@@ -815,16 +829,16 @@ impl crate::GitWorkspace {
                 continue;
             }
             found.push(path);
-            if found.len() >= MAX_SYNCED_FILES {
-                tracing::warn!(
-                    "{}: past {MAX_SYNCED_FILES} ignored files set to {ATTR}; the rest is not \
-                     synced",
-                    self.workdir.display()
+            // Refused rather than cut short: a file left out of this list
+            // is one this side has deleted, to everything that reads it.
+            if found.len() > MAX_SYNCED_FILES {
+                bail!(
+                    "more than {MAX_SYNCED_FILES} ignored files are set to {ATTR} in \
+                     .gitattributes; narrow its patterns"
                 );
-                break;
             }
         }
-        found
+        Ok(found)
     }
 
     /// Whether `path` is ignored and not synced anyway: what the mirror
@@ -961,11 +975,20 @@ pub struct Carried {
     ignores: crate::mirror::Coprocess,
 }
 
+/// The rules a watcher judges by: with none when they cannot be read, since
+/// all it decides is when a pass runs, and the pass reads its own.
+fn watched_rules(git: &crate::GitWorkspace) -> Rules {
+    git.sync_rules().unwrap_or_else(|e| {
+        tracing::warn!("{}: {e:#}", git.workdir().display());
+        Rules::default()
+    })
+}
+
 impl Carried {
     /// For the working copy at `root`; `None` when it is not a repository.
     pub fn open(root: &Path) -> Option<Self> {
         let git = crate::GitWorkspace::discover(root)?;
-        let rules = git.sync_rules();
+        let rules = watched_rules(&git);
         let ignores = crate::mirror::Coprocess::new(
             git.git(),
             &[
@@ -994,7 +1017,7 @@ impl Carried {
     pub fn carries(&mut self, rel: &Path) -> bool {
         match rel.file_name().and_then(|name| name.to_str()) {
             Some(".gitattributes") => {
-                self.rules = self.git.sync_rules();
+                self.rules = watched_rules(&self.git);
                 return true;
             }
             Some(".gitignore") => {
@@ -1009,7 +1032,7 @@ impl Carried {
     /// The rules changed outside a `.gitignore` or a `.gitattributes` —
     /// the repository's own `info/exclude` — and are read again.
     pub fn rules_moved(&mut self) {
-        self.rules = self.git.sync_rules();
+        self.rules = watched_rules(&self.git);
         self.ignores.stop();
     }
 
@@ -1429,8 +1452,8 @@ mod tests {
                 std::fs::write(root.join(file), "x").unwrap();
             }
             let ws = crate::GitWorkspace::discover(root).unwrap();
-            let rules = ws.sync_rules();
-            let mut files = ws.synced_ignored_files(&rules);
+            let rules = ws.sync_rules().unwrap();
+            let mut files = ws.synced_ignored_files(&rules).unwrap();
             files.sort();
             assert_eq!(
                 files,
@@ -1458,9 +1481,10 @@ mod tests {
                 "/data/other taste-sync\n",
             )
             .unwrap();
-            let rules = ws.sync_rules();
+            let rules = ws.sync_rules().unwrap();
             assert!(ws
                 .synced_ignored_files(&rules)
+                .unwrap()
                 .contains(&PathBuf::from("data/other")));
         }
     }

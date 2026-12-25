@@ -242,6 +242,13 @@ fn literal(path: &Path) -> String {
     format!(":(literal){}", path.display())
 }
 
+/// The commit a repository's HEAD is at: `None` on a branch with none yet.
+fn head_of(git: &cli::Git) -> Result<Option<Oid>> {
+    git.ask(&["rev-parse", "--verify", "-q", "HEAD"])?
+        .map(|id| Oid::parse(&String::from_utf8_lossy(&id)))
+        .transpose()
+}
+
 /// How a removal came out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Removed {
@@ -351,7 +358,7 @@ impl GitWorkspace {
         archive: Option<&Archive>,
     ) -> Result<(Seen, BTreeMap<PathBuf, String>)> {
         let names: BTreeMap<PathBuf, String> = self
-            .declared_submodules()
+            .read_declared_submodules()?
             .into_iter()
             .filter(|sub| plain(&sub.path))
             .map(|sub| (sub.path, sub.name))
@@ -366,10 +373,8 @@ impl GitWorkspace {
         for path in candidates {
             let clone = self.workdir().join(&path);
             let head = if clone.join(".git").exists() {
-                cli::Git::exactly(&clone, None)
-                    .text(&["rev-parse", "--verify", "-q", "HEAD"])
-                    .ok()
-                    .and_then(|h| Oid::parse(&h).ok())
+                head_of(&cli::Git::exactly(&clone, None))
+                    .with_context(|| format!("reading {}'s HEAD", path.display()))?
             } else {
                 None
             };
@@ -392,10 +397,16 @@ impl GitWorkspace {
             .map(|s| s.to_string())
             .collect();
         args.extend(paths.iter().map(|p| literal(p)));
-        // An unborn branch records nothing.
-        let Ok(listed) = self.git().run(&args) else {
+        // A branch with no commit yet records nothing. Any other failure
+        // is not that: read as it, a submodule not cloned here was one the
+        // user had taken out, to be taken out of Personal too.
+        if head_of(self.git())?.is_none() {
             return Ok(out);
-        };
+        }
+        let listed = self
+            .git()
+            .run(&args)
+            .context("listing the submodules HEAD records")?;
         for path in paths {
             if let Some(pointer) = pointer_in(&listed, path) {
                 out.insert(path.clone(), pointer);
@@ -411,27 +422,26 @@ impl GitWorkspace {
     /// HEAD's pointer under an empty directory, and drops it where no
     /// directory stands.
     pub fn submodules_in_snapshot(&self, tree: Oid, archive: Option<&Archive>) -> Result<Seen> {
-        let declared = self
+        let file = self
             .git()
-            .output(
-                &[
+            .run(&["ls-tree", "-z", tree.as_str(), "--", ".gitmodules"])
+            .context("looking for the snapshot's .gitmodules")?;
+        let declared = if file.starts_with(b"100") {
+            self.git()
+                .ask(&[
                     "config",
                     "--blob",
                     &format!("{tree}:.gitmodules"),
                     "-z",
                     "--get-regexp",
                     r"^submodule\..*\.path$",
-                ],
-                None,
-            )
-            .map(|out| {
-                if out.status.success() {
-                    declared_in(&out.stdout)
-                } else {
-                    BTreeMap::new()
-                }
-            })
-            .unwrap_or_default();
+                ])
+                .context("reading Personal's .gitmodules")?
+                .map(|out| declared_in(&out))
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
         let candidates: BTreeSet<PathBuf> = declared
             .keys()
             .cloned()
@@ -475,14 +485,20 @@ impl GitWorkspace {
         if !plain(path) || crate::beneath::passes_a_link(self.workdir(), path) {
             bail!("{} is not a submodule path", path.display());
         }
+        // What the index and HEAD record there, read before anything goes.
+        let staged = self
+            .git()
+            .run(&["ls-files", "--stage", "-z", "--", &literal(path)])
+            .map(|out| pointer_in(&out, path))?;
+        let committed = self
+            .recorded_pointers(&BTreeSet::from([path.to_path_buf()]))?
+            .remove(path);
         let clone = self.workdir().join(path);
         let dot_git = clone.join(".git");
         if dot_git.exists() {
             let inner = cli::Git::exactly(&clone, None);
-            let head = inner
-                .text(&["rev-parse", "--verify", "-q", "HEAD"])
-                .ok()
-                .and_then(|h| Oid::parse(&h).ok());
+            let head =
+                head_of(&inner).with_context(|| format!("reading {}'s HEAD", path.display()))?;
             if head != expect {
                 return Ok(Removed::Moved);
             }
@@ -522,16 +538,6 @@ impl GitWorkspace {
             // Declared and never cloned: an empty directory, if anything.
             let _ = std::fs::remove_dir(&clone);
         }
-        let staged = self
-            .git()
-            .run(&["ls-files", "--stage", "-z", "--", &literal(path)])
-            .ok()
-            .and_then(|out| pointer_in(&out, path));
-        let committed = self
-            .git()
-            .run(&["ls-tree", "-z", "HEAD", "--", &literal(path)])
-            .ok()
-            .and_then(|out| pointer_in(&out, path));
         if staged.is_some() && committed.is_none() {
             self.git()
                 .run(&["update-index", "--force-remove", "--", &literal(path)])
@@ -551,9 +557,12 @@ impl GitWorkspace {
 pub const REMOVE_SCRIPT: &str = r#"set -e
 name="$1"; path="$2"; expect="$3"; staging="$4"
 if [ -e "$path/.git" ]; then
-  head=$(git -C "$path" rev-parse -q --verify HEAD || true)
+  head=$(git -C "$path" rev-parse -q --verify HEAD) || [ "$?" = 1 ]
   [ "$head" = "$expect" ] || exit 5
-  [ -z "$(git -C "$path" status --porcelain)" ] || exit 4
+  # On its own line, so a status that fails ends this: read inside the
+  # test, it was an empty answer, and the edits went with the directory.
+  edits=$(git -C "$path" status --porcelain)
+  [ -z "$edits" ] || exit 4
   if [ -d "$path/.git" ]; then
     gd=$(git rev-parse --git-dir)
     [ -e "$gd/modules/$name" ] && exit 3

@@ -361,6 +361,19 @@ impl Commit {
     }
 }
 
+/// Where a repository's HEAD is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    /// The branch it is on, with a commit or without; "HEAD" when it is
+    /// detached.
+    pub shown: Option<String>,
+    /// That branch, when it has no commit yet.
+    pub unborn: Option<String>,
+    /// The branch, or the commit HEAD is detached at; `None` on a branch
+    /// with no commit yet.
+    pub head: Option<Head>,
+}
+
 /// Where the folder's HEAD stands: the branch it names, in full, when it
 /// names one, and the commit it resolves to, when it resolves — a branch
 /// with no commit yet has the first and not the second, a detached HEAD
@@ -872,7 +885,7 @@ impl GitWorkspace {
                 let mut theirs = crate::sync_ignored::Rules::default();
                 theirs.add_set(attributes);
                 ScopeRules {
-                    folder: self.sync_rules(),
+                    folder: self.sync_rules()?,
                     theirs,
                     theirs_ignore,
                 }
@@ -1165,14 +1178,13 @@ impl GitWorkspace {
             Some(1) => None,
             _ => bail!("reading this folder's HEAD: {}", said(&symbolic)),
         };
-        let resolved = self
+        // None of a branch with no commit yet.
+        let commit = self
             .git()
-            .output(&["rev-parse", "--verify", "-q", "HEAD^{commit}"], None)?;
-        let commit = if resolved.status.success() {
-            Some(Oid::parse(&String::from_utf8_lossy(&resolved.stdout))?)
-        } else {
-            None
-        };
+            .ask(&["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+            .context("reading this folder's HEAD")?
+            .map(|id| Oid::parse(&String::from_utf8_lossy(&id)))
+            .transpose()?;
         Ok(HeadNow { branch, commit })
     }
 
@@ -1227,16 +1239,37 @@ impl GitWorkspace {
 
     /// What the folder's HEAD names: its branch, or the commit it is
     /// detached at; `None` for a branch with no commit yet.
+    ///
+    /// `None` as well when git could not say, which is for what is only
+    /// shown: what decides anything asks [`Self::standing`].
     pub fn checked_out(&self) -> Option<Head> {
-        let head = self.head_now().ok()?;
-        match head.branch {
-            Some(local) => head.commit.and(
-                local
-                    .strip_prefix("refs/heads/")
-                    .map(|b| Head::Branch(b.to_string())),
-            ),
-            None => head.commit.map(Head::Commit),
-        }
+        self.standing().ok()?.head
+    }
+
+    /// Where this repository stands, or why git could not say.
+    pub fn standing(&self) -> Result<Standing> {
+        let now = self.head_now()?;
+        let branch = now
+            .branch
+            .as_deref()
+            .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+        Ok(match (branch, now.commit) {
+            (Some(branch), Some(_)) => Standing {
+                shown: Some(branch.clone()),
+                unborn: None,
+                head: Some(Head::Branch(branch)),
+            },
+            (Some(branch), None) => Standing {
+                shown: Some(branch.clone()),
+                unborn: Some(branch),
+                head: None,
+            },
+            (None, commit) => Standing {
+                shown: commit.map(|_| "HEAD".to_string()),
+                unborn: None,
+                head: commit.map(Head::Commit),
+            },
+        })
     }
 
     /// Where the mirror last recorded the two agreeing: a branch, or a
@@ -3077,7 +3110,7 @@ mod tests {
             ws.worktree_tree().unwrap();
         });
         time("  the folder's sync rules", &mut || {
-            ws.sync_rules();
+            ws.sync_rules().unwrap();
         });
         let target = ws.commit_named(second).unwrap().tree;
         time("  the snapshot's rules", &mut || {
@@ -3087,7 +3120,7 @@ mod tests {
         time("  one tree's entries", &mut || {
             all = ws.entries(target).unwrap();
         });
-        let rules = ws.sync_rules();
+        let rules = ws.sync_rules().unwrap();
         time("  every path's scope in the folder", &mut || {
             ws.ignored_unsynced_among(all.keys().map(PathBuf::as_path), &rules)
                 .unwrap();

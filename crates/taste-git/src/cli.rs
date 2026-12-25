@@ -172,6 +172,15 @@ impl Git {
     /// The command for `args`, constrained, wrapped for the sandbox when
     /// there is one, and confined inside [`confined`].
     pub fn command<S: AsRef<str>>(&self, args: &[S]) -> Command {
+        #[cfg(feature = "faults")]
+        if faults::due(args) {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                "echo 'fatal: a fault the test asked for' >&2; exit 128",
+            ]);
+            return command;
+        }
         let mut argv: Vec<String> = Vec::new();
         for setting in CONSTRAINTS {
             argv.push("-c".into());
@@ -253,6 +262,20 @@ impl Git {
             text.pop();
         }
         Ok(text)
+    }
+
+    /// Ask git a question it can answer no: what it printed, `None` for
+    /// its "no" (exit 1: no such ref under `rev-parse -q --verify`, a
+    /// detached HEAD under `symbolic-ref -q`, no such key under `config
+    /// --get`), and an error for anything else. "No" and "could not tell"
+    /// are two answers, and one read as the other is how the sync's guards
+    /// failed (docs/SYNC.md → "A question that fails is not an answer").
+    pub fn ask<S: AsRef<str>>(&self, args: &[S]) -> Result<Option<Vec<u8>>> {
+        let output = self.output(args, None)?;
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        Self::checked(args, output).map(Some)
     }
 
     /// Run `args` and return its exit and output as they came, for the
@@ -607,6 +630,43 @@ fn confinable_git() -> Result<(PathBuf, Option<PathBuf>)> {
         })
         .clone()
         .map_err(|e| anyhow!(e))
+}
+
+/// Git failing where a test says, as it does on a full disk or with a
+/// lock held: exit 128, a reason on stderr, and nothing done. What the
+/// sync's simulation uses to find a failure read as an answer.
+#[cfg(feature = "faults")]
+pub mod faults {
+    use std::cell::RefCell;
+
+    /// Whether the git about to run, by its arguments, is to fail.
+    type Fault = Box<dyn Fn(&str) -> bool>;
+
+    thread_local! {
+        static FAULT: RefCell<Option<Fault>> = const { RefCell::new(None) };
+    }
+
+    /// Run `body` with each git this thread starts asked of `fault` first.
+    pub fn during<T>(fault: impl Fn(&str) -> bool + 'static, body: impl FnOnce() -> T) -> T {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                FAULT.with(|f| f.borrow_mut().take());
+            }
+        }
+        FAULT.with(|f| *f.borrow_mut() = Some(Box::new(fault)));
+        let _clear = Clear;
+        body()
+    }
+
+    pub(super) fn due<S: AsRef<str>>(args: &[S]) -> bool {
+        FAULT.with(|f| {
+            f.borrow().as_ref().is_some_and(|fault| {
+                let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+                fault(&args.join(" "))
+            })
+        })
+    }
 }
 
 #[cfg(test)]

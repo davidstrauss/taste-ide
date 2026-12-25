@@ -1,0 +1,5 @@
+# Seeds of the sync's simulation that have failed, run by every
+# build-aux/sync-gate.sh. Add one when it fails, with the fix.
+1019 1023 1026 1043 1047 1052 1055 1060 1099 1124 1182 2013
+1264 1278 1287 1291 1299 1329 1348
+1373

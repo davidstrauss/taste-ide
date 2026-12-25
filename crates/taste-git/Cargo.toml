@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# A git that fails when a test says so (`cli::faults`). On only in the dev
+# dependencies of the crates whose tests ask for it, never in the app.
+faults = []
+
 [dependencies]
 tracing-mutex.workspace = true
 anyhow.workspace = true

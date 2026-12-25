@@ -24,6 +24,11 @@ base64.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]
+# Stands in for the files service's container, which may write only beneath
+# its mount, wherever the tests run.
+taste-confine.workspace = true
+# The sync's simulation has any git of the host's fail (`sync_sim`).
+taste-git = { workspace = true, features = ["faults"] }
 tempfile = "3"
 # The live provisioning test drives an agent's session under the agent host
 # in a VM's container. Dev-only: taste-acp does not depend on this crate.

@@ -290,6 +290,25 @@ impl Files {
         }
     }
 
+    /// Whether something is at `path`, or why that could not be told: a
+    /// files service out of reach has not said the file is gone. What
+    /// decides anything asks this; [`Self::exists`] is for what is only
+    /// shown.
+    pub fn there(&self, path: &Path) -> io::Result<bool> {
+        match self.stat(path) {
+            Ok(_) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn exists(&self, path: &Path) -> bool {
         self.stat(path).is_ok()
     }

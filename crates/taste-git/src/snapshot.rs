@@ -246,7 +246,7 @@ impl GitWorkspace {
             .snap_status_paths(true)
             .context("reading status for a snapshot")?;
         // And what is ignored but syncs anyway (`crate::sync_ignored`).
-        paths.extend(self.synced_ignored_files(&self.sync_rules()));
+        paths.extend(self.synced_ignored_files(&self.sync_rules()?)?);
         // And what git converts on its way out of the repository, whose
         // bytes are not HEAD's though status calls it unchanged
         // (`crate::converted`): its bytes are hashed, as the checkout's
@@ -631,8 +631,8 @@ gitdir=$(git rev-parse --git-dir)
 export GIT_INDEX_FILE="$gitdir/taste-snapshot-index.$$"
 trap 'rm -f "$GIT_INDEX_FILE" "$GIT_INDEX_FILE".*' EXIT
 rm -f "$GIT_INDEX_FILE"
-prev=$(git rev-parse --verify -q "$name" || true)
-head=$(git rev-parse --verify -q HEAD || true)
+prev=$(git rev-parse --verify -q "$name") || [ "$?" = 1 ]
+head=$(git rev-parse --verify -q HEAD) || [ "$?" = 1 ]
 cache="$gitdir/taste-snapshot-cache"
 if [ -n "$head" ]; then
   cp -p "$cache" "$GIT_INDEX_FILE" 2>/dev/null || rm -f "$GIT_INDEX_FILE"
@@ -660,7 +660,7 @@ while :; do
   if git update-ref "$name" "$commit" "$prev" 2>/dev/null; then break; fi
   tries=$((tries + 1))
   if [ "$tries" -ge 3 ]; then git update-ref "$name" "$commit" "$prev"; fi
-  prev=$(git rev-parse --verify -q "$name" || true)
+  prev=$(git rev-parse --verify -q "$name") || [ "$?" = 1 ]
 done
 printf '%s wrote
 ' "$commit"
@@ -697,15 +697,20 @@ done
 before=$(du -sk "$gd/objects" | cut -f1)
 git prune --expire=30.minutes.ago
 reach="$gd/taste-reach.$$"
-trap 'rm -f "$reach"' EXIT
-git rev-list --objects --all --reflog --indexed-objects --no-object-names | LC_ALL=C sort -T "$gd" -u > "$reach"
+trap 'rm -f "$reach" "$reach.all" "$reach.pack"' EXIT
+# Through files, not pipes: a rev-list that failed partway fed sort a list
+# cut short, and every pack it had not come to was taken for unreachable.
+git rev-list --objects --all --reflog --indexed-objects --no-object-names > "$reach.all"
+LC_ALL=C sort -T "$gd" -u "$reach.all" > "$reach"
+rm -f "$reach.all"
 for idx in "$gd"/objects/pack/pack-*.idx; do
   [ -e "$idx" ] || continue
   base=${idx%.idx}
   [ -e "$base.pack" ] || continue
   [ -e "$base.keep" ] && continue
   [ -n "$(find "$base.pack" -mmin -30)" ] && continue
-  if git show-index < "$idx" | awk '{print $2}' | LC_ALL=C sort -T "$gd" | LC_ALL=C comm -12 - "$reach" | grep -q .; then
+  git show-index < "$idx" > "$reach.pack" || continue
+  if awk '{print $2}' "$reach.pack" | LC_ALL=C sort -T "$gd" | LC_ALL=C comm -12 - "$reach" | grep -q .; then
     continue
   fi
   rm -f "$base.pack" "$base.idx" "$base.rev" "$base.bitmap" "$base.mtimes"
@@ -742,16 +747,17 @@ pub fn restore_script(name: &str, only_if_clean: bool) -> Result<String> {
         bail!("{name} is not a snapshot ref name this script will take");
     }
     let clean_check = if only_if_clean {
-        r#"if [ -n "$(git status --porcelain --untracked-files=all)" ]; then echo "the working tree has changes of its own" >&2; exit 4; fi"#
+        r#"changes=$(git status --porcelain --untracked-files=all); if [ -n "$changes" ]; then echo "the working tree has changes of its own" >&2; exit 4; fi"#
     } else {
         ""
     };
     Ok(format!(
         r#"set -eu
 name='{name}'
-snap=$(git rev-parse --verify -q "$name^{{tree}}") || {{ echo "$name has no snapshot to restore" >&2; exit 3; }}
+snap=$(git rev-parse --verify -q "$name^{{tree}}") || [ "$?" = 1 ]
+[ -n "$snap" ] || {{ echo "$name has no snapshot to restore" >&2; exit 3; }}
 {clean_check}
-head=$(git rev-parse --verify -q 'HEAD^{{tree}}' || true)
+head=$(git rev-parse --verify -q 'HEAD^{{tree}}') || [ "$?" = 1 ]
 # Through files, not pipes: sh has no pipefail, so a git that failed
 # halfway into a pipe left the script reporting "restored" over nothing.
 gitdir=$(git rev-parse --git-dir)

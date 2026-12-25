@@ -212,6 +212,42 @@ pub fn confine(command: &mut Command, policy: &Policy) -> Result<()> {
     Ok(())
 }
 
+/// Let `command` write nothing but what is beneath `mounts` (and devices),
+/// and read and run whatever it could before: what a container with only
+/// those directories mounted may change. For the tests, which run what
+/// belongs in such a container on the machine they are on, and must see it
+/// refused what the container refuses it (docs/SYNC.md → "Tested where it
+/// runs"). Not a boundary: [`confine`] is.
+pub fn writes_only_beneath(command: &mut Command, mounts: &[&Path]) -> Result<()> {
+    let abi = landlock_abi().context("this kernel has no Landlock")?;
+    if abi < 3 {
+        bail!("this kernel's Landlock is ABI {abi}; refusing writes needs ABI 3 (Linux 6.2)");
+    }
+    let writes = (ACCESS_FS_V1 & !(ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR))
+        | ACCESS_FS_REFER
+        | ACCESS_FS_TRUNCATE;
+    let ruleset = create(&RulesetAttr {
+        handled_access_fs: writes,
+        handled_access_net: 0,
+        scoped: 0,
+    })?;
+    for path in mounts.iter().copied().chain([Path::new("/dev")]) {
+        allow(&ruleset, path, writes)?;
+    }
+    // SAFETY: as in [`confine`]: two bare syscalls on values built above.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0u32) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
 /// The child's half: the order matters. `no_new_privs` first, because
 /// both Landlock and an unprivileged seccomp filter require it; Landlock
 /// before seccomp, because the filter does not allow the Landlock calls
@@ -331,8 +367,7 @@ fn handled(abi: u32) -> RulesetAttr {
     }
 }
 
-fn ruleset(abi: u32, policy: &Policy) -> Result<OwnedFd> {
-    let attr = handled(abi);
+fn create(attr: &RulesetAttr) -> Result<OwnedFd> {
     // Below ABI 6 the kernel's attribute has no `scoped`; it accepts the
     // longer struct as long as the extra field is zero, which `handled`
     // makes it.
@@ -340,7 +375,7 @@ fn ruleset(abi: u32, policy: &Policy) -> Result<OwnedFd> {
     let fd = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
-            &attr as *const RulesetAttr,
+            attr as *const RulesetAttr,
             std::mem::size_of::<RulesetAttr>(),
             0u32,
         )
@@ -350,7 +385,11 @@ fn ruleset(abi: u32, policy: &Policy) -> Result<OwnedFd> {
     }
     // SAFETY: the kernel just returned this descriptor, and nothing else
     // owns it.
-    let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn ruleset(abi: u32, policy: &Policy) -> Result<OwnedFd> {
+    let ruleset = create(&handled(abi))?;
     let exec = ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE;
     let read = ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR;
     for (paths, access) in [(&policy.exec, exec), (&policy.read, read)] {
@@ -619,6 +658,27 @@ mod tests {
         }
         assert!(!dir.join("secret.new").exists());
         assert_eq!(std::fs::read(&secret).unwrap(), b"the user's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_beneath_the_mounts_land_and_no_others_do() {
+        if landlock_abi().is_none_or(|abi| abi < 3) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("taste-mounts-{}", std::process::id()));
+        let mount = dir.join("mount");
+        std::fs::create_dir_all(mount.join("a")).unwrap();
+        let mut command = Command::new("sh");
+        command.current_dir(&mount).args([
+            "-c",
+            "echo in >f && mv f a/f && cat a/f && rm a/f && echo null >/dev/null; \
+             mkdir ../d && echo OUT; echo x >../f && echo OUT; true",
+        ]);
+        writes_only_beneath(&mut command, &[&mount]).unwrap();
+        let out = command.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "in\n", "{out:?}");
+        assert!(!dir.join("d").exists() && !dir.join("f").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

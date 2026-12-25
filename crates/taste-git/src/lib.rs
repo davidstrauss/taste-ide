@@ -1651,23 +1651,43 @@ impl GitWorkspace {
             .collect()
     }
 
+    /// [`Self::submodules`], or why `.gitmodules` could not be read: what
+    /// the sync asks, for which a file it could not read is not a folder
+    /// with no submodules in it.
+    pub fn read_submodules(&self) -> Result<Vec<(String, PathBuf)>> {
+        Ok(self
+            .read_declared_submodules()?
+            .into_iter()
+            .map(|sub| (sub.name, sub.path))
+            .collect())
+    }
+
     /// [`Self::submodules`], each with the URL `.gitmodules` gives it.
     pub(crate) fn declared_submodules(&self) -> Vec<DeclaredSubmodule> {
+        self.read_declared_submodules().unwrap_or_else(|e| {
+            tracing::debug!("{}: {e:#}", self.workdir.display());
+            Vec::new()
+        })
+    }
+
+    /// [`Self::declared_submodules`], or why they could not be read.
+    pub(crate) fn read_declared_submodules(&self) -> Result<Vec<DeclaredSubmodule>> {
         let file = self.workdir.join(".gitmodules");
         if !file.is_file() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let file = file.display().to_string();
-        let Ok(out) = config_file_git().run(&[
-            "config",
-            "--file",
-            &file,
-            "-z",
-            "--get-regexp",
-            r"^submodule\..*\.(path|url)$",
-        ]) else {
-            return Vec::new();
-        };
+        let out = config_file_git()
+            .ask(&[
+                "config",
+                "--file",
+                &file,
+                "-z",
+                "--get-regexp",
+                r"^submodule\..*\.(path|url)$",
+            ])
+            .context("reading .gitmodules")?
+            .unwrap_or_default();
         let mut declared: Vec<DeclaredSubmodule> = Vec::new();
         for entry in out.split(|&b| b == 0) {
             let entry = String::from_utf8_lossy(entry);
@@ -1696,11 +1716,11 @@ impl GitWorkspace {
                 _ => declared[at].url = Some(value.to_string()),
             }
         }
-        declared
+        Ok(declared
             .into_iter()
             .filter(|sub| inside(&sub.path))
             .filter(|sub| !beneath::passes_a_link(&self.workdir, &sub.path))
-            .collect()
+            .collect())
     }
 
     /// Whether this repository holds the object `oid` names, however it
