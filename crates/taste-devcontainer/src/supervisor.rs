@@ -8312,7 +8312,12 @@ pub fn plain_failure(lead: Option<&str>, error: &anyhow::Error) -> String {
                 .find_map(|cause| cause.downcast_ref::<crate::peer::Lost>())
         })
         .map(|lost| lost.0.clone());
-    let why = if let Some(lost) = lost {
+    let replaced = error
+        .downcast_ref::<crate::replaced::PersonalReplaced>()
+        .map(ToString::to_string);
+    let why = if let Some(replaced) = replaced {
+        replaced
+    } else if let Some(lost) = lost {
         format!("{lost}. The sync stops there until they are restored")
     } else if crate::repair::damaged(&chain) {
         "git could not read an object, and neither Personal's repository nor your folder's \
@@ -8338,8 +8343,17 @@ pub fn plain_failure(lead: Option<&str>, error: &anyhow::Error) -> String {
         room
     } else {
         // The IDE's own words for what it was doing, without what git
-        // printed under them.
-        format!("{error}; the IDE log has the detail")
+        // printed under them, nor the place in the VM and the VM's name,
+        // which filled the title bar and said nothing (2026-12-24).
+        let doing = error.to_string();
+        let doing = if doing.starts_with("fetching from ") {
+            "your folder could not get Personal's changes"
+        } else if doing.starts_with("pushing to ") {
+            "your folder's changes could not be sent to Personal"
+        } else {
+            doing.as_str()
+        };
+        format!("{doing}; the IDE log has the detail")
     };
     match lead {
         Some(lead) => format!("{lead}: {why}"),
@@ -9198,6 +9212,13 @@ mod tests {
         assert_eq!(
             super::plain_failure(None, &refused),
             "Personal's VM did not answer; the sync tries again when it does"
+        );
+
+        let unknown = anyhow!("git fetch: fatal: something new")
+            .context("fetching from /var/home/core/taste/x/primary in taste-x-vm");
+        assert_eq!(
+            super::plain_failure(None, &unknown),
+            "your folder could not get Personal's changes; the IDE log has the detail"
         );
     }
 

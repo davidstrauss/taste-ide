@@ -958,6 +958,16 @@ drawn once and counted, and a command by its description or less a `cd`
 into its own checkout (`Step::gist`, `without_checkout_cd`), which is how
 nearly every one of a subagent's 243 commands in power-manager began.
 
+**And (2026-12-24):** a folder whose `.git` was made again in the other
+object format gives Personal its repository
+(`taste_devcontainer::replaced`, docs/SYNC.md → "A repository replaced"):
+`sync_primary_peer_tracked` asks for it when a pass fails, and
+`give_checkout_the_folder` before it pushes. Personal's old repository is
+kept under the environment's state, in `replaced/`. An agent environment's
+clone of the old history stays in the old format, and cannot be merged into
+the new one. `plain_failure` no longer puts the VM's name and a path in it
+in the title bar.
+
 **And (2026-12-20):** a VM recorded as synced at its window's close and
 met still running no longer comes back clean by a clock. Two minutes of
 grace (`CLEAN_RETURN_WINDOW`, gone) let a relaunch 43 seconds after a close

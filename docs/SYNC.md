@@ -263,6 +263,25 @@ removals emptied stayed in the checkout until 096b680 (P11).
   the VM was already marked as safe to delete"). A VM whose record was
   taken back (the re-check before the shutdown found something moved)
   keeps the rules above.
+- **A repository replaced.** The folder's `.git` made again in git's other
+  object format — a history started over with `git init
+  --object-format=sha256` — can push nothing into Personal's checkout, nor
+  fetch from it, so neither the folder's win nor any pass could ever land
+  (2026-12-24: every pass on hetchy failed, the title bar naming a path in
+  the VM). The folder wins here too, after a clean close or not: Personal's
+  repository is exchanged for the folder's, and its files made the
+  folder's, less what is ignored (`taste_devcontainer::replaced`). For P1,
+  Personal's old repository is first copied to this machine
+  (`replaced/<checkout>-<time>.git` in the environment's state), its
+  uncommitted work, stashes, and any ignored file about to be written over
+  pinned in it as refs; the exchange checks that Personal is still what was
+  copied, and copies it again when it is not. The question is asked only of
+  a pass that failed, so one that works pays nothing. Which side was
+  replaced is read from the archive: a folder that has it is the one the
+  two agreed on, so it was Personal's repository an agent made again, and
+  that is said, with both left as they are. A history made again in the
+  *same* format is not this case: git carries it, and the rules around it
+  hold.
 - **Before the first commit, too.** A branch with no commit on either
   side — a folder fresh from `git init`, placed in the VM as "a fresh
   repository on main" — has no tip for a pass to stand on, and the sync

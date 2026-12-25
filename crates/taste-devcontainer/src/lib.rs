@@ -38,6 +38,7 @@ pub mod reconcile;
 mod redraw_lines;
 pub mod registry;
 pub mod repair;
+pub mod replaced;
 pub mod resources;
 pub mod security;
 pub mod seed;

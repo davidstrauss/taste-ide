@@ -1607,6 +1607,32 @@ pub fn sync_primary_peer_tracked(
             }
             Ok(sync)
         }
+        // Two repositories git carries nothing between: the folder's was
+        // made again in the other object format, and is Personal's now
+        // (`crate::replaced`). Asked only of a pass that failed.
+        Err(e) => {
+            let apart = match crate::replaced::apart(peer, files, path) {
+                Ok(Some(apart)) => apart,
+                Ok(None) => return Err(e),
+                Err(asking) => {
+                    tracing::debug!("asking the two repositories' formats: {asking:#}");
+                    return Err(e);
+                }
+            };
+            if apart.which == crate::replaced::Which::Personal {
+                return Err(e.context(crate::replaced::PersonalReplaced::from(&apart)));
+            }
+            tracing::info!("the sync met a replaced repository: {e:#}");
+            let done = crate::replaced::take_the_folders(peer, vm, keys, files, path, &apart, say)?;
+            let mut sync = sync_primary_peer_pass(
+                peer, vm, keys, files, path, resolve, on_send, say, transfers,
+            )?;
+            sync.repaired = Some(done);
+            // Commits went to Personal: its agent is told its history
+            // moved, and another pass finds the two in step.
+            sync.pushed = true;
+            Ok(sync)
+        }
         other => other,
     }
 }
@@ -2281,7 +2307,7 @@ fn operation_in_progress(exists: impl Fn(&str) -> bool) -> Option<&'static str> 
         .map(|(_, op)| *op)
 }
 
-fn checkout_git_dir(files: &Files, path: &Path) -> PathBuf {
+pub(crate) fn checkout_git_dir(files: &Files, path: &Path) -> PathBuf {
     let dot_git = path.join(".git");
     match files.read_to_string(&dot_git) {
         Ok(text) => match text.trim().strip_prefix("gitdir: ") {
@@ -3694,6 +3720,14 @@ pub fn give_checkout_the_folder(
     use taste_git::mirror::Head;
     let git = taste_git::GitWorkspace::discover(peer)
         .with_context(|| format!("{} is not a git working tree", peer.display()))?;
+    // Made again in the other object format, the folder's repository can
+    // push nothing into Personal's: it takes its place, whichever side a
+    // later look would say was replaced, since this one's close found
+    // Personal holding nothing the folder lacked.
+    if let Some(apart) = crate::replaced::apart(peer, files, path)? {
+        return crate::replaced::take_the_folders(peer, vm, keys, files, path, &apart, say)
+            .map(Some);
+    }
     let Some(head) = git.checked_out() else {
         return Ok(None);
     };
@@ -3814,7 +3848,23 @@ pub fn give_checkout_the_folder(
     )))
 }
 
-fn now_secs() -> u64 {
+/// What the folder's repository remembers of a checkout whose repository
+/// has been exchanged for its own (`crate::replaced`), let go: the refs a
+/// fetch of the old one left, and what was last pushed to it, which a push
+/// it refused had marked as not to be tried again.
+pub(crate) fn forget_checkout(peer: &Path, git: &taste_git::GitWorkspace) -> Result<()> {
+    for namespace in [VM_BRANCH_NAMESPACE, VM_TAG_NAMESPACE, VM_SNAPSHOT_NAMESPACE] {
+        for (name, _) in git.refs_under(namespace)? {
+            git.delete_ref(&name)?;
+        }
+    }
+    if let Ok(mark) = remotes_mark(peer) {
+        let _ = std::fs::remove_file(mark);
+    }
+    Ok(())
+}
+
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -4440,6 +4490,9 @@ mod tests {
         pair: Pair,
         vm: Vm,
         keys: Keys,
+        /// How the checkout is reached: on this disk, or by the files
+        /// service.
+        files: Files,
     }
 
     impl Whole {
@@ -4465,7 +4518,12 @@ mod tests {
                 state: crate::provision::VmState::Running,
                 cloud: None,
             };
-            Whole { pair, vm, keys }
+            Whole {
+                pair,
+                vm,
+                keys,
+                files: Files::Local,
+            }
         }
 
         fn pass(&self, step: &str) -> PeerSync {
@@ -4473,7 +4531,7 @@ mod tests {
                 &self.pair.dir.join("folder"),
                 &self.vm,
                 &self.keys,
-                &Files::Local,
+                &self.files,
                 &self.pair.dir.join("checkout"),
                 None,
                 &|_, _, _| {},
@@ -4509,6 +4567,298 @@ mod tests {
         fn read(&self, p: &str) -> Option<String> {
             std::fs::read_to_string(self.pair.dir.join(p)).ok()
         }
+    }
+
+    /// The folder's git made again in `format`, its files as they are and
+    /// committed whole when `commit`.
+    fn remake(pair: &Pair, side: &str, format: &str, commit: bool) {
+        std::fs::remove_dir_all(pair.dir.join(side).join(".git")).unwrap();
+        pair.git(
+            side,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                &format!("--object-format={format}"),
+            ],
+        );
+        if commit {
+            pair.git(side, &["add", "-A"]);
+            pair.commit(side, "Initial implementation");
+        }
+    }
+
+    /// The one repository of Personal's kept on this machine for `whole`.
+    fn kept_repository(whole: &Whole) -> PathBuf {
+        let dir = taste_core::environment::env_dir(
+            &whole.vm.workspace_root,
+            &taste_core::environment::EnvironmentId::primary(),
+        )
+        .join("replaced");
+        let kept: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        kept[0].clone()
+    }
+
+    /// The folder's `.git` made again in git's other object format — hetchy,
+    /// 2026-12-24 — which git can push nothing from into Personal's, nor
+    /// fetch: the next pass gives Personal the folder's repository and
+    /// files, keeps Personal's old repository with everything only it had,
+    /// leaves what Personal ignores, and the two sync both ways after.
+    /// Through the files service as it runs in the VM, whose git is given an
+    /// attribute source named in the repository's own format.
+    #[test]
+    fn a_folder_whose_repository_was_replaced_gives_personal_the_new_one() {
+        let keeper = crate::keeper::Keeper::local_node_for_tests();
+        for (from, to) in [("sha1", "sha256"), ("sha256", "sha1")] {
+            let mut whole = Whole::new(&format!("replaced-{to}"));
+            let _ = std::fs::remove_dir_all(taste_core::environment::env_dir(
+                &whole.vm.workspace_root,
+                &taste_core::environment::EnvironmentId::primary(),
+            ));
+            match &keeper {
+                Ok(keeper) => whole.files = Files::Remote(keeper.clone()),
+                Err(e) => eprintln!("without the keeper: {e:#}"),
+            }
+            let pair = &whole.pair;
+            if from == "sha256" {
+                remake(pair, "folder", from, true);
+                std::fs::remove_dir_all(pair.dir.join("checkout")).unwrap();
+                pair.git(".", &["clone", "-q", "folder", "checkout"]);
+                pair.git(
+                    "checkout",
+                    &["config", "receive.denyCurrentBranch", "updateInstead"],
+                );
+            }
+            pair.write("folder", ".gitignore", "build/\nlocal.env\n");
+            pair.write("folder", "same.txt", "same\n");
+            pair.write("folder", "gone.txt", "gone\n");
+            std::fs::create_dir_all(pair.dir.join("folder/old dir")).unwrap();
+            pair.write("folder", "old dir/deep.txt", "deep\n");
+            pair.git("folder", &["add", "-A"]);
+            pair.commit("folder", "more");
+            whole.settle("agreed");
+            assert_eq!(whole.read("checkout/gone.txt").as_deref(), Some("gone\n"));
+
+            // Only Personal's: a stash, a commit, an edit, an untracked
+            // file, build output, and a file it ignores.
+            pair.git("checkout", &["config", "user.name", "Someone"]);
+            pair.write("checkout", "a.txt", "stashed\n");
+            pair.git("checkout", &["stash", "-q"]);
+            let stash = pair.git("checkout", &["rev-parse", "stash@{0}"]);
+            pair.write("checkout", "agent.txt", "the agent's\n");
+            pair.git("checkout", &["add", "agent.txt"]);
+            pair.commit("checkout", "the agent's commit");
+            let agents = pair.git("checkout", &["rev-parse", "HEAD"]);
+            pair.write("checkout", "a.txt", "edited in Personal\n");
+            pair.write("checkout", "scratch.txt", "untracked\n");
+            pair.write("checkout", "local.env", "Personal's own\n");
+            std::fs::create_dir_all(pair.dir.join("checkout/build")).unwrap();
+            pair.write("checkout", "build/out", "built\n");
+            let written = |p: &str| {
+                std::fs::metadata(pair.dir.join(p))
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+            };
+            let same = written("checkout/same.txt");
+
+            // The folder: a new repository, a file it no longer has, one
+            // Personal ignored, and work not committed.
+            std::fs::remove_file(pair.dir.join("folder/gone.txt")).unwrap();
+            std::fs::remove_dir_all(pair.dir.join("folder/old dir")).unwrap();
+            pair.write("folder", ".gitignore", "build/\n");
+            pair.write("folder", "local.env", "the folder's\n");
+            remake(pair, "folder", to, true);
+            pair.git("folder", &["branch", "feature"]);
+            let tip = pair.git("folder", &["rev-parse", "HEAD"]);
+            pair.git("folder", &["update-ref", "refs/remotes/origin/main", &tip]);
+            pair.write("folder", "a.txt", "edited in the folder\n");
+            pair.write("folder", "fresh.txt", "not committed\n");
+
+            let pass = whole.pass("the folder's repository replaced");
+            let said = pass.repaired.expect("it says what it did");
+            assert!(said.contains("Personal took yours"), "{said}");
+            assert!(pass.conflicts.is_empty(), "{:?}", pass.conflicts);
+            let last = whole.settle("after");
+            assert!(last.conflicts.is_empty() && last.repaired.is_none());
+
+            let there = |args: &[&str]| pair.git("checkout", args);
+            assert_eq!(there(&["rev-parse", "--show-object-format"]), to);
+            assert_eq!(there(&["symbolic-ref", "HEAD"]), "refs/heads/main");
+            assert_eq!(
+                there(&["rev-parse", "main", "feature"]),
+                format!("{tip}\n{tip}")
+            );
+            assert_eq!(there(&["rev-parse", "refs/remotes/origin/main"]), tip);
+            assert_eq!(there(&["config", "user.name"]), "Someone");
+            assert_eq!(
+                there(&["config", "receive.denyCurrentBranch"]),
+                "updateInstead"
+            );
+            assert_eq!(there(&["status", "--porcelain"]), "M a.txt\n?? fresh.txt");
+            there(&["fsck", "--strict"]);
+            for (file, text) in [
+                ("a.txt", Some("edited in the folder\n")),
+                ("fresh.txt", Some("not committed\n")),
+                ("local.env", Some("the folder's\n")),
+                ("same.txt", Some("same\n")),
+                ("build/out", Some("built\n")),
+                ("gone.txt", None),
+                ("agent.txt", None),
+                ("scratch.txt", None),
+            ] {
+                assert_eq!(
+                    whole.read(&format!("checkout/{file}")).as_deref(),
+                    text,
+                    "{file}"
+                );
+            }
+            assert!(!pair.dir.join("checkout/old dir").exists());
+            assert!(!pair.dir.join("checkout.git.placing").exists());
+            assert_eq!(written("checkout/same.txt"), same, "written again");
+            assert_eq!(
+                pair.git("folder", &["status", "--porcelain"]),
+                "M a.txt\n?? fresh.txt",
+                "the folder is as it was"
+            );
+            assert_eq!(pair.git("folder", &["rev-parse", "HEAD"]), tip);
+
+            // Everything only Personal had is on this machine.
+            let kept = kept_repository(&whole);
+            let kept = kept.to_str().unwrap();
+            let in_kept = |args: &[&str]| {
+                let mut argv = vec!["-C", kept];
+                argv.extend(args);
+                pair.git(".", &argv)
+            };
+            in_kept(&["fsck", "--strict"]);
+            assert_eq!(in_kept(&["rev-parse", "--show-object-format"]), from);
+            assert_eq!(in_kept(&["rev-parse", "main"]), agents);
+            assert_eq!(in_kept(&["rev-parse", "refs/taste/stashes/0000"]), stash);
+            let snapshot = "refs/taste/snapshot/primary";
+            for (at, text) in [
+                (format!("{snapshot}:a.txt"), "edited in Personal"),
+                (format!("{snapshot}:scratch.txt"), "untracked"),
+                (format!("{snapshot}:gone.txt"), "gone"),
+                ("refs/taste/kept/ignored:local.env".into(), "Personal's own"),
+            ] {
+                assert_eq!(in_kept(&["cat-file", "-p", &at]), text, "{at}");
+            }
+
+            // And they sync, both ways, as any two do.
+            pair.write("checkout", "same.txt", "from Personal\n");
+            pair.write("folder", "fresh.txt", "from the folder\n");
+            whole.settle("both changed");
+            assert_eq!(
+                whole.read("folder/same.txt").as_deref(),
+                Some("from Personal\n")
+            );
+            assert_eq!(
+                whole.read("checkout/fresh.txt").as_deref(),
+                Some("from the folder\n")
+            );
+        }
+    }
+
+    /// A folder made again with nothing committed yet gives Personal that:
+    /// the files, on a branch with no commit.
+    #[test]
+    fn a_folder_replaced_before_its_first_commit_is_personals_too() {
+        let whole = Whole::new("replaced-unborn");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        remake(pair, "folder", "sha256", false);
+        pair.write("folder", "a.txt", "started over\n");
+        whole.pass("replaced");
+        whole.settle("after");
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "--show-object-format"]),
+            "sha256"
+        );
+        assert_eq!(
+            whole.read("checkout/a.txt").as_deref(),
+            Some("started over\n")
+        );
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "first");
+        whole.settle("the first commit");
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "main"]),
+            pair.git("folder", &["rev-parse", "main"])
+        );
+        assert_eq!(pair.git("checkout", &["status", "--porcelain"]), "");
+    }
+
+    /// After a clean close, the folder's win over a Personal of the other
+    /// format is the same exchange, made at the bring-up.
+    #[test]
+    fn the_folders_win_replaces_a_repository_it_cannot_push_to() {
+        let whole = Whole::new("replaced-win");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        let seen = crate::disposable::Seen {
+            head: pair.git("checkout", &["rev-parse", "HEAD"]),
+            tree: String::new(),
+        };
+        remake(pair, "folder", "sha256", true);
+        let done = give_checkout_the_folder(
+            &pair.dir.join("folder"),
+            &whole.vm,
+            &whole.keys,
+            &whole.files,
+            &pair.dir.join("checkout"),
+            &seen,
+            &|_| {},
+        )
+        .unwrap()
+        .expect("it did something");
+        assert!(
+            done.contains("SHA-256, where Personal's was SHA-1"),
+            "{done}"
+        );
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "HEAD"]),
+            pair.git("folder", &["rev-parse", "HEAD"])
+        );
+        whole.settle("after");
+    }
+
+    /// Personal's repository made again, by an agent, is not the folder's
+    /// to undo, nor the folder made to follow it: neither is touched, and
+    /// the failure says which is which.
+    #[test]
+    fn a_repository_replaced_in_personal_is_said_and_left() {
+        let whole = Whole::new("replaced-there");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        remake(pair, "checkout", "sha256", true);
+        let there = pair.git("checkout", &["rev-parse", "HEAD"]);
+        let here = pair.git("folder", &["rev-parse", "HEAD"]);
+        let error = sync_primary_peer_with(
+            &pair.dir.join("folder"),
+            &whole.vm,
+            &whole.keys,
+            &whole.files,
+            &pair.dir.join("checkout"),
+            None,
+            &|_, _, _| {},
+            &|_| {},
+        )
+        .unwrap_err();
+        let said = crate::supervisor::plain_failure(None, &error);
+        assert!(
+            said.starts_with(
+                "Personal's repository was made again as SHA-256, and your folder's is SHA-1"
+            ),
+            "{said}"
+        );
+        assert_eq!(pair.git("checkout", &["rev-parse", "HEAD"]), there);
+        assert_eq!(pair.git("folder", &["rev-parse", "HEAD"]), here);
     }
 
     /// An ignored file that exists on one side only — made in the folder
