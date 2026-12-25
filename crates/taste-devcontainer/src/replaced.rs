@@ -34,7 +34,7 @@ use crate::keys::Keys;
 use crate::peer::{self, GitProgress, ProgressPace, Say};
 use crate::provision::Vm;
 
-/// The two repositories, in two object formats.
+/// The two repositories, with nothing git can carry between them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Apart {
     pub folder: String,
@@ -94,6 +94,121 @@ fn format_name(format: &str) -> &str {
 /// push or a fetch said, and only when one has failed: a pass that works
 /// pays nothing for it.
 pub(crate) fn apart(peer: &Path, files: &Files, path: &Path) -> Result<Option<Apart>> {
+    if let Some(apart) = formats_apart(peer, files, path)? {
+        return Ok(Some(apart));
+    }
+    let git = taste_git::GitWorkspace::discover(peer)
+        .with_context(|| format!("{} is not a git working tree", peer.display()))?;
+    if !files
+        .there(&path.join(".git"))
+        .context("looking for Personal's repository")?
+        || !made_again(&git, files, path)?
+    {
+        return Ok(None);
+    }
+    let format = git.git().object_format()?;
+    Ok(Some(Apart {
+        folder: format.clone(),
+        personal: format,
+        which: Which::Folder,
+    }))
+}
+
+/// Whether the folder's repository `git` has a history with nothing of
+/// Personal's in it: `.git` deleted and `git init` run again, on either
+/// side. No merge brings two such together — git refuses one outright —
+/// so left as a divergence it stood as one for good, and the folder's is
+/// the one kept.
+///
+/// Not where the folder has made nothing of its own since the two agreed:
+/// it was Personal's that was made again, and the folder follows, as it
+/// follows any rewrite there. Nor a folder cloned again, which shares its
+/// history: the ordinary pass takes it, and the branches and work Personal
+/// has beside it. A shallow one shares what it has of it: a first commit it
+/// has is one Personal holds, or the other way about, and one that is
+/// neither has nothing to merge Personal's with.
+pub(crate) fn made_again(
+    git: &taste_git::GitWorkspace,
+    files: &Files,
+    path: &Path,
+) -> Result<bool> {
+    let tips = git.refs_under("refs/heads/")?;
+    let archived = git.read_ref(taste_git::mirror::MIRROR_REF)?.is_some();
+    if tips.is_empty() {
+        // Nothing committed yet. It has agreed with Personal, or never
+        // has: a project placed before its first commit, which Personal
+        // may make.
+        if archived
+            || !files
+                .there(&peer::checkout_git_dir(files, path)?.join(peer::AGREED_MARK))
+                .context("asking whether Personal has synced before")?
+        {
+            return Ok(false);
+        }
+    } else if let Some(Head::Branch(branch)) = git.standing()?.head {
+        if git.unmoved_since_mirror(&branch)?
+            || (archived && git.moved_only_by_ide(&format!("refs/heads/{branch}"))?)
+        {
+            return Ok(false);
+        }
+    }
+    let mine = git
+        .git()
+        .text(&["rev-list", "--max-parents=0", "--branches"])?;
+    // Personal's first commits, and whether a branch of its holds one of
+    // the folder's tips or first commits.
+    const SHARED: &str = r#"set -eu
+git rev-list --max-parents=0 --branches
+# Looked for in the list of what the branches reach: `--contains` fails of
+# a commit whose own parent is not here, which a shallow clone's first is.
+reached="$(git rev-parse --absolute-git-dir)/taste-reached.$$"
+trap 'rm -f "$reached"' EXIT
+for tip; do
+  git cat-file -e "$tip" 2>/dev/null || continue
+  [ -e "$reached" ] || git rev-list --branches >"$reached"
+  ! grep -qxF -- "$tip" "$reached" || echo shared
+done
+"#;
+    let args: Vec<String> = tips.iter().map(|(_, oid)| oid.to_string()).collect();
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(mine.lines())
+        .collect();
+    let Ran::Done(said) = run(
+        files,
+        path,
+        "comparing Personal's history with the folder's",
+        SHARED,
+        &args,
+    )?
+    else {
+        bail!("Personal's history could not be read");
+    };
+    // A Personal with no commit yet has no history to share.
+    if said.is_empty() {
+        return Ok(false);
+    }
+    if said
+        .lines()
+        .any(|root| root == "shared" || mine.lines().any(|line| line == root))
+    {
+        return Ok(false);
+    }
+    // Personal's first commit partway through the folder's history, where
+    // Personal is the shallow one.
+    if said.lines().any(|root| git.has_object(root)) {
+        let reached = git.git().text(&["rev-list", "--branches"])?;
+        return Ok(!reached
+            .lines()
+            .any(|commit| said.lines().any(|root| root == commit)));
+    }
+    Ok(true)
+}
+
+/// [`apart`] by object format alone: the two between which git carries
+/// nothing.
+pub(crate) fn formats_apart(peer: &Path, files: &Files, path: &Path) -> Result<Option<Apart>> {
     let git = taste_git::GitWorkspace::discover(peer)
         .with_context(|| format!("{} is not a git working tree", peer.display()))?;
     if !files
@@ -182,23 +297,64 @@ pin() {
 }
 "#;
 
+/// The repositories inside Personal's that the folder has none of, each
+/// one's own before it: a submodule the folder's new repository does not
+/// record, and a clone git took for one. Asked once Personal is pinned,
+/// whose snapshot says what is there.
+const DROPPED_SCRIPT: &str = r#": >"$lists/raw"
+[ -z "$theirs" ] || new -c core.quotePath=false ls-tree -r "$theirs" >"$lists/raw"
+sed -n 's/^160000 [^	]*	//p' <"$lists/raw" >"$lists/given"
+git -c core.quotePath=false ls-files -o --directory --exclude-standard >"$lists/loose"
+within() {
+  known=$(git -C "$1" -c core.quotePath=false ls-files --stage) || return 1
+  printf '%s\n' "$known" | sed -n 's/^160000 [^	]*	//p' | while IFS= read -r s; do
+    [ -e "$1/$s/.git" ] || continue
+    within "$1/$s" || exit 1
+    echo "$1/$s"
+  done
+}
+git -c core.quotePath=false ls-tree -r "$mine" >"$lists/raw"
+sed -n 's/^160000 [^	]*	//p' <"$lists/raw" >"$lists/held"
+sed 's,/$,,' <"$lists/loose" >>"$lists/held"
+sort -u <"$lists/held" >"$lists/tops"
+while IFS= read -r s; do
+  [ -e "$s/.git" ] || continue
+  if grep -qxF -- "$s" "$lists/given"; then continue; fi
+  within "$s"
+  echo "$s"
+done <"$lists/tops"
+"#;
+
 /// Pin Personal's work, and say the id of it all (`pin` in [`LISTS_FN`]).
 const PIN_SCRIPT: &str = "pin\n";
 
 /// Exchange Personal's repository for the one at `$1`, which holds the
 /// folder's history, and make Personal's files the folder's. `$5` is the
 /// folder's branch, empty when it is detached at `$6`, and `$7` what
-/// [`PIN_SCRIPT`] said when Personal was copied. Exit 3, nothing touched,
-/// when it says otherwise now.
+/// [`PIN_SCRIPT`] said when Personal was copied; after it, in pairs, each
+/// repository in Personal the folder has none of ([`DROPPED_SCRIPT`]) and
+/// what the script said there. Exit 3, nothing touched, when any of them
+/// says otherwise now.
+///
+/// Those repositories go, copied as they are: a SHA-256 repository cannot
+/// so much as look at a SHA-1 submodule, and every snapshot after failed on
+/// one left there. What they ignore stays, as plain files.
 ///
 /// The files removed are those Personal's snapshot has and the folder does
 /// not: named one by one, so nothing Personal ignored, which no copy
 /// holds, goes with them. The checkout's own config, excludes, and
 /// submodules' repositories go over to the new repository. A file the two
 /// have alike is not written again, so a build does not start over.
-const EXCHANGE_SCRIPT: &str = r#"branch="$5"; tip="$6"; seen="$7"
+const EXCHANGE_SCRIPT: &str = r#"branch="$5"; tip="$6"; seen="$7"; shift 7
 now=$(pin)
 [ "$now" = "$seen" ] || exit 3
+for word; do
+  if [ -z "${sub:-}" ]; then sub=$word; continue; fi
+  now=$(cd "$sub" && theirs= && pin)
+  [ "$now" = "$word" ] || exit 3
+  printf '%s\n' "$sub" >>"$lists/dropped"
+  sub=
+done
 old=$(git rev-parse --absolute-git-dir)
 if [ -n "$branch" ]; then new symbolic-ref HEAD "refs/heads/$branch"
 else new update-ref --no-deref HEAD "$tip"; fi
@@ -221,6 +377,14 @@ for f in exclude attributes sparse-checkout; do
   [ ! -f "$old/info/$f" ] || cp "$old/info/$f" "$new/info/$f"
 done
 
+if [ -s "$lists/dropped" ]; then
+  while IFS= read -r sub; do
+    git -C "$sub" ls-tree -r -z "$mine" >"$lists/raw"
+    files <"$lists/raw" >"$lists/files"
+    (cd "$sub" && xargs -0 -r rm -f -- && rm -rf .git) <"$lists/files"
+    find "$sub" -depth -type d -empty -exec rmdir {} +
+  done <"$lists/dropped"
+fi
 xargs -0 -r rm -f -- <"$lists/gone"
 xargs -0 -r dirname -z -- <"$lists/gone" | sort -zu >"$lists/dirs"
 xargs -0 -r rmdir -p --ignore-fail-on-non-empty -- <"$lists/dirs" 2>/dev/null || true
@@ -330,7 +494,32 @@ fn copy_here(
             &into.display().to_string(),
         ])?;
     }
-    peer::fetch_from_guest(into, vm, keys, path, &["+refs/*:refs/*"])
+    let refs = |out: &str| -> Vec<String> { out.lines().map(str::to_string).collect() };
+    let there = files.exec(
+        path,
+        &words(&["git", "for-each-ref", "--format=%(refname)"]),
+    )?;
+    if !there.success() {
+        bail!("listing its refs: {}", there.stderr_utf8().trim());
+    }
+    peer::copy_from_guest(into, vm, keys, path)?;
+    // The original goes once this returns, so what it holds is looked at,
+    // and not only that git was content with it.
+    let here = refs(
+        &taste_git::cli::Git::exactly(into, None).text(&["for-each-ref", "--format=%(refname)"])?,
+    );
+    let missing: Vec<String> = refs(&there.stdout_utf8())
+        .into_iter()
+        .filter(|name| !here.contains(name))
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "the copy at {} lacks {}; nothing was replaced",
+            into.display(),
+            missing.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Personal's repository made the folder's, whole: `apart` says the two
@@ -351,7 +540,7 @@ pub(crate) fn take_the_folders(
 
     let snapshot_ref = taste_git::snapshot_ref(EnvironmentId::primary().as_str());
     let snapshot = taste_git::snapshot::script(&snapshot_ref)?;
-    let secs = peer::now_secs();
+    let secs = peer::kept_stamp();
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -375,6 +564,7 @@ pub(crate) fn take_the_folders(
     let staging = staging_beside(path, Path::new(&there));
     let at = staging.display().to_string();
     let standing = git.standing()?;
+    let given_at = standing.head.clone();
     let (branch, tip) = match standing.head {
         Some(Head::Commit(oid)) => (String::new(), oid.to_string()),
         Some(Head::Branch(branch)) => {
@@ -399,12 +589,7 @@ pub(crate) fn take_the_folders(
     // placement's does; the snapshot it replaces is pinned first.
     let dirty = !git.status()?.is_empty();
     if dirty {
-        if let Some(previous) = git.read_ref(&snapshot_ref)? {
-            git.set_ref(
-                &format!("refs/taste/kept/snapshot/primary-{secs}"),
-                previous,
-            )?;
-        }
+        peer::keep_last_snapshot(&git)?;
         git.snapshot_worktree(&snapshot_ref)?;
     }
     let detached = format!("+{tip}:refs/taste/head");
@@ -436,6 +621,7 @@ pub(crate) fn take_the_folders(
     let theirs = if dirty { &snapshot_ref } else { &tip };
     let pin = format!("{LISTS_FN}{PIN_SCRIPT}");
     let exchange = format!("{LISTS_FN}{EXCHANGE_SCRIPT}");
+    let dropped = format!("{LISTS_FN}{DROPPED_SCRIPT}");
     let mut exchanged = false;
     for _ in 0..5 {
         let pinned = run(
@@ -450,12 +636,63 @@ pub(crate) fn take_the_folders(
         };
         copy_here(vm, keys, files, path, &apart.personal, &kept)
             .context("keeping Personal's old repository on this machine")?;
+        // And each repository inside it that the folder's has no place for.
+        let dropped = run(
+            files,
+            path,
+            "listing Personal's submodules",
+            &dropped,
+            &[&at, theirs, &snapshot_ref, &snapshot],
+        )?;
+        let Ran::Done(dropped) = dropped else {
+            bail!("Personal's submodules could not be listed");
+        };
+        let mut words: Vec<String> = Vec::new();
+        for sub in dropped.lines() {
+            let there = path.join(sub);
+            let pinned = run(
+                files,
+                &there,
+                "pinning the work in one of Personal's submodules",
+                &pin,
+                &[&at, "", &snapshot_ref, &snapshot],
+            )?;
+            let Ran::Done(seen) = pinned else {
+                bail!("the work in Personal's {sub} could not be pinned");
+            };
+            let format = files.exec(
+                &there,
+                &self::words(&["git", "rev-parse", "--show-object-format"]),
+            )?;
+            if !format.success() {
+                bail!(
+                    "reading the object format of Personal's {sub}: {}",
+                    format.stderr_utf8().trim()
+                );
+            }
+            let into = kept.with_extension("submodules").join(sub);
+            copy_here(
+                vm,
+                keys,
+                files,
+                &there,
+                format.stdout_utf8().trim(),
+                &into.with_extension("git"),
+            )
+            .with_context(|| format!("keeping Personal's {sub} on this machine"))?;
+            words.push(sub.to_string());
+            words.push(seen);
+        }
         let swapped = run(
             files,
             path,
             "giving Personal the folder's repository",
             &exchange,
-            &[&at, theirs, &snapshot_ref, &snapshot, &branch, &tip, &seen],
+            &[&at, theirs, &snapshot_ref, &snapshot, &branch, &tip, &seen]
+                .into_iter()
+                .chain(words.iter())
+                .map(|word| word.as_str())
+                .collect::<Vec<&str>>(),
         )?;
         if matches!(swapped, Ran::Done(_)) {
             exchanged = true;
@@ -468,13 +705,34 @@ pub(crate) fn take_the_folders(
              again on the next change"
         );
     }
+    // Personal has the folder as it was given, which is what the two agree
+    // on: with nothing recorded, a branch Personal's agent switched to next
+    // read as where the two began, and the folder was taken there off
+    // commits of its own (the sync's simulation, seed 2000241).
+    let given = if dirty {
+        git.read_ref(&snapshot_ref)?
+    } else {
+        taste_git::Oid::parse(&tip).ok()
+    };
+    match (given, &given_at) {
+        (Some(given), Some(head)) => git.record_given(given, head),
+        _ => git.forget_agreement(),
+    }
+    .context("recording what Personal was given")?;
     // What the folder's side remembers of the repository that is gone.
     peer::forget_checkout(peer, &git)?;
+    let formats = if apart.folder == apart.personal {
+        String::new()
+    } else {
+        format!(
+            " ({}, where Personal's was {})",
+            format_name(&apart.folder),
+            format_name(&apart.personal)
+        )
+    };
     let done = format!(
-        "Your folder's repository was replaced with a new one ({}, where Personal's was {}), \
-         so Personal took yours. Personal's old repository is kept at {}",
-        format_name(&apart.folder),
-        format_name(&apart.personal),
+        "Your folder's repository was replaced with a new one{formats}, so Personal took yours. \
+         Personal's old repository is kept at {}",
         kept.display()
     );
     tracing::info!("{}: {done}", vm.domain);

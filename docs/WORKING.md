@@ -720,6 +720,25 @@ a submodule an agent had just taken out). What to know when you write there:
   `Files::there` over `exists`, wherever the answer decides something.
 - Run a script of the VM's in a test with `vm_sh` or the keeper from
   `Keeper::in_a_vm_for_tests`, never `Files::Local`.
+- Two at rest are in step, or the last pass says why not (P13), and
+  docs/SYNC.md has a table of every state the two can be in, with its one
+  outcome. A new state is a row there, an act in `sync_sim.rs`, and a
+  change to the code, in one commit.
+- The simulation closes and opens the IDE too, in the seeds from 1,000,000
+  up, and stops it partway through the folder's win in those from 2,000,000
+  up; the gate runs as many of the last as of the others.
+- `peer::SYNC_SCRIPT` makes every move of Personal's HEAD, a switch
+  included, and `GitWorkspace::record_followed` records it. Move Personal
+  with `git switch` or `git merge` and `--no-overwrite-ignore`, never
+  `read-tree -u`, which goes over ignored files.
+- The archive is of one Personal. Whatever makes a Personal or a submodule
+  of it anew goes through `registry::seed_primary` or lets the archive go
+  (`GitWorkspace::forget_agreement`), or the next pass deletes from the
+  user's folder what the new one was not given. A win that is owed is
+  `peer::make_the_win_owed`'s to make, before any pass reads Personal.
+- Lists of paths in a script are NUL-ended (`-z`, `read -r -d ''`): git
+  quotes a name with a quote or an accent in it. An index is copied with
+  `cp -p`, or git misses an edit made in the second it was written.
 
 **Batch 2, prepare beside and swap: in progress on David's main machine,
 2026-12-13.** In the tree so far: `reload_locked_with` builds or pulls

@@ -87,11 +87,106 @@ pub fn push_to_guest_with_progress(
     if !sends_anything(peer, refspecs) {
         return Ok(());
     }
-    let mut args = vec!["push".to_string(), "--progress".into(), guest_url(vm, path)];
-    args.extend(refspecs.iter().map(|s| s.to_string()));
-    git_streaming(peer, keys, vm.ssh, &args, progress)
+    let refspecs: Vec<String> = refspecs.iter().map(|s| s.to_string()).collect();
+    push_streaming(peer, keys, vm, path, &["--progress"], &refspecs, progress)
         .with_context(|| format!("pushing to {} in {}", path.display(), vm.domain))
 }
+
+/// The push of `refspecs` from the repository at `from` to the one at `to`
+/// in the VM.
+///
+/// From a shallow clone, where it fails, the commits its history begins at
+/// go first, one push each, and then it is tried again: git's receive-pack
+/// takes one new such commit at a time, and gives up on the refs after the
+/// first where a push brings more ("remote failed to report status", git
+/// 2.56). Once they are there, the push is one like any other.
+fn push_streaming(
+    from: &Path,
+    keys: &Keys,
+    vm: &Vm,
+    to: &Path,
+    flags: &[&str],
+    refspecs: &[String],
+    progress: &mut dyn FnMut(&GitProgress),
+) -> Result<()> {
+    let url = guest_url(vm, to);
+    let mut args: Vec<String> = vec!["push".into(), RECEIVE_PACK.into()];
+    args.extend(flags.iter().map(|flag| flag.to_string()));
+    args.push(url.clone());
+    args.extend(refspecs.iter().cloned());
+    let Err(refused) = git_streaming(from, keys, vm.ssh, &args, progress) else {
+        return Ok(());
+    };
+    let Some(beginnings) = push_beginnings(from, keys, vm, to)? else {
+        return Err(refused);
+    };
+    git_streaming(from, keys, vm.ssh, &args, progress)?;
+    beginnings.forget(from, keys, vm, to);
+    Ok(())
+}
+
+/// Commits [`push_beginnings`] gave a name of their own over there.
+pub(crate) struct Beginnings(Vec<String>);
+
+impl Beginnings {
+    /// The names taken away, once the branches hold the commits. One left
+    /// behind only holds what a branch does.
+    pub(crate) fn forget(self, from: &Path, keys: &Keys, vm: &Vm, to: &Path) {
+        let mut args = vec!["push".to_string(), guest_url(vm, to)];
+        args.extend(self.0.iter().map(|name| format!(":{name}")));
+        if let Err(e) = git_streaming(from, keys, vm.ssh, &args, &mut |_| {}) {
+            tracing::debug!("letting go of the names a shallow history went by: {e:#}");
+        }
+    }
+}
+
+/// The commits a shallow clone's history begins at, given to the repository
+/// at `to` one push each; `None` for a whole one, with nothing done.
+///
+/// Before the first push of all into a checkout ([`crate::registry`]'s
+/// placement), rather than once it has failed: git had by then written the
+/// files of the branch checked out there, and refused the second try for
+/// them ("Working directory has staged changes").
+pub(crate) fn push_beginnings(
+    from: &Path,
+    keys: &Keys,
+    vm: &Vm,
+    to: &Path,
+) -> Result<Option<Beginnings>> {
+    let begins = shallow_commits(from)?;
+    if begins.is_empty() {
+        return Ok(None);
+    }
+    let url = guest_url(vm, to);
+    let mut names = Vec::new();
+    for commit in begins {
+        let name = format!("refs/taste/shallow/{commit}");
+        let args = [
+            "push".to_string(),
+            RECEIVE_PACK.into(),
+            url.clone(),
+            format!("+{commit}:{name}"),
+        ];
+        git_streaming(from, keys, vm.ssh, &args, &mut |_| {})?;
+        names.push(name);
+    }
+    Ok(Some(Beginnings(names)))
+}
+
+/// The commits a shallow clone's history begins at; none for a whole one.
+fn shallow_commits(repository: &Path) -> Result<Vec<String>> {
+    let git = taste_git::cli::Git::exactly(repository, None);
+    if git.text(&["rev-parse", "--is-shallow-repository"])? != "true" {
+        return Ok(Vec::new());
+    }
+    let begins = git.text(&["rev-list", "--max-parents=0", "--all"])?;
+    Ok(begins.lines().map(str::to_string).collect())
+}
+
+/// The far side of a push, told to take a shallow folder's history as the
+/// folder has it: a repository refuses a push that would make it shallow
+/// otherwise, and a folder cloned with `--depth` could never be placed.
+const RECEIVE_PACK: &str = "--receive-pack=git -c receive.shallowUpdate=true receive-pack";
 
 /// Whether `refspecs` name anything the peer has. A source that is not a
 /// trailing-`*` pattern counts as something, for git to judge; the
@@ -386,8 +481,41 @@ pub fn fetch_from_guest(
         guest_url(vm, path),
     ];
     args.extend(refspecs.iter().map(|s| s.to_string()));
-    fetch_within_floor(peer, keys, vm.ssh, &args)
-        .with_context(|| format!("fetching from {} in {}", path.display(), vm.domain))?;
+    fetch_whole(peer, keys, vm.ssh, args, None)
+        .with_context(|| format!("fetching from {} in {}", path.display(), vm.domain))
+}
+
+/// The fetch `args` ask for, with every ref they name brought: a shallow
+/// clone's, whose history begins at a commit this repository does not have,
+/// git leaves out with a warning and exits 0, and a pass read that as
+/// having everything (the kept copy of a shallow Personal held no ref at
+/// all, 2026-12-24). A shallow repository takes such a beginning, being one
+/// already; a whole one is not cut short for it, and says so.
+fn fetch_whole(
+    into: &Path,
+    keys: &Keys,
+    from: SshAddr,
+    mut args: Vec<String>,
+    progress: Option<FetchProgress>,
+) -> Result<()> {
+    let left_out = |said: &str| said.contains("shallow roots are not allowed");
+    if !left_out(&fetch_within_floor_reporting(
+        into,
+        keys,
+        from,
+        &args,
+        progress.clone(),
+    )?) {
+        return Ok(());
+    }
+    if shallow_commits(into)?.is_empty() {
+        bail!(
+            "its history begins at a commit this repository does not have, as a shallow \
+             clone's does; git fetch --unshallow there completes it"
+        );
+    }
+    args.insert(1, "--update-shallow".into());
+    fetch_within_floor_reporting(into, keys, from, &args, progress)?;
     Ok(())
 }
 
@@ -412,7 +540,23 @@ pub fn fetch_from_guest_reporting(
         guest_url(vm, path),
     ];
     args.extend(refspecs.iter().map(|s| s.to_string()));
-    fetch_within_floor_reporting(peer, keys, vm.ssh, &args, Some(progress))
+    fetch_whole(peer, keys, vm.ssh, args, Some(progress))
+        .with_context(|| format!("fetching from {} in {}", path.display(), vm.domain))
+}
+
+/// Every ref the repository at `path` in `vm` has, in the bare one at
+/// `into`, which is a copy of it: its history as far as it has it.
+pub(crate) fn copy_from_guest(into: &Path, vm: &Vm, keys: &Keys, path: &Path) -> Result<()> {
+    let args = [
+        "fetch",
+        "--quiet",
+        "--update-shallow",
+        "--no-recurse-submodules",
+        &guest_url(vm, path),
+        "+refs/*:refs/*",
+    ]
+    .map(str::to_string);
+    fetch_within_floor(into, keys, vm.ssh, &args)
         .with_context(|| format!("fetching from {} in {}", path.display(), vm.domain))?;
     Ok(())
 }
@@ -444,19 +588,21 @@ pub fn room_for(dir: &Path, bytes: u64, doing: &str) -> Option<String> {
 /// disk crosses it, its half-received pack removed after (review,
 /// 2026-09-23). Polled rather than capped: a pack's size is not known until
 /// it has arrived, and the floor is the quantity that actually matters.
-fn fetch_within_floor(peer: &Path, keys: &Keys, to: SshAddr, args: &[String]) -> Result<()> {
+///
+/// What git said, which may be a warning of something it did not do.
+fn fetch_within_floor(peer: &Path, keys: &Keys, to: SshAddr, args: &[String]) -> Result<String> {
     fetch_within_floor_reporting(peer, keys, to, args, None)
 }
 
 /// [`fetch_within_floor`], handing each progress print to `progress`; the
-/// rest of what git says is kept for its error, as before.
+/// rest of what git says is what it returns.
 fn fetch_within_floor_reporting(
     peer: &Path,
     keys: &Keys,
     to: SshAddr,
     args: &[String],
     progress: Option<FetchProgress>,
-) -> Result<()> {
+) -> Result<String> {
     if let Some(reason) = room_for(peer, 0, "fetching from the VM") {
         bail!("{reason}");
     }
@@ -467,6 +613,8 @@ fn fetch_within_floor_reporting(
     let mut child = std::process::Command::new(&program)
         .args(&argv)
         .env("GIT_SSH_COMMAND", keys.git_ssh_command(to))
+        // Its words are read ([`fetch_whole`]).
+        .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .stdin(std::process::Stdio::null())
@@ -557,7 +705,7 @@ fn fetch_within_floor_reporting(
     if !status.success() {
         bail!("git fetch: {}", stderr.trim());
     }
-    Ok(())
+    Ok(stderr)
 }
 
 /// A child's exit, waited on with a timeout: its pidfd polled, which wakes
@@ -770,12 +918,14 @@ pub fn share_personal(
     files: &Files,
     path: &Path,
 ) -> Result<()> {
-    let mut args = vec!["push".to_string(), "--prune".into(), guest_url(vm, path)];
-    args.extend(PERSONAL_SHARE_REFSPECS.iter().map(|s| s.to_string()));
-    args.extend(
+    let mut refspecs: Vec<String> = PERSONAL_SHARE_REFSPECS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    refspecs.extend(
         taste_git::GitWorkspace::discover(folder).and_then(|git| upstream_share_refspec(&git)),
     );
-    git_streaming(folder, keys, vm.ssh, &args, &mut |_| {})
+    push_streaming(folder, keys, vm, path, &["--prune"], &refspecs, &mut |_| {})
         .with_context(|| format!("giving {} Personal's branches", path.display()))?;
     let out = files.exec(
         path,
@@ -1043,7 +1193,18 @@ fn submodule_presence(git: &taste_git::GitWorkspace) -> Result<Option<Presence>>
             .text(&["rev-parse", &format!("{snapshot}^{{tree}}")])
             .context("reading Personal's snapshot")?,
     )?;
-    let archive = git.submodule_archive()?;
+    // With no record of what the two agreed on, the folder's own commit says
+    // which submodules it had: one its index has no longer, the user took
+    // out, before the first pass that would have recorded it (seed 2000625).
+    let archive = match git.submodule_archive()? {
+        Some(archive) => Some(archive),
+        None => {
+            let mut taken = git.submodules_taken_out()?;
+            let there = git.submodules_in_snapshot(tree, Some(&taken))?;
+            taken.retain(|path, _| there.contains_key(path));
+            (!taken.is_empty()).then_some(taken)
+        }
+    };
     let (folder, names) = git.submodules_seen(archive.as_ref())?;
     let checkout = git.submodules_in_snapshot(tree, archive.as_ref())?;
     let decision = taste_git::submodule_presence::decide(archive.as_ref(), &folder, &checkout);
@@ -1401,11 +1562,7 @@ fn share_submodule(
         "giving Personal the submodule {} ({index} of {count})",
         sub.display()
     ));
-    let args: Vec<String> = [
-        "push",
-        "--force",
-        "--progress",
-        &guest_url(vm, staging),
+    let refspecs: Vec<String> = [
         "+refs/heads/*:refs/heads/*",
         "+refs/remotes/origin/*:refs/heads/origin/*",
         "+refs/tags/*:refs/tags/*",
@@ -1417,7 +1574,8 @@ fn share_submodule(
     // A whole repository can cross here — the first time, every object it
     // has — so git's own progress is what the step says while it goes.
     let mut pace = ProgressPace::default();
-    git_streaming(&clone, keys, vm.ssh, &args, &mut |p| {
+    let flags = ["--force", "--progress"];
+    push_streaming(&clone, keys, vm, staging, &flags, &refspecs, &mut |p| {
         if pace.due(p) {
             say(&format!(
                 "giving Personal the submodule {} ({index} of {count}): {}",
@@ -1427,6 +1585,15 @@ fn share_submodule(
         }
     })
     .with_context(|| format!("pushing the folder's {} to Personal", sub.display()))?;
+    if !present {
+        // What the two last agreed on was agreed with a copy that is not
+        // there: read against the one about to be, each file of the
+        // folder's that no commit holds would be one Personal had deleted,
+        // and the pass would delete it here (seed 1000126).
+        keep_last_snapshot(&folder_git)?;
+        folder_git.forget_agreement()?;
+        forget_checkout(&clone, &folder_git)?;
+    }
     let out = script(if meet { "meet" } else { "update" })?;
     match out.status {
         0 => {}
@@ -1629,6 +1796,12 @@ pub fn sync_primary_peer_tracked(
     say: Say,
     transfers: Option<&crate::transfers::Transfers>,
 ) -> Result<PeerSync> {
+    // The folder's win over a Personal back from a clean close, when it is
+    // owed and did not land at the bring-up: before anything of Personal's
+    // is brought here.
+    if let Some(done) = make_the_win_owed(peer, vm, keys, files, path, say)? {
+        tracing::info!("{}: {done}", vm.domain);
+    }
     match sync_primary_peer_pass(
         peer, vm, keys, files, path, resolve, on_send, say, transfers,
     ) {
@@ -1656,7 +1829,8 @@ pub fn sync_primary_peer_tracked(
             Ok(sync)
         }
         // Two repositories git carries nothing between: the folder's was
-        // made again in the other object format, and is Personal's now
+        // made again — in the other object format, or with a history that
+        // has nothing of Personal's in it — and is Personal's now
         // (`crate::replaced`). Asked only of a pass that failed.
         Err(e) => {
             let apart = match crate::replaced::apart(peer, files, path) {
@@ -1760,6 +1934,83 @@ fn sync_primary_peer_pass(
         folder_busy.is_none(),
         &submodules,
     )?;
+    // The folder's win, stopped partway: Personal is neither what it was
+    // nor the folder yet, so nothing is read off it until it is finished.
+    if look.half_won && folder_busy.is_none() {
+        say("finishing the folder's win over Personal");
+        let done = give_checkout_the_folder(
+            peer,
+            vm,
+            keys,
+            files,
+            path,
+            &crate::disposable::Seen::default(),
+            say,
+        )
+        .context("finishing making Personal this folder's")?;
+        return Ok(PeerSync {
+            branch: git.standing()?.shown,
+            pushed: true,
+            repaired: done,
+            ..PeerSync::default()
+        });
+    }
+    // The folder's repository is a new one, with none of the history the
+    // two agreed on: it is Personal's now, whole (`crate::replaced`).
+    // Failing here is what asks for that. A quiet mark is in the folder's
+    // git directory, so one it has says the repository is the same one.
+    if look.agreed
+        && folder_busy.is_none()
+        && quiet_mark(&git).is_none()
+        && crate::replaced::made_again(&git, files, path)?
+    {
+        bail!("{MADE_AGAIN}");
+    }
+    // Personal on a branch with no commit, having never been at one, and
+    // the folder on another: it has nothing to be on a branch of its own
+    // with, so it is on the folder's, where the folder's first commit then
+    // goes, or the files of two that have none are mirrored. A copy of the
+    // folder's branch it was given while it stood elsewhere makes way for
+    // that commit to arrive whole: with one there, neither side could move,
+    // nor the user without moving every file aside (seed 2000473).
+    if let (Some(Head::Branch(there)), true) = (
+        &look.head,
+        folder_busy.is_none() && look.busy.is_none() && look.head_unborn(),
+    ) {
+        let standing = git.standing()?;
+        let here = match (standing.head, standing.unborn) {
+            (Some(Head::Branch(branch)), _) | (None, Some(branch)) => Some(branch),
+            _ => None,
+        };
+        let here = here.filter(|here| here != there);
+        let given = here.as_ref().map(|here| look.branch(here)).transpose()?;
+        let mine = match &here {
+            Some(here) => git.read_ref(&format!("refs/heads/{here}"))?,
+            None => None,
+        };
+        // Whether the folder's branch holds every commit of that copy.
+        let ours = match (given.flatten(), mine) {
+            (None, _) => true,
+            (Some(given), Some(mine)) if given != mine && git.has_object(given.as_str()) => git
+                .git()
+                .ask(&["merge-base", "--is-ancestor", given.as_str(), mine.as_str()])?
+                .is_some(),
+            (Some(given), Some(mine)) => given == mine,
+            (Some(_), None) => false,
+        };
+        let moved = match &here {
+            Some(here) if ours => put_unborn_on(files, path, here, given.flatten())?,
+            _ => false,
+        };
+        if let (Some(here), true) = (here, moved) {
+            say(&format!("putting Personal on {here}, with no commit yet"));
+            return Ok(PeerSync {
+                branch: git.standing()?.shown,
+                pushed: true,
+                ..PeerSync::default()
+            });
+        }
+    }
     let busy = look
         .busy
         .map(|op| format!("Personal is partway through {op}"))
@@ -1916,10 +2167,11 @@ fn sync_primary_peer_pass(
                             keys,
                             files,
                             path,
-                            branch,
+                            &Head::Branch(branch.to_string()),
                             Arrival {
                                 folder_tree: None,
                                 rewrite_from: expected.as_deref(),
+                                off: None,
                             },
                         ) {
                             Ok(_) => sync.pushed = true,
@@ -1939,10 +2191,15 @@ fn sync_primary_peer_pass(
                         // as a branch checked out here would (2026-10-05).
                         git.set_ref(&local, oid)?;
                     } else if ahead > 0 {
-                        sync.note = Some(format!(
-                            "this folder's {branch} has {ahead} commit(s) the checkout in the VM \
-                             does not; it was left as it is"
-                        ));
+                        // Under anything said of the branch the two are on:
+                        // this one stands on every pass, and hid why
+                        // Personal would not take the folder's commits.
+                        sync.note.get_or_insert_with(|| {
+                            format!(
+                                "this folder's {branch} has {ahead} commit(s) the checkout in the \
+                                 VM does not; it was left as it is"
+                            )
+                        });
                     }
                 }
             }
@@ -1994,10 +2251,11 @@ fn sync_primary_peer_pass(
                     keys,
                     files,
                     path,
-                    branch,
+                    &Head::Branch(branch.to_string()),
                     Arrival {
                         folder_tree: folder_tree.as_deref(),
                         rewrite_from: None,
+                        off: None,
                     },
                 ) {
                     Ok(None) => sync.pushed = true,
@@ -2045,10 +2303,11 @@ fn sync_primary_peer_pass(
                     keys,
                     files,
                     path,
-                    branch,
+                    &Head::Branch(branch.to_string()),
                     Arrival {
                         folder_tree: folder_tree.as_deref(),
                         rewrite_from: Some(&oid.to_string()),
+                        off: None,
                     },
                 ) {
                     Ok(None) => sync.pushed = true,
@@ -2066,6 +2325,14 @@ fn sync_primary_peer_pass(
                         ));
                     }
                 }
+            }
+            // No history in common: git merges no two such, so there is
+            // nothing for the user to settle, and the folder's is kept
+            // (`crate::replaced`, which failing here asks for).
+            _ if git.git().ask(&["merge-base", &local, &name])?.is_none()
+                && crate::replaced::made_again(&git, files, path)? =>
+            {
+                bail!("{MADE_AGAIN}")
             }
             (ahead, behind) => {
                 commits_unsettled = true;
@@ -2097,10 +2364,11 @@ fn sync_primary_peer_pass(
                 keys,
                 files,
                 path,
-                branch,
+                &Head::Branch(branch.to_string()),
                 Arrival {
                     folder_tree: folder_tree.as_deref(),
                     rewrite_from: None,
+                    off: None,
                 },
             ) {
                 Ok(_) => sync.pushed = true,
@@ -2121,22 +2389,62 @@ fn sync_primary_peer_pass(
     // Personal (David, 2026-10-02: "If I do something on one side, do it
     // on the other. The only exception is a conflict"). Both having moved
     // is that conflict, and is said rather than settled.
-    let follow = match (
-        git.standing()?.head,
-        checkout_head,
-        git.mirror_recorded_head()?,
-    ) {
-        (Some(here), Some(there), Some(agreed)) if here != there && here != agreed => {
-            if there == agreed {
+    //
+    // Personal detached at a commit the folder's own HEAD holds is behind it,
+    // as a branch would be: the user merged it, as they were told to, and
+    // the two were still "both moved", for good (the sync's simulation, seed
+    // 2000007). On a branch, it is where an agent chose to be.
+    let holds = |one: &Head, other: &Head| {
+        let Head::Commit(other) = other else {
+            return Ok(false);
+        };
+        git.git()
+            .ask(&[
+                "merge-base",
+                "--is-ancestor",
+                other.as_str(),
+                &one.commitish(),
+            ])
+            .map(|yes| yes.is_some())
+    };
+    let follow = match (git.standing()?.head, checkout_head) {
+        (Some(here), Some(there)) if here != there => {
+            let agreed = git.mirror_recorded_head()?;
+            if agreed.as_ref() == Some(&here) {
+                Some(there)
+            } else if agreed.as_ref() == Some(&there) || holds(&here, &there)? {
                 say(&format!("moving Personal to {}", here.describe()));
-                match switch_checkout(peer, vm, keys, files, path, &here, &there) {
-                    Ok(()) => {
-                        match &here {
-                            Head::Branch(branch) => git.record_switch(branch)?,
-                            Head::Commit(oid) => git.record_switch_detached(*oid)?,
-                        }
+                let from = match &there {
+                    Head::Commit(oid) => Some(*oid),
+                    Head::Branch(branch) => {
+                        git.read_ref(&format!("{VM_BRANCH_NAMESPACE}{branch}"))?
+                    }
+                };
+                let folder_tree = working_tree_id(peer)?;
+                let moved = push_ahead_into_checkout(
+                    peer,
+                    vm,
+                    keys,
+                    files,
+                    path,
+                    &here,
+                    Arrival {
+                        folder_tree: folder_tree.as_deref(),
+                        rewrite_from: None,
+                        off: Some(&there),
+                    },
+                )
+                .and_then(|kept| git.record_followed(&here, from).map(|()| kept));
+                match moved {
+                    Ok(kept) => {
                         commits_unsettled = true;
                         sync.pushed = true;
+                        if let Some(kept) = kept {
+                            sync.note = Some(format!(
+                                "Personal followed this folder to {}; {kept}",
+                                here.describe()
+                            ));
+                        }
                         Some(here)
                     }
                     Err(e) => {
@@ -2146,10 +2454,10 @@ fn sync_primary_peer_pass(
                             here.describe(),
                             there.describe()
                         ));
-                        Some(there)
+                        None
                     }
                 }
-            } else {
+            } else if let Some(agreed) = agreed {
                 sync.note = Some(format!(
                     "this folder moved to {} and Personal to {} since they last agreed on {}; \
                      move either to where the other is",
@@ -2157,10 +2465,12 @@ fn sync_primary_peer_pass(
                     there.describe(),
                     agreed.describe()
                 ));
+                None
+            } else {
                 Some(there)
             }
         }
-        (_, there, _) => there,
+        (_, there) => there,
     };
     adopt_tags(&git)?;
     adopt_snapshot(&git)?;
@@ -2226,6 +2536,14 @@ fn sync_primary_peer_pass(
         _ => None,
     };
     set_quiet_mark(&git, still.map(String::as_str));
+    // The two have agreed, and the folder's side of that is in its archive:
+    // said in Personal's git directory too, so a folder whose repository is
+    // made again, archive and all, is known for one.
+    if sync.mirrored && !look.agreed {
+        if let Err(e) = mark_agreed(files, path) {
+            tracing::info!("marking that Personal has synced: {e:#}");
+        }
+    }
     // Then each submodule, as a pair of its own, after the parent — in
     // every pass, whatever the parent's commits did in it. Waiting for a
     // pass where the parent had settled left a parent commit that records
@@ -2398,7 +2716,7 @@ pub(crate) fn checkout_git_dir(files: &Files, path: &Path) -> Result<PathBuf> {
     let dot_git = path.join(".git");
     match files.read_to_string(&dot_git) {
         Ok(text) => Ok(match text.trim().strip_prefix("gitdir: ") {
-            Some(dir) => path.join(dir),
+            Some(dir) => without_dots(&path.join(dir)),
             None => dot_git,
         }),
         // The repository itself. None there is an error like any other: an
@@ -2409,6 +2727,24 @@ pub(crate) fn checkout_git_dir(files: &Files, path: &Path) -> Result<PathBuf> {
         Err(e) if e.kind() == ErrorKind::IsADirectory => Ok(dot_git),
         Err(e) => Err(e).with_context(|| format!("reading {}", dot_git.display())),
     }
+}
+
+/// `path` with each `..` taken out along with the name before it. A
+/// submodule's git directory is named from its working copy
+/// (`tpl/../.git/modules/tpl`), and a write there makes the directories on
+/// its way: `tpl` again, which an agent had just taken out, and the
+/// submodule's files then landed in it as the project's own (seed 2001536).
+fn without_dots(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 /// The directory `rel` in a git directory in the VM, made from within it,
@@ -2462,7 +2798,15 @@ fn share_excludes(folder_git_dir: &Path, files: &Files, path: &Path) -> Result<(
     let agreed = read_or_absent(&agreed_file)?;
     let merged = merge_excludes(agreed.as_deref(), &folder, &checkout);
     if merged != folder {
-        std::fs::create_dir_all(folder_git_dir.join("info"))?;
+        // Never the git directory with it: a submodule the user takes out
+        // in the middle of a pass takes that along, and one made again to
+        // hold this file is a repository of nothing.
+        match std::fs::create_dir(folder_git_dir.join("info")) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(e).context("making the folder's .git/info")
+            }
+            _ => {}
+        }
         let staged = folder_git_dir.join("info/exclude.taste-new");
         std::fs::write(&staged, &merged)?;
         std::fs::rename(&staged, &folder_file).context("writing the folder's .git/info/exclude")?;
@@ -2653,6 +2997,20 @@ fn snapshot_in_checkout_avoiding(
     Ok(())
 }
 
+/// `drop_stale_locks GITDIR`: the locks a git stopped with the machine left.
+macro_rules! stale_locks_fn {
+    () => {
+        r#"# A lock older than this machine's last start has no git behind it, and
+# every git after would refuse for it, for good.
+drop_stale_locks() {
+  while read -r word booted; do [ "$word" != btime ] || break; done </proc/stat
+  find "$1" -maxdepth 1 -name '*.lock' ! -newermt "@$booted" -exec rm -f {} +
+  find "$1/refs" -name '*.lock' ! -newermt "@$booted" -exec rm -f {} +
+}
+"#
+    };
+}
+
 /// What the sync's scripts in the checkout share: how Personal's own
 /// uncommitted changes are set aside and put back.
 macro_rules! set_aside_fns {
@@ -2667,6 +3025,39 @@ named() { git rev-parse -q --verify "$1" || { [ "$?" = 1 ] && echo none; }; }
 # and the folder's then reverted to match; the next look finds this, and
 # puts them back first ([`LOOK_SCRIPT`]).
 aside="$(git rev-parse --git-dir)/taste-set-aside"
+# Whether the script that wrote the mark $1, its pid the last word there,
+# is running yet: $2 is the name it is run by.
+still_at() {
+  by=$(sed 's/.* //' "$1") || return 1
+  [ -n "$by" ] && [ -r "/proc/$by/cmdline" ] && tr '\0' ' ' <"/proc/$by/cmdline" | grep -q "$2"
+}
+# The submodules staged here and in no commit, against the tree $1: noted
+# before the index is set to another commit's, and put back over it. A
+# file's bytes stay in the files whatever the index says; a pointer is
+# nowhere else, and dropped, the clone stood as a repository nothing
+# recorded, which neither side then gave the other (seed 1001350).
+keep_staged() {
+  git diff-index --cached --raw -z --no-abbrev --no-renames --diff-filter=A "$1" >"$aside.added"
+  : >"$aside.adding"
+  while IFS= read -r -d '' meta && IFS= read -r -d '' p; do
+    case "$meta" in ":000000 160000 "*) ;; *) continue ;; esac
+    oid=${meta#:* * * }
+    printf '%s\0%s\0' "${oid%% *}" "$p" >>"$aside.adding"
+  done <"$aside.added"
+  rm -f "$aside.added"
+  [ -s "$aside.adding" ] || { rm -f "$aside.adding"; return 0; }
+  echo "by $$" >"$aside.linking"
+  mv "$aside.adding" "$aside.links"
+}
+restage() {
+  [ -e "$aside.links" ] || return 0
+  while IFS= read -r -d '' oid && IFS= read -r -d '' p; do
+    [ -e "$p/.git" ] || continue
+    have=$(git --literal-pathspecs ls-files -- "$p") || return 1
+    [ -n "$have" ] || git update-index --add --cacheinfo "160000,$oid,$p" || return 1
+  done <"$aside.links"
+  rm -f "$aside.links" "$aside.linking"
+}
 # A file removed, and the directories that removing it emptied: git sees
 # no empty directory, so a snapshot does not either, and one left behind
 # stood where the folder's file of that name was to go (the sync's
@@ -2679,20 +3070,69 @@ remove() {
   d=$(dirname -- "$1")
   [ "$d" = . ] || rmdir -p --ignore-fail-on-non-empty -- "$d" 2>/dev/null || true
 }
+# The object a file or a link is, as it stands; `none` for a directory, and
+# for nothing.
+bytes_at() {
+  if [ -L "$1" ]; then readlink -n -- "$1" | git hash-object --stdin
+  elif [ -f "$1" ]; then git hash-object --no-filters -- "$1"
+  else echo none; fi
+}
 # A path a stash could not settle, back to its commit. Asked of the tree,
 # never of the object: the commit a submodule's entry names is not in this
 # repository, so "does HEAD have it" read as no, the submodule's directory
 # was removed, and that failing ended the script with the branch moved and
 # the rest of the stash's conflicts left in the files (2026-12-24). One
 # path git will not put back, said on stderr, does not keep the next; and
-# a git that could not say is not one that said "HEAD has none".
+# a git that could not say is not one that said "HEAD has none". With
+# `gone`, only a path HEAD has none of, and with `there`, only one it has.
 put_back() {
   entry=$(git --literal-pathspecs ls-tree HEAD -- "$1") || return 1
-  case "$entry" in
-    '') remove "$1" ;;
-    160000*) ;;
-    *) git --literal-pathspecs checkout -q HEAD -- "$1" || return 1 ;;
+  case "$2/$entry" in
+    gone/) remove "$1" ;;
+    gone/*|there/|there/160000*) ;;
+    there/*)
+      # A directory with someone's files in it stands where HEAD's file
+      # was: theirs, and not this script's to write over.
+      if [ -d "$1" ] && [ ! -L "$1" ] && ! rmdir -- "$1" 2>/dev/null; then return 0; fi
+      git --literal-pathspecs checkout -q HEAD -- "$1" || return 1 ;;
   esac
+}
+# The conflicted paths, into $1: those that stand as git left them, which is
+# gone, as one of the sides, or as the two merged with its markers in. Any
+# other is an edit made since the pop, by an agent that worked on while the
+# script was stopped, and it stays: put back with the rest, it was held
+# nowhere (seed 8181). Labels are left out of the comparison, since a pop's
+# name the paths, and so are the ends of lines, which a checkout may change.
+unmarked() { sed -E 's/\r$//; s/^(<{7,}|\|{7,}|>{7,}) .*/\1/' | git hash-object --stdin; }
+conflicts() {
+  git diff -z --name-only --diff-filter=U >"$aside.unmerged" || return 1
+  : >"$1"
+  while IFS= read -r -d '' p; do
+    as_left=0 base= ours= theirs=
+    here=$(bytes_at "$p") || return 1
+    [ "$here" != none ] || as_left=1
+    git --literal-pathspecs ls-files -u -- "$p" >"$aside.stages" || return 1
+    while read -r mode oid stage rest; do
+      [ "$oid" != "$here" ] || as_left=1
+      case "$stage" in 1) base=$oid ;; 2) ours=$oid ;; 3) theirs=$oid ;; esac
+    done <"$aside.stages"
+    if [ "$as_left" = 0 ] && [ -n "$ours" ] && [ -n "$theirs" ] && [ ! -L "$p" ]; then
+      [ -n "$base" ] || base=$(git hash-object -w -t blob --stdin </dev/null) || return 1
+      size=$(git check-attr conflict-marker-size -- "$p") || return 1
+      size=${size##*: }
+      case "$size" in ''|*[!0-9]*) size=7 ;; esac
+      # Its exit is how many conflicts there are, up to 127, and 255 for
+      # what it will not merge, which the pop left as one of the sides.
+      git merge-file -p --object-id --marker-size="$size" -L a -L b -L c \
+        "$ours" "$base" "$theirs" >"$aside.merged" && merges=0 || merges=$?
+      [ "$merges" -lt 128 ] || [ "$merges" = 255 ] || return 1
+      merged=$(unmarked <"$aside.merged") || return 1
+      now=$(unmarked <"$p") || return 1
+      [ "$merges" = 255 ] || [ "$merged" != "$now" ] || as_left=1
+    fi
+    [ "$as_left" = 0 ] || printf '%s\0' "$p" >>"$1"
+  done <"$aside.unmerged"
+  rm -f "$aside.unmerged" "$aside.stages" "$aside.merged"
 }
 # Every taste-ide-sync stash whose every file, as stashed, is the file as
 # some commit since the stash's base has it: work that reached history, so
@@ -2709,30 +3149,29 @@ prune_superseded() {
     fi
     i=$((i - 1))
   done
+  rm -f "$aside.held"
 }
 superseded() {
   s="$1"; base="$2"
   # Each list and each answer asked for on its own: read off a pipe, a git
   # that failed was a stash with nothing in it, which was then dropped.
-  held=$(git diff --name-only "$s^1" "$s") || return 1
+  git diff -z --name-only --no-renames "$s^1" "$s" >"$aside.held" || return 1
   new=$(named "$s^3") || return 1
   if [ "$new" != none ]; then
-    more=$(git ls-tree -r --name-only "$s^3") || return 1
-    held=$(printf '%s\n%s' "$held" "$more")
+    git ls-tree -r -z --name-only "$s^3" >>"$aside.held" || return 1
   fi
-  printf '%s\n' "$held" | while IFS= read -r p; do
-    [ -n "$p" ] || continue
+  while IFS= read -r -d '' p; do
     want=none
-    [ "$new" = none ] || want=$(named "$s^3:$p") || exit 1
-    [ "$want" != none ] || want=$(named "$s:$p") || exit 1
-    commits=$(git rev-list "$base..HEAD" -- "$p") || exit 1
+    [ "$new" = none ] || want=$(named "$s^3:$p") || return 1
+    [ "$want" != none ] || want=$(named "$s:$p") || return 1
+    commits=$(git --literal-pathspecs rev-list "$base..HEAD" -- "$p") || return 1
     found=0
     for c in $commits; do
-      got=$(named "$c:$p") || exit 1
+      got=$(named "$c:$p") || return 1
       if [ "$got" = "$want" ]; then found=1; break; fi
     done
-    [ "$found" = 1 ] || exit 1
-  done
+    [ "$found" = 1 ] || return 1
+  done <"$aside.held"
 }
 # The changes `$aside` says were set aside, back in the files; `kept=1`
 # when they do not apply over what is there now, the files clean of them
@@ -2748,12 +3187,11 @@ take_back() {
   # which git will not restore over.
   new=$(named 'stash@{0}^3')
   if [ "$kept" = 0 ] && [ "$new" != none ]; then
-    git ls-tree -r --name-only 'stash@{0}^3' >"$aside.new"
-    while IFS= read -r p; do
+    git ls-tree -r -z --name-only 'stash@{0}^3' >"$aside.new" || exit 1
+    while IFS= read -r -d '' p; do
       if [ -e "$p" ] || [ -L "$p" ]; then
-        want=$(named "stash@{0}^3:$p")
-        here=other
-        if [ -f "$p" ] && [ ! -L "$p" ]; then here=$(git hash-object --no-filters -- "$p"); fi
+        want=$(named "stash@{0}^3:$p") || exit 1
+        here=$(bytes_at "$p") || exit 1
         if [ "$here" = "$want" ]; then remove "$p"; else kept=1; fi
       fi
     done <"$aside.new"
@@ -2772,22 +3210,32 @@ take_back() {
     # a `reset --hard` here reverted every tracked file, among them one the
     # agent had just edited — after the stash, before the pop — which no
     # stash or commit held (TLC, docs/models/SyncGit.tla, 2026-10-12).
-    conflicted=$(git diff --name-only --diff-filter=U)
-    touched=$(git diff --name-only 'stash@{0}^1' 'stash@{0}')
+    # A conflicted path may be one neither the stash nor any commit has:
+    # where a file met a directory git writes the file beside it, as
+    # `a~Stashed changes`, which stood in the files and went to the folder
+    # (seed 1000100). NUL-ended throughout, since git quotes a name with a
+    # quote or a letter past ASCII in it, and a name quoted is no path: such
+    # a file kept its conflict markers, and they went to the folder.
+    conflicts "$aside.back" || exit 1
+    git diff -z --name-only --no-renames 'stash@{0}^1' 'stash@{0}' >"$aside.touched" || exit 1
+    left=0
+    while IFS= read -r -d '' p; do
+      want=$(named "stash@{0}:$p") || { left=1; continue; }
+      here=$(bytes_at "$p") || { left=1; continue; }
+      [ "$here" != "$want" ] || printf '%s\0' "$p" >>"$aside.back"
+    done <"$aside.touched"
+    # What HEAD has none of goes first: a file of HEAD's may be a directory
+    # until then.
+    while IFS= read -r -d '' p; do
+      put_back "$p" gone || left=1
+    done <"$aside.back"
+    while IFS= read -r -d '' p; do
+      put_back "$p" there || left=1
+    done <"$aside.back"
     # The index last, and only once every path is back: until then it says
     # which are conflicted, which the next pass takes from here.
-    printf '%s\n' "$touched" | {
-      left=0
-      while IFS= read -r p; do
-        [ -n "$p" ] || continue
-        want=$(named "stash@{0}:$p") || { left=1; continue; }
-        if [ -f "$p" ] && [ ! -L "$p" ]; then here=$(git hash-object --no-filters -- "$p") || here=unread; else here=none; fi
-        if printf '%s\n' "$conflicted" | grep -qxF -- "$p" || [ "$here" = "$want" ]; then
-          put_back "$p" || left=1
-        fi
-      done
-      exit "$left"
-    }
+    [ "$left" = 0 ] || exit 1
+    rm -f "$aside.back" "$aside.touched"
     git reset -q
     # Untracked files likewise: only what the failed pop itself put back,
     # each exactly as the stash holds it. A `git clean` here removed every
@@ -2795,14 +3243,17 @@ take_back() {
     # stash was made, and no longer once the commits it moved to changed the
     # rules (the sync's simulation, 2026-10-12).
     if [ "$new" != none ]; then
-      untracked=$(git ls-tree -r --name-only 'stash@{0}^3')
-      printf '%s\n' "$untracked" | while IFS= read -r p; do
-        if [ -f "$p" ] && [ ! -L "$p" ]; then
-          here=$(git hash-object --no-filters -- "$p") || exit 1
-          want=$(named "stash@{0}^3:$p") || exit 1
-          [ "$here" != "$want" ] || remove "$p"
-        fi
-      done
+      git ls-tree -r -z --name-only 'stash@{0}^3' >"$aside.new" || exit 1
+      while IFS= read -r -d '' p; do
+        here=$(bytes_at "$p") || exit 1
+        want=$(named "stash@{0}^3:$p") || exit 1
+        [ "$here" != "$want" ] || remove "$p"
+        # Or the commit moved to has a file of that name, which it was
+        # taken out for: back, or it reads as one the checkout deleted, and
+        # the next pass deletes the folder's.
+        [ -e "$p" ] || [ -L "$p" ] || put_back "$p" there || exit 1
+      done <"$aside.new"
+      rm -f "$aside.new"
     fi
   fi
   rm -f "$aside"
@@ -2830,13 +3281,24 @@ take_back() {
 /// and `sub <ok|there|none> <path>` — `ok` what [`SUBMODULE_SCRIPT`]'s
 /// check calls there and whole (the index's pointer, a `.git`, a HEAD, and
 /// neither a shallow nor a partial clone, which the check completes),
-/// `there` the `.git` alone. A failure says itself on stderr and exits non-zero:
+/// `there` the `.git` alone — and before the rest, `win unfinished`, alone,
+/// for a folder's win stopped partway ([`FOLDER_WINS_SCRIPT`]), and `agreed
+/// before` where the two have ([`AGREED_MARK`]). A failure says itself on stderr and exits non-zero:
 /// 3 the snapshot, 4 the pin.
 const LOOK_SCRIPT: &str = concat!(
     "set -u\n",
+    stale_locks_fn!(),
     set_aside_fns!(),
     r#"snap="$1"; mode="$2"; shift 2
 gd=$(git rev-parse --absolute-git-dir) || exit 1
+if [ -e "$gd/taste-folder-wins" ]; then
+  if still_at "$gd/taste-folder-wins" taste-folder-wins; then
+    echo "the folder is still being given to it" >&2; exit 1
+  fi
+  echo "win unfinished"; exit 0
+fi
+drop_stale_locks "$gd"
+[ ! -e "$gd/taste-agreed" ] || echo "agreed before"
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
   if [ -e "$gd/$1" ]; then echo "busy $1"; exit 0; fi
   shift
@@ -2848,7 +3310,7 @@ done
 # it — is left to finish.
 if [ -e "$aside" ]; then
   read -r before by <"$aside" || { before=none; by=; }
-  if [ -n "$by" ] && [ -r "/proc/$by/cmdline" ] && tr '\0' ' ' <"/proc/$by/cmdline" | grep -q taste-sync; then
+  if still_at "$aside" taste-sync; then
     echo "the last sync into it is still finishing" >&2; exit 1
   fi
   (
@@ -2862,6 +3324,12 @@ if [ -e "$aside" ]; then
     esac
   )
   [ "$?" = 0 ] || { echo "its own changes, set aside by a sync that was stopped, could not be put back" >&2; exit 1; }
+fi
+if [ -e "$aside.links" ]; then
+  if still_at "$aside.linking" taste-sync; then
+    echo "the last sync into it is still finishing" >&2; exit 1
+  fi
+  restage || { echo "a submodule staged there could not be staged again" >&2; exit 1; }
 fi
 out=$(sh -c "$snap") || exit 3
 echo "snapshot $out"
@@ -2888,6 +3356,53 @@ for p in "$@"; do
 done
 "#
 );
+
+/// Why a pass stops for `crate::replaced` to take over.
+const MADE_AGAIN: &str =
+    "this folder's repository was made again, with none of Personal's history in it";
+
+/// Personal's HEAD, on a branch with no commit, put on `branch`, whose copy
+/// there, `given`, goes first. `false`, with nothing done, where it has been
+/// at a commit: a branch an agent began with no history of its own on
+/// purpose (`git switch --orphan`), which git's record of where HEAD has
+/// been tells from a repository nothing was ever committed in.
+fn put_unborn_on(
+    files: &Files,
+    path: &Path,
+    branch: &str,
+    given: Option<taste_git::Oid>,
+) -> Result<bool> {
+    const SCRIPT: &str = r#"set -eu
+at=$(git rev-parse -q --verify HEAD) || [ "$?" = 1 ]
+[ -z "$at" ] || { echo stays; exit 0; }
+if git reflog exists HEAD; then echo stays; exit 0; else [ "$?" = 1 ]; fi
+[ -z "$2" ] || git update-ref -d "refs/heads/$1" "$2"
+git symbolic-ref HEAD "refs/heads/$1"
+"#;
+    let given = given.map(|oid| oid.to_string()).unwrap_or_default();
+    let argv = ["sh", "-c", SCRIPT, "taste-unborn", branch, &given].map(String::from);
+    let out = files.exec(path, &argv)?;
+    if !out.success() {
+        bail!("putting Personal on {branch}: {}", out.stderr_utf8().trim());
+    }
+    Ok(out.stdout_utf8().trim() != "stays")
+}
+
+/// In Personal's git directory once the two have agreed: a folder with no
+/// archive of that agreement is a repository made since
+/// (`replaced::made_again`).
+pub(crate) const AGREED_MARK: &str = "taste-agreed";
+
+/// [`AGREED_MARK`] made in the checkout at `path`, from within it, so one
+/// taken out meanwhile is not made again by it.
+fn mark_agreed(files: &Files, path: &Path) -> Result<()> {
+    let script = format!("[ -e .git ] && : >\"$(git rev-parse --absolute-git-dir)/{AGREED_MARK}\"");
+    let out = files.exec(path, &["sh".into(), "-c".into(), script])?;
+    if !out.success() {
+        bail!("{}", out.stderr_utf8().trim());
+    }
+    Ok(())
+}
 
 thread_local! {
     /// Set while [`focusing`] runs: the paths in the folder its pass is for.
@@ -3151,6 +3666,11 @@ pub(crate) fn full_passes<T>(f: impl FnOnce() -> T) -> T {
 /// What [`LOOK_SCRIPT`] saw of a checkout.
 #[derive(Debug, Default, Clone)]
 struct Look {
+    /// The folder's win was stopped partway there ([`FOLDER_WINS_SCRIPT`]);
+    /// nothing else was looked at.
+    half_won: bool,
+    /// The two have agreed before ([`AGREED_MARK`]).
+    agreed: bool,
     /// The operation git is partway through there.
     busy: Option<&'static str>,
     head: Option<taste_git::mirror::Head>,
@@ -3167,6 +3687,27 @@ struct Look {
 }
 
 impl Look {
+    /// Where Personal's `name` is, when it has a branch of that name.
+    fn branch(&self, name: &str) -> Result<Option<taste_git::Oid>> {
+        let full = format!("refs/heads/{name}");
+        self.refs
+            .iter()
+            .find(|(name, _)| *name == full)
+            .map(|(_, oid)| taste_git::Oid::parse(oid))
+            .transpose()
+    }
+
+    /// Whether Personal is on a branch with no commit.
+    fn head_unborn(&self) -> bool {
+        match &self.head {
+            Some(taste_git::mirror::Head::Branch(branch)) => {
+                let full = format!("refs/heads/{branch}");
+                !self.refs.iter().any(|(name, _)| *name == full)
+            }
+            _ => false,
+        }
+    }
+
     /// The refspecs a pass fetches, the pin's among them when Personal's
     /// HEAD is detached: one fetch, where the pin once had one of its own.
     fn refspecs(detached: bool) -> Vec<String> {
@@ -3283,6 +3824,8 @@ fn look_in_checkout(
                 look.head_line = rest.to_string();
             }
             "snapshot" => look.snapshot = rest.to_string(),
+            "win" => look.half_won = true,
+            "agreed" => look.agreed = true,
             "ref" => {
                 if let Some((oid, name)) = rest.split_once(' ') {
                     look.refs.push((name.to_string(), oid.to_string()));
@@ -3305,7 +3848,7 @@ fn look_in_checkout(
 
 /// Personal's snapshot, from where the fetch put it to where the mirror
 /// reads it; every other snapshot the checkout holds stays where it landed.
-fn adopt_snapshot(git: &taste_git::GitWorkspace) -> Result<()> {
+pub(crate) fn adopt_snapshot(git: &taste_git::GitWorkspace) -> Result<()> {
     let name = taste_git::snapshot_ref("primary");
     let fetched = format!("{VM_SNAPSHOT_NAMESPACE}primary");
     if let Some(oid) = git.read_ref(&fetched)? {
@@ -3343,6 +3886,32 @@ fn adopt_tags(git: &taste_git::GitWorkspace) -> Result<()> {
     Ok(())
 }
 
+/// The commit the folder is detached at, where following Personal to `to`
+/// would leave it with nothing but the reflog to find it by: the user's own,
+/// made since the two last agreed, and on no branch, tag, or remote's branch,
+/// nor in what the folder would follow to.
+fn commit_on_no_branch(
+    git: &taste_git::GitWorkspace,
+    to: &taste_git::mirror::Head,
+) -> Result<Option<taste_git::Oid>> {
+    use taste_git::mirror::Head;
+    let Some(at @ Head::Commit(here)) = git.standing()?.head else {
+        return Ok(None);
+    };
+    if at == *to || git.mirror_recorded_head()?.as_ref() == Some(&at) {
+        return Ok(None);
+    }
+    let to = match to {
+        Head::Commit(oid) => Some(*oid),
+        Head::Branch(branch) => git.read_ref(&format!("{VM_BRANCH_NAMESPACE}{branch}"))?,
+    };
+    let (here_hex, to) = (here.to_string(), to.map(|oid| oid.to_string()));
+    let mut args = vec!["rev-list", "-n1", &here_hex, "--not"];
+    args.extend(["--branches", "--tags", "--remotes"]);
+    args.extend(to.as_deref());
+    Ok((!git.git().text(&args)?.is_empty()).then_some(here))
+}
+
 /// The mirror step of [`sync_primary_peer_with`]: one pass both ways
 /// (`taste_git::mirror`, docs/SYNC.md), the folder onto the checkout's
 /// `branch` and the checkout's changes, the folder's own into the checkout
@@ -3365,6 +3934,17 @@ fn mirror_into_folder(
         on_send,
         transfers,
     };
+    if let Some(commit) = commit_on_no_branch(git, head)? {
+        sync.note.get_or_insert_with(|| {
+            format!(
+                "this folder is at {}, which no branch has, and Personal on {}; git switch -c \
+                 <name> keeps it on one, and the folder follows",
+                Head::Commit(commit).describe(),
+                head.describe()
+            )
+        });
+        return Ok(());
+    }
     let folder = git.workdir().to_path_buf();
     let room = move |bytes: u64| room_for(&folder, bytes, "bringing the checkout's changes in");
     let branch = match head {
@@ -3661,10 +4241,16 @@ rm -rf -- "$incoming" "$ops"
 "#;
 
 /// The checkout's side of [`push_ahead_into_checkout`], run in the
-/// checkout with `$1` the staging ref, `$2` the branch, `$3` the folder's
+/// checkout with `$1` the staging ref, `$2` the branch, empty for a detached
+/// HEAD, `$3` the folder's
 /// working-tree id (empty when it could not be read), and `$4` — for a
 /// branch the folder REWROTE, a rebase or an amend — the tip both sides
-/// last agreed on, which the checkout's branch must still be at. Exits 0
+/// last agreed on, which the checkout's branch must still be at. `$5` is
+/// what Personal is taken off, where the folder moved to another branch or
+/// commit and Personal follows: its uncommitted work comes along, as commits
+/// arriving bring it along, since the folder's own came along when it moved.
+/// Refused over it, the two stood apart for as long as anything was
+/// uncommitted. Exits 0
 /// moved, 4 moved with the checkout's own changes kept in a stash,
 /// anything else refused with the reason on stderr.
 const SYNC_SCRIPT: &str = concat!(
@@ -3672,8 +4258,14 @@ const SYNC_SCRIPT: &str = concat!(
     set_aside_fns!(),
     r#"staging="$1"
 branch="$2"
+# Empty for a detached HEAD, which moves as a branch does.
+ref="refs/heads/$branch"
+[ -n "$branch" ] || { ref=HEAD; branch="detached HEAD"; }
 folder_tree="$3"
 expected="$4"
+# What Personal is to be taken off, for a folder that moved to another branch
+# or commit: a branch's name, or the commit its HEAD is detached at.
+off="$5"
 cleanup() { git update-ref -d "$staging" 2>/dev/null || true; }
 # The checkout's branch with no commit yet: the folder's first arrives
 # whole, as the folder takes Personal's (`adopt_first_commit`) — the index
@@ -3682,32 +4274,61 @@ cleanup() { git update-ref -d "$staging" 2>/dev/null || true; }
 # Moving the branch alone would read every file the commit has and the
 # checkout lacks as one the checkout deleted, so it is moved last.
 at=$(git symbolic-ref --short -q HEAD) || [ "$?" = 1 ]
-tip=$(named "refs/heads/$branch")
-if [ "$tip" = none ]; then
+[ -n "$at" ] || at="detached HEAD"
+tip=$(named "$ref")
+if [ -n "$off" ]; then
+  expected=$(git rev-parse --verify HEAD)
+  if [ "$off" != "$at" ] && { [ "$at" != "detached HEAD" ] || [ "$off" != "$expected" ]; }; then
+    cleanup; echo "Personal has moved off $off since it last agreed with the folder" >&2; exit 2
+  fi
+  if [ "$ref" != HEAD ] && [ "$tip" != none ] && ! git merge-base --is-ancestor "$ref" "$staging"; then
+    cleanup; echo "Personal's $branch has commits the folder's does not" >&2; exit 2
+  fi
+elif [ "$tip" = none ]; then
   if [ "$at" = "$branch" ]; then
+    empty=$(git hash-object -t tree --stdin </dev/null)
+    keep_staged "$empty"
+    trap 'rc=$?; restage || rc=1; exit "$rc"' EXIT
     git read-tree "$staging"
     gone="$aside.gone"
-    git ls-files -z --deleted >"$gone"
+    git ls-files -z --deleted >"$gone.all"
+    # Nor one whose directory is a file of the checkout's own: git would
+    # stop there, and with it every sync after.
+    while IFS= read -r -d '' p; do
+      d=$p
+      while case "$d" in */*) ;; *) false ;; esac; do
+        d=${d%/*}
+        if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then continue 2; fi
+      done
+      printf '%s\0' "$p"
+    done <"$gone.all" >"$gone"
     git checkout-index -q -z --stdin <"$gone"
-    rm -f "$gone"
+    rm -f "$gone" "$gone.all"
   fi
-  git update-ref "refs/heads/$branch" "$staging" ""
+  git update-ref "$ref" "$staging" ""
   cleanup; exit 0
-fi
-if [ -n "$expected" ]; then
+elif [ -n "$expected" ]; then
   # A rewrite is taken only from where the two last agreed: a checkout that
   # has moved since holds work of its own, and this would drop it.
   if [ "$tip" != "$expected" ]; then
     cleanup; echo "the checkout's $branch has moved since it last agreed with the folder" >&2; exit 2
   fi
-elif ! git merge-base --is-ancestor "refs/heads/$branch" "$staging"; then
+elif ! git merge-base --is-ancestor "$ref" "$staging"; then
   cleanup; echo "the checkout's $branch is not behind the folder's" >&2; exit 2
 fi
-if [ "$at" != "$branch" ]; then
-  if [ -n "$expected" ]; then git update-ref "refs/heads/$branch" "$staging" "$expected"
-  else git update-ref "refs/heads/$branch" "$staging"; fi
+# HEAD, and the branch it is on, to where the folder is, the files as they are.
+land() {
+  if [ -z "$off" ]; then git update-ref "$ref" "$staging"
+  elif [ "$ref" = HEAD ]; then git update-ref --no-deref HEAD "$staging"
+  else git update-ref "$ref" "$staging"; git symbolic-ref HEAD "$ref"; fi
+}
+if [ -z "$off" ] && [ "$at" != "$branch" ]; then
+  if [ -n "$expected" ]; then git update-ref "$ref" "$staging" "$expected"
+  else git update-ref "$ref" "$staging"; fi
   cleanup; exit 0
 fi
+keep_staged HEAD
+trap 'rc=$?; restage || rc=1; exit "$rc"' EXIT
 unmerged=$(git ls-files -u)
 if [ -n "$unmerged" ]; then
   merging=$(named MERGE_HEAD)
@@ -3718,10 +4339,10 @@ if [ -n "$unmerged" ]; then
     # alone, since their markers are git's and every other path may hold
     # someone's edit (a reset --hard here took those too; see the cleanup
     # below).
-    conflicted=$(git diff --name-only --diff-filter=U)
-    printf '%s\n' "$conflicted" | while IFS= read -r p; do
-      [ -z "$p" ] || put_back "$p" || exit 1
-    done
+    conflicts "$aside.back"
+    while IFS= read -r -d '' p; do put_back "$p" gone || exit 1; done <"$aside.back"
+    while IFS= read -r -d '' p; do put_back "$p" there || exit 1; done <"$aside.back"
+    rm -f "$aside.back"
     git reset -q
   else
     cleanup
@@ -3736,10 +4357,11 @@ fi
 if [ -n "$folder_tree" ]; then
   index=$(mktemp "$(git rev-parse --git-dir)/taste-sync-index.XXXXXX")
   GIT_INDEX_FILE="$index" git read-tree HEAD
-  GIT_INDEX_FILE="$index" git add -A
+  (export GIT_INDEX_FILE="$index"; add_all git)
   mine=$(GIT_INDEX_FILE="$index" git write-tree)
   rm -f "$index"
   if [ "$mine" = "$folder_tree" ] && { [ -n "$expected" ] || git merge-base --is-ancestor HEAD "$staging"; }; then
+    [ -z "$off" ] || land
     git reset -q "$staging"
     cleanup
     prune_superseded
@@ -3766,22 +4388,22 @@ fi
 # defaults count one expendable: a fast-forward overwrote, and a hard reset
 # deleted, an ignored file wherever the folder's commit had a tracked one,
 # and that version existed nowhere else (the sync's simulation, 2026-10-12).
-# So the fast-forward is told not to, and the rewrite goes through read-tree,
-# which refuses untracked and ignored files alike; a refusal names the file,
-# and the user moves it.
+# So both are told not to; a refusal names the file, and the user moves it.
+# The rewrite went through read-tree, which was said here to refuse and does
+# not (seed 2000014). `-C` moves the branch only once the files have.
 if [ -n "$expected" ]; then
-  if ! git read-tree -m -u HEAD "$staging"; then
+  if [ "$ref" = HEAD ]; then set -- --detach "$staging"; else set -- --no-track -C "$branch" "$staging"; fi
+  if ! git switch -q --no-overwrite-ignore "$@"; then
     cleanup; [ "$stashed" = 0 ] || take_back
-    echo "the checkout would not move to the folder's rewritten $branch" >&2; exit 3
+    echo "the checkout would not move to the folder's $branch" >&2; exit 3
   fi
-  git update-ref "refs/heads/$branch" "$staging"
 elif ! git merge --ff-only --no-overwrite-ignore -q "$staging"; then
   cleanup; [ "$stashed" = 0 ] || take_back
   echo "the checkout would not fast-forward to the folder's $branch" >&2; exit 3
 fi
 # Moved: whatever fails from here on, the folder's commits are in, and the
 # reason is said as that (4), never as a checkout that would not take them.
-trap 'rc=$?; [ "$rc" = 0 ] || exit 4' EXIT
+trap 'rc=$?; restage || rc=1; [ "$rc" = 0 ] || exit 4' EXIT
 cleanup
 [ "$stashed" = 0 ] || take_back
 if [ "$stashed" = 1 ] && [ "$kept" = 1 ]; then
@@ -3797,69 +4419,11 @@ prune_superseded
 "#
 );
 
-/// The checkout's side of [`switch_checkout`], run in the checkout with
-/// `$1` the staging ref holding the folder's branch, `$2` that branch, and
-/// `$3` the branch the two last agreed on, which the checkout must still be
-/// on. Personal's own uncommitted changes, or its own commits on the branch
-/// it is switching to, are work this would drop: refused, with the reason.
-const SWITCH_SCRIPT: &str = r#"set -e
-named() { git rev-parse -q --verify "$1" || { [ "$?" = 1 ] && echo none; }; }
-staging="$1"
-branch="$2"
-from="$3"
-cleanup() { git update-ref -d "$staging" 2>/dev/null || true; }
-# Where Personal stands, as the folder records it: a branch's name, or the
-# commit its HEAD is detached at.
-here=$(git symbolic-ref --short -q HEAD || git rev-parse -q --verify HEAD)
-if [ "$here" != "$from" ]; then
-  cleanup; echo "Personal has moved off $from since it last agreed with the folder" >&2; exit 2
-fi
-# A submodule's own working tree is not the parent's uncommitted work: it
-# is synced as a pair of its own, and a switch carries it as git switch
-# does in the folder. Counting it held Personal on its branch for as long
-# as a submodule had an edit in it, whatever the folder did (2026-10-14).
-if ! git diff --quiet --ignore-submodules=dirty \
-  || ! git diff --cached --quiet --ignore-submodules=dirty; then
-  cleanup; echo "Personal has uncommitted changes on $from" >&2; exit 3
-fi
-# Not a branch: the folder is detached at the commit, and so is Personal.
-if [ -z "$branch" ]; then
-  if ! git switch -q --no-overwrite-ignore --detach "$staging" 2>&1; then
-    cleanup; exit 5
-  fi
-  cleanup; exit 0
-fi
-tip=$(named "refs/heads/$branch")
-if [ "$tip" != none ]; then
-  if ! git merge-base --is-ancestor "refs/heads/$branch" "$staging"; then
-    cleanup; echo "Personal's $branch has commits the folder's does not" >&2; exit 4
-  fi
-fi
-git update-ref "refs/heads/$branch" "$staging"
-# Not over an ignored file of Personal's own, which git would count
-# expendable (see SYNC_SCRIPT).
-if ! git switch -q --no-overwrite-ignore "$branch" 2>&1; then
-  cleanup; exit 5
-fi
-cleanup
-"#;
-
-/// Move Personal's checkout to `to`, where the folder is, from `from`,
-/// where the two last agreed — as `git checkout <commit-ish>` would: onto
-/// the folder's branch, its commits first, or detached at the folder's
-/// commit. Refused rather than forced over work Personal has of its own
-/// ([`SWITCH_SCRIPT`]).
-fn switch_checkout(
-    peer: &Path,
-    vm: &Vm,
-    keys: &Keys,
-    files: &Files,
-    path: &Path,
-    to: &taste_git::mirror::Head,
-    from: &taste_git::mirror::Head,
-) -> Result<()> {
+/// What Personal is given to stand where the folder does: the ref it arrives
+/// as, the commit it is, and its branch, empty for a detached HEAD.
+fn staged_as(to: &taste_git::mirror::Head) -> (String, String, String) {
     use taste_git::mirror::Head;
-    let (staging, source, branch) = match to {
+    match to {
         Head::Branch(branch) => (
             format!("{PEER_STAGING}/{branch}"),
             format!("refs/heads/{branch}"),
@@ -3870,33 +4434,7 @@ fn switch_checkout(
             oid.to_string(),
             String::new(),
         ),
-    };
-    push_to_guest(peer, vm, keys, path, &[&format!("+{source}:{staging}")])?;
-    let out = files
-        .exec(
-            path,
-            &[
-                "sh".into(),
-                "-c".into(),
-                SWITCH_SCRIPT.to_string(),
-                "taste-switch".into(),
-                staging,
-                branch,
-                from.commitish(),
-            ],
-        )
-        .with_context(|| format!("moving Personal to {} in VM {}", to.describe(), vm.domain))?;
-    if !out.success() {
-        let stderr = out.stderr_utf8();
-        let stdout = out.stdout_utf8();
-        let reason = if stderr.trim().is_empty() {
-            stdout
-        } else {
-            stderr
-        };
-        bail!("{}", reason.trim());
     }
-    Ok(())
 }
 
 /// The tree the folder's working files come to — tracked and untracked,
@@ -3912,16 +4450,19 @@ const FOLDER_WINS_STAGING: &str = "refs/taste/folder-wins";
 /// Whether Personal already is the folder: on the same branch (or the same
 /// detached commit), at the same tip, with the same working tree. Exit 0
 /// when it is, 1 when it is not, 2 when it could not be read. Arguments: the branch (empty for a
-/// detached folder), the tip, and the folder's working-tree id.
+/// detached folder), the tip, and the folder's working-tree id. Run with
+/// [`taste_git::snapshot::ADD_ALL_FN`] before it.
 const SAME_AS_FOLDER_SCRIPT: &str = r#"set -u
 branch="$1"; tip="$2"; tree="$3"
+# A win stopped partway may leave the files alike and the rest not done.
+gd=$(git rev-parse --git-dir) || exit 2
+[ ! -e "$gd/taste-folder-wins" ] || exit 1
 here=$(git symbolic-ref -q HEAD) || [ "$?" = 1 ] || exit 2
 [ "$here" = "${branch:+refs/heads/$branch}" ] || exit 1
 at=$(git rev-parse -q --verify HEAD) || [ "$?" = 1 ] || exit 2
 [ "$at" = "$tip" ] || exit 1
-index=$(mktemp "$(git rev-parse --git-dir)/taste-same-index.XXXXXX") || exit 2
-mine=$(GIT_INDEX_FILE="$index" git read-tree HEAD && GIT_INDEX_FILE="$index" git add -A \
-  && GIT_INDEX_FILE="$index" git write-tree) || { rm -f "$index"; exit 2; }
+index=$(mktemp "$gd/taste-same-index.XXXXXX") || exit 2
+mine=$(export GIT_INDEX_FILE="$index"; git read-tree HEAD && add_all git >&2 && git write-tree) || { rm -f "$index"; exit 2; }
 rm -f "$index"
 [ "$mine" = "$tree" ]
 "#;
@@ -3932,15 +4473,35 @@ rm -f "$index"
 /// folder does not have is deleted — and HEAD, the index, and the files
 /// go to the folder's branch (`$1`, or the detached commit `$2` when that
 /// is empty), with untracked files the folder's ignore rules do not keep
-/// removed. What Personal's HEAD was is kept at `$3`. A merge, rebase, or
-/// pick under way is the folder's to replace too. Nothing at all unless
-/// Personal's HEAD is still `$4` and its working tree's tree `$5`, what
-/// its window's close saw: then it exits 3. Run with
-/// `disposable::WORKTREE_TREE_FN` before it.
-const FOLDER_WINS_SCRIPT: &str = r#"set -eu
-named() { git rev-parse -q --verify "$1" || { [ "$?" = 1 ] && echo none; }; }
-branch="$1"; tip="$2"; kept="$3"; head="$4"; tree="$5"
+/// removed, and then the folder's uncommitted work, the snapshot `$6`
+/// names, put back over them by the script `$7` (both empty for a folder
+/// with none). A merge, rebase, or pick under way is the folder's to
+/// replace too. Nothing at all unless Personal's HEAD is still `$4` and its
+/// working tree's tree `$5`, what its window's close saw: then it exits 3.
+///
+/// What Personal was is kept under `$3` first: its HEAD, its working tree,
+/// each branch that goes or is moved, and each file it ignored that goes
+/// with the rest: where the folder has one, which git would write over
+/// without a word, or where the folder does not ignore it.
+///
+/// **Stopped anywhere, it is begun again.** It marks what it is about to do
+/// (`taste-folder-wins`, with its pid) before it touches anything and takes
+/// the mark away last; until then a pass reads nothing off Personal, and
+/// makes the win again, held to nothing, since Personal is no longer what
+/// any close saw. Read as Personal's own, a tree the win had checked out
+/// and not yet put the folder's uncommitted work over said the agent had
+/// undone that work, and the folder's was undone to match.
+///
+/// Run with `disposable::worktree_tree_fn` before it.
+const FOLDER_WINS_SCRIPT: &str = concat!(
+    "set -eu\n",
+    stale_locks_fn!(),
+    r#"named() { git rev-parse -q --verify "$1" || { [ "$?" = 1 ] && echo none; }; }
+branch="$1"; tip="$2"; kept="$3"; head="$4"; tree="$5"; snapshot="$6"; restore="$7"
 staged="refs/taste/folder-wins/heads"
+gitdir=$(git rev-parse --absolute-git-dir)
+drop_stale_locks "$gitdir"
+mark="$gitdir/taste-folder-wins"
 # Only over Personal as its window's close saw it, checked as the win is
 # made: what ran on after the close — an agent in its turn — and changed
 # it keeps it, and the staged branches go (`disposable::Seen`).
@@ -3948,46 +4509,136 @@ staged="refs/taste/folder-wins/heads"
 # it, and is tried again.
 here=$(worktree_tree .) || { echo "Personal's files could not be read" >&2; exit 1; }
 old=$(named HEAD)
-if [ "$old" != "$head" ] || [ "$here" != "$tree" ]; then
-  git for-each-ref --format='%(refname)' refs/taste/folder-wins | while IFS= read -r ref; do
-    git update-ref -d "$ref"
-  done
+if [ ! -e "$mark" ] && { [ "$old" != "$head" ] || [ "$here" != "$tree" ]; }; then
+  git for-each-ref --format='%(refname)' refs/taste/folder-wins >"$mark.refs"
+  while IFS= read -r ref; do git update-ref -d "$ref"; done <"$mark.refs"
+  rm -f "$mark.refs"
   exit 3
 fi
-git update-ref "$kept" "$old"
-gitdir=$(git rev-parse --git-dir)
-rm -rf "$gitdir/rebase-merge" "$gitdir/rebase-apply"
+[ "$old" = none ] || git update-ref "$kept/HEAD" "$old"
+git update-ref "$kept/files" "$here"
+# The files it ignores that the folder's are about to go over: in the
+# folder's tree, not in Personal's, and there.
+: >"$mark.over"
+for of in "$tip" $snapshot; do
+  git diff-tree -r -z --name-only --no-renames --diff-filter=A "$here" "$of^{tree}" >"$mark.new"
+  xargs -0 -r sh -c 'for f; do if [ -f "$f" ] || [ -L "$f" ]; then printf "%s\0" "$f"; fi; done' sh \
+    <"$mark.new" >>"$mark.over"
+done
+if [ -s "$mark.over" ]; then
+  rm -f "$mark.index"
+  GIT_INDEX_FILE="$mark.index" git update-index --add -z --stdin <"$mark.over"
+  over=$(GIT_INDEX_FILE="$mark.index" git write-tree)
+  git update-ref "$kept/ignored" "$over"
+fi
+rm -f "$mark.over" "$mark.new" "$mark.index"
+git for-each-ref --format='%(refname:strip=2)' refs/heads >"$mark.heads"
+while IFS= read -r b; do
+  case "$b" in agents/*) continue ;; esac
+  was=$(named "refs/heads/$b")
+  given=$(named "$staged/$b")
+  [ "$was" = "$given" ] || git update-ref "$kept/heads/$b" "$was"
+done <"$mark.heads"
+
+echo "$kept $$" >"$mark"
+rm -rf "$gitdir/rebase-merge" "$gitdir/rebase-apply" "$gitdir/sequencer"
 rm -f "$gitdir/MERGE_HEAD" "$gitdir/MERGE_MSG" "$gitdir/CHERRY_PICK_HEAD" "$gitdir/REVERT_HEAD"
 if [ -n "$branch" ]; then
   git checkout -q -f -B "$branch" "$staged/$branch"
 else
   git checkout -q -f --detach "$tip"
 fi
+# What is untracked here goes, less what the folder ignores: by the rules
+# the folder has now, uncommitted ones and all, or a rule not yet committed
+# would have what it covers deleted. A file goes that Personal's own rules
+# ignored and the folder's do not, which no look at Personal has seen: kept.
+if [ -n "$snapshot" ]; then
+  git diff-tree -r -z --name-only --no-renames "$tip" "$snapshot" >"$mark.new"
+  while IFS= read -r -d '' p; do
+    case "$p" in .gitignore|*/.gitignore) ;; *) continue ;; esac
+    if git cat-file -e "$snapshot:$p" 2>/dev/null; then
+      mkdir -p -- "$(dirname -- "$p")" 2>/dev/null && git show "$snapshot:$p" >"$p" || :
+    else rm -f -- "$p"; fi
+  done <"$mark.new"
+fi
+: >"$mark.over"
+# Personal's own rules files first, and again for each one that uncovers
+# another: left until the rest had been listed, one hid what it covers from
+# that list, and went itself in the clean, and what it had covered went to
+# the folder as a new file.
+while :; do
+  git ls-files -o -z --exclude-standard -- ':(glob)**/.gitignore' >"$mark.new"
+  more=
+  while IFS= read -r -d '' p; do
+    if [ -n "$snapshot" ] && git cat-file -e "$snapshot:$p" 2>/dev/null; then continue; fi
+    GIT_INDEX_FILE="$mark.pinned" git update-index --add -- "$p"
+    rm -f -- "$p"
+    more=1
+  done <"$mark.new"
+  [ -n "$more" ] || break
+done
+git ls-files -o -z --exclude-standard >"$mark.new"
+xargs -0 -r sh -c 'for f; do if [ -f "$f" ] || [ -L "$f" ]; then printf "%s\0" "$f"; fi; done' sh \
+  <"$mark.new" >"$mark.over"
+if [ -s "$mark.over" ] || [ -e "$mark.pinned" ]; then
+  rm -f "$mark.index"
+  [ ! -e "$mark.pinned" ] || cp -p "$mark.pinned" "$mark.index"
+  GIT_INDEX_FILE="$mark.index" git update-index --add -z --stdin <"$mark.over"
+  over=$(GIT_INDEX_FILE="$mark.index" git write-tree)
+  git update-ref "$kept/untracked" "$over"
+fi
+rm -f "$mark.over" "$mark.new" "$mark.index" "$mark.pinned"
 git clean -q -fd
-heads=$(git for-each-ref --format='%(refname:strip=2)' refs/heads)
-printf '%s\n' "$heads" | while IFS= read -r b; do
-  [ -n "$b" ] || continue
+while IFS= read -r b; do
   case "$b" in agents/*) continue ;; esac
-  [ "$b" = "$branch" ] && continue
-  given=$(named "$staged/$b") || exit 1
+  [ "$b" != "$branch" ] || continue
+  given=$(named "$staged/$b")
   if [ "$given" != none ]; then
     git update-ref "refs/heads/$b" "$given"
   else
     git update-ref -d "refs/heads/$b"
   fi
-done
-given=$(git for-each-ref --format='%(refname)' "$staged")
-printf '%s\n' "$given" | while IFS= read -r ref; do
-  [ -n "$ref" ] || continue
+done <"$mark.heads"
+[ -z "$restore" ] || sh -c "$restore" >/dev/null
+git for-each-ref --format='%(refname)' "$staged" >"$mark.refs"
+while IFS= read -r ref; do
   b=${ref#"$staged/"}
-  have=$(named "refs/heads/$b") || exit 1
+  have=$(named "refs/heads/$b")
   [ "$have" != none ] || git update-ref "refs/heads/$b" "$ref"
-  git update-ref -d "$ref"
-done
-"#;
+done <"$mark.refs"
+while IFS= read -r ref; do git update-ref -d "$ref"; done <"$mark.refs"
+# Last, so a win stopped anywhere before it is made again whole, and what
+# the two agree on recorded with it.
+rm -f "$mark.refs" "$mark.heads" "$mark"
+"#
+);
+
+/// The folder's win a clean return is owed (`disposable::returned_clean`),
+/// made; `None` when none is owed, or Personal already was the folder. One
+/// that fails is owed still, and every pass asks for it first.
+pub fn make_the_win_owed(
+    peer: &Path,
+    vm: &Vm,
+    keys: &Keys,
+    files: &Files,
+    path: &Path,
+    say: Say,
+) -> Result<Option<String>> {
+    // A submodule's pass is not Personal's.
+    if peer != vm.workspace_root {
+        return Ok(None);
+    }
+    let Some(seen) = crate::disposable::returned_clean(&vm.domain) else {
+        return Ok(None);
+    };
+    let done = give_checkout_the_folder(peer, vm, keys, files, path, &seen, say)
+        .context("making Personal this folder's")?;
+    crate::disposable::settle_clean_return(&vm.domain);
+    Ok(done)
+}
 
 /// The folder, as it is now, made Personal's: what a VM still marked
-/// finds on its return (`disposable::take_clean_return`), shut down since
+/// finds on its return (`disposable::returned_clean`), shut down since
 /// or met still running. Its window's close found nothing on it this
 /// machine lacked, so everything that differs now was done on this side,
 /// after: a history rewritten, a fresh clone, a branch switched, files
@@ -4001,7 +4652,7 @@ done
 ///
 /// The branches, the checked-out one and its commit, and the working copy
 /// — less what is ignored, which is the checkout's own build output and
-/// stays. Personal's old tip is kept at `refs/taste/kept/before-folder-*`.
+/// stays. What Personal was is kept under `refs/taste/kept/before-folder-*`.
 /// `None` when Personal already is the folder, or the folder has no commit
 /// to give; otherwise what was done, in words.
 pub fn give_checkout_the_folder(
@@ -4020,7 +4671,7 @@ pub fn give_checkout_the_folder(
     // push nothing into Personal's: it takes its place, whichever side a
     // later look would say was replaced, since this one's close found
     // Personal holding nothing the folder lacked.
-    if let Some(apart) = crate::replaced::apart(peer, files, path)? {
+    if let Some(apart) = crate::replaced::formats_apart(peer, files, path)? {
         return crate::replaced::take_the_folders(peer, vm, keys, files, path, &apart, say)
             .map(Some);
     }
@@ -4052,7 +4703,8 @@ pub fn give_checkout_the_folder(
         files.exec(path, &argv)
     };
     let tip_hex = tip.to_string();
-    let same = run(SAME_AS_FOLDER_SCRIPT, &[&branch, &tip_hex, &tree])?;
+    let same = format!("{}{SAME_AS_FOLDER_SCRIPT}", taste_git::snapshot::ADD_ALL_FN);
+    let same = run(&same, &[&branch, &tip_hex, &tree])?;
     match same.status {
         0 => return Ok(None),
         1 => {}
@@ -4064,13 +4716,11 @@ pub fn give_checkout_the_folder(
     let snapshot_ref =
         taste_git::snapshot_ref(taste_core::environment::EnvironmentId::primary().as_str());
     let dirty = !git.status()?.is_empty();
+    // Pinned whether or not the folder has one to put in its place: the
+    // next pass's fetch replaces it, and it may hold a version of a file
+    // the two had not settled between them, which is nowhere else here.
+    keep_last_snapshot(&git)?;
     if dirty {
-        if let Some(previous) = git.read_ref(&snapshot_ref)? {
-            git.set_ref(
-                &format!("refs/taste/kept/snapshot/primary-{}", now_secs()),
-                previous,
-            )?;
-        }
         git.snapshot_worktree(&snapshot_ref)?;
     }
     let heads = format!("+refs/heads/*:{FOLDER_WINS_STAGING}/heads/*");
@@ -4084,12 +4734,28 @@ pub fn give_checkout_the_folder(
         refspecs.push(&snapshot);
     }
     push_to_guest(peer, vm, keys, path, &refspecs)?;
-    let kept = format!("refs/taste/kept/before-folder-{}", now_secs());
+    let kept = format!("refs/taste/kept/before-folder-{}", kept_stamp());
     let script = format!(
         "{}{FOLDER_WINS_SCRIPT}",
-        crate::disposable::WORKTREE_TREE_FN
+        crate::disposable::worktree_tree_fn()
     );
-    let applied = run(&script, &[&branch, &tip_hex, &kept, &seen.head, &seen.tree])?;
+    let (snapshot, restore) = if dirty {
+        (
+            snapshot_ref.as_str(),
+            // Over whatever the win leaves showing: a submodule with edits
+            // of its own is a change to git, and not one the folder's files
+            // go over.
+            taste_git::snapshot::restore_script(&snapshot_ref, false)?,
+        )
+    } else {
+        ("", String::new())
+    };
+    let applied = run(
+        &script,
+        &[
+            &branch, &tip_hex, &kept, &seen.head, &seen.tree, snapshot, &restore,
+        ],
+    )?;
     let _ = files.exec(
         path,
         &[
@@ -4123,19 +4789,26 @@ pub fn give_checkout_the_folder(
             git.delete_ref(&name)?;
         }
     }
-    if dirty {
-        let restore = taste_git::snapshot::restore_script(&snapshot_ref, true)?;
-        let restored = files.exec(path, &["sh".into(), "-c".into(), restore])?;
-        if !restored.success() {
-            bail!(
-                "putting the folder's uncommitted work in Personal: {}",
-                restored.stderr_utf8().trim()
-            );
-        }
+    // And the snapshot last fetched, of a Personal that is no more: kept
+    // above, and not the last word on Personal's files from here on.
+    let fetched = format!("{VM_SNAPSHOT_NAMESPACE}primary");
+    if git.read_ref(&fetched)?.is_some() {
+        git.delete_ref(&fetched)?;
     }
+    // What was given is what the two agree on, so an edit made here since
+    // it was taken goes to Personal as any edit does; judged by what they
+    // had agreed on before, a file the win gave and the user then changed
+    // had changed on both sides, and was asked about.
+    let given = if dirty {
+        git.read_ref(&snapshot_ref)?.unwrap_or(tip)
+    } else {
+        tip
+    };
+    git.record_given(given, &head)
+        .context("recording what Personal was given")?;
     Ok(Some(format!(
         "Personal was made this folder's — {} at {}{} — since the VM was marked as holding \
-         nothing this folder lacks; its old tip is kept at {kept}",
+         nothing this folder lacks; what it was is kept under {kept}",
         head.describe(),
         &tip_hex[..tip_hex.len().min(8)],
         if dirty {
@@ -4146,11 +4819,42 @@ pub fn give_checkout_the_folder(
     )))
 }
 
-/// What the folder's repository remembers of a checkout whose repository
-/// has been exchanged for its own (`crate::replaced`), let go: the refs a
-/// fetch of the old one left, and what was last pushed to it, which a push
-/// it refused had marked as not to be tried again.
+/// What the folder's repository remembers of a checkout that is gone — its
+/// repository exchanged for the folder's own (`crate::replaced`), or its VM
+/// made anew — let go: the refs a fetch of the old one left, what was last
+/// pushed to it, which a push it refused had marked as not to be tried
+/// again, and the mark that says nothing has changed. A commit of the old
+/// one's that no branch here has is kept first, under `refs/taste/kept`:
+/// the two had diverged, and the ref about to go is all that holds it.
 pub(crate) fn forget_checkout(peer: &Path, git: &taste_git::GitWorkspace) -> Result<()> {
+    let mut held = git.refs_under(VM_BRANCH_NAMESPACE)?;
+    held.retain(|(name, _)| !name[VM_BRANCH_NAMESPACE.len()..].starts_with("agents/"));
+    if let Some(at) = git.read_ref(VM_HEAD)? {
+        held.push((format!("{VM_BRANCH_NAMESPACE}HEAD"), at));
+    }
+    let mut kept = None;
+    for (name, oid) in held {
+        let only_there = git.git().text(&[
+            "rev-list",
+            "-n1",
+            oid.as_str(),
+            "--not",
+            "--branches",
+            "--glob=refs/taste/kept/*",
+        ])?;
+        if !only_there.is_empty() {
+            let kept =
+                kept.get_or_insert_with(|| format!("refs/taste/kept/placed-{}", kept_stamp()));
+            git.set_ref(
+                &format!("{kept}/{}", &name[VM_BRANCH_NAMESPACE.len()..]),
+                oid,
+            )?;
+        }
+    }
+    if git.read_ref(VM_HEAD)?.is_some() {
+        git.delete_ref(VM_HEAD)?;
+    }
+    set_quiet_mark(git, None);
     for namespace in [VM_BRANCH_NAMESPACE, VM_TAG_NAMESPACE, VM_SNAPSHOT_NAMESPACE] {
         for (name, _) in git.refs_under(namespace)? {
             git.delete_ref(&name)?;
@@ -4160,6 +4864,34 @@ pub(crate) fn forget_checkout(peer: &Path, git: &taste_git::GitWorkspace) -> Res
         let _ = std::fs::remove_file(mark);
     }
     Ok(())
+}
+
+/// Personal's last snapshot in the folder's repository `git`, kept under
+/// `refs/taste/kept/snapshot` before something else takes its place, unless
+/// it is there already, or the folder's own files are what it holds. The
+/// last is the one last fetched: a pass that failed between its fetch and
+/// its mirror had not taken it up, and the VM, whose work was all here, was
+/// cleared (the sync's simulation, seed 1001530).
+pub(crate) fn keep_last_snapshot(git: &taste_git::GitWorkspace) -> Result<()> {
+    adopt_snapshot(git)?;
+    const KEPT: &str = "refs/taste/kept/snapshot/";
+    let Some(last) = git.read_ref(&taste_git::snapshot_ref("primary"))? else {
+        return Ok(());
+    };
+    if git.refs_under(KEPT)?.iter().any(|(_, oid)| *oid == last) || git.files_are(last)? {
+        return Ok(());
+    }
+    git.set_ref(&format!("{KEPT}primary-{}", kept_stamp()), last)
+}
+
+/// The time, for the name of something kept: a second of its own for each,
+/// so two kept in one second are two.
+pub(crate) fn kept_stamp() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    use std::sync::atomic::Ordering::SeqCst;
+    let now = now_secs();
+    LAST.try_update(SeqCst, SeqCst, |last| Some(now.max(last + 1)))
+        .map_or(now, |last| now.max(last + 1))
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -4180,30 +4912,29 @@ fn working_tree_id(peer: &Path) -> Result<Option<String>> {
             .map(|d| d.as_nanos())
             .unwrap_or_default()
     ));
-    let git = |args: &[&str]| -> Result<String> {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(peer)
-            .args(args)
-            .env("GIT_INDEX_FILE", &index)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .context("running git")?;
-        if !out.status.success() {
-            bail!(
-                "git {}: {}",
-                args[0],
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    let tree = git(&["read-tree", "HEAD"])
-        .and_then(|_| git(&["add", "-A"]))
-        .and_then(|_| git(&["write-tree"]));
+    // The checkout's own way of it, so the same files are the same tree.
+    let script = format!(
+        "{}git read-tree HEAD && add_all git >&2 && git write-tree",
+        taste_git::snapshot::ADD_ALL_FN
+    );
+    let out = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .current_dir(peer)
+        .env("GIT_INDEX_FILE", &index)
+        .stdin(std::process::Stdio::null())
+        .output();
     let _ = std::fs::remove_file(&index);
-    tree.map(Some)
-        .with_context(|| format!("reading {}'s files", peer.display()))
+    let out = out.with_context(|| format!("reading {}'s files", peer.display()))?;
+    if !out.status.success() {
+        bail!(
+            "reading {}'s files: {}",
+            peer.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(Some(
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+    ))
 }
 
 /// Bring the checkout in the VM up to the folder's `branch`, which is
@@ -4239,13 +4970,20 @@ fn working_tree_id(peer: &Path) -> Result<Option<String>> {
 /// paths with no such stash, or a merge in progress — is refused by name,
 /// with what to do. A branch that is not a fast-forward is left alone, an
 /// error.
+/// [`SYNC_SCRIPT`] with what it is run with.
+fn sync_script() -> String {
+    format!("{}{SYNC_SCRIPT}", taste_git::snapshot::ADD_ALL_FN)
+}
+
 /// What a branch arriving in the checkout brings with it: the folder's
 /// working-tree id, for the move that keeps the checkout's files, and —
-/// for a branch the folder rewrote — the tip the two last agreed on.
+/// for a branch the folder rewrote — the tip the two last agreed on; or,
+/// where the folder moved to another branch or commit, what Personal is on.
 #[derive(Clone, Copy, Default)]
 struct Arrival<'a> {
     folder_tree: Option<&'a str>,
     rewrite_from: Option<&'a str>,
+    off: Option<&'a taste_git::mirror::Head>,
 }
 
 fn push_ahead_into_checkout(
@@ -4254,22 +4992,18 @@ fn push_ahead_into_checkout(
     keys: &Keys,
     files: &Files,
     path: &Path,
-    branch: &str,
+    to: &taste_git::mirror::Head,
     arrival: Arrival,
 ) -> Result<Option<String>> {
+    use taste_git::mirror::Head;
     let Arrival {
         folder_tree,
         rewrite_from,
+        off,
     } = arrival;
-    let staging = format!("{PEER_STAGING}/{branch}");
-    push_to_guest(
-        peer,
-        vm,
-        keys,
-        path,
-        &[&format!("+refs/heads/{branch}:{staging}")],
-    )?;
-    let script = SYNC_SCRIPT.to_string();
+    let (staging, source, branch) = staged_as(to);
+    push_to_guest(peer, vm, keys, path, &[&format!("+{source}:{staging}")])?;
+    let script = sync_script();
     let out = files
         .exec(
             path,
@@ -4281,12 +5015,13 @@ fn push_ahead_into_checkout(
                 script,
                 "taste-sync".into(),
                 staging.clone(),
-                branch.to_string(),
+                branch,
                 folder_tree.unwrap_or_default().to_string(),
                 rewrite_from.unwrap_or_default().to_string(),
+                off.map(Head::commitish).unwrap_or_default(),
             ],
         )
-        .with_context(|| format!("fast-forwarding {branch} in VM {}", vm.domain))?;
+        .with_context(|| format!("moving Personal to {} in VM {}", to.describe(), vm.domain))?;
     match out.status {
         0 => Ok(None),
         4 => Ok(Some(out.stderr_utf8().trim().to_string())),
@@ -4457,21 +5192,20 @@ mod tests {
         std::fs::write(personal.join("build/out"), "built\n").unwrap();
 
         let tree = git(&folder, &["rev-parse", "HEAD^{tree}"]);
-        assert!(
-            !sh(&personal, SAME_AS_FOLDER_SCRIPT, &["main", &tip, &tree])
-                .status
-                .success()
-        );
+        let same = format!("{}{SAME_AS_FOLDER_SCRIPT}", taste_git::snapshot::ADD_ALL_FN);
+        assert!(!sh(&personal, &same, &["main", &tip, &tree])
+            .status
+            .success());
 
         // What the close's look saw of Personal, as it records it.
         let wins = format!(
             "{}{FOLDER_WINS_SCRIPT}",
-            crate::disposable::WORKTREE_TREE_FN
+            crate::disposable::worktree_tree_fn()
         );
         let seen_tree = |personal: &Path| {
             let out = sh(
                 personal,
-                &format!("{}worktree_tree .", crate::disposable::WORKTREE_TREE_FN),
+                &format!("{}worktree_tree .", crate::disposable::worktree_tree_fn()),
                 &[],
             );
             String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -4502,7 +5236,15 @@ mod tests {
         let refused = sh(
             &personal,
             &wins,
-            &["main", &tip, "refs/taste/kept/before-folder-0", &old, &seen],
+            &[
+                "main",
+                &tip,
+                "refs/taste/kept/before-folder-0",
+                &old,
+                &seen,
+                "",
+                "",
+            ],
         );
         assert_eq!(refused.status.code(), Some(3));
         assert_eq!(git(&personal, &["rev-parse", "main"]), committed);
@@ -4515,13 +5257,22 @@ mod tests {
         // Back to as the close saw it, for the win.
         git(&personal, &["reset", "-q", "--hard", &old]);
         git(&personal, &["stash", "pop", "-q"]);
-        assert_eq!(seen_tree(&personal), seen);
+        let again = seen_tree(&personal);
+        assert_eq!(again, seen, "{}", git(&personal, &["diff", &seen, &again]));
 
         push();
         let applied = sh(
             &personal,
             &wins,
-            &["main", &tip, "refs/taste/kept/before-folder-1", &old, &seen],
+            &[
+                "main",
+                &tip,
+                "refs/taste/kept/before-folder-1",
+                &old,
+                &seen,
+                "",
+                "",
+            ],
         );
         assert!(
             applied.status.success(),
@@ -4533,7 +5284,27 @@ mod tests {
         assert_eq!(git(&personal, &["rev-parse", "main"]), tip);
         assert_eq!(git(&personal, &["rev-parse", "feature"]), tip);
         assert_eq!(
-            git(&personal, &["rev-parse", "refs/taste/kept/before-folder-1"]),
+            git(
+                &personal,
+                &["rev-parse", "refs/taste/kept/before-folder-1/HEAD"]
+            ),
+            old
+        );
+        assert_eq!(
+            git(
+                &personal,
+                &["show", "refs/taste/kept/before-folder-1/files:scratch.txt"]
+            ),
+            "untracked"
+        );
+        assert_eq!(
+            git(
+                &personal,
+                &[
+                    "rev-parse",
+                    "refs/taste/kept/before-folder-1/heads/old-only"
+                ]
+            ),
             old
         );
         let branches = git(&personal, &["branch", "--format=%(refname:short)"]);
@@ -4551,7 +5322,7 @@ mod tests {
         assert!(!personal.join("scratch.txt").exists());
         assert!(personal.join("build/out").exists(), "ignored output stays");
         assert_eq!(git(&personal, &["status", "--porcelain"]), "");
-        assert!(sh(&personal, SAME_AS_FOLDER_SCRIPT, &["main", &tip, &tree])
+        assert!(sh(&personal, &same, &["main", &tip, &tree])
             .status
             .success());
     }
@@ -4679,7 +5450,7 @@ mod tests {
         }
 
         /// The folder's `branch` fetched into the checkout's staging ref,
-        /// and [`SWITCH_SCRIPT`] run there from `from`; its exit status.
+        /// and Personal taken there off `from`; the script's exit status.
         fn switch(&self, branch: &str, from: &str) -> i32 {
             let folder = self.dir.join("folder").display().to_string();
             let staging = format!("refs/taste/staging/{branch}");
@@ -4688,7 +5459,10 @@ mod tests {
                 &["fetch", "-q", &folder, &format!("+{branch}:{staging}")],
             );
             vm_sh(&self.dir.join("checkout"))
-                .args(["-c", SWITCH_SCRIPT, "taste-switch", &staging, branch, from])
+                .args(["-c", &sync_script(), "taste-sync", &staging, branch])
+                .args(["", "", from])
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
                 .output()
                 .unwrap()
                 .status
@@ -4721,7 +5495,7 @@ mod tests {
             let out = vm_sh(&self.dir.join("checkout"))
                 .args([
                     "-c",
-                    SYNC_SCRIPT,
+                    &sync_script(),
                     "taste-sync",
                     "refs/taste/staging/main",
                     "main",
@@ -5125,6 +5899,82 @@ mod tests {
         assert_eq!(pair.git("checkout", &["status", "--porcelain"]), "");
     }
 
+    /// Personal never at a commit, and on another branch than the folder's,
+    /// is put on the folder's though it was given a copy of it already: the
+    /// commit arrives whole around the files there. A branch begun with no
+    /// history on purpose is left as it is, and that is said.
+    #[test]
+    fn a_personal_never_at_a_commit_takes_the_folders_branch() {
+        let whole = Whole::new("unborn-elsewhere");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        remake(pair, "folder", "sha1", false);
+        pair.write("folder", "a.txt", "started over\n");
+        let checkout = pair.dir.join("checkout");
+        std::fs::remove_dir_all(checkout.join(".git")).unwrap();
+        pair.git("checkout", &["init", "-q", "-b", "topic"]);
+        pair.write("checkout", "a.txt", "started over\n");
+        pair.write("checkout", "mine.txt", "the agent's\n");
+        let git = taste_git::GitWorkspace::discover(&pair.dir.join("folder")).unwrap();
+        git.forget_agreement().unwrap();
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "first");
+        let folder = pair.dir.join("folder").display().to_string();
+        pair.git(
+            "checkout",
+            &["fetch", "-q", &folder, "main:refs/heads/main"],
+        );
+        whole.settle("on one branch");
+        for side in ["folder", "checkout"] {
+            assert_eq!(pair.git(side, &["symbolic-ref", "--short", "HEAD"]), "main");
+            assert_eq!(
+                whole.read(&format!("{side}/mine.txt")).as_deref(),
+                Some("the agent's\n"),
+                "{side}"
+            );
+        }
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "HEAD"]),
+            pair.git("folder", &["rev-parse", "HEAD"])
+        );
+
+        pair.git("checkout", &["switch", "-q", "--orphan", "pages"]);
+        let last = whole.pass("begun on purpose");
+        assert!(last.note.unwrap().contains("Personal is on pages"));
+        assert_eq!(
+            pair.git("checkout", &["symbolic-ref", "--short", "HEAD"]),
+            "pages"
+        );
+    }
+
+    /// A submodule taken out of the folder before anything was recorded of
+    /// what the two hold is taken out of Personal too, and one changed there
+    /// is said.
+    #[test]
+    fn a_submodule_taken_out_before_the_first_record_is_taken_out_there_too() {
+        for changed in [false, true] {
+            let whole = Whole::new(&format!("taken-out-first-{changed}"));
+            let pair = &whole.pair;
+            whole.with_a_submodule();
+            let git = taste_git::GitWorkspace::discover(&pair.dir.join("folder")).unwrap();
+            git.forget_agreement().unwrap();
+            if changed {
+                pair.write("checkout/tpl", "lib.txt", "the agent's\n");
+                pair.git("checkout/tpl", &["add", "-A"]);
+                pair.commit("checkout/tpl", "there");
+            }
+            pair.git("folder", &["rm", "-q", "-f", "tpl"]);
+            let last = whole.settle("taken out");
+            let there = pair.dir.join("checkout/tpl/.git").exists();
+            assert_eq!(there, changed);
+            assert_eq!(
+                last.note
+                    .is_some_and(|n| n.contains("the submodule tpl was taken out here")),
+                changed
+            );
+        }
+    }
+
     /// The folder's win as it is made in the VM, through the files
     /// service: a folder whose history was rewritten since a clean close
     /// takes Personal whole, held to what the close's look saw of it.
@@ -5137,7 +5987,7 @@ mod tests {
         let look = vm_sh(&pair.dir.join("checkout"))
             .args([
                 "-c",
-                &format!("{}worktree_tree .", crate::disposable::WORKTREE_TREE_FN),
+                &format!("{}worktree_tree .", crate::disposable::worktree_tree_fn()),
             ])
             .output()
             .unwrap();
@@ -5172,7 +6022,17 @@ mod tests {
         );
         assert_eq!(whole.read("checkout/a.txt").as_deref(), Some("rewritten\n"));
         assert_eq!(pair.git("checkout", &["status", "--porcelain"]), "?? b.txt");
-        whole.settle("after");
+        // What it gave is what the two agree on: an edit since is the
+        // folder's alone, and no conflict.
+        pair.write("folder", "a.txt", "edited since\n");
+        pair.write("folder", "b.txt", "this too\n");
+        let after = whole.settle("after");
+        assert!(after.conflicts.is_empty(), "{after:?}");
+        assert_eq!(
+            whole.read("checkout/a.txt").as_deref(),
+            Some("edited since\n")
+        );
+        assert_eq!(whole.read("checkout/b.txt").as_deref(), Some("this too\n"));
     }
 
     /// After a clean close, the folder's win over a Personal of the other
@@ -5207,6 +6067,957 @@ mod tests {
             pair.git("folder", &["rev-parse", "HEAD"])
         );
         whole.settle("after");
+    }
+
+    /// What a close's look at Personal records of it, in the VM itself.
+    fn seen_of(pair: &Pair) -> crate::disposable::Seen {
+        let look = vm_sh(&pair.dir.join("checkout"))
+            .arg("-c")
+            .arg(format!(
+                "{}worktree_tree .",
+                crate::disposable::worktree_tree_fn()
+            ))
+            .output()
+            .unwrap();
+        assert!(look.status.success(), "{look:?}");
+        crate::disposable::Seen {
+            head: pair.git("checkout", &["rev-parse", "HEAD"]),
+            tree: String::from_utf8_lossy(&look.stdout).trim().to_string(),
+        }
+    }
+
+    impl Whole {
+        /// The folder's win, over Personal as `seen`.
+        fn win(&self, seen: &crate::disposable::Seen) -> Result<Option<String>> {
+            give_checkout_the_folder(
+                &self.pair.dir.join("folder"),
+                &self.vm,
+                &self.keys,
+                &self.files,
+                &self.pair.dir.join("checkout"),
+                seen,
+                &|_| {},
+            )
+        }
+
+        /// Personal's VM cleared for room, and its checkout placed anew from
+        /// the folder, as the next launch places it.
+        fn place_anew(&self) {
+            std::fs::remove_dir_all(self.pair.dir.join("checkout")).unwrap();
+            crate::registry::seed_primary(
+                &self.pair.dir.join("folder"),
+                &self.vm,
+                &self.keys,
+                &self.files,
+                &self.pair.dir.join("checkout"),
+                &self.pair.dir,
+                &|_| {},
+                &mut |_| {},
+            )
+            .unwrap_or_else(|e| panic!("placing Personal: {e:#}"));
+        }
+
+        /// A submodule `tpl` added in the folder, and on both sides once
+        /// this returns.
+        fn with_a_submodule(&self) {
+            let pair = &self.pair;
+            pair.git(".", &["init", "-q", "-b", "main", "sub"]);
+            pair.write("sub", "lib.txt", "template\n");
+            pair.git("sub", &["add", "-A"]);
+            pair.commit("sub", "the template");
+            let sub = pair.dir.join("sub").display().to_string();
+            pair.git(
+                "folder",
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    &sub,
+                    "tpl",
+                ],
+            );
+            pair.commit("folder", "add the template");
+            self.settle("the submodule");
+            assert_eq!(
+                self.read("checkout/tpl/lib.txt").as_deref(),
+                Some("template\n")
+            );
+        }
+    }
+
+    /// The folder's win stopped at each of its gits in turn, that git
+    /// failing and that git killed with the whole script: made again, it
+    /// ends where one nothing stopped does, and everything only Personal
+    /// had is still in its files or kept under a ref. One stopped between
+    /// the files and the folder's uncommitted work read as the agent having
+    /// undone that work, and undid the folder's to match (2026-12-24).
+    #[test]
+    fn the_folders_win_stopped_at_any_of_its_gits_is_finished_later() {
+        let mounted = std::env::temp_dir().join("taste-sync-win-stops");
+        std::fs::create_dir_all(&mounted).unwrap();
+        let files = Files::Remote(crate::keeper::Keeper::in_a_vm_for_tests(&mounted));
+        // What Personal alone had: its edits, a branch, and files its own
+        // rules ignored, one where the folder has a file and one the folder
+        // does not ignore.
+        const HELD: [&str; 5] = [
+            "agent: edited",
+            "agent: untracked",
+            "agent: on a branch",
+            "agent: ignored, and the folder's too",
+            "agent: ignored here alone",
+        ];
+        let run = |stop: Option<(usize, Stop)>| {
+            let mut whole = Whole::new(&format!(
+                "win-stops/{}",
+                stop.map_or("none".into(), |(n, how)| format!("{n}-{how:?}"))
+            ));
+            whole.files = files.clone();
+            let pair = &whole.pair;
+            whole.settle("agreed");
+            pair.git("checkout", &["switch", "-q", "-c", "only-there"]);
+            pair.write("checkout", "there.txt", "agent: on a branch\n");
+            pair.git("checkout", &["add", "-A"]);
+            pair.commit("checkout", "there");
+            pair.git("checkout", &["switch", "-q", "main"]);
+            pair.write("checkout", ".gitignore", "alone.log\nboth.log\n");
+            pair.write("checkout", "a.txt", "agent: edited\n");
+            pair.write("checkout", "b.txt", "agent: untracked\n");
+            pair.write(
+                "checkout",
+                "both.log",
+                "agent: ignored, and the folder's too\n",
+            );
+            pair.write("checkout", "alone.log", "agent: ignored here alone\n");
+            let seen = seen_of(pair);
+            remake(pair, "folder", "sha1", false);
+            pair.write("folder", "a.txt", "started over\n");
+            pair.write("folder", "both.log", "the folder's\n");
+            pair.git("folder", &["add", "-A"]);
+            pair.commit("folder", "started over");
+            pair.git("folder", &["branch", "feature"]);
+            pair.write("folder", "a.txt", "not committed\n");
+            pair.write("folder", "c.txt", "nor this\n");
+            let mut left = 0;
+            // The script, as the win runs it but for the git that stops.
+            if stop.is_some() || !whole.pair.dir.join("bin").exists() {
+                let git = taste_git::GitWorkspace::discover(&pair.dir.join("folder")).unwrap();
+                let snapshot = taste_git::snapshot_ref("primary");
+                git.snapshot_worktree(&snapshot).unwrap();
+                push_to_guest(
+                    &pair.dir.join("folder"),
+                    &whole.vm,
+                    &whole.keys,
+                    &pair.dir.join("checkout"),
+                    &[
+                        &format!("+refs/heads/*:{FOLDER_WINS_STAGING}/heads/*"),
+                        &format!("+{snapshot}:{snapshot}"),
+                    ],
+                )
+                .unwrap();
+                let bin = pair.dir.join("bin");
+                let count = pair.dir.join("count");
+                std::fs::create_dir_all(&bin).unwrap();
+                crate::sync_sim::a_git_that_stops(&bin.join("git"));
+                let at = stop.map_or(-1, |(n, _)| n as i64);
+                std::fs::write(&count, format!("{at}\n")).unwrap();
+                let wins = format!(
+                    "{}{FOLDER_WINS_SCRIPT}",
+                    crate::disposable::worktree_tree_fn()
+                );
+                let mut sh = crate::keeper::in_the_vm_for_tests("setsid", &pair.dir);
+                sh.current_dir(pair.dir.join("checkout"))
+                    .args(["-w", "sh", "-c", &wins, "taste-folder-wins", "main"])
+                    .arg(pair.git("folder", &["rev-parse", "HEAD"]))
+                    .arg("refs/taste/kept/before-folder-1")
+                    .args([&seen.head, &seen.tree, &snapshot])
+                    .arg(taste_git::snapshot::restore_script(&snapshot, false).unwrap())
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@t")
+                    .env(
+                        "PATH",
+                        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+                    )
+                    .env("TASTE_KILL_COUNT", &count);
+                if stop.is_some_and(|(_, how)| how == Stop::Failed) {
+                    sh.env("TASTE_GIT_FAILS", "1");
+                }
+                let out = sh.output().unwrap();
+                assert!(stop.is_some() || out.status.success(), "{out:?}");
+                left = std::fs::read_to_string(&count)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+            }
+            let worked_on = stop.is_some_and(|(_, how)| how == Stop::KilledAndWorkedOn);
+            if worked_on {
+                pair.write("checkout", "a.txt", "agent: after the stop\n");
+                pair.write("checkout", "new.txt", "agent: after it, too\n");
+            }
+            // Made again, as the next pass makes one that is still owed.
+            let again = whole.win(&seen);
+            if !worked_on {
+                if let Err(e) = &again {
+                    panic!("stopped at {stop:?}, made again: {e:#}");
+                }
+            }
+            let mut all = String::new();
+            for file in std::fs::read_dir(pair.dir.join("checkout")).unwrap() {
+                let file = file.unwrap().path();
+                if worked_on && file.is_file() {
+                    all += &std::fs::read_to_string(file).unwrap();
+                }
+            }
+            for name in pair
+                .git(
+                    "checkout",
+                    // Its branches as well, where the win gave way to an
+                    // agent that worked on.
+                    &[
+                        "for-each-ref",
+                        "--format=%(refname)",
+                        "refs/taste/kept",
+                        if worked_on {
+                            "refs/heads"
+                        } else {
+                            "refs/taste/kept"
+                        },
+                    ],
+                )
+                .lines()
+            {
+                for path in pair
+                    .git("checkout", &["ls-tree", "-r", "--name-only", name])
+                    .lines()
+                {
+                    all += &pair.git("checkout", &["cat-file", "-p", &format!("{name}:{path}")]);
+                    all.push('\n');
+                }
+            }
+            // Its own edit of a.txt, the agent wrote over.
+            let held = HELD.iter().skip(usize::from(worked_on));
+            let after = ["agent: after the stop", "agent: after it, too"];
+            for held in held.chain(after.iter().filter(|_| worked_on)) {
+                assert!(
+                    all.contains(held),
+                    "stopped at {stop:?}, {:?}: {held:?} is gone\n{all}",
+                    again.as_ref().err()
+                );
+            }
+            let checkout = pair.dir.join("checkout");
+            let mut stray: Vec<String> = std::fs::read_dir(checkout.join(".git"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("taste-folder-wins"))
+                .collect();
+            stray.sort();
+            let state = (
+                pair.git("checkout", &["status", "--porcelain"]),
+                pair.git(
+                    "checkout",
+                    &[
+                        "for-each-ref",
+                        "--format=%(refname) %(tree)",
+                        "refs/heads",
+                        FOLDER_WINS_STAGING,
+                    ],
+                ),
+                [
+                    "a.txt",
+                    "b.txt",
+                    "c.txt",
+                    "both.log",
+                    "alone.log",
+                    ".gitignore",
+                ]
+                .map(|f| std::fs::read_to_string(checkout.join(f)).ok()),
+                stray,
+            );
+            if worked_on {
+                return (state, left);
+            }
+            whole.settle(&format!("after one stopped at {stop:?}"));
+            assert_eq!(
+                whole.read("folder/a.txt").as_deref(),
+                Some("not committed\n"),
+                "stopped at {stop:?}"
+            );
+            assert_eq!(whole.read("folder/c.txt").as_deref(), Some("nor this\n"));
+            (state, left)
+        };
+        let (undisturbed, left) = run(None);
+        assert_eq!(undisturbed.2[0].as_deref(), Some("not committed\n"));
+        assert_eq!(undisturbed.2[1], None);
+        assert_eq!(undisturbed.2[3].as_deref(), Some("the folder's\n"));
+        assert_eq!(undisturbed.2[4], None);
+        let gits = (-1 - left) as usize;
+        assert!(gits > 20, "{gits} gits");
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let hows = [Stop::Failed, Stop::Killed, Stop::KilledAndWorkedOn];
+                    if at >= gits * hows.len() {
+                        break;
+                    }
+                    let stop = (at / hows.len(), hows[at % hows.len()]);
+                    let after = run(Some(stop)).0;
+                    if stop.1 != Stop::KilledAndWorkedOn {
+                        assert_eq!(after, undisturbed, "stopped at {stop:?}");
+                    }
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(&mounted);
+    }
+
+    /// A win that fails is owed still, and made by whoever asks next; the
+    /// lock that failed it is a running git's, and one no git can hold, older
+    /// than this machine's start, stops neither the win nor a pass.
+    #[test]
+    fn a_win_that_fails_is_owed_still_and_a_dead_gits_lock_stops_nothing() {
+        let mut whole = Whole::new("win-owed");
+        whole.vm.domain = "test-win-owed".into();
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        crate::disposable::came_back_clean(&whole.vm.domain, seen_of(pair));
+        remake(pair, "folder", "sha1", false);
+        pair.write("folder", "a.txt", "rewritten\n");
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "started over");
+        let owed = || {
+            make_the_win_owed(
+                &pair.dir.join("folder"),
+                &whole.vm,
+                &whole.keys,
+                &whole.files,
+                &pair.dir.join("checkout"),
+                &|_| {},
+            )
+        };
+        let lock = pair.dir.join("checkout/.git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let said = format!("{:#}", owed().unwrap_err());
+        assert!(said.contains("index.lock"), "{said}");
+        assert!(lock.exists(), "a lock a git may hold is left");
+        assert!(crate::disposable::returned_clean(&whole.vm.domain).is_some());
+
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let abandoned = |at: &Path| {
+            let file = std::fs::File::create(at).unwrap();
+            file.set_modified(long_ago).unwrap();
+        };
+        abandoned(&lock);
+        assert!(owed().unwrap().is_some());
+        assert!(!lock.exists());
+        assert!(crate::disposable::returned_clean(&whole.vm.domain).is_none());
+        assert!(owed().unwrap().is_none(), "made once");
+        assert_eq!(whole.read("checkout/a.txt").as_deref(), Some("rewritten\n"));
+
+        abandoned(&lock);
+        abandoned(&pair.dir.join("checkout/.git/refs/heads/main.lock"));
+        pair.write("folder", "a.txt", "and on\n");
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "on");
+        whole.settle("past the locks");
+        assert_eq!(whole.read("checkout/a.txt").as_deref(), Some("and on\n"));
+    }
+
+    /// `.git` deleted and `git init` run again in the same format: no merge
+    /// joins the two histories, so the folder's is the one kept, and
+    /// Personal's is copied to this machine first. A folder cloned again
+    /// shares its history, and is synced as any is.
+    #[test]
+    fn a_folder_made_again_in_the_same_format_gives_personal_the_new_one() {
+        let whole = Whole::new("replaced-same");
+        let pair = &whole.pair;
+        let _ = std::fs::remove_dir_all(taste_core::environment::env_dir(
+            &whole.vm.workspace_root,
+            &taste_core::environment::EnvironmentId::primary(),
+        ));
+        whole.settle("agreed");
+        let old = pair.git("checkout", &["rev-parse", "HEAD"]);
+        pair.write("checkout", "b.txt", "agent: not committed\n");
+        remake(pair, "folder", "sha1", true);
+        let mut said = Vec::new();
+        for n in 0..6 {
+            let pass = whole.pass(&format!("replaced, pass {n}"));
+            said.extend(pass.repaired);
+        }
+        assert!(
+            said.iter()
+                .any(|note| note.starts_with("Your folder's repository was replaced")),
+            "{said:?}"
+        );
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "HEAD"]),
+            pair.git("folder", &["rev-parse", "HEAD"])
+        );
+        let kept = kept_repository(&whole);
+        let git = taste_git::cli::Git::exactly(&kept, None);
+        git.text(&["cat-file", "-e", &old]).unwrap();
+        let files = git.text(&["for-each-ref", "--format=%(refname)"]).unwrap();
+        assert!(
+            files.lines().any(|name| git
+                .text(&["show", &format!("{name}:b.txt")])
+                .is_ok_and(|text| text.trim() == "agent: not committed")),
+            "{files}"
+        );
+
+        // Cloned again, with a commit of its own: no replacement.
+        let from = pair.dir.join("checkout").display().to_string();
+        std::fs::remove_dir_all(pair.dir.join("folder")).unwrap();
+        pair.git(".", &["clone", "-q", &from, "folder"]);
+        pair.write("folder", "c.txt", "the clone's\n");
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "on");
+        whole.settle("cloned again");
+        assert_eq!(
+            whole.read("checkout/c.txt").as_deref(),
+            Some("the clone's\n")
+        );
+        kept_repository(&whole);
+    }
+
+    /// What is kept of a Personal whose history was shallow is all of it:
+    /// a fetch from a shallow repository leaves out, with a warning and an
+    /// exit of 0, every branch it would have to move its own boundary for,
+    /// and the copy was empty while the original went (2026-12-24).
+    #[test]
+    fn a_shallow_personal_is_kept_whole_before_it_is_replaced() {
+        let whole = Whole::new("replaced-shallow");
+        let pair = &whole.pair;
+        let _ = std::fs::remove_dir_all(taste_core::environment::env_dir(
+            &whole.vm.workspace_root,
+            &taste_core::environment::EnvironmentId::primary(),
+        ));
+        for n in 0..3 {
+            pair.write("folder", "a.txt", &format!("{n}\n"));
+            pair.git("folder", &["add", "-A"]);
+            pair.commit("folder", "on");
+        }
+        whole.settle("agreed");
+        std::fs::remove_dir_all(pair.dir.join("checkout")).unwrap();
+        let from = format!("file://{}", pair.dir.join("folder").display());
+        pair.git(".", &["clone", "-q", "--depth=2", &from, "checkout"]);
+        pair.git("checkout", &["switch", "-q", "-c", "work"]);
+        pair.write("checkout", "w.txt", "agent: on a branch\n");
+        pair.git("checkout", &["add", "-A"]);
+        pair.commit("checkout", "work");
+        pair.git("checkout", &["switch", "-q", "main"]);
+        remake(pair, "folder", "sha256", true);
+        whole.settle("replaced");
+        let kept = kept_repository(&whole);
+        let git = taste_git::cli::Git::exactly(&kept, None);
+        assert_eq!(
+            git.text(&["show", "work:w.txt"]).unwrap().trim(),
+            "agent: on a branch"
+        );
+        assert_eq!(git.text(&["show", "main:a.txt"]).unwrap().trim(), "2");
+    }
+
+    /// Personal's `.git` made again by its agent, in the same format, over
+    /// a folder that has made nothing of its own: a rewrite, and followed.
+    #[test]
+    fn a_folder_with_nothing_of_its_own_follows_a_personal_made_again() {
+        let whole = Whole::new("personal-again");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        pair.write("checkout", "a.txt", "agent: started over\n");
+        remake(pair, "checkout", "sha1", true);
+        whole.settle("made again");
+        assert_eq!(
+            pair.git("folder", &["rev-parse", "HEAD"]),
+            pair.git("checkout", &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            whole.read("folder/a.txt").as_deref(),
+            Some("agent: started over\n")
+        );
+    }
+
+    /// A Personal whose history was cut short is one the folder cannot take
+    /// a commit from, and what mends it is said: git leaves the branch out
+    /// of the fetch, and calls that done.
+    #[test]
+    fn a_personal_cut_short_is_said_with_what_mends_it() {
+        let whole = Whole::new("personal-shallow");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        std::fs::remove_dir_all(pair.dir.join("checkout")).unwrap();
+        pair.git(".", &["init", "-q", "-b", "main", "origin"]);
+        for n in 0..3 {
+            pair.write("origin", "a.txt", &format!("{n}\n"));
+            pair.git("origin", &["add", "-A"]);
+            pair.commit("origin", "on");
+        }
+        let origin = format!("file://{}", pair.dir.join("origin").display());
+        pair.git(".", &["clone", "-q", "--depth=1", &origin, "checkout"]);
+        let error = sync_primary_peer_with(
+            &pair.dir.join("folder"),
+            &whole.vm,
+            &whole.keys,
+            &whole.files,
+            &pair.dir.join("checkout"),
+            None,
+            &|_, _, _| {},
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("--unshallow"), "{error:#}");
+        assert_eq!(whole.read("folder/a.txt").as_deref(), Some("one\n"));
+    }
+
+    /// A folder cloned with `--depth` gives Personal its commits, at a
+    /// placement and after: git takes one new shallow boundary a push, and
+    /// refuses the rest.
+    #[test]
+    fn a_shallow_folder_places_and_pushes() {
+        let whole = Whole::new("shallow-folder");
+        let pair = &whole.pair;
+        for n in 0..4 {
+            pair.write("folder", "a.txt", &format!("{n}\n"));
+            pair.git("folder", &["add", "-A"]);
+            pair.commit("folder", "on");
+            if n == 1 {
+                pair.git("folder", &["branch", "other"]);
+            }
+        }
+        pair.git(".", &["clone", "-q", "--bare", "folder", "origin"]);
+        std::fs::remove_dir_all(pair.dir.join("folder")).unwrap();
+        let origin = format!("file://{}", pair.dir.join("origin").display());
+        pair.git(
+            ".",
+            &[
+                "clone",
+                "-q",
+                "--depth=1",
+                "--no-single-branch",
+                &origin,
+                "folder",
+            ],
+        );
+        pair.git("folder", &["branch", "-q", "other", "origin/other"]);
+        whole.place_anew();
+        whole.settle("placed");
+        for branch in ["main", "other"] {
+            assert_eq!(
+                pair.git("checkout", &["rev-parse", branch]),
+                pair.git("folder", &["rev-parse", branch])
+            );
+        }
+        pair.write("folder", "a.txt", "on from there\n");
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "on from there");
+        whole.settle("pushed");
+        assert_eq!(
+            whole.read("checkout/a.txt").as_deref(),
+            Some("on from there\n")
+        );
+        pair.write("checkout", "a.txt", "and back\n");
+        pair.git("checkout", &["add", "-A"]);
+        pair.commit("checkout", "and back");
+        whole.settle("fetched");
+        assert_eq!(whole.read("folder/a.txt").as_deref(), Some("and back\n"));
+    }
+
+    /// A Personal made anew, its VM cleared for room, starts a record of its
+    /// own. Under the old one's, everything the new one was not given read
+    /// as deleted there, and the first pass deleted it from the user's
+    /// folder: an uncommitted file in a submodule, and an ignored file that
+    /// syncs anyway (the sync's simulation, 2026-12-24).
+    #[test]
+    fn nothing_here_is_deleted_for_a_personal_made_anew() {
+        let whole = Whole::new("placed-anew");
+        let pair = &whole.pair;
+        whole.with_a_submodule();
+        pair.write("folder", ".gitignore", "notes/\n");
+        pair.write("folder", ".gitattributes", "notes/** taste-sync\n");
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "the rules");
+        std::fs::create_dir_all(pair.dir.join("folder/notes")).unwrap();
+        pair.write("folder", "notes/n.txt", "ignored, and synced\n");
+        pair.write("folder", "tpl/mine.txt", "in the submodule\n");
+        pair.write("folder", "tpl/lib.txt", "edited in the submodule\n");
+        pair.write("folder", "b.txt", "not committed\n");
+        whole.settle("agreed");
+        let all = [
+            ("notes/n.txt", "ignored, and synced\n"),
+            ("tpl/mine.txt", "in the submodule\n"),
+            ("tpl/lib.txt", "edited in the submodule\n"),
+            ("b.txt", "not committed\n"),
+        ];
+        let both = |when: &str| {
+            for (path, text) in all {
+                for side in ["folder", "checkout"] {
+                    assert_eq!(
+                        whole.read(&format!("{side}/{path}")).as_deref(),
+                        Some(text),
+                        "{side}/{path}, {when}"
+                    );
+                }
+            }
+        };
+        both("agreed");
+        whole.place_anew();
+        whole.settle("placed anew");
+        both("placed anew");
+        // Personal as it was left at a clean close, with the folder's own
+        // uncommitted work gone since: what the user took out stays out.
+        std::fs::remove_file(pair.dir.join("folder/b.txt")).unwrap();
+        whole.settle("taken out");
+        whole.place_anew();
+        whole.settle("placed again");
+        assert_eq!(whole.read("folder/b.txt"), None);
+        assert_eq!(whole.read("checkout/b.txt"), None);
+        assert_eq!(
+            whole.read("folder/tpl/mine.txt").as_deref(),
+            Some("in the submodule\n")
+        );
+    }
+
+    /// A submodule the agent added and committed arrives as git leaves one
+    /// it has not cloned, an empty directory: with none there, the user's
+    /// next `git add -A` took it out of the project.
+    #[test]
+    fn a_submodule_committed_in_personal_is_not_taken_out_by_the_next_commit_here() {
+        let whole = Whole::new("sub-from-there");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        pair.git(".", &["init", "-q", "-b", "main", "sub"]);
+        pair.write("sub", "lib.txt", "template\n");
+        pair.git("sub", &["add", "-A"]);
+        pair.commit("sub", "the template");
+        let sub = pair.dir.join("sub").display().to_string();
+        let allow = ["-c", "protocol.file.allow=always"];
+        let add = [&allow[..], &["submodule", "add", "-q", &sub, "libs/tpl"]].concat();
+        pair.git("checkout", &add);
+        pair.commit("checkout", "add the template");
+        whole.settle("followed");
+        assert!(pair.dir.join("folder/libs/tpl").is_dir());
+        pair.git("folder", &["add", "-A"]);
+        assert_eq!(pair.git("folder", &["status", "--porcelain"]), "");
+    }
+
+    /// A submodule taken out in the folder and not yet committed stays out
+    /// of a Personal placed then, and of one the win makes the folder's.
+    #[test]
+    fn a_submodule_taken_out_here_stays_out_of_what_personal_is_given() {
+        let whole = Whole::new("placed-without");
+        let pair = &whole.pair;
+        whole.with_a_submodule();
+        let seen = seen_of(pair);
+        pair.write("checkout", "tpl/lib.txt", "edited there\n");
+        pair.git("folder", &["rm", "-q", "tpl"]);
+        whole.win(&seen).unwrap();
+        whole.settle("after the win");
+        whole.place_anew();
+        whole.settle("placed");
+        for side in ["folder", "checkout"] {
+            assert_eq!(whole.read(&format!("{side}/tpl/lib.txt")), None, "{side}");
+        }
+        assert!(pair
+            .git("checkout", &["status", "--porcelain"])
+            .contains("D"));
+    }
+
+    /// A folder on no branch is placed at its commit. Its HEAD was taken for
+    /// a branch of that name.
+    #[test]
+    fn a_detached_folder_is_placed_at_its_commit() {
+        let whole = Whole::new("placed-detached");
+        let pair = &whole.pair;
+        pair.git("folder", &["switch", "-q", "--detach"]);
+        pair.write("folder", "a.txt", "on no branch\n");
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "on no branch");
+        whole.place_anew();
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "HEAD"]),
+            pair.git("folder", &["rev-parse", "HEAD"])
+        );
+        assert!(pair
+            .try_git("checkout", &["symbolic-ref", "-q", "HEAD"])
+            .is_none());
+        assert!(pair
+            .try_git(
+                "checkout",
+                &["rev-parse", "-q", "--verify", "refs/heads/HEAD"]
+            )
+            .is_none());
+        whole.settle("placed");
+        assert_eq!(
+            whole.read("folder/a.txt").as_deref(),
+            Some("on no branch\n")
+        );
+    }
+
+    /// A folder with a commit no branch has is not taken off it to follow
+    /// Personal: said, and followed once a branch keeps it.
+    #[test]
+    fn a_commit_on_no_branch_is_not_left_behind() {
+        let whole = Whole::new("on-no-branch");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        pair.git("folder", &["switch", "-q", "--detach"]);
+        pair.write("folder", "own.txt", "the user's\n");
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "on no branch");
+        let own = pair.git("folder", &["rev-parse", "HEAD"]);
+        pair.git("checkout", &["switch", "-q", "-c", "agents-own"]);
+        // With what they agreed on, and without, as a repository made again
+        // leaves it.
+        for agreed in [true, false] {
+            if !agreed {
+                taste_git::GitWorkspace::discover(&pair.dir.join("folder"))
+                    .unwrap()
+                    .forget_agreement()
+                    .unwrap();
+            }
+            let note = whole.pass("apart").note.unwrap_or_default();
+            assert!(note.contains(&own[..7]), "{agreed}: {note}");
+            assert_eq!(pair.git("folder", &["rev-parse", "HEAD"]), own);
+            assert_eq!(
+                whole.read("folder/own.txt").as_deref(),
+                Some("the user's\n")
+            );
+        }
+        pair.git("folder", &["switch", "-q", "-c", "kept"]);
+        whole.settle("kept on a branch");
+        assert_eq!(pair.git("folder", &["rev-parse", "kept"]), own);
+    }
+
+    /// Two detached HEADs are ahead and behind as branches are: Personal
+    /// follows the folder's commits, its uncommitted work with it, and a
+    /// folder that merges what Personal made meanwhile is ahead, not apart.
+    #[test]
+    fn detached_heads_follow_as_branches_do() {
+        let whole = Whole::new("detached-ahead");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        pair.git("folder", &["switch", "-q", "--detach"]);
+        whole.settle("both detached");
+        let commit = |side: &str, name: &str| {
+            pair.write(side, name, name);
+            pair.git(side, &["add", name]);
+            pair.commit(side, name);
+        };
+        let heads = |step: &str| {
+            assert_eq!(
+                pair.git("folder", &["rev-parse", "HEAD"]),
+                pair.git("checkout", &["rev-parse", "HEAD"]),
+                "{step}"
+            );
+            for side in ["folder", "checkout"] {
+                assert!(
+                    pair.try_git(side, &["symbolic-ref", "-q", "HEAD"])
+                        .is_none(),
+                    "{step}: {side}"
+                );
+            }
+        };
+
+        // Uncommitted work in Personal does not hold it where it is.
+        pair.write("checkout", "a.txt", "agent: under way\n");
+        commit("folder", "ahead");
+        whole.settle("the folder ahead");
+        heads("the folder ahead");
+        for side in ["folder", "checkout"] {
+            assert_eq!(
+                whole.read(&format!("{side}/a.txt")).as_deref(),
+                Some("agent: under way\n"),
+                "{side}"
+            );
+        }
+
+        // A commit on each side is said, and neither moves.
+        commit("folder", "mine");
+        commit("checkout", "theirs");
+        let mine = pair.git("folder", &["rev-parse", "HEAD"]);
+        let note = whole.pass("apart").note.unwrap_or_default();
+        assert!(note.contains("move either to where the other is"), "{note}");
+        assert_eq!(pair.git("folder", &["rev-parse", "HEAD"]), mine);
+
+        // Merged here, as it says.
+        pair.git("folder", &["stash", "-q"]);
+        pair.git(
+            "folder",
+            &["merge", "-q", "--no-edit", "refs/taste/vm-head"],
+        );
+        pair.git("folder", &["stash", "pop", "-q"]);
+        whole.settle("merged");
+        heads("merged");
+        assert_eq!(whole.read("checkout/mine").as_deref(), Some("mine"));
+        assert_eq!(whole.read("folder/theirs").as_deref(), Some("theirs"));
+    }
+
+    /// And its last snapshot, fetched by a pass that then failed before it
+    /// took it up: the VM was cleared since all it held was here, and the
+    /// placement let go of the one ref that held it.
+    #[test]
+    fn a_snapshot_fetched_and_not_taken_up_outlives_its_vm() {
+        let whole = Whole::new("placed-snapshot");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        pair.write("folder", "a.txt", "here\n");
+        pair.write("checkout", "a.txt", "agent: there\n");
+        whole.pass("a conflict");
+        pair.write("checkout", "a.txt", "agent: there, and on\n");
+        snapshot_in_checkout(&whole.files, &pair.dir.join("checkout")).unwrap();
+        let checkout = pair.dir.join("checkout").display().to_string();
+        pair.git(
+            "folder",
+            &[
+                "fetch",
+                "-q",
+                &checkout,
+                &format!("+refs/taste/snapshot/*:{VM_SNAPSHOT_NAMESPACE}*"),
+            ],
+        );
+        whole.place_anew();
+        whole.settle("placed");
+        assert_eq!(whole.read("folder/a.txt").as_deref(), Some("here\n"));
+        let kept = pair.git(
+            "folder",
+            &["for-each-ref", "--format=%(refname)", "refs/taste/kept"],
+        );
+        assert!(
+            kept.lines().any(|name| pair
+                .git("folder", &["show", &format!("{name}:a.txt")])
+                .contains("agent: there, and on")),
+            "{kept}"
+        );
+    }
+
+    /// Personal's commits the folder never took, held here only by the ref
+    /// its last fetch left, outlive the Personal that made them.
+    #[test]
+    fn what_only_the_last_personal_had_is_kept_when_one_is_made_anew() {
+        let whole = Whole::new("placed-diverged");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        pair.write("folder", "a.txt", "here\n");
+        pair.git("folder", &["commit", "-q", "-a", "-m", "here"]);
+        pair.write("checkout", "a.txt", "there\n");
+        pair.git("checkout", &["commit", "-q", "-a", "-m", "there"]);
+        let there = pair.git("checkout", &["rev-parse", "HEAD"]);
+        whole.pass("diverged");
+        whole.place_anew();
+        whole.settle("placed");
+        let kept = pair.git(
+            "folder",
+            &["for-each-ref", "--format=%(objectname)", "refs/taste/kept"],
+        );
+        assert!(kept.lines().any(|oid| oid == there), "{kept}");
+        assert_eq!(whole.read("folder/a.txt").as_deref(), Some("here\n"));
+    }
+
+    /// A first commit with a directory where the other side has a file of
+    /// that name comes in around it, from either side, and the clash is
+    /// asked about as any is (the sync's simulation, seed 1001724).
+    #[test]
+    fn a_first_commit_comes_in_around_a_file_in_its_way() {
+        for (from, to) in [("checkout", "folder"), ("folder", "checkout")] {
+            let whole = Whole::new(&format!("first-around-{from}"));
+            let pair = &whole.pair;
+            for side in ["folder", "checkout"] {
+                std::fs::remove_dir_all(pair.dir.join(side)).unwrap();
+                pair.git(".", &["init", "-q", "-b", "main", side]);
+            }
+            whole.pass("nothing yet");
+            std::fs::create_dir_all(pair.dir.join(from).join("a")).unwrap();
+            pair.write(from, "a/q", "in a directory\n");
+            pair.write(from, "b.txt", "beside it\n");
+            pair.git(from, &["add", "-A"]);
+            pair.commit(from, "first");
+            pair.write(to, "a", "a file\n");
+            let last = whole.settle(from);
+            assert_eq!(
+                whole.read(&format!("{to}/b.txt")).as_deref(),
+                Some("beside it\n")
+            );
+            assert_eq!(
+                whole.read(&format!("{to}/a")).as_deref(),
+                Some("a file\n"),
+                "{from}"
+            );
+            assert!(!last.conflicts.is_empty(), "{from}: {last:?}");
+        }
+    }
+
+    /// A clone an agent made inside Personal, before its first commit or in
+    /// the other object format, has nothing git can record, and fails no
+    /// snapshot of the checkout around it.
+    #[test]
+    fn a_nested_repository_git_cannot_record_stops_no_pass() {
+        let whole = Whole::new("nested-odd");
+        let pair = &whole.pair;
+        whole.settle("agreed");
+        for (name, format) in [("empty", "sha1"), ("other", "sha256")] {
+            let dir = pair.dir.join("checkout").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let side = format!("checkout/{name}");
+            pair.git(&side, &["init", "-q", &format!("--object-format={format}")]);
+            pair.write(&side, "x.txt", "its own\n");
+        }
+        pair.git("checkout/other", &["add", "-A"]);
+        pair.commit("checkout/other", "its own");
+        pair.write("checkout", "b.txt", "beside them\n");
+        whole.settle("beside them");
+        assert_eq!(whole.read("folder/b.txt").as_deref(), Some("beside them\n"));
+        assert_eq!(
+            whole.read("checkout/other/x.txt").as_deref(),
+            Some("its own\n")
+        );
+        assert_eq!(
+            whole.read("checkout/empty/x.txt").as_deref(),
+            Some("its own\n")
+        );
+        // And a win leaves them, or keeps what is in them.
+        let seen = seen_of(pair);
+        pair.write("folder", "a.txt", "the folder's\n");
+        whole.win(&seen).unwrap();
+        whole.settle("after the win");
+        assert_eq!(
+            whole.read("checkout/a.txt").as_deref(),
+            Some("the folder's\n")
+        );
+    }
+
+    /// A stash that will not apply leaves the files as the folder's commit
+    /// has them, whatever their names: git writes a file in the way of a
+    /// directory beside it as `a~Stashed changes`, which synced to the
+    /// folder, and says a name with a quote or an accent in quotes, so such
+    /// a file kept its conflict markers.
+    #[test]
+    fn a_stash_that_will_not_apply_leaves_nothing_of_itself_in_the_files() {
+        let pair = Pair::new("stash-names");
+        let odd = "é \"q\".txt";
+        pair.write("folder", odd, "one\n");
+        pair.write("folder", "d", "a file\n");
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "names");
+        assert_eq!(pair.sync(), 0);
+        pair.write("checkout", odd, "agent: one line\n");
+        pair.write("checkout", "d", "agent: still a file\n");
+        pair.write("folder", odd, "the folder's\n");
+        std::fs::remove_file(pair.dir.join("folder/d")).unwrap();
+        std::fs::create_dir_all(pair.dir.join("folder/d")).unwrap();
+        pair.write("folder", "d/x", "in a directory\n");
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "ahead");
+        assert_eq!(pair.sync(), 4);
+        assert_eq!(pair.git("checkout", &["status", "--porcelain"]), "");
+        let read = |f: &str| std::fs::read_to_string(pair.dir.join("checkout").join(f)).unwrap();
+        assert_eq!(read(odd), "the folder's\n");
+        assert_eq!(read("d/x"), "in a directory\n");
+        assert_eq!(pair.stashes(), 1);
+        let held = pair.git("checkout", &["show", &format!("stash@{{0}}:{odd}")]);
+        assert_eq!(held, "agent: one line");
     }
 
     /// Personal's repository made again, by an agent, is not the folder's
@@ -5478,12 +7289,14 @@ mod tests {
     /// stash, and the next pass — the look, then the script again — ends
     /// where one nothing stopped does. A git's failure read as an answer
     /// dropped a stash that was the only copy of an edit, and removed a
-    /// file `ls-tree` could not be asked about (2026-12-24).
+    /// file `ls-tree` could not be asked about (2026-12-24). Killed once
+    /// more, the agent works on in what it left, and that too is held: an
+    /// edit made over a pop's conflict was put back with it (seed 8181).
     #[test]
     fn the_sync_script_stopped_at_any_of_its_gits_loses_nothing() {
         // Each sets the pair up, and says the tip a rewrite is taken from.
         type Setup = fn(&Pair) -> String;
-        let each: [(&str, Setup); 6] = [
+        let each: [(&str, Setup); 9] = [
             ("apply", |pair| {
                 pair.write("checkout", "b.txt", "agent: kept beside\n");
                 pair.write("folder", "a.txt", "the folder's\n");
@@ -5534,11 +7347,41 @@ mod tests {
                 pair.commit("folder", "ahead again");
                 String::new()
             }),
+            ("staged submodule", |pair| {
+                pair.git("checkout", &["init", "-q", "-b", "main", "sub"]);
+                pair.write("checkout/sub", "x.txt", "x\n");
+                pair.git("checkout/sub", &["add", "-A"]);
+                let mut commit = vec!["-c", "user.name=t", "-c", "user.email=t@t"];
+                commit.extend(["commit", "-q", "-m", "x"]);
+                pair.git("checkout/sub", &commit);
+                pair.git("checkout", &["add", "sub"]);
+                pair.write("checkout", "b.txt", "agent: kept beside\n");
+                pair.write("folder", "a.txt", "the folder's\n");
+                pair.git("folder", &["add", "-A"]);
+                pair.commit("folder", "ahead");
+                String::new()
+            }),
             ("first commit", |pair| {
                 pair.git("checkout", &["update-ref", "-d", "refs/heads/main"]);
                 pair.git("checkout", &["rm", "-rq", "--cached", "."]);
                 std::fs::remove_file(pair.dir.join("checkout/a.txt")).unwrap();
                 pair.write("checkout", "c.txt", "agent: before any commit\n");
+                String::new()
+            }),
+            ("switched", |pair| {
+                pair.git("folder", &["switch", "-q", "-c", "topic"]);
+                pair.write("folder", "a.txt", "the folder's\n");
+                pair.git("folder", &["add", "-A"]);
+                pair.commit("folder", "on topic");
+                pair.write("checkout", "b.txt", "agent: brought along\n");
+                String::new()
+            }),
+            ("detached", |pair| {
+                pair.git("folder", &["switch", "-q", "--detach"]);
+                pair.write("folder", "a.txt", "the folder's\n");
+                pair.git("folder", &["add", "-A"]);
+                pair.commit("folder", "on no branch");
+                pair.write("checkout", "b.txt", "agent: brought along\n");
                 String::new()
             }),
         ];
@@ -5547,6 +7390,17 @@ mod tests {
                 scope.spawn(move || stop_at_each(name, set));
             }
         });
+    }
+
+    /// How a script is stopped at one of its gits.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stop {
+        /// The git fails, and the script goes on or says so.
+        Failed,
+        /// The script goes with it.
+        Killed,
+        /// The same, and the agent edits files before anything looks.
+        KilledAndWorkedOn,
     }
 
     /// One case of [`the_sync_script_stopped_at_any_of_its_gits_loses_nothing`]:
@@ -5564,6 +7418,15 @@ mod tests {
                 })
                 .collect();
             files.sort();
+            // And each submodule its index has.
+            let index = pair.git("checkout", &["ls-files", "--stage"]);
+            files.extend(
+                index
+                    .lines()
+                    .filter(|line| line.starts_with("160000 "))
+                    .filter_map(|line| line.split_once('\t'))
+                    .map(|(_, path)| format!("{path}: staged")),
+            );
             let stashes = pair
                 .git("checkout", &["stash", "list", "--format=%gd"])
                 .lines()
@@ -5574,20 +7437,21 @@ mod tests {
             let head = pair.try_git("checkout", &["rev-parse", "-q", "--verify", "HEAD"]);
             let folders = head == pair.try_git("folder", &["rev-parse", "HEAD"]);
             let head = if folders { "the folder's" } else { "its own" };
-            (head.to_string(), files, stashes)
+            let on = pair.try_git("checkout", &["symbolic-ref", "--short", "-q", "HEAD"]);
+            (format!("{head}, {on:?}"), files, stashes)
         }
         // One keeper for the case, its mount the directory every run is in.
         let case = format!("stop-{}", name.replace(' ', "-"));
         let mounted = std::env::temp_dir().join(format!("taste-sync-{case}"));
         std::fs::create_dir_all(&mounted).unwrap();
         let files = Files::Remote(crate::keeper::Keeper::in_a_vm_for_tests(&mounted));
-        let run = |stop: Option<(usize, bool)>| {
+        let run = |stop: Option<(usize, Stop)>| {
             let pair = Pair::new(&format!(
                 "{case}/{}",
-                stop.map_or("none".into(), |(n, killed)| format!("{n}-{killed}"))
+                stop.map_or("none".into(), |(n, how)| format!("{n}-{how:?}"))
             ));
             let agreed = set(&pair);
-            let held = {
+            let holds = || {
                 let (_, files, stashes) = stands(&pair);
                 let all = files.join("\n") + &stashes.join("\n");
                 let mut held: Vec<String> = all
@@ -5598,6 +7462,7 @@ mod tests {
                 held.dedup();
                 held
             };
+            let mut held = holds();
             assert!(!held.is_empty(), "{name} poses something to lose");
             let count = pair.dir.join("count");
             let bin = pair.dir.join("bin");
@@ -5606,18 +7471,26 @@ mod tests {
             let at = stop.map_or(-1, |(n, _)| n as i64);
             std::fs::write(&count, format!("{at}\n")).unwrap();
             let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            // On another branch than the two agreed on, or on none.
+            let branch = pair
+                .try_git("folder", &["symbolic-ref", "--short", "-q", "HEAD"])
+                .unwrap_or_default();
+            let off = if branch == "main" { "" } else { "main" };
             let script = |stopping: bool| {
-                pair.fetch_staging();
+                let folder = pair.dir.join("folder").display().to_string();
+                let staged = "+HEAD:refs/taste/staging/main";
+                pair.git("checkout", &["fetch", "-q", &folder, staged]);
                 let tree = working_tree_id(&pair.dir.join("folder")).unwrap().unwrap();
+                let sync = sync_script();
                 let mut sh = crate::keeper::in_the_vm_for_tests("setsid", &pair.dir);
                 sh.current_dir(pair.dir.join("checkout"))
-                    .args(["-w", "sh", "-c", SYNC_SCRIPT, "taste-sync"])
-                    .args(["refs/taste/staging/main", "main", &tree, &agreed, ""])
+                    .args(["-w", "sh", "-c", &sync, "taste-sync"])
+                    .args(["refs/taste/staging/main", &branch, &tree, &agreed, off])
                     .env("GIT_COMMITTER_NAME", "t")
                     .env("GIT_COMMITTER_EMAIL", "t@t");
                 if stopping {
                     sh.env("PATH", &path).env("TASTE_KILL_COUNT", &count);
-                    if stop.is_some_and(|(_, killed)| !killed) {
+                    if stop.is_some_and(|(_, how)| how == Stop::Failed) {
                         sh.env("TASTE_GIT_FAILS", "1");
                     }
                 }
@@ -5629,10 +7502,10 @@ mod tests {
                 .trim()
                 .parse()
                 .unwrap();
-            let kept = |when: &str| {
+            let kept = |held: &[String], when: &str| {
                 let (_, files, stashes) = stands(&pair);
                 let all = files.join("\n") + &stashes.join("\n");
-                for line in &held {
+                for line in held {
                     assert!(
                         all.contains(line.as_str()),
                         "{name}, stopped at {stop:?}: {line:?} is gone {when}\n{}\n{all}",
@@ -5640,13 +7513,18 @@ mod tests {
                     );
                 }
             };
-            kept("at once");
+            kept(&held, "at once");
+            if stop.is_some_and(|(_, how)| how == Stop::KilledAndWorkedOn) {
+                pair.write("checkout", "a.txt", "agent: after the stop\n");
+                pair.write("checkout", "new.txt", "agent: after it, too\n");
+                held = holds();
+            }
             if stop.is_some() {
                 look_in_checkout(&files, &pair.dir.join("checkout"), None, true, &[])
                     .unwrap_or_else(|e| panic!("{name}, stopped at {stop:?}: the look: {e:#}"));
-                kept("after the next look");
+                kept(&held, "after the next look");
                 let _ = script(false);
-                kept("after the next sync");
+                kept(&held, "after the next sync");
             }
             assert!(
                 !pair.dir.join("checkout/.git/taste-set-aside").exists(),
@@ -5663,13 +7541,17 @@ mod tests {
             for _ in 0..3 {
                 scope.spawn(|| loop {
                     let at = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if at >= gits * 2 {
+                    let hows = [Stop::Failed, Stop::Killed, Stop::KilledAndWorkedOn];
+                    if at >= gits * hows.len() {
                         break;
                     }
-                    let (n, killed) = (at / 2, at % 2 == 1);
-                    let (after, _) = run(Some((n, killed)));
-                    assert_eq!(after.0, whole.0, "{name}, stopped at {n}, killed {killed}");
-                    assert_eq!(after.1, whole.1, "{name}, stopped at {n}, killed {killed}");
+                    let (n, how) = (at / hows.len(), hows[at % hows.len()]);
+                    let (after, _) = run(Some((n, how)));
+                    if how == Stop::KilledAndWorkedOn {
+                        continue;
+                    }
+                    assert_eq!(after.0, whole.0, "{name}, stopped at {n}, {how:?}");
+                    assert_eq!(after.1, whole.1, "{name}, stopped at {n}, {how:?}");
                 });
             }
         });
@@ -5697,6 +7579,87 @@ mod tests {
             "/out/\n",
             "and the folder's rules are not taken for ones Personal dropped"
         );
+    }
+
+    /// A submodule taken out of Personal while the folder's change in it is
+    /// on its way is not made again by the write.
+    #[test]
+    fn a_write_does_not_make_a_submodule_taken_out_again() {
+        let whole = Whole::new("sub-gone-mid-write");
+        let pair = &whole.pair;
+        whole.with_a_submodule();
+        let checkout = pair.dir.join("checkout");
+        let files = in_the_vm(&pair.dir);
+        let gone = checkout.join("tpl");
+        let on_send = |_: usize, _: usize, _: &Path| {
+            let _ = std::fs::remove_dir_all(&gone);
+        };
+        let writer = FilesCheckout {
+            files: &files,
+            path: &gone,
+            on_send: &on_send,
+            transfers: None,
+        };
+        let send = taste_git::mirror::Send {
+            change: taste_git::mirror::Change {
+                path: "n.txt".into(),
+                content: Some(b"the folder's\n".to_vec()),
+                executable: false,
+                link: false,
+            },
+            expect: None,
+        };
+        use taste_git::mirror::CheckoutWriter;
+        let landed = writer.apply(&[send]).unwrap_or_default();
+        assert!(!landed.contains(&true));
+        assert!(!gone.exists());
+    }
+
+    /// A submodule made plain files of the project on either side, and
+    /// committed, is that on the other; Personal's own clone, standing where
+    /// the folder's files are to go, is said first and never removed.
+    #[test]
+    fn a_submodule_made_plain_files_is_plain_files_on_both_sides() {
+        for (side, other) in [("checkout", "folder"), ("folder", "checkout")] {
+            let whole = Whole::new(&format!("vendored-{side}"));
+            let pair = &whole.pair;
+            whole.with_a_submodule();
+            pair.git(side, &["rm", "-q", "--cached", "tpl"]);
+            pair.git(side, &["rm", "-q", "-f", "--cached", ".gitmodules"]);
+            std::fs::remove_file(pair.dir.join(side).join(".gitmodules")).unwrap();
+            let _ = std::fs::remove_file(pair.dir.join(side).join("tpl/.git"));
+            let _ = std::fs::remove_dir_all(pair.dir.join(side).join("tpl/.git"));
+            pair.git(side, &["add", "-A"]);
+            pair.commit(side, "vendored");
+            let mut last = whole.settle("vendored");
+            if side == "folder" {
+                let note = last.note.unwrap_or_default();
+                assert!(note.contains("tpl/lib.txt"), "{note}");
+                assert!(pair.dir.join("checkout/tpl/.git").exists());
+                std::fs::remove_dir_all(pair.dir.join("checkout/tpl")).unwrap();
+                last = whole.settle("taken out of the way");
+            }
+            for at in [side, other] {
+                assert_eq!(
+                    whole.read(&format!("{at}/tpl/lib.txt")).as_deref(),
+                    Some("template\n"),
+                    "{at}, from {side}: {last:?}"
+                );
+                assert!(
+                    !pair.dir.join(at).join("tpl/.git").exists(),
+                    "{at}: {last:?}"
+                );
+                assert_eq!(
+                    pair.git(at, &["status", "--porcelain"]),
+                    "",
+                    "{at}: {last:?}"
+                );
+            }
+            assert_eq!(
+                pair.git("folder", &["rev-parse", "HEAD"]),
+                pair.git("checkout", &["rev-parse", "HEAD"])
+            );
+        }
     }
 
     /// A stash of the agent's own is never the sync's to take out: with
@@ -5905,8 +7868,8 @@ mod tests {
     }
 
     /// A branch the folder switched to is the branch Personal switches to,
-    /// with the folder's commits on it; Personal's own uncommitted work
-    /// refuses the switch.
+    /// with the folder's commits on it, and Personal's own uncommitted work
+    /// comes along.
     #[test]
     fn a_switch_in_the_folder_switches_the_checkout() {
         let pair = Pair::new("switch");
@@ -5916,8 +7879,6 @@ mod tests {
         pair.commit("folder", "on topic");
         let switch = |from: &str| pair.switch("topic", from);
         pair.write("checkout", "a.txt", "personal's edit\n");
-        assert_eq!(switch("main"), 3, "Personal's uncommitted work holds it");
-        pair.git("checkout", &["checkout", "-q", "--", "a.txt"]);
         assert_eq!(
             switch("elsewhere"),
             2,
@@ -5931,6 +7892,19 @@ mod tests {
         assert_eq!(
             pair.git("checkout", &["rev-parse", "HEAD"]),
             pair.git("folder", &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(pair.dir.join("checkout/a.txt")).unwrap(),
+            "personal's edit\n"
+        );
+        assert_eq!(
+            pair.git("checkout", &["diff", "--name-only", "HEAD"]),
+            "a.txt"
+        );
+        assert_eq!(
+            pair.git("checkout", &["rev-parse", "main"]),
+            pair.git("folder", &["rev-parse", "main"]),
+            "the branch it left stays where it was"
         );
     }
 
@@ -7665,10 +9639,12 @@ mod tests {
             vm_sh(&pair.dir.join("checkout"))
                 .args([
                     "-c",
-                    SWITCH_SCRIPT,
-                    "taste-switch",
+                    &sync_script(),
+                    "taste-sync",
                     "refs/taste/staging/switch",
                     branch,
+                    "",
+                    "",
                     from,
                 ])
                 .output()
@@ -7706,6 +9682,67 @@ mod tests {
         assert_eq!(
             pair.git("checkout", &["rev-parse", "HEAD"]),
             pair.git("folder", &["rev-parse", "HEAD"])
+        );
+    }
+
+    /// An ignored file of Personal's own, where the commit it is to move to
+    /// has a tracked one, is nowhere else: named, and neither a rewrite nor
+    /// a switch goes over it.
+    #[test]
+    fn an_ignored_file_is_not_written_over_by_a_rewrite_or_a_switch() {
+        for switched in [false, true] {
+            let pair = Pair::new(&format!("ignored-in-the-way-{switched}"));
+            pair.write("folder", ".gitignore", "local.env\n");
+            pair.git("folder", &["add", "-A"]);
+            pair.commit("folder", "rules");
+            assert_eq!(pair.sync(), 0);
+            let agreed = pair.git("folder", &["rev-parse", "HEAD"]);
+            pair.write("checkout", "local.env", "Personal's own\n");
+            if switched {
+                pair.git("folder", &["switch", "-q", "-c", "topic"]);
+            } else {
+                pair.git("folder", &["commit", "-q", "--amend", "-m", "again"]);
+            }
+            pair.write("folder", "local.env", "the folder's\n");
+            pair.git("folder", &["add", "-f", "local.env"]);
+            pair.commit("folder", "tracked now");
+            let status = if switched {
+                pair.switch("topic", "main")
+            } else {
+                pair.sync_rewrite(&agreed)
+            };
+            assert_eq!(status, 3, "switched {switched}");
+            assert_eq!(
+                std::fs::read_to_string(pair.dir.join("checkout/local.env")).unwrap(),
+                "Personal's own\n",
+                "switched {switched}"
+            );
+            assert_eq!(
+                pair.git("checkout", &["rev-parse", "main"]),
+                agreed,
+                "switched {switched}"
+            );
+        }
+    }
+
+    /// A file the folder's commit brings, which Personal had as a new one of
+    /// its own with the same words, is there after a stash that would not
+    /// apply: taken out for the stash to go back over it, and left out, it
+    /// read as one Personal had deleted, and went from the user's folder.
+    #[test]
+    fn a_commits_file_the_checkout_had_untracked_outlives_a_failed_pop() {
+        let pair = Pair::new("same-untracked");
+        pair.write("folder", "new.txt", "new\n");
+        pair.write("folder", "a.txt", "folder's\n");
+        pair.git("folder", &["add", "-A"]);
+        pair.commit("folder", "new, and a change");
+        pair.write("checkout", "new.txt", "new\n");
+        pair.write("checkout", "a.txt", "checkout's own\n");
+        assert_eq!(pair.sync(), 4);
+        assert_eq!(pair.git("checkout", &["status", "--porcelain"]), "");
+        assert_eq!(
+            std::fs::read_to_string(pair.dir.join("checkout/new.txt")).unwrap(),
+            "new\n"
         );
     }
 

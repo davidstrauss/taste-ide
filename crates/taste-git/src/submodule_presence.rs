@@ -386,6 +386,51 @@ impl GitWorkspace {
         Ok((seen, names))
     }
 
+    /// The submodules HEAD records and the index does not: taken out here
+    /// (`git rm`), and not yet committed.
+    pub fn submodules_taken_out(&self) -> Result<Archive> {
+        let mut out = Archive::new();
+        if head_of(self.git())?.is_none() {
+            return Ok(out);
+        }
+        let args = ["diff-index", "--cached", "--raw", "-z", "--no-abbrev"];
+        let listed = self
+            .git()
+            .run(&[&args[..], &["--no-renames", "--diff-filter=D", "HEAD"]].concat())
+            .context("listing what was taken out here")?;
+        let listed = String::from_utf8_lossy(&listed);
+        let mut records = listed.split('\0');
+        let mut taken = Vec::new();
+        while let (Some(meta), Some(path)) = (records.next(), records.next()) {
+            let words: Vec<&str> = meta.split(' ').collect();
+            if words.first() == Some(&":160000") && words.len() > 2 && plain(Path::new(path)) {
+                taken.push((PathBuf::from(path), Oid::parse(words[2])?));
+            }
+        }
+        if taken.is_empty() {
+            return Ok(out);
+        }
+        // The names, which `git rm` took out of `.gitmodules` with them.
+        let names = self
+            .git()
+            .text(&["rev-parse", "HEAD^{tree}"])
+            .and_then(|tree| self.declared_in_tree(Oid::parse(&tree)?))?;
+        for (path, pointer) in taken {
+            let name = names
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| path.display().to_string());
+            out.insert(
+                path,
+                Agreed {
+                    pointer: Some(pointer),
+                    name,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     /// The pointers HEAD records at `paths`.
     fn recorded_pointers(&self, paths: &BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, Oid>> {
         let mut out = BTreeMap::new();
@@ -415,18 +460,13 @@ impl GitWorkspace {
         Ok(out)
     }
 
-    /// The submodules Personal holds, read from its snapshot's `tree`: a
-    /// pointer the snapshot recorded at a path its `.gitmodules` declares
-    /// or `archive` holds — the same rule as [`Self::submodules_seen`],
-    /// since the snapshot's `git add -A` records a clone's HEAD, keeps
-    /// HEAD's pointer under an empty directory, and drops it where no
-    /// directory stands.
-    pub fn submodules_in_snapshot(&self, tree: Oid, archive: Option<&Archive>) -> Result<Seen> {
+    /// The submodules `tree`'s `.gitmodules` declares, each path's name.
+    fn declared_in_tree(&self, tree: Oid) -> Result<BTreeMap<PathBuf, String>> {
         let file = self
             .git()
             .run(&["ls-tree", "-z", tree.as_str(), "--", ".gitmodules"])
-            .context("looking for the snapshot's .gitmodules")?;
-        let declared = if file.starts_with(b"100") {
+            .context("looking for the tree's .gitmodules")?;
+        Ok(if file.starts_with(b"100") {
             self.git()
                 .ask(&[
                     "config",
@@ -436,12 +476,22 @@ impl GitWorkspace {
                     "--get-regexp",
                     r"^submodule\..*\.path$",
                 ])
-                .context("reading Personal's .gitmodules")?
+                .context("reading the tree's .gitmodules")?
                 .map(|out| declared_in(&out))
                 .unwrap_or_default()
         } else {
             BTreeMap::new()
-        };
+        })
+    }
+
+    /// The submodules Personal holds, read from its snapshot's `tree`: a
+    /// pointer the snapshot recorded at a path its `.gitmodules` declares
+    /// or `archive` holds — the same rule as [`Self::submodules_seen`],
+    /// since the snapshot's `git add -A` records a clone's HEAD, keeps
+    /// HEAD's pointer under an empty directory, and drops it where no
+    /// directory stands.
+    pub fn submodules_in_snapshot(&self, tree: Oid, archive: Option<&Archive>) -> Result<Seen> {
+        let declared = self.declared_in_tree(tree)?;
         let candidates: BTreeSet<PathBuf> = declared
             .keys()
             .cloned()

@@ -834,7 +834,7 @@ impl GitWorkspace {
         // A folder switched here to a branch of its own is not followed
         // back to Personal's: the switch is the folder's act, and the peer
         // sync carries it to Personal (`taste_devcontainer::peer`), which
-        // then records the two agreeing on it (`record_switch`). Until
+        // then records the two agreeing on it (`record_followed`). Until
         // then there is nothing to mirror.
         let head = self.head_now()?;
         if let (Some(local), Some(branch)) = (local, branch.as_deref()) {
@@ -1015,6 +1015,7 @@ impl GitWorkspace {
             self.git()
                 .run(&["read-tree", "--reset", tip_commit.tree.as_str()])
                 .context("setting this folder's index to the tip")?;
+            self.make_room_for_submodules(&index_links)?;
             self.restage_submodules(&index_links, tip_commit.tree)?;
         }
 
@@ -1103,12 +1104,11 @@ impl GitWorkspace {
         ))
     }
 
-    /// Where the folder's HEAD stands now ([`HeadNow`]).
     /// The submodule pointers this folder's index holds. A file's place in
     /// the index is a copy of bytes the working tree keeps whatever the
     /// index becomes; a submodule's is its pointer, which is nowhere else —
     /// a `git submodule add` not yet committed has it only here.
-    fn index_submodules(&self) -> Result<Vec<(Oid, String)>> {
+    pub(crate) fn index_submodules(&self) -> Result<Vec<(Oid, String)>> {
         let listed = self.git().run(&["ls-files", "--stage", "-z"])?;
         let mut links = Vec::new();
         for record in listed.split(|b| *b == 0) {
@@ -1154,12 +1154,23 @@ impl GitWorkspace {
     /// alone is put back here too, and taken out right after, with its
     /// pointer, by the presence decision (`taste_git::submodule_presence`),
     /// which is the decision that is that commit's to make.
-    fn restage_submodules(&self, links: &[(Oid, String)], tip: Oid) -> Result<()> {
+    pub(crate) fn restage_submodules(&self, links: &[(Oid, String)], tip: Oid) -> Result<()> {
         for (staged, path) in links {
             if !self.workdir.join(path).join(".git").exists() {
                 continue;
             }
             if self.recorded_link(tip, path)? == Some(*staged) {
+                continue;
+            }
+            // The tip made plain files of the submodule, which an index
+            // cannot hold beside its pointer: the tip's stand, and the
+            // presence decision takes the clone out (seed 2001536).
+            let beneath = format!(":(literal){path}/");
+            if !self
+                .git()
+                .run(&["ls-files", "-z", "--", &beneath])?
+                .is_empty()
+            {
                 continue;
             }
             let info = format!("160000,{staged},{path}");
@@ -1170,6 +1181,30 @@ impl GitWorkspace {
         Ok(())
     }
 
+    /// An empty directory for each submodule the index now records and did
+    /// not among `before`, where nothing is: what git leaves for one it has
+    /// not cloned. Without it the submodule read as deleted here, and the
+    /// user's next `git add -A` took it out of the project (the sync's
+    /// simulation, seed 1001350). One the index had already is not made
+    /// again: its directory is gone because someone removed it.
+    pub(crate) fn make_room_for_submodules(&self, before: &[(Oid, String)]) -> Result<()> {
+        for (_, path) in self.index_submodules()? {
+            if before.iter().any(|(_, had)| *had == path) {
+                continue;
+            }
+            let Ok(dir) = crate::beneath::checked(&self.workdir, Path::new(&path)) else {
+                continue;
+            };
+            if dir.symlink_metadata().is_ok() {
+                continue;
+            }
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("making a directory for the submodule {path}"))?;
+        }
+        Ok(())
+    }
+
+    /// Where the folder's HEAD stands now ([`HeadNow`]).
     fn head_now(&self) -> Result<HeadNow> {
         let symbolic = self.git().output(&["symbolic-ref", "-q", "HEAD"], None)?;
         let branch = match symbolic.status.code() {
@@ -1217,24 +1252,164 @@ impl GitWorkspace {
         Oid::parse(&String::from_utf8_lossy(&out))
     }
 
-    /// Record that Personal followed this folder onto `branch`: the two
-    /// agree on that branch at its tip, and on its committed files — not
-    /// on whatever the folder has uncommitted, which is the folder's own
-    /// and goes to Personal on the next pass, as any edit does.
-    pub fn record_switch(&self, branch: &str) -> Result<()> {
-        let local = format!("refs/heads/{branch}");
-        let Some(tip) = self.read_ref(&local)? else {
-            bail!("this folder has no branch {branch}");
+    /// Record that Personal followed this folder to `head`, off the commit
+    /// `from`, its uncommitted work with it. The files the two agreed on stay
+    /// so, and those the move itself changed are agreed on as `head` has
+    /// them: an edit the folder has made and not sent is still its own, and
+    /// a file one side then deleted is not one the other made.
+    pub fn record_followed(&self, head: &Head, from: Option<Oid>) -> Result<()> {
+        let (local, tip) = match head {
+            Head::Branch(branch) => {
+                let local = format!("refs/heads/{branch}");
+                let Some(tip) = self.read_ref(&local)? else {
+                    bail!("this folder has no branch {branch}");
+                };
+                (Some(local), tip)
+            }
+            Head::Commit(tip) => (None, *tip),
         };
-        let tree = self.commit_named(tip)?.tree;
-        self.record_mirror(tree, &local, "")
+        let to_tree = self.commit_named(tip)?.tree;
+        let tree = match (self.recorded()?, from) {
+            (Some(last), Some(from)) => {
+                let to = self.entries(to_tree)?;
+                let from = self.entries(self.commit_named(from)?.tree)?;
+                let mut agreed = self.entries(last.tree)?;
+                for path in from.keys().chain(to.keys()) {
+                    if from.get(path) == to.get(path) {
+                        continue;
+                    }
+                    match to.get(path) {
+                        Some(entry) => agreed.insert(path.clone(), *entry),
+                        None => agreed.remove(path),
+                    };
+                }
+                self.tree_updated(to_tree, &to, &agreed)?
+            }
+            _ => to_tree,
+        };
+        self.record_at(tree, local.as_deref(), local.is_none().then_some(tip))
     }
 
-    /// Record that Personal followed this folder to its detached HEAD at
-    /// `tip`, as [`Self::record_switch`] does for a branch.
-    pub fn record_switch_detached(&self, tip: Oid) -> Result<()> {
-        let tree = self.commit_named(tip)?.tree;
-        self.record_at(tree, None, Some(tip))
+    /// Record that Personal was given this folder whole: the two agree at
+    /// `head` on the files `given` holds, a commit's or a snapshot's. What
+    /// they agreed on before stays agreed where `given` says nothing of a
+    /// file that is here — one that is ignored and syncs anyway, which no
+    /// commit or snapshot holds. Never of one that is not here: put back
+    /// as it was, it would read as one Personal had then deleted.
+    pub fn record_given(&self, given: Oid, head: &Head) -> Result<()> {
+        let tree = self.commit_named(given)?.tree;
+        let tree = match self.recorded()? {
+            None => tree,
+            Some(last) => {
+                let base = self.entries(tree)?;
+                let mut whole = base.clone();
+                for (path, entry) in self.entries(last.tree)? {
+                    // Not where `given` has a file for its directory, or a
+                    // directory for it.
+                    let inside = base
+                        .range(path.clone()..)
+                        .next()
+                        .is_some_and(|(next, _)| next.starts_with(&path));
+                    let under = path
+                        .ancestors()
+                        .skip(1)
+                        .any(|above| base.contains_key(above));
+                    let here = self.workdir().join(&path).symlink_metadata().is_ok();
+                    if here && !inside && !under {
+                        whole.insert(path, entry);
+                    }
+                }
+                self.tree_updated(tree, &base, &whole)?
+            }
+        };
+        match head {
+            Head::Branch(branch) => {
+                self.record_at(tree, Some(&format!("refs/heads/{branch}")), None)
+            }
+            Head::Commit(tip) => self.record_at(tree, None, Some(*tip)),
+        }
+    }
+
+    /// Record what a Personal made anew starts from: a checkout in a new
+    /// VM, which holds `given` — a commit, or a snapshot of the folder's
+    /// uncommitted work or of the last Personal's — at the folder's `head`.
+    ///
+    /// The record there was is of a Personal that is gone. Kept, everything
+    /// it names that the new one was not given reads as deleted there, and
+    /// the next pass deletes it here: an ignored file that syncs anyway,
+    /// which no commit or snapshot holds. So the two agree on `given` — or,
+    /// where that is the last Personal's snapshot (`restored`), on what they
+    /// agreed on before less the files it could not have held, so that what
+    /// either side had changed since is still that side's change.
+    ///
+    /// Which submodules both hold is let go whole: a pointer only the folder's
+    /// index has is given to no commit or snapshot, and the new checkout, not
+    /// having it yet, would have taken the submodule out.
+    pub fn record_placed(&self, given: Oid, head: &Head, restored: bool) -> Result<()> {
+        self.forget_submodules_agreed()?;
+        let mut tree = self.commit_named(given)?.tree;
+        if restored {
+            let Some(last) = self.recorded()? else {
+                // Taken against the folder's own commit: what it changed is
+                // Personal's change, and not yet the folder's.
+                return self.forget_agreement();
+            };
+            let placed = self.entries(tree)?;
+            let agreed = self.entries(last.tree)?;
+            // By git's rules alone, "syncs anyway" left out of it: that
+            // is what a snapshot leaves out.
+            let unheld = self.ignored_unsynced_among(
+                agreed
+                    .keys()
+                    .filter(|path| !placed.contains_key(*path))
+                    .map(PathBuf::as_path),
+                &crate::sync_ignored::Rules::default(),
+            )?;
+            let mut kept = agreed.clone();
+            kept.retain(|path, _| !unheld.contains(path));
+            tree = self.tree_updated(last.tree, &agreed, &kept)?;
+        }
+        match head {
+            Head::Branch(branch) => {
+                self.record_at(tree, Some(&format!("refs/heads/{branch}")), None)
+            }
+            Head::Commit(tip) => self.record_at(tree, None, Some(*tip)),
+        }
+    }
+
+    /// Let go of what the two last agreed on, with the copy it was agreed
+    /// with: the next pass meets the other side as it met it first.
+    pub fn forget_agreement(&self) -> Result<()> {
+        self.forget_submodules_agreed()?;
+        if self.read_ref(MIRROR_REF)?.is_some() {
+            self.delete_ref(MIRROR_REF)?;
+        }
+        Ok(())
+    }
+
+    fn forget_submodules_agreed(&self) -> Result<()> {
+        let archive = crate::submodule_presence::SUBMODULES_REF;
+        if self.read_ref(archive)?.is_some() {
+            self.delete_ref(archive)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `commit`'s tree is the folder's working copy as it is now.
+    pub fn files_are(&self, commit: Oid) -> Result<bool> {
+        Ok(self.commit_named(commit)?.tree == self.worktree_tree()?)
+    }
+
+    /// Whether the snapshot `commit` was taken against the commit the folder
+    /// is at.
+    pub fn snapshot_is_against_head(&self, commit: Oid) -> Result<bool> {
+        let head = self.head_now()?.commit;
+        Ok(head.is_some() && snapshot_base(&self.commit_named(commit)?.message) == head)
+    }
+
+    /// Whether the two have a record of having agreed on anything.
+    pub fn has_agreed(&self) -> Result<bool> {
+        Ok(self.read_ref(MIRROR_REF)?.is_some())
     }
 
     /// What the folder's HEAD names: its branch, or the commit it is
@@ -2541,12 +2716,14 @@ mod tests {
             // And the folder following Personal back onto main is recorded
             // as a switch the two agree on.
             git(dir.path(), &["switch", "-q", "main"]);
-            ws.record_switch("main").unwrap();
+            ws.record_followed(&Head::Branch("main".into()), Some(first))
+                .unwrap();
             assert_eq!(
                 ws.mirror_recorded_head().unwrap(),
                 Some(Head::Branch("main".into()))
             );
-            ws.record_switch_detached(first).unwrap();
+            ws.record_followed(&Head::Commit(first), Some(tip2))
+                .unwrap();
             assert_eq!(
                 ws.mirror_recorded_head().unwrap(),
                 Some(Head::Commit(first))

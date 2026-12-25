@@ -5,10 +5,12 @@
 #
 #   build-aux/sync-gate.sh [FROM [COUNT [AT_ONCE]]]
 #
-# COUNT seeds (120) from FROM (1000), and those in sync-seeds.txt, AT_ONCE
-# at a time (one a core, less two). About 40 seeds a minute on a
-# sixteen-thread machine. A seed that
-# fails is printed with its schedule, and replays with
+# COUNT seeds (120) from FROM (1000), as many from 2000000 + FROM, where the
+# IDE closes and opens again as well and may stop partway through the
+# folder's win, and those in sync-seeds.txt, AT_ONCE
+# at a time (one a core, less two). About 25 seeds a minute on a
+# sixteen-thread machine. A seed that fails is printed with its schedule,
+# and replays with
 #
 #   TASTE_SYNC_SIM_SEED=<seed> cargo test -p taste-devcontainer a_few_seeded
 #
@@ -45,7 +47,8 @@ podman run --rm --userns=keep-id:uid=1000,gid=1000 --cpu-shares=64 \
 echo "building the files service's image"
 podman build -q --cpu-shares=64 -t "$service_image" data/baseline-environment >/dev/null
 
-echo "$count seeds from $from, $at_once at a time, and the scripts' own tests"
+lives=$((2000000 + from))
+echo "$count seeds from $from and from $lives, $at_once at a time, and the scripts' own tests"
 # On a RAM disk: a seed makes some three thousand gits. This machine's,
 # mounted as the workspace is in the VM, and not one of the container's own:
 # under that label a directory made on one takes no files, as in /tmp.
@@ -53,7 +56,7 @@ echo "$count seeds from $from, $at_once at a time, and the scripts' own tests"
 # to reap.
 work=$(mktemp -d /dev/shm/taste-sync-gate.XXXXXX)
 trap 'rm -rf "$work"' EXIT
-seeds="$(seq "$from" $((from + count - 1))) $(grep -v '^#' build-aux/sync-seeds.txt)"
+seeds="$(seq "$from" $((from + count - 1))) $(seq "$lives" $((lives + count - 1))) $(grep -v '^#' build-aux/sync-seeds.txt)"
 status=0
 podman run --rm --init --userns=keep-id:uid=1000,gid=1000 --cpu-shares=64 \
   --memory=16g --memory-swap=16g --pids-limit=8192 \
@@ -66,7 +69,7 @@ podman run --rm --init --userns=keep-id:uid=1000,gid=1000 --cpu-shares=64 \
     logs=/workspaces/taste-ide/target/sync-gate/logs
     export tests logs
     failed=0
-    "$tests" peer:: replaced:: keeper:: >"$logs/scripts" 2>&1 || { failed=1; tail -60 "$logs/scripts"; }
+    "$tests" peer:: replaced:: keeper:: disposable:: >"$logs/scripts" 2>&1 || { failed=1; tail -60 "$logs/scripts"; }
     printf "%s\n" $1 | sort -nu | xargs -P "$2" -I{} sh -c '\''
       if TASTE_SYNC_SIM_SEED={} "$tests" a_few_seeded --nocapture >"$logs/{}" 2>&1
       then rm "$logs/{}"

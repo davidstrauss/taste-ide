@@ -2776,17 +2776,14 @@ impl EnvironmentRegistry {
             // Back still marked from its close: what the folder holds now was
             // done since, and Personal takes it whole before the ordinary
             // sync, which then finds the two in step.
-            if let Some(seen) = crate::disposable::take_clean_return(&vm.domain) {
-                match crate::peer::give_checkout_the_folder(
-                    &peer, vm, &keys, &files, &path, &seen, &say,
-                ) {
-                    Ok(Some(done)) => self.note_vm(&vm.domain, done),
-                    Ok(None) => {}
-                    Err(e) => self.note_vm(
-                        &vm.domain,
-                        format!("the folder could not be made Personal's: {e:#}"),
-                    ),
-                }
+            match crate::peer::make_the_win_owed(&peer, vm, &keys, &files, &path, &say) {
+                Ok(Some(done)) => self.note_vm(&vm.domain, done),
+                Ok(None) => {}
+                // Owed still: the pass that follows makes it first.
+                Err(e) => self.note_vm(
+                    &vm.domain,
+                    format!("the folder could not be made Personal's yet: {e:#}"),
+                ),
             }
             if ahead {
                 // The catch-up is said from here on, before anything can
@@ -2811,81 +2808,18 @@ impl EnvironmentRegistry {
                 Landing::Synced(sync)
             }
         } else {
-            let branch = host.branch_name().unwrap_or_else(|| "main".to_string());
+            let standing = host.standing()?;
+            let on = match &standing.head {
+                Some(head @ taste_git::mirror::Head::Commit(_)) => head.describe(),
+                _ => standing.shown.unwrap_or_else(|| "main".to_string()),
+            };
             let workspace_dir = crate::provision::guest_workspace_dir(&peer);
             self.note_vm(
                 &vm.domain,
                 format!(
-                    "placing the primary's checkout at {} — a fresh repository on {branch}",
+                    "placing the primary's checkout at {} — a fresh repository on {on}",
                     path.display()
                 ),
-            );
-            let run = |cwd: &Path, argv: &[&str]| -> Result<()> {
-                let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-                let out = files
-                    .exec(cwd, &argv)
-                    .with_context(|| format!("running {} in VM {}", argv.join(" "), vm.domain))?;
-                if !out.success() {
-                    bail!(
-                        "{} in VM {}: {}",
-                        argv.join(" "),
-                        vm.domain,
-                        out.stderr_utf8().trim()
-                    );
-                }
-                Ok(())
-            };
-            files.mkdir_all(&workspace_dir)?;
-            // Built beside its place and moved in whole (`staging_path`).
-            let staging = staging_path(&path);
-            clear_staging(&files, &staging)?;
-            let format = host
-                .git()
-                .object_format()
-                .context("reading the folder's object format")?;
-            let [init, accept] = fresh_checkout_commands(&staging, &branch, &format);
-            run(&workspace_dir, &as_strs(&init))?;
-            run(&staging, &as_strs(&accept))?;
-            // The project's own author, when it has one, and nothing
-            // otherwise: the container's global config carries the host's
-            // identity already, and a copy of it here — which `git config
-            // --get` over the folder's whole config chain once made — sits
-            // at the checkout's own level, above anything the project
-            // names later, and put every commit under the host's name.
-            if let Some(identity) = crate::supervisor::project_author(&peer) {
-                run(&staging, &["git", "config", "user.name", &identity.name])?;
-                run(&staging, &["git", "config", "user.email", &identity.email])?;
-            }
-            // Uncommitted work travels as a snapshot ref and is put back
-            // over there as exactly what it was. Whose: the folder's, when
-            // the folder has changes of its own — the user edited here, on
-            // purpose — and otherwise the peer's last snapshot, which is
-            // the checkout's own last state in the VM that is gone
-            // (docs/ENVIRONMENTS.md → "Uncommitted work, backups, and
-            // artifacts": moving is restore).
-            let snapshot_ref = taste_git::snapshot_ref(EnvironmentId::primary().as_str());
-            let previous = host.read_ref(&snapshot_ref)?;
-            let dirty = !host.status()?.is_empty();
-            if dirty {
-                // The folder's work replaces the snapshot Personal left, which
-                // may be work of its own the folder never took — a conflict
-                // left unresolved. Pinned first, it is not lost to the
-                // replacing (2026-10-22's audit).
-                if let Some(previous) = previous {
-                    host.set_ref(
-                        &format!("refs/taste/kept/snapshot/primary-{}", now_secs()),
-                        previous,
-                    )?;
-                }
-                host.snapshot_worktree(&snapshot_ref)?;
-                self.note_vm(
-                    &vm.domain,
-                    "the folder has uncommitted work; snapshotted it to carry over",
-                );
-            }
-            self.note_vm(
-                &vm.domain,
-                "seeding the checkout from the folder: branches, tags, and snapshots over ssh",
             );
             // The whole repository crosses here, so git's own progress is
             // the step's detail as it goes, and each phase's end is a line
@@ -2898,12 +2832,14 @@ impl EnvironmentRegistry {
             // shown: git's percentage is the phase's own, so each phase
             // has its ring and its countdown.
             let mut phase: Option<(String, std::time::Instant, taste_core::eta::Countdown)> = None;
-            crate::peer::push_to_guest_with_progress(
+            let seeded = seed_primary(
                 &peer,
                 vm,
                 &keys,
-                &staging,
-                &crate::peer::PRIMARY_SEED_REFSPECS,
+                &files,
+                &path,
+                &workspace_dir,
+                &|line| self.note_vm(&vm.domain, line),
                 &mut |p| {
                     if !p.remote && p.phase == "Writing objects" {
                         sent = Some(p.clone());
@@ -2951,27 +2887,8 @@ impl EnvironmentRegistry {
                     }
                 },
             )?;
-            if dirty || previous.is_some() {
-                let restore = taste_git::snapshot::restore_script(&snapshot_ref, true)?;
-                run(&staging, &["sh", "-c", &restore])?;
-                let what = if dirty {
-                    "the folder's"
-                } else {
-                    "the last snapshot's"
-                };
-                tracing::info!(
-                    "restored {what} uncommitted work in VM {} from {snapshot_ref}",
-                    vm.domain
-                );
-                self.note_vm(
-                    &vm.domain,
-                    format!("restored {what} uncommitted work into the checkout"),
-                );
-            }
-            harden_checkout(&files, &staging);
-            put_in_place(&files, &staging, &path)?;
             self.note_vm(&vm.domain, "the checkout is placed");
-            let mut words = format!("Placed fresh on {branch}");
+            let mut words = format!("Placed fresh on {on}");
             if let Some(sent) = &sent {
                 if let Some((_, objects)) = sent.count {
                     words.push_str(&format!(": {objects} objects"));
@@ -2980,9 +2897,9 @@ impl EnvironmentRegistry {
                     }
                 }
             }
-            words.push_str(if dirty {
+            words.push_str(if seeded.dirty {
                 "; the folder's uncommitted work carried over."
-            } else if previous.is_some() {
+            } else if seeded.restored {
                 "; the last snapshot's uncommitted work restored."
             } else {
                 "."
@@ -7333,6 +7250,168 @@ fn staging_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".placing");
     path.with_file_name(name)
+}
+
+/// What a placement carried over besides the folder's commits.
+pub(crate) struct Seeded {
+    /// The folder's own uncommitted work.
+    pub dirty: bool,
+    /// The last snapshot's, there being none of the folder's own.
+    pub restored: bool,
+}
+
+/// Personal's checkout made in the VM at `path`, under `workspace_dir`,
+/// from the folder at `peer`, and where it is — its branch, one with no
+/// commit yet, or the commit it is detached at: a fresh repository, seeded
+/// over ssh and put in its place whole, and the folder's record of what the
+/// two agree on begun again with it
+/// ([`taste_git::GitWorkspace::record_placed`]). `note` takes a line for the
+/// VM's story at each step, and `progress` git's own as the seed crosses.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seed_primary(
+    peer: &Path,
+    vm: &Vm,
+    keys: &crate::keys::Keys,
+    files: &Files,
+    path: &Path,
+    workspace_dir: &Path,
+    note: &dyn Fn(&str),
+    progress: &mut dyn FnMut(&crate::peer::GitProgress),
+) -> Result<Seeded> {
+    let host = taste_git::GitWorkspace::discover(peer)
+        .with_context(|| format!("{} is not a git working tree", peer.display()))?;
+    let run = |cwd: &Path, argv: &[&str]| -> Result<()> {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let out = files
+            .exec(cwd, &argv)
+            .with_context(|| format!("running {} in VM {}", argv.join(" "), vm.domain))?;
+        if !out.success() {
+            bail!(
+                "{} in VM {}: {}",
+                argv.join(" "),
+                vm.domain,
+                out.stderr_utf8().trim()
+            );
+        }
+        Ok(())
+    };
+    files.mkdir_all(workspace_dir)?;
+    // Built beside its place and moved in whole (`staging_path`).
+    let staging = staging_path(path);
+    clear_staging(files, &staging)?;
+    let format = host
+        .git()
+        .object_format()
+        .context("reading the folder's object format")?;
+    let standing = host.standing()?;
+    // A detached folder is on no branch; the repository begins on the one
+    // git would name, and its HEAD goes to the commit below.
+    let (branch, detached) = match (&standing.head, &standing.unborn) {
+        (Some(taste_git::mirror::Head::Branch(branch)), _) | (_, Some(branch)) => {
+            (branch.as_str(), None)
+        }
+        (Some(taste_git::mirror::Head::Commit(tip)), _) => ("main", Some(*tip)),
+        (None, None) => ("main", None),
+    };
+    let [init, accept] = fresh_checkout_commands(&staging, branch, &format);
+    run(workspace_dir, &as_strs(&init))?;
+    run(&staging, &as_strs(&accept))?;
+    // The project's own author, when it has one, and nothing
+    // otherwise: the container's global config carries the host's
+    // identity already, and a copy of it here — which `git config
+    // --get` over the folder's whole config chain once made — sits
+    // at the checkout's own level, above anything the project
+    // names later, and put every commit under the host's name.
+    if let Some(identity) = crate::supervisor::project_author(peer) {
+        run(&staging, &["git", "config", "user.name", &identity.name])?;
+        run(&staging, &["git", "config", "user.email", &identity.email])?;
+    }
+    // Uncommitted work travels as a snapshot ref and is put back
+    // over there as exactly what it was. Whose: the folder's, when
+    // the folder has changes of its own — the user edited here, on
+    // purpose — and otherwise the peer's last snapshot, which is
+    // the checkout's own last state in the VM that is gone
+    // (docs/ENVIRONMENTS.md → "Uncommitted work, backups, and
+    // artifacts": moving is restore).
+    let snapshot_ref = taste_git::snapshot_ref(EnvironmentId::primary().as_str());
+    let dirty = !host.status()?.is_empty();
+    // Only where what Personal had done can be told from what the folder has
+    // since: beside a record of what the two agreed on, or over the commit
+    // it was taken against. Put back over any other, a file the folder has
+    // moved on would come back as it was; it is kept instead.
+    crate::peer::adopt_snapshot(&host)?;
+    let mut previous = host.read_ref(&snapshot_ref)?;
+    if let Some(last) = previous {
+        if !dirty && !host.has_agreed()? && !host.snapshot_is_against_head(last)? {
+            crate::peer::keep_last_snapshot(&host)?;
+            previous = None;
+        }
+    }
+    if dirty {
+        // The folder's work replaces the snapshot Personal left, which
+        // may be work of its own the folder never took — a conflict
+        // left unresolved. Pinned first, it is not lost to the
+        // replacing (2026-10-22's audit).
+        crate::peer::keep_last_snapshot(&host)?;
+        host.snapshot_worktree(&snapshot_ref)?;
+        note("the folder has uncommitted work; snapshotted it to carry over");
+    }
+    note("seeding the checkout from the folder: branches, tags, and snapshots over ssh");
+    // A detached commit may be one no branch reaches.
+    const DETACHED_AT: &str = "refs/taste/head";
+    let head_spec = detached.map(|tip| format!("+{tip}:{DETACHED_AT}"));
+    let mut refspecs = crate::peer::PRIMARY_SEED_REFSPECS.to_vec();
+    refspecs.extend(head_spec.as_deref());
+    let shallow = crate::peer::push_beginnings(peer, keys, vm, &staging)?;
+    crate::peer::push_to_guest_with_progress(peer, vm, keys, &staging, &refspecs, progress)?;
+    if let Some(beginnings) = shallow {
+        beginnings.forget(peer, keys, vm, &staging);
+    }
+    if detached.is_some() {
+        run(
+            &staging,
+            &["git", "checkout", "-q", "--detach", DETACHED_AT],
+        )?;
+    }
+    if dirty || previous.is_some() {
+        let restore = taste_git::snapshot::restore_script(&snapshot_ref, true)?;
+        run(&staging, &["sh", "-c", &restore])?;
+        let what = if dirty {
+            "the folder's"
+        } else {
+            "the last snapshot's"
+        };
+        tracing::info!(
+            "restored {what} uncommitted work in VM {} from {snapshot_ref}",
+            vm.domain
+        );
+        note(&format!(
+            "restored {what} uncommitted work into the checkout"
+        ));
+    }
+    harden_checkout(files, &staging);
+    // Before it is in place: a placement stopped between the two is made
+    // again, and one in place under the old record would have the next pass
+    // delete here whatever the new checkout was not given.
+    let given = match (dirty || previous.is_some(), &standing.head) {
+        (true, _) => host.read_ref(&snapshot_ref)?,
+        (false, Some(taste_git::mirror::Head::Branch(branch))) => {
+            host.read_ref(&format!("refs/heads/{branch}"))?
+        }
+        (false, Some(taste_git::mirror::Head::Commit(tip))) => Some(*tip),
+        (false, None) => None,
+    };
+    match (given, &standing.head) {
+        (Some(given), Some(head)) => host.record_placed(given, head, !dirty && previous.is_some()),
+        _ => host.forget_agreement(),
+    }
+    .context("recording what Personal was given")?;
+    crate::peer::forget_checkout(peer, &host).context("letting go of the last Personal")?;
+    put_in_place(files, &staging, path)?;
+    Ok(Seeded {
+        dirty,
+        restored: previous.is_some() && !dirty,
+    })
 }
 
 /// An earlier attempt's half-built checkout, removed before this one is

@@ -148,6 +148,11 @@ out of scope, is never removed.
 is an ordinary change, and a file and a directory never meet at one path
 during a write.
 
+**P13 — Nothing apart unsaid.** Once both sides are quiet, a pass ends with
+the two in step, or with the one reason they are not, in words that say what
+settles it. A state the sync can neither settle nor explain is a bug,
+whichever side made it ("The states two repositories can be in", below).
+
 ## The design as built, against the model
 
 **Where it fell short (2026-10-12, before the planner).** The archive was
@@ -263,6 +268,38 @@ removals emptied stayed in the checkout until 096b680 (P11).
   the VM was already marked as safe to delete"). A VM whose record was
   taken back (the re-check before the shutdown found something moved)
   keeps the rules above.
+  Personal's old state is all kept, under
+  `refs/taste/kept/before-folder-<time>/` in its repository: `HEAD`, its
+  working copy (`files`), each branch that moved or went (`heads/*`), the
+  ignored files the folder's went over (`ignored`), and those only its own
+  rules had ignored (`untracked`). The folder's rules decide what goes, the
+  uncommitted ones among them, and Personal's own rules files go first, so
+  none hides what it covered.
+- **A win is owed until it is made.** One that failed once — a lock, a VM
+  out of reach — was not tried again, and the pass that followed brought
+  Personal's old state back into the folder. It is owed now until it lands,
+  and every pass asks for it before anything else. The script marks what it
+  is about to do (`taste-folder-wins`) and takes the mark away last: a pass
+  that finds one reads nothing off Personal, and makes the win again. A tree
+  the win had checked out, and not yet put the folder's uncommitted work
+  over, said the agent had undone that work.
+- **The archive is of one Personal.** A VM cleared for room comes back with
+  a checkout placed anew from the folder, and what the last Personal had
+  agreed to says nothing of the new one. Kept, everything it named that the
+  new one was not given read as deleted there, and the first pass deleted it
+  from the user's folder: a submodule's uncommitted files, and ignored files
+  that sync anyway (the simulation, 2026-12-24). A placement begins the
+  archive again (`mirror::record_placed`), a submodule given anew begins its
+  own, and what only the last Personal had — commits the folder never took,
+  its last snapshot — is kept in the folder's repository under
+  `refs/taste/kept/placed-<time>/` and `refs/taste/kept/snapshot/`.
+- **What is kept with a cleared VM, and what goes.** A VM is recorded as
+  synced only where this machine has every commit, stash, and working copy
+  on it, a submodule's among them, and those in the repository git keeps of
+  one taken out. Has it means a ref here reaches it: an object git happens
+  to hold and nothing names is one its cleanup deletes, so it is given a ref
+  (`refs/taste/kept/held/`) before it counts (`disposable::Holdings`). What
+  Personal's own rules ignore is derived, and goes.
 - **What the VM's scripts may assume.** The sync's scripts run in the files
   service's container, whose label refuses it any write in `/tmp`. A bare
   `mktemp` there fails, and `mktemp -d` makes a directory nothing can be
@@ -305,9 +342,13 @@ removals emptied stayed in the checkout until 096b680 (P11).
   a pass that failed, so one that works pays nothing. Which side was
   replaced is read from the archive: a folder that has it is the one the
   two agreed on, so it was Personal's repository an agent made again, and
-  that is said, with both left as they are. A history made again in the
-  *same* format is not this case: git carries it, and the rules around it
-  hold.
+  that is said, with both left as they are. The copy is looked at before
+  the original goes: every ref Personal has must be in it, since a fetch
+  from a shallow repository leaves branches out with a warning and an exit
+  of 0. A history made again in the *same* format is this case too, where
+  the two share no commit (`replaced::made_again`): git refuses to merge
+  them, so as a divergence it stood for good. A folder cloned again shares
+  its history, a shallow one what it has of it, and takes the ordinary pass.
 - **Before the first commit, too.** A branch with no commit on either
   side — a folder fresh from `git init`, placed in the VM as "a fresh
   repository on main" — has no tip for a pass to stand on, and the sync
@@ -382,6 +423,57 @@ In order, each building on the one before.
    proves the design rather than the code; the simulation ties the code to
    it.
 
+## The states two repositories can be in
+
+Each has one outcome (P13). Where it is said, the title bar's sync says it,
+and the simulation's user does what it says and must end in step. "Waits"
+is a pass that writes nothing on either side.
+
+| The state | The outcome |
+|---|---|
+| **History** | |
+| one side ahead | the other follows; Personal's uncommitted work goes along, or, where it does not apply, is kept in its `taste-ide-sync` stash, and said |
+| one side rewrote its branch, the other unmoved since they agreed | the other follows the rewrite |
+| both moved | said, and waits for a merge on either side |
+| the same, on a VM that came back clean | the folder wins |
+| nothing in common: the folder's `.git` made again, in either format | the folder wins; Personal's repository is copied to this machine first, and said |
+| nothing in common: Personal's made again in the same format, the folder unmoved since they agreed | the folder follows, as any rewrite there |
+| Personal's made again in the other format | said, and waits; git carries nothing between them |
+| the folder is a shallow clone | synced as any; the commits it begins at go first, one push each |
+| Personal's history is shallow, the folder's is not | said, naming `git fetch --unshallow` |
+| **Where HEAD is** | |
+| one side switched branch, or detached | the other follows; its uncommitted work goes along, or, where it does not apply, is kept in its stash, and said. Not over commits that would lose; that is said, and waits |
+| Personal detached at a commit the folder's HEAD has | behind it, and follows |
+| the folder detached at a commit of its own that no branch, tag, or remote has, and it is to move | said, naming `git switch -c`, and waits: moving would leave the commit to git's cleanup |
+| both switched, differently | said, and waits |
+| no commit on either side, one branch | the working copies are synced |
+| no commit on either side, two branches | Personal takes the folder's branch, or it is said |
+| no commit on one side | the first commit arrives whole, around any file already there |
+| Personal never at a commit, on another branch than the folder's | put on the folder's, whether or not it was given a copy of that branch already |
+| Personal on a branch begun with no history on purpose (`git switch --orphan`) | said, and waits |
+| **Partway** | |
+| a merge, rebase, pick, revert, or bisect under way on either side | said, and waits for it to end |
+| the folder's win stopped partway | made again before anything is read |
+| Personal's changes set aside by a sync that was stopped | put back before anything is read |
+| a lock in Personal older than its last start | removed: no git holds it |
+| a newer lock | git's own message, and tried again |
+| the VM placed anew | the folder's archive begins again |
+| **Submodules** | |
+| taken out on one side, unchanged on the other | taken out there too; its history stays where git keeps it. With no record yet of what the two agreed on, the folder's commit is it |
+| taken out on one side, changed on the other | said, and waits for it to be taken out or put back |
+| in the folder's index or commit, not in Personal | given to Personal, its commits with it |
+| made plain files of the project in Personal, and committed | plain files in the folder too |
+| the same in the folder | Personal's clone is in the way of them: said, naming the files |
+| staged in Personal, in no commit | Personal's, until one is made; a commit arriving from the folder leaves it staged |
+| in a commit, not cloned in the folder | an empty directory, as git leaves one, and the file tree's offer to clone it |
+| named in `.gitmodules`, in no index | said, naming the `git add` |
+| given to Personal anew | an archive of its own, begun again |
+| **Files** | |
+| ignored on either side | that side's own, never read, written, or removed |
+| ignored in Personal alone, as the folder wins | kept under `refs/taste/kept`, and gone from the files |
+| in the way of a commit that is arriving, and git does not track it | said, naming the file |
+| a clone git cannot take for a submodule: no commit yet, or the other format | its own, and not synced; the rest is |
+
 ## A question that fails is not an answer
 
 Most of what the sync does it decides by asking: is there a commit, is the
@@ -416,11 +508,14 @@ it that asked, and says why; the next pass asks again. In practice:
   is not (`Files::there`, `peer::read_or_absent`).
 - A list that would be cut short is refused, never shortened.
 
-Two tests hold it. `the_sync_script_stopped_at_any_of_its_gits_loses_nothing`
+Three tests hold it. `the_sync_script_stopped_at_any_of_its_gits_loses_nothing`
 runs the script that moves Personal's branch once for each git it makes,
-in six situations, with that git failing and again with the script killed
+in nine situations, with that git failing and again with the script killed
 there: nothing Personal held may be lost, and the next look and pass must
-end where an undisturbed one does. And the simulation makes 40% of its
+end where an undisturbed one does. Killed a third time, the agent edits
+files before anything looks, and those edits are held to the same.
+`the_folders_win_stopped_at_any_of_its_gits_is_finished_later` does the same
+to the folder's win. And the simulation makes 40% of its
 disturbed passes meet one fault (below).
 
 ## A submodule's presence
@@ -478,6 +573,13 @@ sent to the checkout.
   out, or one in conflict, is held back, so a removal is never undone by
   the share placing the clone again.
 
+A question answered from a stale copy is the same fault. The close's look at
+Personal starts from a copy of its index, to leave the index alone; a copy
+has a time of its own, newer than the files, and git then trusts what the
+index says of each. An edit of the same length made in the second the index
+was written was not seen, and the VM was called synced over it (`cp -p`
+since 2026-12-24).
+
 ## The simulation, as built
 
 `crates/taste-devcontainer/src/sync_sim.rs` runs the real sync, both ways,
@@ -505,6 +607,21 @@ of it lost; a script is killed at one of its gits, with all it started; or
 one git inside a script fails and the script goes on. The schedule's log
 says which, and whether the pass said anything of it. Half the seeds'
 projects name no git author.
+
+**The IDE closes and opens too**, in the seeds from 1,000,000 up
+(`LIFECYCLES`); those from 2,000,000 up (`RARITIES`) also stop it partway
+through the folder's win, leave a merge under way in Personal, and take the
+submodule out of the folder's index alone, which the others almost never
+come to. It closes at any
+point of the schedule. The close's last pass and its look at the VM run as
+they do in the IDE. Then an agent may work on; the VM
+may stay up, come back clean, or be cleared for room and placed anew by
+`registry::seed_primary`; and the user may edit the folder, make its `.git`
+again in either format, clone it again, whole or shallow, or detach its
+HEAD. A merge may be left under way, a lock left by a git that is gone, and
+the pass that opens it again meets faults as any does, so a win or a
+placement may be stopped partway. A VM recorded as synced and then cleared
+is held to P1 at that moment.
 
 Then the two sides are left quiet, and the simulation's user does what a
 person reading the sync's notes would: answers every conflict (a side the
@@ -534,12 +651,15 @@ actors did:
   files, modes, and links at every path in scope under the rules both sides
   end with, and a further pass that writes nothing.
 - **P7**: an always-ignored file on each side is that side's own.
+- **P13**: each time the two come to rest, before the user does anything,
+  they are in step or the last pass says why not.
 
 **`build-aux/sync-gate.sh [FROM [COUNT]]` is the gate for any change to the
 sync**, and no such change is committed over a seed that fails, however old
 the seed or the bug: a known failure left open hid two others behind it
-for two weeks. CI runs it on every push, over 60 seeds no run has had
-before and the ones that once failed.
+for two weeks. It runs COUNT seeds of each kind, from FROM and from
+2,000,000 + FROM. CI runs it on every push, over 60 of each that no run has
+had before, and the ones that once failed.
 
 `cargo test -p taste-devcontainer sync_sim` runs three seeds;
 `cargo test -p taste-devcontainer sim_ -- --ignored` runs
@@ -571,8 +691,7 @@ What it found, and what was fixed (each with a test of its own):
   deleted, and a switch of Personal's branch would have overwritten, an
   ignored file of Personal's own where the commit tracks one — and a stash
   never holds an ignored file, so the version was gone (P1). Each now
-  refuses (`--no-overwrite-ignore`, `read-tree -m -u`), naming the file,
-  and the user moves it. The folder's own merge and fast-forward refused
+  refuses (`--no-overwrite-ignore`), naming the file, and the user moves it. The folder's own merge and fast-forward refused
   likewise, before anything moves (`GitWorkspace::merge_with`).
 - After a stash would not apply, `git clean` deleted every untracked file,
   among them one the stash never held: ignored when the stash was made, and
@@ -619,7 +738,7 @@ What it found, and what was fixed (each with a test of its own):
   folder left it alone is then taken out by the presence decision, as
   before.
 
-Not in its schedule: a detached HEAD, a link where a directory is (an
+Not in its schedule: a link where a directory is (an
 actor's later write would travel through it, which is the actor's doing,
 not the sync's), and `info/exclude` or a global excludes file differing
 between the sides.
@@ -741,3 +860,60 @@ in a sentence, and an object neither copy can read is named as lost
 rather than failing every pass in git's words. git's own output goes to
 the IDE log, never the title bar, and a failure said again is one entry
 rather than one per pass.
+
+The lifecycle, added 2026-12-24, found these the same day:
+
+- The user's files deleted after a VM was made anew, a win that failed never
+  made, and one stopped partway read as the agent's undoing (above, "A win
+  is owed" and "The archive is of one Personal").
+- The copy of Personal's old repository was empty where Personal was
+  shallow, and the original was then replaced.
+- A folder cloned with `--depth` could be neither placed nor pushed, and one
+  on a detached HEAD was placed on a branch named `HEAD`.
+- A stash that would not apply left git's `a~Stashed changes` in the files,
+  and conflict markers in any file whose name has a quote or a letter past
+  ASCII, and both went to the folder.
+- A repository an agent made inside the checkout, with no commit yet or in
+  the other format, failed every pass.
+- A VM could be recorded as synced with a commit in a submodule taken out of
+  it, which was then nowhere else (seed 1000263).
+- Why Personal would not take the folder's commits went unsaid behind a
+  standing remark about another branch (seed 1000655).
+- A submodule staged in Personal lost its pointer to a commit arriving from
+  the folder; and one that arrived in the folder had no directory, so the
+  user's next `git add -A` took it out of the project (seed 1001350).
+- Personal's last snapshot, fetched by a pass that then failed, went with
+  the ref that held it when the VM was cleared (seed 1001530).
+- A first commit with a directory where the other side has a file of that
+  name failed every pass (seed 1001724). It comes in around the file.
+
+And the rarer seeds, 2026-12-25:
+
+- A rewrite went over an ignored file of Personal's own: `read-tree -m -u`
+  was said to refuse one, and does not (seed 2000014).
+- A file the user wrote while Personal was taking the repository they had
+  cloned again was deleted from their folder, since what Personal was given
+  had not been recorded; and a commit made on a detached HEAD was left with
+  no ref (seed 2000241).
+- A file Personal had as a new one, then committed in the folder beside a
+  change that did not apply, was dropped from Personal's files when the
+  stash was put back, and so would have been from the folder (seed 2000024).
+- A VM was called synced over an object nothing here referred to (seed
+  2000245).
+- Two detached HEADs stayed apart for good, and the folder was moved off its
+  branch under a note that said it was waiting (seeds 2000007, 2000009, and
+  2000070).
+- Personal would not follow a switch over any uncommitted change (seeds
+  2000002 and 2000134). Every move of Personal's HEAD is the one script's
+  now (`SYNC_SCRIPT`), which brings the changes along.
+- An agent's edit of a file the sync was stopped while clearing of a
+  stash's conflict was reverted with the conflict, and held nowhere (seed
+  8181). A conflicted file is put back only while it is byte for byte what
+  git left there. The stop test now has the agent edit after every kill.
+- Personal, never at a commit, switched branch while the folder's first
+  commit was being sent, and neither could move from then on (seed 2000473).
+- A submodule taken out of a folder cloned afresh, before the first pass
+  recorded what the two held, stayed in Personal unsaid (seed 2000625).
+- A submodule the agent took out while a change was being sent into it was
+  made again as a plain directory by that write, and a commit that turns a
+  submodule into plain files failed every pass (seed 2001536).

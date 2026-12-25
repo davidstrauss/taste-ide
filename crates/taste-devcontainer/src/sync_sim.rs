@@ -26,6 +26,13 @@
 //!   submodules at the same commit, and a further pass writes nothing.
 //! - **P7.** The always-ignored file on each side is that side's own.
 //!
+//! A seed of [`LIFECYCLES`] or more also closes the IDE and opens it again,
+//! several times: the close's look as the VM answers it, what runs on after
+//! and what the user does to the folder meanwhile — `.git` made again, in
+//! either object format, or cloned afresh — the VM still up, shut down and
+//! confirmed, or given up for room and its checkout placed anew. One of
+//! [`RARITIES`] or more also comes to what those seldom do.
+//!
 //! A failure prints its seed and the schedule that led to it;
 //! `TASTE_SYNC_SIM_SEED=<seed>` replays that one. The default run is a few
 //! seeds; `cargo test -p taste-devcontainer sim_ -- --ignored` runs
@@ -45,6 +52,16 @@ use taste_core::files::{Entry, ExecOutput, Files, RemoteFiles, Stat};
 use crate::keys::Keys;
 use crate::peer::{sync_primary_peer_with, PeerSync, Resolve, Side};
 use crate::provision::{Vm, VmState};
+
+/// Seeds from here on close the IDE and open it again; those before keep
+/// the schedules they have always made.
+const LIFECYCLES: u64 = 1_000_000;
+
+/// Seeds from here on also do what those hardly ever came to, or never: the
+/// IDE gone partway through the folder's win, a merge left under way in
+/// Personal, and a submodule the user takes out of the index alone. Their
+/// own number, so the ones that failed before replay as they failed.
+const RARITIES: u64 = 2_000_000;
 
 /// splitmix64: small, fast, and the same sequence from the same seed on
 /// every machine, which is what replaying a seed needs.
@@ -94,12 +111,14 @@ type Version = Option<(String, bool)>;
 /// The paths the actors write: `a` and `a/q` so a file and a directory
 /// meet; `d` and `d2` so a directory can be renamed onto a name with none;
 /// `ign/f` under a rule the actors take in and out; and the submodule's.
+/// One of them named as git quotes a name: a script that reads git's list
+/// of paths a line at a time takes the quoted form for the path.
 const PATHS: [&str; 11] = [
     "a",
     "b",
     "a/q",
     "d/x",
-    "d/y",
+    "d/é \"y\"",
     "d/e/z",
     "d2/x",
     "c",
@@ -153,6 +172,8 @@ enum Asked {
 #[derive(Debug, Default)]
 struct Faults {
     left: AtomicI64,
+    /// The folder's win alone, of all the scripts.
+    win_alone: AtomicBool,
     kind: tracing_mutex::stdsync::Mutex<Option<Fault>>,
     dead: AtomicBool,
     /// A file whose being there tells the stand-in ssh the same.
@@ -169,6 +190,7 @@ impl Faults {
 
     /// Off, and what was met, if anything was.
     fn disarm(&self) -> Option<String> {
+        self.win_alone.store(false, Ordering::SeqCst);
         *self.kind.lock().unwrap() = None;
         self.dead.store(false, Ordering::SeqCst);
         let _ = std::fs::remove_file(&self.dead_mark);
@@ -183,10 +205,14 @@ impl Faults {
             Fault::Unsaid if asked == Asked::HostGit => return None,
             _ => {}
         }
+        let what = what();
+        if self.win_alone.load(Ordering::SeqCst) && !what.contains("taste-folder-wins") {
+            return None;
+        }
         if self.left.fetch_sub(1, Ordering::SeqCst) != 1 {
             return None;
         }
-        *self.met.lock().unwrap() = Some(format!("{kind:?}: {}", what()));
+        *self.met.lock().unwrap() = Some(format!("{kind:?}: {what}"));
         if kind == Fault::Dead {
             self.dead.store(true, Ordering::SeqCst);
             let _ = std::fs::write(&self.dead_mark, "");
@@ -325,6 +351,16 @@ struct World {
     /// Drawn from a stream of its own, so a seed's schedule of acts is the
     /// same with faults and without.
     fault_rng: Rng,
+    /// Drawn from a stream of its own as well: when the IDE closes, and
+    /// what is done to the two while it is.
+    life_rng: Rng,
+    /// And what only the seeds from [`RARITIES`] on do.
+    rare_rng: Rng,
+    /// The next pass is the one the IDE is gone in the middle of.
+    win_stops: Cell<bool>,
+    /// Versions the user threw away with the repository that held them:
+    /// `.git` deleted, or the folder cloned afresh over its edits.
+    thrown: RefCell<HashSet<(PathBuf, Version)>>,
     /// For each path, each version an actor wrote there and the versions it
     /// replaced.
     replaced: RefCell<HashMap<(PathBuf, Version), HashSet<Version>>>,
@@ -361,7 +397,7 @@ impl World {
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
         let keys = Keys::at(root.path().join("keys")).with_ssh_for_tests(&ssh);
         let vm = Vm {
-            domain: "sim".into(),
+            domain: format!("sim-{seed}"),
             ssh: crate::provision::SshAddr::Loopback(22),
             workspace_root: root.path().join("folder"),
             state: VmState::Running,
@@ -392,6 +428,10 @@ impl World {
             files,
             faults,
             fault_rng: Rng(Cell::new(seed ^ 0xfa17_0000_0000_0001)),
+            life_rng: Rng(Cell::new(seed ^ 0x11fe_0000_0000_0001)),
+            rare_rng: Rng(Cell::new(seed ^ 0x5e1d_0000_0000_0001)),
+            win_stops: Cell::new(false),
+            thrown: RefCell::new(HashSet::new()),
             replaced: RefCell::new(HashMap::new()),
             written: RefCell::new(Vec::new()),
             ignored: RefCell::new(HashMap::new()),
@@ -441,13 +481,7 @@ impl World {
         let checkout = world.side(Where::Checkout).display().to_string();
         world.git_at(world.root.path(), &["clone", "-q", &folder, &checkout]);
         for side in [Where::Folder, Where::Checkout] {
-            // A project that names no author, for half the seeds: the
-            // actors name themselves, and the sync must not need to.
-            if seed.is_multiple_of(2) {
-                world.git(side, &["config", "user.name", "sim"]);
-                world.git(side, &["config", "user.email", "sim@sim"]);
-            }
-            world.git(side, &["config", "protocol.file.allow", "always"]);
+            world.configure(side);
         }
         world.git(
             Where::Checkout,
@@ -456,10 +490,20 @@ impl World {
         world
     }
 
+    fn configure(&self, side: Where) {
+        // A project that names no author, for half the seeds: the actors
+        // name themselves, and the sync must not need to.
+        if self.seed.is_multiple_of(2) {
+            self.git(side, &["config", "user.name", "sim"]);
+            self.git(side, &["config", "user.email", "sim@sim"]);
+        }
+        self.git(side, &["config", "protocol.file.allow", "always"]);
+    }
+
     fn side(&self, side: Where) -> PathBuf {
         match side {
             Where::Folder => self.root.path().join("folder"),
-            Where::Checkout => self.root.path().join("vm/checkout"),
+            Where::Checkout => self.root.path().join("vm/primary"),
         }
     }
 
@@ -479,13 +523,31 @@ impl World {
                 self.try_git(side, &["stash", "list"])
                     .map_or(0, |s| s.lines().count())
             };
+            // The submodule's pointer: in the index, in the commit.
+            let pointer = |side| {
+                let has = |args: &[&str]| {
+                    self.try_git(side, args)
+                        .is_some_and(|out| out.starts_with("160000 "))
+                };
+                match (
+                    has(&["ls-files", "--stage", "--", SUB]),
+                    has(&["ls-tree", "HEAD", "--", SUB]),
+                ) {
+                    (true, true) => "recorded",
+                    (true, false) => "staged",
+                    (false, true) => "unstaged",
+                    (false, false) => "none",
+                }
+            };
             line = format!(
-                "{line}    [{}: folder {}, checkout {}; stashes {}, {}]",
+                "{line}    [{}: folder {}, checkout {}; stashes {}, {}; {SUB} {}, {}]",
                 path.display(),
                 show(Where::Folder),
                 show(Where::Checkout),
                 stashes(Where::Folder),
-                stashes(Where::Checkout)
+                stashes(Where::Checkout),
+                pointer(Where::Folder),
+                pointer(Where::Checkout)
             );
         }
         self.log.borrow_mut().push(line);
@@ -706,6 +768,11 @@ impl World {
         }
     }
 
+    /// The object format of `side`'s repository.
+    fn format(&self, side: Where) -> String {
+        self.git(side, &["rev-parse", "--show-object-format"])
+    }
+
     /// The branch `side` is on, or `None` for a detached HEAD.
     fn branch(&self, side: Where) -> Option<String> {
         self.try_git(side, &["symbolic-ref", "--short", "-q", "HEAD"])
@@ -713,6 +780,12 @@ impl World {
 
     /// Commit everything on `side`, its submodule's pointer included.
     fn commit(&self, side: Where, why: &str) -> bool {
+        // An agent's git that meets a lock says so and does nothing, until
+        // the pass takes away one no git holds.
+        if self.side(side).join(".git/index.lock").exists() {
+            self.say(format!("{}: a lock is in the way of a commit", side.dir()));
+            return false;
+        }
         self.git(side, &["add", "-A"]);
         if self.git(side, &["status", "--porcelain"]).is_empty() {
             return false;
@@ -901,7 +974,9 @@ impl World {
             }
             15 => {
                 // Put back, in the folder: only the folder can fetch one.
-                if side != Where::Folder || self.sub_here(side) {
+                // Nor into a SHA-256 repository, whose submodules are its own
+                // format.
+                if side != Where::Folder || self.sub_here(side) || self.format(side) != "sha1" {
                     return;
                 }
                 let before = self.copy(side);
@@ -974,6 +1049,9 @@ impl World {
             if line.starts_with("moving Personal to")
                 || line.starts_with("sending this folder")
                 || line.ends_with(QUIET_SKIP)
+                || line.contains("making Personal this folder's")
+                || line.contains("keeping Personal's old one")
+                || line.contains("finishing the folder's win")
             {
                 self.say(format!("  {line}"));
             }
@@ -1006,8 +1084,17 @@ impl World {
                 &say,
             )
         };
-        let faulty = chaos && self.fault_rng.chance(40);
-        if faulty {
+        if self.win_stops.take() {
+            let killed_at = self.rare_rng.below(60);
+            std::fs::write(
+                self.root.path().join("vm/kill-count"),
+                format!("{killed_at}\n"),
+            )
+            .unwrap();
+            self.faults.win_alone.store(true, Ordering::SeqCst);
+            // The first by that name asks whether the two are the same already.
+            self.faults.arm(Fault::Killed, 2);
+        } else if chaos && self.fault_rng.chance(40) {
             let kind = *self.fault_rng.pick(&[
                 Fault::Once,
                 Fault::Once,
@@ -1132,17 +1219,21 @@ impl World {
     }
 
     /// Where the two sides stand: each one's branch and commit.
-    fn positions(&self) -> ((Option<String>, String), (Option<String>, String)) {
-        (
+    #[allow(clippy::type_complexity)]
+    fn positions(
+        &self,
+    ) -> (
+        (Option<String>, Option<String>),
+        (Option<String>, Option<String>),
+    ) {
+        // No commit on a branch that has none yet: a repository just made.
+        let at = |side| {
             (
-                self.branch(Where::Folder),
-                self.git(Where::Folder, &["rev-parse", "HEAD"]),
-            ),
-            (
-                self.branch(Where::Checkout),
-                self.git(Where::Checkout, &["rev-parse", "HEAD"]),
-            ),
-        )
+                self.branch(side),
+                self.try_git(side, &["rev-parse", "-q", "--verify", "HEAD"]),
+            )
+        };
+        (at(Where::Folder), at(Where::Checkout))
     }
 
     /// The user brings the folder to where Personal is, as a person would
@@ -1162,26 +1253,32 @@ impl World {
             if !here.join(".git").exists() || !there.join(".git").exists() {
                 continue;
             }
-            let Some(branch) = self.try_git_at(&there, &["symbolic-ref", "--short", "-q", "HEAD"])
-            else {
-                continue;
-            };
+            let on = self.try_git_at(&there, &["symbolic-ref", "--short", "-q", "HEAD"]);
             let at = |p: &Path| self.try_git_at(p, &["rev-parse", "HEAD"]);
             let mine_branch = self.try_git_at(&here, &["symbolic-ref", "--short", "-q", "HEAD"]);
-            if mine_branch.as_deref() == Some(branch.as_str()) && at(&here) == at(&there) {
+            if mine_branch == on && at(&here) == at(&there) {
                 continue;
             }
+            // Detached there, its commit is merged into where the folder is.
+            let detached = on.is_none();
+            let branch = on.unwrap_or_else(|| "commit".to_string());
             self.say(format!(
                 "the user brings {} to Personal's {branch}",
                 here.strip_prefix(self.root.path()).unwrap().display()
             ));
             self.try_git_at(&here, &["add", "-A"]);
             self.try_git_at(&here, &["commit", "-q", "-m", "the user's own"]);
-            let theirs = format!("refs/taste/vm/{branch}");
+            // Detached, the user's commit comes along to the branch.
+            let own = mine_branch.is_none().then(|| at(&here)).flatten();
+            let theirs = if detached {
+                "refs/taste/vm-head".to_string()
+            } else {
+                format!("refs/taste/vm/{branch}")
+            };
             let has_theirs = self
                 .try_git_at(&here, &["rev-parse", "-q", "--verify", &theirs])
                 .is_some();
-            if mine_branch.as_deref() != Some(branch.as_str()) {
+            if !detached && mine_branch.as_deref() != Some(branch.as_str()) {
                 let mine = format!("refs/heads/{branch}");
                 if self
                     .try_git_at(&here, &["rev-parse", "-q", "--verify", &mine])
@@ -1190,13 +1287,42 @@ impl World {
                     self.try_git_at(&here, &["switch", "-q", &branch]);
                 } else if has_theirs {
                     self.try_git_at(&here, &["switch", "-q", "-c", &branch, &theirs]);
+                } else if own.is_some() {
+                    self.try_git_at(&here, &["switch", "-q", "-c", &branch]);
                 }
             }
-            if has_theirs
-                && self
-                    .try_git_at(&here, &["merge", "-q", "--no-edit", "-X", "ours", &theirs])
-                    .is_none()
-            {
+            let mut merging = vec![];
+            merging.extend(own.filter(|own| at(&here).as_deref() != Some(own)));
+            if has_theirs {
+                merging.push(theirs);
+            }
+            // Detached, Personal has its branch as well, which may be ahead
+            // of the folder's: the note says so, and the user merges both.
+            if let (true, Some(branch)) = (detached, &mine_branch) {
+                let theirs = format!("refs/taste/vm/{branch}");
+                if self
+                    .try_git_at(&here, &["rev-parse", "-q", "--verify", &theirs])
+                    .is_some()
+                {
+                    merging.push(theirs);
+                }
+            }
+            for theirs in merging {
+                let merged = self.try_git_at(
+                    &here,
+                    &[
+                        "merge",
+                        "-q",
+                        "--no-edit",
+                        "--allow-unrelated-histories",
+                        "-X",
+                        "ours",
+                        &theirs,
+                    ],
+                );
+                if merged.is_some() {
+                    continue;
+                }
                 self.try_git_at(&here, &["add", "-A"]);
                 // What `-X ours` does not settle — one side took a
                 // submodule out while the other committed in it — the user
@@ -1205,10 +1331,10 @@ impl World {
                 // Ours is stage 2 of an unmerged entry: none, and the user's
                 // side took it out.
                 let unmerged = self
-                    .try_git_at(&here, &["ls-files", "-u"])
+                    .try_git_at(&here, &["ls-files", "-u", "-z"])
                     .unwrap_or_default();
                 let mut ours: BTreeMap<String, bool> = BTreeMap::new();
-                for line in unmerged.lines() {
+                for line in unmerged.split('\0') {
                     let Some((meta, path)) = line.split_once('\t') else {
                         continue;
                     };
@@ -1216,7 +1342,8 @@ impl World {
                     *ours.entry(path.to_string()).or_default() |= stage == Some("2");
                 }
                 for (path, kept) in ours {
-                    if kept {
+                    // Taken out before the merge, it has no clone to keep.
+                    if kept && here.join(&path).join(".git").exists() {
                         self.try_git_at(&here, &["add", "--", &path]);
                     } else {
                         self.try_git_at(&here, &["rm", "-q", "--cached", "--", &path]);
@@ -1241,7 +1368,10 @@ impl World {
     /// `<name>.kept`: the sync says this and leaves it, never moving the
     /// checkout's files itself.
     fn user_moves_aside(&self, note: &str) {
-        let Some(list) = note.split("would be overwritten by merge:").nth(1) else {
+        let Some(list) = ["merge:", "checkout:"]
+            .iter()
+            .find_map(|by| note.split(&format!("would be overwritten by {by}")).nth(1))
+        else {
             return;
         };
         for line in list.lines() {
@@ -1303,18 +1433,53 @@ impl World {
     /// submodule banner offers to clone (`taste_git::submodule_setup`),
     /// and the user does: on history git kept, where it was taken out.
     fn user_clones(&self) -> bool {
-        let recorded = self
-            .try_git(Where::Folder, &["ls-tree", "HEAD", "--", SUB])
-            .is_some_and(|out| out.starts_with("160000 "));
-        if self.sub_here(Where::Folder) || !recorded || !self.sub_declared() {
+        if !self.sub_not_cloned() {
             return false;
         }
         self.say(format!("the user clones {SUB} in the folder"));
         self.try_git(
             Where::Folder,
-            &["submodule", "--quiet", "update", "--init", "--", SUB],
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "update",
+                "--init",
+                "--",
+                SUB,
+            ],
         )
         .is_some()
+    }
+
+    /// Whether the folder's commit records the submodule, and it has none.
+    fn sub_not_cloned(&self) -> bool {
+        !self.sub_here(Where::Folder)
+            && self.sub_declared()
+            && self
+                .try_git(Where::Folder, &["ls-tree", "HEAD", "--", SUB])
+                .is_some_and(|out| out.starts_with("160000 "))
+    }
+
+    /// Whether Personal has the submodule staged, and the folder has none.
+    fn sub_staged_there_alone(&self) -> bool {
+        !self.sub_here(Where::Folder)
+            && self.sub_here(Where::Checkout)
+            && self
+                .try_git(Where::Checkout, &["diff", "--cached", "--name-only"])
+                .is_some_and(|out| out.lines().any(|line| line == SUB))
+    }
+
+    /// The submodule staged in Personal alone, the folder that gave it
+    /// having been cloned afresh without it: a pointer no commit records is
+    /// Personal's until one does, and the agent commits it.
+    fn agent_commits_the_submodule(&self) -> bool {
+        if !self.sub_staged_there_alone() {
+            return false;
+        }
+        self.say(format!("checkout: commit, with {SUB} staged"));
+        self.commit(Where::Checkout, "the submodule")
     }
 
     /// Told that `.gitmodules` names the submodule and the index does not,
@@ -1405,20 +1570,28 @@ impl World {
             let recorded = self
                 .try_git(Where::Folder, &["ls-tree", "HEAD", "--", SUB])
                 .is_some_and(|out| out.starts_with("160000 "));
-            return self.sub_declared() || (!recorded && self.sub_archived());
+            // Its files, while it is declared: what the presence archive
+            // holds of one no longer is whether it is there, which is the
+            // same on both sides or it is in scope.
+            let on_one_side = self.sub_here(Where::Folder) != self.sub_here(Where::Checkout);
+            return self.sub_declared() || (on_one_side && !recorded && self.sub_archived());
         }
-        let at = self.side(Where::Folder);
-        let p = path.display().to_string();
-        let ignored = std::process::Command::new("git")
-            .current_dir(&at)
-            .args(["check-ignore", "-q", "--no-index", "--", &p])
+        let synced = || {
+            let p = path.display().to_string();
+            self.try_git(Where::Folder, &["check-attr", "taste-sync", "--", &p])
+                .is_some_and(|out| out.ends_with(": set"))
+        };
+        !self.ignored_in(Where::Folder, path) || synced()
+    }
+
+    /// Whether `side`'s own rules ignore `path`.
+    fn ignored_in(&self, side: Where, path: &Path) -> bool {
+        std::process::Command::new("git")
+            .current_dir(self.side(side))
+            .args(["check-ignore", "-q", "--no-index", "--"])
+            .arg(path)
             .status()
-            .is_ok_and(|s| s.success());
-        if !ignored {
-            return true;
-        }
-        self.try_git(Where::Folder, &["check-attr", "taste-sync", "--", &p])
-            .is_some_and(|out| out.ends_with(": set"))
+            .is_ok_and(|s| s.success())
     }
 
     /// The whole run: setup agreed, a schedule of acts and passes, then
@@ -1443,6 +1616,9 @@ impl World {
         self.rng.0.set(schedule);
         self.settle(None);
         for _ in 0..steps {
+            if self.seed >= LIFECYCLES && self.life_rng.chance(15) {
+                self.close_and_open();
+            }
             match self.rng.below(100) {
                 0..=54 => self.acts(),
                 55..=59 => self.user_merges(),
@@ -1451,9 +1627,14 @@ impl World {
                 }
             }
         }
+        self.agent_ends_its_merge();
+        if self.rare(10) {
+            self.user_unstages_the_submodule();
+        }
         self.say("quiet:");
         let mut sync = self.settle(None);
         for _ in 0..6 {
+            self.at_rest(&sync);
             if !sync.conflicts.is_empty() {
                 let keep = if self.rng.chance(50) {
                     Side::Folder
@@ -1493,7 +1674,10 @@ impl World {
                     continue;
                 }
             }
-            if self.user_clones() || self.user_adds(sync.note.as_deref()) {
+            if self.agent_commits_the_submodule()
+                || self.user_clones()
+                || self.user_adds(sync.note.as_deref())
+            {
                 sync = self.settle(None);
                 continue;
             }
@@ -1520,6 +1704,416 @@ impl World {
         let sync = crate::peer::full_passes(|| self.settle(None));
         self.check(&sync);
         self.edited_while_closed();
+    }
+
+    /// The window closes, things happen, and it opens again: the close's
+    /// last pass and its look, the VM left up or shut down and confirmed or
+    /// cleared for room, what an agent did after the window went and what
+    /// the user did to the folder, and the first pass of the return, the
+    /// win it may be owed with it.
+    fn close_and_open(&self) {
+        let life = &self.life_rng;
+        if life.chance(12) {
+            self.agent_leaves_a_merge();
+        }
+        if self.rare(15) && !self.merging() {
+            self.agent_branches_and_merges();
+        }
+        self.say("the window closes:");
+        self.pass(None, life.chance(30));
+        let vm_dir = self.root.path().join("vm");
+        let look = || {
+            crate::disposable::look_for_tests(&vm_dir, &self.side(Where::Folder))
+                .unwrap_or_else(|e| self.fail(&format!("the close's look: {e:#}")))
+        };
+        let (closed, lacking, seen) = look();
+        let synced = lacking.is_empty();
+        self.say(if synced {
+            "  Personal is recorded as synced".to_string()
+        } else {
+            format!("  Personal is not synced: {}", lacking.join("; "))
+        });
+        if life.chance(35) {
+            self.say("  what the window left running goes on:");
+            for _ in 0..1 + life.below(2) {
+                self.act(Where::Checkout);
+            }
+            if life.chance(20) {
+                self.detaches(Where::Checkout);
+            }
+        }
+        let confirmed = synced && look().0 == closed;
+        // A VM shut down and cleared for room, which only one confirmed is.
+        let cleared = confirmed && life.chance(25);
+        if cleared {
+            self.say("  the VM is cleared for room");
+            // What Personal ignores is derived, and goes with it, each
+            // version it had there: by Personal's own rules, which are what
+            // left it out of every look at it.
+            let derived: HashSet<PathBuf> = self
+                .written
+                .borrow()
+                .iter()
+                .map(|(path, _)| path.clone())
+                .filter(|path| !path.starts_with(SUB) && self.ignored_in(Where::Checkout, path))
+                .collect();
+            std::fs::remove_dir_all(self.side(Where::Checkout)).unwrap();
+            self.ignored.borrow_mut().remove(&Where::Checkout);
+            for lost in self.lost(true) {
+                if !derived.contains(&lost.0) {
+                    self.fail(&format!(
+                        "the VM was recorded as synced and held the only {:?} of {} (P1)",
+                        lost.1,
+                        lost.0.display()
+                    ));
+                }
+                self.thrown.borrow_mut().insert(lost);
+            }
+        }
+        match life.below(12) {
+            0..=2 => {
+                self.say("  the user edits meanwhile:");
+                for _ in 0..1 + life.below(3) {
+                    self.act(Where::Folder);
+                }
+            }
+            3..=4 => self.user_remakes("sha1", life.chance(75)),
+            5 => self.user_remakes("sha256", life.chance(75)),
+            6 => self.user_clones_afresh(false),
+            7 => self.user_clones_afresh(true),
+            8 => self.detaches(Where::Folder),
+            _ => {}
+        }
+        if self.rare(15) {
+            self.user_unstages_the_submodule();
+        }
+        // A git of Personal's that the VM's power-off took with it.
+        let lock = self.side(Where::Checkout).join(".git/index.lock");
+        let locked = !cleared && life.chance(12);
+        if locked {
+            self.say("  a lock of a git that is gone is left in Personal");
+            let file = std::fs::File::create(&lock).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        self.say(format!(
+            "the window opens again{}:",
+            if cleared {
+                ", over a VM made anew"
+            } else if confirmed {
+                ", over a clean return"
+            } else {
+                ""
+            }
+        ));
+        if cleared {
+            self.place();
+        } else if confirmed {
+            if let Some(seen) = seen {
+                crate::disposable::came_back_clean(&self.vm.domain, seen);
+            }
+            if life.chance(20) && !locked {
+                self.say("  an agent acts as it opens:");
+                self.act(Where::Checkout);
+            }
+        }
+        if confirmed && !cleared && self.rare(60) {
+            // The IDE gone partway through, and with it that a win is owed:
+            // what Personal says of itself is all the next has to go by.
+            self.win_stops.set(true);
+            self.pass(None, true);
+            crate::disposable::settle_clean_return(&self.vm.domain);
+            let half = self
+                .side(Where::Checkout)
+                .join(".git/taste-folder-wins")
+                .exists();
+            self.say(format!(
+                "  the window is gone{}, and opens once more:",
+                if half { ", the win half made" } else { "" }
+            ));
+            if self.rare(50) {
+                self.act(Where::Folder);
+            }
+        }
+        let chaos = life.chance(70) && !locked;
+        let ran = self.pass(None, chaos);
+        if locked && lock.exists() {
+            if ran.is_some() {
+                self.fail("a pass went by, and the lock of a git that is gone is still there");
+            }
+            std::fs::remove_file(&lock).unwrap();
+        }
+        if life.chance(50) {
+            self.agent_ends_its_merge();
+        }
+    }
+
+    /// Drawn for the seeds from [`RARITIES`] on, and `false` for the rest.
+    fn rare(&self, percent: u64) -> bool {
+        self.seed >= RARITIES && self.rare_rng.chance(percent)
+    }
+
+    /// The submodule out of the folder's index, and its entry and its files
+    /// left: `git rm --cached`, or a `git reset` before it was committed.
+    fn user_unstages_the_submodule(&self) {
+        if self.sub_here(Where::Folder)
+            && self.sub_declared()
+            && self
+                .try_git(Where::Folder, &["rm", "-q", "--cached", "--", SUB])
+                .is_some()
+        {
+            self.say(format!("  the user takes {SUB} out of the folder's index"));
+            if self.rare(50) {
+                self.say("  and commits what is staged");
+                self.try_git(Where::Folder, &["commit", "-q", "-m", "the index alone"]);
+            }
+        }
+    }
+
+    /// An agent's merge of a commit that takes the last one back, left under
+    /// way: one git always has something to do for.
+    fn agent_branches_and_merges(&self) {
+        self.with_ledger(Where::Checkout, || {
+            let side = self.try_git(
+                Where::Checkout,
+                &["commit-tree", "HEAD~1^{tree}", "-p", "HEAD", "-m", "aside"],
+            );
+            if let Some(side) = side {
+                self.try_git(
+                    Where::Checkout,
+                    &["merge", "-q", "--no-commit", "--no-ff", side.trim()],
+                );
+            }
+        });
+        if self.merging() {
+            self.say("checkout: a merge of a commit aside left under way");
+        }
+    }
+
+    /// An agent begins a merge of another branch in Personal and leaves it
+    /// there, conflicted or not.
+    fn agent_leaves_a_merge(&self) {
+        let here = self.branch(Where::Checkout);
+        let Some(other) = BRANCHES.iter().find(|b| {
+            here.as_deref() != Some(**b)
+                && self
+                    .try_git(
+                        Where::Checkout,
+                        &["rev-parse", "-q", "--verify", &format!("refs/heads/{b}")],
+                    )
+                    .is_some()
+        }) else {
+            return;
+        };
+        self.with_ledger(Where::Checkout, || {
+            self.try_git(
+                Where::Checkout,
+                &["merge", "-q", "--no-commit", "--no-ff", other],
+            );
+        });
+        if self.merging() {
+            self.say(format!("checkout: a merge of {other} left under way"));
+        }
+    }
+
+    fn merging(&self) -> bool {
+        self.side(Where::Checkout).join(".git/MERGE_HEAD").exists()
+    }
+
+    fn agent_ends_its_merge(&self) {
+        if !self.merging() || self.side(Where::Checkout).join(".git/index.lock").exists() {
+            return;
+        }
+        self.with_ledger(Where::Checkout, || {
+            // Files changed since keep git from undoing it.
+            if self
+                .try_git(Where::Checkout, &["merge", "--abort"])
+                .is_none()
+            {
+                self.git(Where::Checkout, &["add", "-A"]);
+                self.git(Where::Checkout, &["commit", "-q", "-m", "merged"]);
+            }
+        });
+        self.say("checkout: the merge ended");
+    }
+
+    /// `side`'s HEAD detached where it is.
+    fn detaches(&self, side: Where) {
+        if self.branch(side).is_some()
+            && self
+                .try_git(side, &["checkout", "-q", "--detach"])
+                .is_some()
+        {
+            self.say(format!("{}: detach HEAD", side.dir()));
+        }
+    }
+
+    /// `git`, whose doing on `side` is its actor's: what each path held
+    /// replaced by what it holds after.
+    fn with_ledger(&self, side: Where, git: impl FnOnce()) {
+        let before = self.copy(side);
+        git();
+        let after = self.copy(side);
+        for path in before.keys().chain(after.keys()) {
+            let (was, now) = (
+                before.get(path).cloned().flatten(),
+                after.get(path).cloned().flatten(),
+            );
+            self.record_over(path, now, bytes_of(was));
+        }
+    }
+
+    /// Versions held nowhere now went with what the user just did.
+    fn user_threw_away_the_rest(&self) {
+        let lost = self.lost(false);
+        self.thrown.borrow_mut().extend(lost);
+    }
+
+    /// The user deletes the folder's `.git` and starts over in `format`,
+    /// its files as they are, committed whole or not at all. A SHA-256
+    /// repository cannot hold the submodule, so that goes.
+    fn user_remakes(&self, format: &str, commit: bool) {
+        let folder = self.side(Where::Folder);
+        self.say(format!(
+            "  the user makes the folder's .git again in {format}{}",
+            if commit { ", and commits" } else { "" }
+        ));
+        // Its history is in the old `.git`, so it goes either way.
+        if self.sub_here(Where::Folder) {
+            for file in self.files_under(Where::Folder, Path::new(SUB)) {
+                self.record(Where::Folder, &file, None);
+            }
+            std::fs::remove_dir_all(folder.join(SUB)).unwrap();
+        }
+        let modules = Path::new(".gitmodules");
+        if self.held(Where::Folder, modules).is_some() {
+            self.record(Where::Folder, modules, None);
+            std::fs::remove_file(folder.join(modules)).unwrap();
+        }
+        std::fs::remove_dir_all(folder.join(".git")).unwrap();
+        self.git(
+            Where::Folder,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                &format!("--object-format={format}"),
+            ],
+        );
+        self.configure(Where::Folder);
+        if commit {
+            self.commit(Where::Folder, "started over");
+        }
+        self.user_threw_away_the_rest();
+    }
+
+    /// The user deletes the folder and clones it again from where they push
+    /// it, its branch as it was pushed and nothing uncommitted; `shallow`,
+    /// its last commit alone.
+    fn user_clones_afresh(&self, shallow: bool) {
+        let folder = self.side(Where::Folder);
+        if self
+            .try_git(Where::Folder, &["rev-parse", "-q", "--verify", "HEAD"])
+            .is_none()
+        {
+            return;
+        }
+        self.say(format!(
+            "  the user clones the folder afresh{}",
+            if shallow { ", shallow" } else { "" }
+        ));
+        let old = self.root.path().join("old-folder");
+        let before = self.copy(Where::Folder);
+        std::fs::rename(&folder, &old).unwrap();
+        let (from, to) = (old.display().to_string(), folder.display().to_string());
+        let url = format!("file://{from}");
+        let clone: &[&str] = if shallow {
+            &["clone", "-q", "--depth=1", &url, &to]
+        } else {
+            &["clone", "-q", &from, &to]
+        };
+        self.git_at(self.root.path(), clone);
+        self.configure(Where::Folder);
+        let pointer = self
+            .try_git(
+                Where::Folder,
+                &["rev-parse", "-q", "--verify", &format!("HEAD:{SUB}")],
+            )
+            .filter(|_| self.sub_declared());
+        if let Some(pointer) = pointer {
+            // Where the submodule's commits were pushed, too.
+            let modules = old.join(".git/modules").join(SUB);
+            let source = [old.join(SUB), modules]
+                .into_iter()
+                .find(|dir| dir.join(".git").exists() || dir.join("HEAD").exists());
+            if let Some(source) = source {
+                let into = folder.join(SUB).display().to_string();
+                if self
+                    .try_git_at(
+                        self.root.path(),
+                        &["clone", "-q", "-n", &source.display().to_string(), &into],
+                    )
+                    .is_some()
+                {
+                    self.try_git_at(
+                        &folder.join(SUB),
+                        &["checkout", "-q", "-B", "main", &pointer],
+                    );
+                }
+            }
+        }
+        if shallow {
+            // What a clone cut short was cut from: the user's remote, which
+            // has the rest of that branch still.
+            let n = self.remotes().len();
+            let remote = self.root.path().join(format!("remote-{n}"));
+            let remote = remote.display().to_string();
+            self.git_at(
+                self.root.path(),
+                &["clone", "-q", "--bare", "--single-branch", &from, &remote],
+            );
+        }
+        std::fs::remove_dir_all(&old).unwrap();
+        self.ignored.borrow_mut().remove(&Where::Folder);
+        let after = self.copy(Where::Folder);
+        for path in before.keys().chain(after.keys()) {
+            let (was, now) = (
+                before.get(path).cloned().flatten(),
+                after.get(path).cloned().flatten(),
+            );
+            self.record_over(path, now, bytes_of(was));
+        }
+        self.user_threw_away_the_rest();
+    }
+
+    /// The remotes a shallow folder was cloned from.
+    fn remotes(&self) -> Vec<PathBuf> {
+        (0..)
+            .map(|n| self.root.path().join(format!("remote-{n}")))
+            .take_while(|remote| remote.is_dir())
+            .collect()
+    }
+
+    /// Personal's checkout placed in a VM made anew, by the registry's own
+    /// hand (`registry::seed_primary`).
+    fn place(&self) {
+        let folder = self.side(Where::Folder);
+        if let Err(e) = crate::registry::seed_primary(
+            &folder,
+            &self.vm,
+            &self.keys,
+            &self.files,
+            &self.side(Where::Checkout),
+            &self.root.path().join("vm"),
+            &|_| {},
+            &mut |_| {},
+        ) {
+            self.fail(&format!("placing Personal: {e:#}"));
+        }
+        self.git(
+            Where::Checkout,
+            &["config", "protocol.file.allow", "always"],
+        );
     }
 
     /// The IDE closes over a settled pair whose quiet marks are confirmed,
@@ -1574,12 +2168,12 @@ impl World {
     fn committed(&self, dir: &Path, prefix: &Path) -> Vec<(PathBuf, Version)> {
         let mut out = Vec::new();
         let mut blobs: HashMap<String, String> = HashMap::new();
-        let Some(commits) = self.try_git_at(dir, &["rev-list", "--branches"]) else {
+        let Some(commits) = self.try_git_at(dir, &["rev-list", "--branches", "HEAD"]) else {
             return out;
         };
         for commit in commits.lines() {
-            let listing = self.git_at(dir, &["ls-tree", "-r", commit]);
-            for line in listing.lines() {
+            let listing = self.git_at(dir, &["ls-tree", "-r", "-z", commit]);
+            for line in listing.split('\0') {
                 let Some((meta, path)) = line.split_once('\t') else {
                     continue;
                 };
@@ -1610,6 +2204,82 @@ impl World {
         out
     }
 
+    /// The repositories of Personal's kept on this machine when the
+    /// folder's took their place.
+    fn kept_repositories(&self) -> Vec<PathBuf> {
+        let dir = taste_core::environment::env_dir(
+            &self.vm.workspace_root,
+            &taste_core::environment::EnvironmentId::primary(),
+        )
+        .join("replaced");
+        let mut found = Vec::new();
+        let mut stack = vec![dir];
+        while let Some(at) = stack.pop() {
+            for entry in std::fs::read_dir(at).into_iter().flatten().flatten() {
+                if entry.path().join("HEAD").is_file() {
+                    found.push(entry.path());
+                } else if entry.path().is_dir() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
+    /// Every file of every commit and tree the refs under `namespace` in
+    /// `dir` hold, but those a submodule's meeting pins, which the working
+    /// copies hold as well.
+    fn pinned(&self, dir: &Path, namespace: &str, prefix: &Path) -> Vec<(PathBuf, Version)> {
+        let refs = self
+            .try_git_at(dir, &["for-each-ref", "--format=%(refname)", namespace])
+            .unwrap_or_default();
+        let mut trees: HashSet<String> = HashSet::new();
+        for name in refs.lines().filter(|name| !name.contains("/kept/met-")) {
+            // A tree is kept as one, with no commit around it.
+            if self.try_git_at(dir, &["cat-file", "-t", name]).as_deref() == Some("tree") {
+                trees.insert(name.to_string());
+            } else if let Some(commits) = self.try_git_at(dir, &["rev-list", name]) {
+                trees.extend(commits.lines().map(str::to_string));
+            }
+        }
+        let mut out = Vec::new();
+        for tree in trees {
+            out.extend(self.tree_files(dir, &tree, prefix));
+        }
+        out
+    }
+
+    /// Every file and link of `tree` in `dir`.
+    fn tree_files(&self, dir: &Path, tree: &str, prefix: &Path) -> Vec<(PathBuf, Version)> {
+        let mut out = Vec::new();
+        for line in self
+            .try_git_at(dir, &["ls-tree", "-r", "-z", tree])
+            .unwrap_or_default()
+            .split('\0')
+        {
+            let Some((meta, path)) = line.split_once('\t') else {
+                continue;
+            };
+            let mut fields = meta.split_whitespace();
+            let (mode, kind, id) = (fields.next(), fields.next(), fields.next());
+            if kind != Some("blob") {
+                continue;
+            }
+            let blob = git_in(dir)
+                .args(["cat-file", "blob", id.unwrap_or_default()])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&blob.stdout).to_string();
+            let text = if mode == Some("120000") {
+                format!("link -> {text}")
+            } else {
+                text
+            };
+            out.push((prefix.join(path), Some((text, mode == Some("100755")))));
+        }
+        out
+    }
+
     /// Every file in every stash in `dir`, tracked and untracked, its
     /// paths under `prefix`.
     fn stashed(&self, dir: &Path, prefix: &Path) -> Vec<(PathBuf, Version)> {
@@ -1619,10 +2289,10 @@ impl World {
             .map_or(0, |s| s.lines().count());
         for i in 0..count {
             for commit in [format!("stash@{{{i}}}"), format!("stash@{{{i}}}^3")] {
-                let Some(listing) = self.try_git_at(dir, &["ls-tree", "-r", &commit]) else {
+                let Some(listing) = self.try_git_at(dir, &["ls-tree", "-r", "-z", &commit]) else {
                     continue;
                 };
-                for line in listing.lines() {
+                for line in listing.split('\0') {
                     let Some((meta, path)) = line.split_once('\t') else {
                         continue;
                     };
@@ -1652,6 +2322,44 @@ impl World {
             }
         }
         out
+    }
+
+    /// What stands apart between the two, in words; `None` in step.
+    fn apart(&self) -> Option<String> {
+        let (here, there) = self.positions();
+        if here != there {
+            return Some(format!("{here:?} here, {there:?} there"));
+        }
+        let (here, there) = self.sub_positions();
+        if here != there && self.sub_declared() {
+            return Some(format!("{SUB} at {here:?} here, {there:?} there"));
+        }
+        let folder = self.copy(Where::Folder);
+        let checkout = self.copy(Where::Checkout);
+        let differ: Vec<&PathBuf> = folder
+            .keys()
+            .chain(checkout.keys())
+            .filter(|p| folder.get(*p) != checkout.get(*p))
+            .filter(|p| self.in_scope(p))
+            .collect();
+        (!differ.is_empty()).then(|| format!("different files at {differ:?}"))
+    }
+
+    /// The two at rest, `last` the pass that found nothing more to do: in
+    /// step, or apart for a reason that pass gives (P13). Two states of the
+    /// submodule are said elsewhere, by the file tree: one not cloned here,
+    /// its banner's to offer, and one staged in Personal and in no commit
+    /// yet, which is a change there like any other.
+    fn at_rest(&self, last: &PeerSync) {
+        if last.note.is_some() || !last.conflicts.is_empty() {
+            return;
+        }
+        if self.sub_not_cloned() || self.sub_staged_there_alone() {
+            return;
+        }
+        if let Some(apart) = self.apart() {
+            self.fail(&format!("at rest, apart, and nothing said: {apart} (P13)"));
+        }
     }
 
     fn check(&self, last: &PeerSync) {
@@ -1707,6 +2415,41 @@ impl World {
         // P1: every version written is held — in a working copy, in a
         // commit a branch reaches, or in a stash — or replaced by one that
         // is.
+        if let Some((path, version)) = self.lost(false).first() {
+            self.fail(&format!(
+                "{} lost {version:?}: it is held nowhere, and nothing held replaced it (P1)",
+                path.display()
+            ));
+        }
+        // P7: the always-ignored file is each side's own.
+        for (side, text) in self.ignored.borrow().iter() {
+            let now = std::fs::read_to_string(self.side(*side).join(IGNORED)).ok();
+            if now.as_deref() != Some(text.as_str()) {
+                self.fail(&format!(
+                    "the {}'s {IGNORED} is {now:?}, not {text:?} (P7)",
+                    side.dir()
+                ));
+            }
+        }
+        // P4: a further pass writes nothing.
+        let again = self.pass(None, false).unwrap();
+        if again.sent + again.received + again.missed != 0 || again.pushed {
+            self.fail(&format!(
+                "a pass after settling wrote again: {again:?} (P4)"
+            ));
+        }
+    }
+
+    /// The versions written that are held nowhere, and that nothing held
+    /// replaced, but those the user threw away. Held is in a working copy,
+    /// in a commit a branch reaches, in a stash, under `refs/taste/kept`
+    /// where the folder's win keeps what it takes the place of, or in a
+    /// repository of Personal's kept on this machine — and, with
+    /// `in_transit`, in the folder's copy of Personal's last snapshot and
+    /// branches, which a placement keeps.
+    fn lost(&self, in_transit: bool) -> Vec<(PathBuf, Version)> {
+        let folder = self.copy(Where::Folder);
+        let checkout = self.copy(Where::Checkout);
         let mut kept: Vec<(PathBuf, Version)> = Vec::new();
         for side in [Where::Folder, Where::Checkout] {
             let root = self.side(side);
@@ -1719,8 +2462,34 @@ impl World {
             let modules = root.join(".git/modules").join(SUB);
             if modules.is_dir() {
                 kept.extend(self.committed(&modules, Path::new(SUB)));
+                kept.extend(self.pinned(&modules, "refs/taste/kept", Path::new(SUB)));
                 kept.extend(self.stashed(&modules, Path::new(SUB)));
             }
+        }
+        for side in [Where::Folder, Where::Checkout] {
+            for (dir, prefix) in [("", ""), (SUB, SUB)] {
+                let dir = self.side(side).join(dir);
+                if !dir.join(".git").exists() {
+                    continue;
+                }
+                kept.extend(self.pinned(&dir, "refs/taste/kept", Path::new(prefix)));
+                if in_transit && side == Where::Folder {
+                    for namespace in [
+                        "refs/taste/snapshot",
+                        "refs/taste/vm-snapshot",
+                        "refs/taste/vm",
+                        "refs/taste/vm-head",
+                    ] {
+                        kept.extend(self.pinned(&dir, namespace, Path::new(prefix)));
+                    }
+                }
+            }
+        }
+        for repository in self.kept_repositories() {
+            kept.extend(self.pinned(&repository, "refs", Path::new("")));
+        }
+        for remote in self.remotes() {
+            kept.extend(self.committed(&remote, Path::new("")));
         }
         kept.extend(folder.iter().map(|(p, v)| (p.clone(), v.clone())));
         kept.extend(checkout.iter().map(|(p, v)| (p.clone(), v.clone())));
@@ -1785,34 +2554,20 @@ impl World {
                 break;
             }
         }
-        for (path, version) in self.written.borrow().iter() {
-            let anywhere = version
-                .as_ref()
-                .is_some_and(|(text, _)| held_bytes.contains(text) || live_bytes.contains(text));
-            if !anywhere && !live.get(path).is_some_and(|l| l.contains(version)) {
-                self.fail(&format!(
-                    "{} lost {version:?}: it is held nowhere, and nothing held replaced it (P1)",
-                    path.display()
-                ));
-            }
-        }
-        // P7: the always-ignored file is each side's own.
-        for (side, text) in self.ignored.borrow().iter() {
-            let now = std::fs::read_to_string(self.side(*side).join(IGNORED)).ok();
-            if now.as_deref() != Some(text.as_str()) {
-                self.fail(&format!(
-                    "the {}'s {IGNORED} is {now:?}, not {text:?} (P7)",
-                    side.dir()
-                ));
-            }
-        }
-        // P4: a further pass writes nothing.
-        let again = self.pass(None, false).unwrap();
-        if again.sent + again.received + again.missed != 0 || again.pushed {
-            self.fail(&format!(
-                "a pass after settling wrote again: {again:?} (P4)"
-            ));
-        }
+        let thrown = self.thrown.borrow();
+        self.written
+            .borrow()
+            .iter()
+            .filter(|(path, version)| {
+                let anywhere = version.as_ref().is_some_and(|(text, _)| {
+                    held_bytes.contains(text) || live_bytes.contains(text)
+                });
+                !anywhere
+                    && !live.get(path).is_some_and(|l| l.contains(version))
+                    && !thrown.contains(&(path.clone(), version.clone()))
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -1836,7 +2591,7 @@ fn git_in(dir: &Path) -> std::process::Command {
 /// What a pass over a pair passed over as quiet says (`peer::quiet_print`).
 const QUIET_SKIP: &str = "unchanged on both sides since the last pass";
 
-const COVERAGE: [(&str, &str); 27] = [
+const COVERAGE: [(&str, &str); 41] = [
     ("saves during placement", "during placement:"),
     ("links made", ": link "),
     ("rules changed", ": rules:"),
@@ -1864,6 +2619,26 @@ const COVERAGE: [(&str, &str); 27] = [
     ("the user added it back", "the user adds tpl"),
     ("quiet pairs passed over", QUIET_SKIP),
     ("edits while no IDE ran", "while no IDE runs:"),
+    ("windows closed", "the window closes:"),
+    ("clean returns", "over a clean return"),
+    ("the folder's win made", "making Personal this folder's"),
+    ("work after the close", "what the window left running"),
+    ("VMs cleared", "the VM is cleared for room"),
+    (".git made again", "makes the folder's .git again in sha1"),
+    (
+        ".git in another format",
+        "makes the folder's .git again in sha256",
+    ),
+    ("folders cloned afresh", "clones the folder afresh"),
+    (
+        "folders cloned shallow",
+        "clones the folder afresh, shallow",
+    ),
+    ("HEADs detached", ": detach HEAD"),
+    ("merges left under way", "left under way"),
+    ("stale locks", "a lock of a git that is gone"),
+    ("Personal took the new one", "keeping Personal's old one"),
+    ("a win finished later", "finishing the folder's win"),
 ];
 
 static TALLY: tracing_mutex::stdsync::Mutex<[usize; COVERAGE.len()]> =

@@ -596,9 +596,48 @@ fn remember_hashed(path: &Path, meta: &std::fs::Metadata, oid: Oid) {
 /// `name` is the ref, which is `refs/taste/snapshot/<env>` and therefore
 /// safe to single-quote; anything else is refused here rather than
 /// interpolated into a shell.
+///
+/// Its `add -A` is [`ADD_ALL_FN`]'s.
 pub fn script(name: &str) -> Result<String> {
     script_avoiding(name, None)
 }
+
+/// A shell function, `add_all GIT…`: `GIT… add -A` from the top of the
+/// working copy, less each repository in it that git cannot take for a
+/// submodule — one with no commit yet, one in the other object format, and
+/// one whose `.git` is not a repository — whose entry, if HEAD has one,
+/// stays as it is.
+///
+/// git takes a clone it finds as a submodule and refuses, over one it
+/// cannot, the whole `add`: so a `git init` an agent ran in a subdirectory
+/// failed every snapshot, and with it every sync, until something was
+/// committed in it; and a SHA-1 repository cloned into a SHA-256 project
+/// failed them for good (the sync's simulation, 2026-12-24). The files in
+/// such a repository are its own, as any clone's are.
+///
+/// Asked only once the plain `add` has failed, so a project without one
+/// pays nothing. `GIT_INDEX_FILE` names the index to add to, exported.
+pub const ADD_ALL_FN: &str = r#"add_all() {
+  "$@" add -A -- . 2>/dev/null && return 0
+  repos="$GIT_INDEX_FILE.repos"
+  "$@" -c core.quotePath=false ls-files -o --directory --exclude-standard >"$repos" || return 1
+  "$@" -c core.quotePath=false ls-files --stage >"$repos.known" || return 1
+  sed -n 's/^160000 [^	]*	//p' "$repos.known" >>"$repos"
+  top=$("$@" rev-parse --show-toplevel) || return 1
+  ours=$("$@" rev-parse --show-object-format) || return 1
+  set -- "$@" add -A -- .
+  while IFS= read -r d; do
+    d=${d%/}
+    [ -e "$top/$d/.git" ] || continue
+    if [ "$(git -C "$top/$d" rev-parse --show-toplevel 2>/dev/null)" = "$top/$d" ] \
+       && [ "$(git -C "$top/$d" rev-parse --show-object-format 2>/dev/null)" = "$ours" ] \
+       && git -C "$top/$d" rev-parse -q --verify HEAD >/dev/null 2>&1; then continue; fi
+    set -- "$@" ":(exclude,literal)$d"
+  done <"$repos"
+  rm -f "$repos" "$repos.known"
+  "$@"
+}
+"#;
 
 /// [`script`], never answering with `avoid`: unchanged or not, the working
 /// copy gets a new commit rather than that one. A mirror pass that wrote
@@ -620,9 +659,10 @@ pub fn script_avoiding(name: &str, avoid: Option<Oid>) -> Result<String> {
     let avoid = avoid.map(|oid| oid.to_string()).unwrap_or_default();
     // Shell-safe as they stand: a bare word and an address.
     let (nobody, nobody_email) = (crate::NOBODY_NAME, crate::NOBODY_EMAIL);
+    let add_all = ADD_ALL_FN;
     Ok(format!(
         r#"set -eu
-export GIT_AUTHOR_NAME={nobody} GIT_AUTHOR_EMAIL={nobody_email}
+{add_all}export GIT_AUTHOR_NAME={nobody} GIT_AUTHOR_EMAIL={nobody_email}
 export GIT_COMMITTER_NAME={nobody} GIT_COMMITTER_EMAIL={nobody_email}
 export GIT_OPTIONAL_LOCKS=0
 name='{name}'
@@ -638,7 +678,7 @@ if [ -n "$head" ]; then
   cp -p "$cache" "$GIT_INDEX_FILE" 2>/dev/null || rm -f "$GIT_INDEX_FILE"
   git read-tree -m "$head" 2>/dev/null || {{ rm -f "$GIT_INDEX_FILE"; git read-tree "$head"; }}
 fi
-git add -A -- . 2>/dev/null || git add -A -- .
+add_all git 2>/dev/null || add_all git
 {synced}tree=$(git write-tree) || {{ rm -f "$gitdir/taste-synced-index"; exit 1; }}
 mv -f "$GIT_INDEX_FILE" "$cache"
 if [ -n "$head" ]; then msg="taste snapshot against $head"; else msg="taste snapshot against an unborn branch"; fi
@@ -766,7 +806,10 @@ archive="$gitdir/taste-restore.tar"
 trap 'rm -f "$removed" "$archive"' EXIT
 if [ -n "$head" ]; then
   git diff-tree -r --name-only --diff-filter=D -z "$head" "$snap" >"$removed"
-  xargs -0 -r rm -f -- <"$removed"
+  # A submodule taken out is a directory: gone with its files, or left
+  # to them.
+  xargs -0 -r sh -c 'for p; do if [ -d "$p" ] && [ ! -L "$p" ]; then rmdir -- "$p" 2>/dev/null || :; else rm -f -- "$p"; fi; done' sh \
+    <"$removed"
 fi
 git archive --format=tar -o "$archive" "$snap"
 tar -xf "$archive"

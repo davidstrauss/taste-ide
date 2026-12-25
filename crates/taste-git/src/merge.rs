@@ -152,13 +152,24 @@ impl GitWorkspace {
         }
         let commit = commit_at(&self.git, commit.as_str())?
             .with_context(|| format!("{} is not a commit here", commit.short(12)))?;
+        let links = self.index_submodules()?;
         self.git
             .run(&["read-tree", commit.as_str()])
             .context("setting the index to the commit's tree")?;
+        self.make_room_for_submodules(&links)?;
+        self.restage_submodules(&links, commit)?;
         let missing: Vec<TreeEntry> = list_tree(&self.git, commit.as_str(), false)?
             .into_iter()
             .filter(|entry| entry.kind == "blob")
             .filter(|entry| std::fs::symlink_metadata(self.workdir.join(&entry.path)).is_err())
+            // Nor one whose directory is a file of the folder's: that stays,
+            // and shows as the change it is.
+            .filter(|entry| {
+                entry.path.ancestors().skip(1).all(|above| {
+                    std::fs::symlink_metadata(self.workdir.join(above))
+                        .map_or(true, |meta| meta.is_dir())
+                })
+            })
             .collect();
         let contents = read_blobs(&self.git, missing.iter().map(|entry| entry.oid.as_str()))?;
         // Through `beneath`: the commit came from the VM, and its paths do

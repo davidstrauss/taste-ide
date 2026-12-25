@@ -107,7 +107,7 @@ struct Marker {
 
 /// What a close's look saw of a checkout: its HEAD's commit, and its
 /// working tree's tree ([`WORKTREE_TREE_FN`]).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Seen {
     pub head: String,
     pub tree: String,
@@ -225,9 +225,7 @@ pub async fn note_return(vm: &Vm, record: Option<ExitRecord>, was_running: bool)
     if let Some(seen) =
         personal.filter(|_| clean_return(&record, was_running, looked_again.as_deref()))
     {
-        let mut clean = CLEAN_RETURNS.lock().unwrap();
-        clean.retain(|(domain, _)| *domain != vm.domain);
-        clean.push((vm.domain.clone(), seen));
+        came_back_clean(&vm.domain, seen);
     } else {
         tracing::info!(
             "{}: recorded as synced at its window's close, but {}; the sync takes it as it \
@@ -242,13 +240,28 @@ pub async fn note_return(vm: &Vm, record: Option<ExitRecord>, was_running: bool)
     }
 }
 
-/// Whether `domain` came back clean, answered once — the first sync after
-/// the return is the one it is for — with what its close saw of Personal,
-/// which the folder's win checks Personal against as it is made.
-pub fn take_clean_return(domain: &str) -> Option<Seen> {
+/// `domain` came back clean, `seen` what its close saw of Personal.
+pub(crate) fn came_back_clean(domain: &str, seen: Seen) {
     let mut clean = CLEAN_RETURNS.lock().unwrap();
-    let at = clean.iter().position(|(d, _)| d == domain)?;
-    Some(clean.remove(at).1)
+    clean.retain(|(d, _)| d != domain);
+    clean.push((domain.to_string(), seen));
+}
+
+/// Whether `domain` came back clean and the folder's win that is owed for
+/// it has not been made yet, with what its close saw of Personal, which the
+/// win checks Personal against as it is made.
+pub fn returned_clean(domain: &str) -> Option<Seen> {
+    let clean = CLEAN_RETURNS.lock().unwrap();
+    let (_, seen) = clean.iter().find(|(d, _)| d == domain)?;
+    Some(seen.clone())
+}
+
+/// The win owed to `domain`'s clean return is made, or there was nothing
+/// to it. Not said of one that failed: it is owed still, and the next pass
+/// makes it before anything else, since a pass that went on without it
+/// would bring what the user had replaced back into the folder.
+pub fn settle_clean_return(domain: &str) {
+    CLEAN_RETURNS.lock().unwrap().retain(|(d, _)| d != domain);
 }
 
 /// Take a VM's record of being synced at exit back: it is about to be
@@ -367,7 +380,9 @@ fn write_marker_at(
 /// differently — printed, or nothing and a failure. What the close's look
 /// recorded of Personal is what the win holds it to (`peer::give_checkout_the_folder`),
 /// so the two compute it with the same text.
-pub(crate) const WORKTREE_TREE_FN: &str = r#"passthrough() {
+///
+/// It is run after [`taste_git::snapshot::ADD_ALL_FN`] ([`worktree_tree_fn`]).
+const WORKTREE_TREE_FN: &str = r#"passthrough() {
   git -C "$1" config --name-only --get-regexp '^filter\..*\.(clean|smudge|process|required)$' 2>/dev/null \
     | sed 's/\.[^.]*$//' | sort -u \
     | while IFS= read -r f; do printf -- '-c %s.clean=cat -c %s.smudge=cat -c %s.process= -c %s.required=false\n' "$f" "$f" "$f" "$f"; done
@@ -387,13 +402,16 @@ worktree_tree() {
   idx=$(mktemp "$(dirname "$real")/taste-tree-index.XXXXXX") || return 1
   # The checkout's index to start from; none, and the scratch one goes too:
   # an empty file is not an index, and git refuses it.
-  if [ -f "$real" ]; then cp "$real" "$idx"; else rm -f "$idx"; fi
+  # With its times: a git reads a file again whose own time is no older than
+  # the index's, and a copy newer than both hid an edit of the same length
+  # made in the second the index was written.
+  if [ -f "$real" ]; then cp -p "$real" "$idx" || return 1; else rm -f "$idx"; fi
   # Word-split on purpose: one `-c` pair per word; a driver's name with a
   # space in it is not one git would take either.
   git -C "$1" config --name-only --get-regexp '^filter\..*' >/dev/null 2>&1 || [ "$?" = 1 ] || return 1
   safe=$(passthrough "$1")
   # shellcheck disable=SC2086
-  if GIT_INDEX_FILE="$idx" git $safe -C "$1" add -A >/dev/null 2>&1 \
+  if ( export GIT_INDEX_FILE="$idx"; add_all git $safe -C "$1" ) >/dev/null 2>&1 \
      && t=$(GIT_INDEX_FILE="$idx" git $safe -C "$1" write-tree); then
     rm -f "$idx"; echo "$t"
   else
@@ -401,6 +419,11 @@ worktree_tree() {
   fi
 }
 "#;
+
+/// [`WORKTREE_TREE_FN`], with what it calls.
+pub(crate) fn worktree_tree_fn() -> String {
+    format!("{}{WORKTREE_TREE_FN}", taste_git::snapshot::ADD_ALL_FN)
+}
 
 fn report_script(workspace_dir: &Path, stop_containers: bool) -> String {
     let stop = if stop_containers {
@@ -439,6 +462,38 @@ below() {{
     report "$1/$s" "$1/$s"
     below "$1/$s"
   done
+  # A repository git does not track here, one an agent cloned: listed with
+  # a slash after it, and what is in it is in no look at this checkout.
+  if ! own=$(git -C "$1" -c core.quotePath=false ls-files -o --exclude-standard); then
+    echo "FAIL $1: its own repositories could not be listed"; return 0
+  fi
+  printf '%s\n' "$own" | sed -n 's,/$,,p' | while IFS= read -r s; do
+    [ -e "$1/$s/.git" ] || continue
+    report "$1/$s" "$1/$s"
+    below "$1/$s"
+  done
+}}
+# The repositories git keeps of submodules taken out, whose commits and
+# stashes are there alone: the tips of each that no remote's branch reaches,
+# since what one does came from this machine.
+taken_out() {{
+  gd=$(git -C "$1" rev-parse --absolute-git-dir) || {{ echo "FAIL $1: its git directory could not be read"; return 0; }}
+  [ -d "$gd/modules" ] || return 0
+  find "$gd/modules" -name HEAD -type f ! -path '*/logs/*' ! -path '*/refs/*' | sort | while IFS= read -r m; do
+    m=${{m%/HEAD}}
+    [ -d "$m/objects" ] || continue
+    at=$(git config -f "$m/config" --get core.worktree) || [ "$?" = 1 ] || {{ echo "FAIL $1: a submodule taken out could not be read"; continue; }}
+    case "$at" in ''|/*) ;; *) at="$m/$at" ;; esac
+    [ -z "$at" ] || [ ! -e "$at/.git" ] || continue
+    if ! tips=$(git --git-dir="$m" --work-tree="$m" for-each-ref --format='%(objectname)' refs/heads refs/stash refs/taste/kept/met-*); then
+      echo "FAIL $1: a submodule taken out could not be read"; continue
+    fi
+    for tip in $tips; do
+      only=$(git --git-dir="$m" --work-tree="$m" rev-list -n1 "$tip" --not --remotes) \
+        || {{ echo "FAIL $1: a submodule taken out could not be read"; break; }}
+      [ -z "$only" ] || echo "OUT $1 $tip ${{m#"$gd/modules/"}}"
+    done
+  done
 }}
 for c in */; do
   c=${{c%/}}
@@ -449,11 +504,12 @@ for c in */; do
   [ -e "$c/.git" ] || continue
   report "$c" "$c"
   below "$c"
+  taken_out "$c"
 done
 echo END
 "#,
         dir = workspace_dir.display(),
-        tree_fn = WORKTREE_TREE_FN,
+        tree_fn = worktree_tree_fn(),
     )
 }
 
@@ -530,7 +586,39 @@ struct Checkout {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Report {
     checkouts: Vec<Checkout>,
+    /// Tips in the repositories git keeps of submodules taken out: the
+    /// checkout, the submodule's name, and the commit.
+    taken_out: Vec<(String, String, String)>,
     failures: Vec<String>,
+}
+
+impl Report {
+    /// What it says of Personal, the primary's checkout.
+    fn personal(&self) -> Option<Seen> {
+        let checkout = self.checkouts.iter().find(|c| c.place == "primary")?;
+        Some(Seen {
+            head: checkout.head.clone()?,
+            tree: checkout.tree.clone()?,
+        })
+    }
+}
+
+/// The close's look at the VM's directory `dir`, on this machine: the
+/// digest of its report, what of it `workspace_root` lacks, and Personal.
+#[cfg(test)]
+pub(crate) fn look_for_tests(
+    dir: &Path,
+    workspace_root: &Path,
+) -> Result<(String, Vec<String>, Option<Seen>)> {
+    let out = std::process::Command::new("sh")
+        .args(["-c", &report_script(dir, false)])
+        .output()?;
+    let report = parse_report(&String::from_utf8_lossy(&out.stdout))?;
+    Ok((
+        hex_sha256(&out.stdout),
+        unique_here(&report, workspace_root),
+        report.personal(),
+    ))
 }
 
 fn parse_report(text: &str) -> Result<Report> {
@@ -558,6 +646,17 @@ fn parse_report(text: &str) -> Result<Report> {
                 } else {
                     checkout.tree = Some(rest.to_string());
                 }
+            }
+            "OUT" => {
+                let mut words = rest.splitn(3, ' ');
+                let (Some(place), Some(oid), Some(name)) =
+                    (words.next(), words.next(), words.next())
+                else {
+                    anyhow::bail!("the guest's report of a submodule taken out was cut short");
+                };
+                report
+                    .taken_out
+                    .push((place.into(), name.into(), oid.into()));
             }
             "FAIL" => report.failures.push(rest.to_string()),
             "END" => ended = true,
@@ -599,9 +698,64 @@ fn unique_here(report: &Report, workspace_root: &Path) -> Vec<String> {
     })
 }
 
+/// What a repository of this machine's holds: what its refs name and
+/// reach, and not each object that happens to be in it. A clone of a folder
+/// on the same disk brings objects nothing in it names, and git deletes
+/// such an object once it is old enough; a VM was called synced over one
+/// (the sync's simulation, seed 2000245).
+struct Holdings {
+    git: taste_git::cli::Git,
+    /// What comes before a command for it to be this repository's.
+    from: &'static [&'static str],
+    /// The objects its refs name, and their trees.
+    named: std::collections::HashSet<String>,
+}
+
+impl Holdings {
+    fn of(git: taste_git::cli::Git, from: &'static [&'static str]) -> Result<Self> {
+        let mut holdings = Self {
+            git,
+            from,
+            named: Default::default(),
+        };
+        let listed = holdings.run(&["for-each-ref", "--format=%(objectname) %(tree)"])?;
+        holdings.named = listed.split_whitespace().map(str::to_string).collect();
+        Ok(holdings)
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String> {
+        self.git.text(&[self.from, args].concat())
+    }
+
+    /// Whether `oid` is held here, a ref given to one that is here and that
+    /// no ref reaches.
+    fn hold(&self, oid: &str) -> Result<bool> {
+        if self.named.contains(oid) {
+            return Ok(true);
+        }
+        let there = self
+            .git
+            .output(&[self.from, &["cat-file", "-e", oid]].concat(), None)?;
+        if !there.status.success() {
+            return Ok(false);
+        }
+        let is_commit = self.run(&["cat-file", "-t", oid])? == "commit";
+        if is_commit
+            && self
+                .run(&["rev-list", "-n1", oid, "--not", "--all"])?
+                .is_empty()
+        {
+            return Ok(true);
+        }
+        let name = format!("refs/taste/kept/held/{oid}");
+        self.run(&["update-ref", &name, oid])?;
+        Ok(true)
+    }
+}
+
 /// What on a VM is in none of the repositories `roots` names for a
-/// checkout's environment, in words: an object any one of them has is on
-/// this machine.
+/// checkout's environment, in words: an object any one of them holds
+/// ([`Holdings`]) is on this machine.
 fn unique_in(report: &Report, roots: impl Fn(&str) -> Vec<PathBuf>) -> Vec<String> {
     let mut reasons = report.failures.clone();
     for checkout in &report.checkouts {
@@ -626,7 +780,29 @@ fn unique_in(report: &Report, roots: impl Fn(&str) -> Vec<PathBuf>) -> Vec<Strin
             ));
             continue;
         }
-        let has = |oid: &str| repositories.iter().any(|git| git.has_object(oid));
+        let holdings: Result<Vec<Holdings>> = repositories
+            .iter()
+            .map(|git| Holdings::of(git.git().clone(), &[]))
+            .collect();
+        let holdings = match holdings {
+            Ok(holdings) => holdings,
+            Err(e) => {
+                reasons.push(format!(
+                    "{}: what this machine has could not be read: {e:#}",
+                    checkout.place
+                ));
+                continue;
+            }
+        };
+        // One that could not be asked about is not one that is here.
+        let has = |oid: &str| {
+            holdings.iter().any(|here| {
+                here.hold(oid).unwrap_or_else(|e| {
+                    tracing::warn!("asking whether {oid} is on this machine: {e:#}");
+                    false
+                })
+            })
+        };
         let missing = checkout.commits.iter().filter(|oid| !has(oid)).count();
         if missing > 0 {
             reasons.push(format!(
@@ -643,6 +819,40 @@ fn unique_in(report: &Report, roots: impl Fn(&str) -> Vec<PathBuf>) -> Vec<Strin
             )),
             None => reasons.push(format!("{}: its working tree was not read", checkout.place)),
         }
+    }
+    // Here as git keeps it once taken out, or still in its place.
+    let mut unheld: std::collections::BTreeMap<(&str, &str), usize> = Default::default();
+    for (place, name, oid) in &report.taken_out {
+        let held = roots(place).iter().any(|root| {
+            let kept = root.join(".git/modules").join(name);
+            // Its work tree said to be itself: the one its config names is
+            // gone, and git goes there before it does anything.
+            let asked: [(PathBuf, &'static [&'static str]); 2] = [
+                (kept, &["--git-dir=.", "--work-tree=."]),
+                (root.join(name), &[]),
+            ];
+            asked
+                .iter()
+                .filter(|(dir, _)| dir.join("HEAD").is_file() || dir.join(".git").exists())
+                .any(|(dir, from)| {
+                    Holdings::of(taste_git::cli::Git::exactly(dir, None), from)
+                        .and_then(|here| here.hold(oid))
+                        .unwrap_or_else(|e| {
+                            tracing::warn!("asking whether {oid} is on this machine: {e:#}");
+                            false
+                        })
+                })
+        });
+        if !held {
+            *unheld.entry((place, name)).or_default() += 1;
+        }
+    }
+    for ((place, name), count) in unheld {
+        reasons.push(format!(
+            "{place}: {count} commit{} of the submodule {name}, taken out there, not on this \
+             machine",
+            if count == 1 { "" } else { "s" }
+        ));
     }
     reasons
 }
@@ -674,16 +884,7 @@ pub async fn look_and_record(vm: &Vm, stop_containers: bool, recheck: bool) -> R
         let places: Vec<String> = report.checkouts.iter().map(|c| c.place.clone()).collect();
         let count = places.len();
         let digest = hex_sha256(&stdout);
-        let personal = report
-            .checkouts
-            .iter()
-            .find(|checkout| checkout.place == "primary")
-            .and_then(|checkout| {
-                Some(Seen {
-                    head: checkout.head.clone()?,
-                    tree: checkout.tree.clone()?,
-                })
-            });
+        let personal = report.personal();
         if recheck {
             let path = recheck_path(&vm.domain);
             std::fs::write(&path, recheck_script(vm, &digest))
@@ -717,6 +918,11 @@ pub async fn unique_to(vm: &Vm, env: &str, peer: &Path) -> Result<Vec<String>> {
             .checkouts
             .into_iter()
             .filter(|checkout| mine(&checkout.place))
+            .collect(),
+        taken_out: report
+            .taken_out
+            .into_iter()
+            .filter(|(place, ..)| mine(place))
             .collect(),
         failures: report
             .failures
@@ -1338,6 +1544,7 @@ mod tests {
                 commits: vec![commit.to_string()],
                 tree: Some(tree_id.to_string()),
             }],
+            taken_out: vec![],
             failures: vec![],
         };
         assert!(unique_content(&here, dir.path()).is_empty());
@@ -1350,6 +1557,7 @@ mod tests {
                 commits: vec![commit.to_string(), absent.clone()],
                 tree: Some(absent),
             }],
+            taken_out: vec![],
             failures: vec![],
         };
         let reasons = unique_content(&elsewhere, dir.path());
@@ -1385,6 +1593,7 @@ mod tests {
                 commits: vec![commit],
                 tree: Some(tree_id.to_string()),
             }],
+            taken_out: vec![],
             failures: vec![],
         };
         let roots = |_: &str| vec![peer.path().to_path_buf(), folder.path().to_path_buf()];
@@ -1392,6 +1601,56 @@ mod tests {
         let absent = "0123456789abcdef0123456789abcdef01234567".to_string();
         assert_eq!(unique_in(&report(absent), roots).len(), 1);
         assert!(!unique_content(&report(commit.to_string()), folder.path()).is_empty());
+    }
+
+    /// An object that is here with nothing to keep it is given a ref: git
+    /// deletes one in the end that has none, and the VM's copy goes sooner.
+    #[test]
+    fn what_no_ref_reaches_here_is_kept_before_it_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| run_git(dir.path(), args);
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        std::fs::write(dir.path().join("work"), "work").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "work"]);
+        let commit = git(&["rev-parse", "HEAD"]).to_string();
+        git(&["reset", "-q", "--hard", "HEAD~"]);
+        std::fs::write(dir.path().join("work"), "other work").unwrap();
+        git(&["add", "-A"]);
+        let tree = git(&["write-tree"]).to_string();
+        git(&["reset", "-q", "--hard"]);
+        let report = Report {
+            checkouts: vec![Checkout {
+                place: "primary".into(),
+                head: None,
+                commits: vec![commit.clone()],
+                tree: Some(tree.clone()),
+            }],
+            taken_out: vec![],
+            failures: vec![],
+        };
+        assert_eq!(unique_content(&report, dir.path()), Vec::<String>::new());
+        git(&["reflog", "expire", "--expire=now", "--all"]);
+        git(&["gc", "-q", "--prune=now"]);
+        git(&["cat-file", "-e", &commit]);
+        git(&["cat-file", "-e", &tree]);
+        // And what a branch holds is given none.
+        let refs = || git(&["for-each-ref", "refs/taste"]).lines().count();
+        let before = refs();
+        let head = git(&["rev-parse", "HEAD"]).to_string();
+        let held = Report {
+            checkouts: vec![Checkout {
+                place: "primary".into(),
+                tree: Some(git(&["rev-parse", "HEAD^{tree}"]).to_string()),
+                head: None,
+                commits: vec![head],
+            }],
+            taken_out: vec![],
+            failures: vec![],
+        };
+        assert_eq!(unique_content(&held, dir.path()), Vec::<String>::new());
+        assert_eq!(refs(), before);
     }
 
     /// A submodule is held to the folder's clone at its path, and a path
@@ -1408,6 +1667,7 @@ mod tests {
                 commits: vec![],
                 tree: None,
             }],
+            taken_out: vec![],
             failures: vec![],
         };
         let reasons = unique_content(&report, dir.path());
@@ -1497,6 +1757,109 @@ mod tests {
             .find_map(|l| l.strip_prefix("TREE "))
             .expect("a tree");
         assert_eq!(tree.len(), 64, "{report}");
+    }
+
+    /// An edit of the same length, made in the second the index was written,
+    /// is read a second later. The look starts from a copy of the index, and
+    /// a copy with a time of its own told git the file was older than it.
+    #[test]
+    fn an_edit_in_the_second_of_the_index_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("primary");
+        std::fs::create_dir_all(&checkout).unwrap();
+        run_git(&checkout, &["init", "-q", "-b", "main"]);
+        let file = checkout.join("a.txt");
+        let in_second = || {
+            let now = std::time::SystemTime::now();
+            now.duration_since(std::time::UNIX_EPOCH).unwrap()
+        };
+        // Early in a second, so all of it falls in one.
+        while in_second().subsec_millis() > 300 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::write(&file, "one\n").unwrap();
+        run_git(&checkout, &["add", "a.txt"]);
+        run_git(&checkout, &["commit", "-q", "-m", "first"]);
+        std::fs::write(&file, "two\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let seen = look_for_tests(dir.path(), &checkout).unwrap().2.unwrap();
+        assert_eq!(
+            run_git(&checkout, &["show", &format!("{}:a.txt", seen.tree)]),
+            "two"
+        );
+    }
+
+    /// A commit made in a submodule the agent then took out is there alone,
+    /// in the repository git keeps of it, and its VM is not one to clear;
+    /// nor is one with a clone of the agent's own in it (the sync's
+    /// simulation, seed 1000263).
+    #[test]
+    fn a_submodule_taken_out_and_a_loose_clone_hold_their_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vm, folder) = (dir.path().join("vm"), dir.path().join("folder"));
+        let personal = vm.join("primary");
+        std::fs::create_dir_all(&vm).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            run_git(cwd, &[&["-c", "protocol.file.allow=always"], args].concat())
+        };
+        let commit = |cwd: &Path, name: &str| {
+            std::fs::write(cwd.join(name), name).unwrap();
+            git(cwd, &["add", "-A"]);
+            git(cwd, &["commit", "-q", "-m", name]);
+        };
+        let new = |name: &str| {
+            let at = dir.path().join(name);
+            std::fs::create_dir_all(&at).unwrap();
+            git(&at, &["init", "-q", "-b", "main"]);
+            commit(&at, "first");
+            at.display().to_string()
+        };
+        let (lib, _) = (new("lib"), new("folder"));
+        git(&folder, &["submodule", "add", "-q", &lib, "tpl"]);
+        git(&folder, &["commit", "-q", "-m", "tpl"]);
+        let from = folder.display().to_string();
+        let to = personal.display().to_string();
+        git(&vm, &["clone", "-q", "--recurse-submodules", &from, &to]);
+        let lacking = || look_for_tests(&vm, &folder).unwrap().1;
+        assert_eq!(lacking(), Vec::<String>::new());
+
+        // Taken out with nothing of its own: the folder has all of it.
+        git(&personal, &["rm", "-q", "tpl"]);
+        git(&folder, &["rm", "-q", "tpl"]);
+        git(&folder, &["commit", "-q", "-m", "tpl out"]);
+        assert_eq!(lacking(), Vec::<String>::new());
+
+        // With a commit of its own.
+        git(&personal, &["reset", "-q", "--hard"]);
+        git(&personal, &["submodule", "update", "-q", "--init"]);
+        let tpl = personal.join("tpl");
+        git(&tpl, &["switch", "-q", "-c", "work"]);
+        commit(&tpl, "only here");
+        git(&tpl, &["checkout", "-q", "--detach", "HEAD~"]);
+        git(&personal, &["rm", "-q", "-f", "tpl"]);
+        let said = lacking();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("1 commit of the submodule tpl, taken out there"),
+            "{said:?}"
+        );
+        // Until the folder's own copy of it has the commit.
+        let copied = std::process::Command::new("cp")
+            .args(["-r", "--remove-destination"])
+            .arg(personal.join(".git/modules/tpl/objects"))
+            .arg(folder.join(".git/modules/tpl"))
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        assert_eq!(lacking(), Vec::<String>::new());
+
+        // A clone git does not track in Personal is in no snapshot of it.
+        git(&personal, &["clone", "-q", &lib, "loose"]);
+        assert!(
+            lacking().iter().any(|said| said.contains("primary/loose")),
+            "{:?}",
+            lacking()
+        );
     }
 
     #[test]
