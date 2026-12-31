@@ -215,7 +215,7 @@ async fn start_upstream_on(addr: SocketAddr) -> Upstream {
                                 .header("content-type", "application/json")
                                 .header("retry-after", "1800")
                                 .header("anthropic-ratelimit-unified-status", "rejected")
-                                .header("anthropic-ratelimit-unified-5h-utilization", "100")
+                                .header("anthropic-ratelimit-unified-5h-utilization", "1.0")
                                 .body(BodyExt::boxed(Full::new(Bytes::from_static(
                                     br#"{"type":"error","error":{"type":"rate_limit_error","message":"You have hit your session limit. Access resumes at 4:00 PM."}}"#,
                                 ))))
@@ -230,8 +230,8 @@ async fn start_upstream_on(addr: SocketAddr) -> Upstream {
                                 .header("anthropic-ratelimit-input-tokens-limit", "2000000")
                                 .header("anthropic-ratelimit-input-tokens-remaining", "1600000")
                                 .header("anthropic-ratelimit-unified-status", "allowed")
-                                .header("anthropic-ratelimit-unified-5h-utilization", "27")
-                                .header("anthropic-ratelimit-unified-7d-utilization", "61")
+                                .header("anthropic-ratelimit-unified-5h-utilization", "0.27")
+                                .header("anthropic-ratelimit-unified-7d-utilization", "0.61")
                                 .body(BodyExt::boxed(Full::new(Bytes::from_static(
                                     br#"{"type":"message","usage":{"input_tokens":11,"cache_read_input_tokens":9999,"output_tokens":22}}"#,
                                 ))))

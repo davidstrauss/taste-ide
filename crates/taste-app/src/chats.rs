@@ -993,7 +993,8 @@ impl Chats {
     }
 
     /// Is the account's allowance exhausted right now — the API refusing
-    /// turns? `Some` carries when it reopens, in words. Everything the IDE
+    /// turns, or serving them on extra usage because the plan's window is
+    /// used up? `Some` carries when it reopens, in words. Everything the IDE
     /// would start on its own (waking the coordinator, `environment_create`,
     /// `chat_send`) asks this first and stops, because continuing to spend
     /// an exhausted allowance is the user's decision (David, 2026-09-06:
@@ -1003,9 +1004,8 @@ impl Chats {
     pub fn allowance_exhausted(&self) -> Option<String> {
         let now = std::time::SystemTime::now();
         let pool = self.pool.borrow();
-        pool.quota.current_exhaustion(now).map(|refusal| {
-            refusal
-                .until
+        pool.quota.spent(now).map(|until| {
+            until
                 .and_then(|until| until.duration_since(now).ok())
                 .map(taste_core::quota::describe_countdown)
                 .unwrap_or_else(|| "at a time the API did not state".into())

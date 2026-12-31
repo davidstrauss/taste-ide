@@ -837,6 +837,14 @@ is down for the whole of a build is to be named here when found.
   built and waiting. The hammer swung until 2026-12-31 (David: "a bit
   cheesy"). A move getting ready keeps the spinner.
 
+- The plan gauge reads a session past its limit as full: utilizations are
+  shares that go past one (`1.01`), once read as 1% (2026-12-31).
+  `QuotaSnapshot::spent` is what the gauge, the badge, and
+  `Chats::allowance_exhausted` ask now, rather than `current_exhaustion`:
+  the API goes on serving a used-up plan on extra usage, so the IDE's own
+  work stops at the plan's limit and not only at a refusal. A window whose
+  reset has passed is left out of the headline.
+
 ## One keeper, always wrapping the agents
 
 **Approved (2026-12-22), all four batches; batch 1 is in** (`taste_acp::

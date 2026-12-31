@@ -4495,20 +4495,23 @@ impl Console {
     /// pick the right one to show), a reset far enough out to read as
     /// hours, and an observation four minutes old — because "as of" is
     /// the part of this display that must never quietly disappear.
+    /// `TASTE_PROBE_PLAN=spent` poses the session past its limit instead,
+    /// its turns served on extra usage.
     pub fn seed_quota_for_probe(self: &Rc<Self>) {
         use taste_core::quota::{PlanWindow, Window};
         let now = std::time::SystemTime::now();
+        let spent = std::env::var("TASTE_PROBE_PLAN").is_ok_and(|plan| plan == "spent");
         *self.probe_quota.borrow_mut() = Some(QuotaSnapshot {
             observed_at: Some(now - std::time::Duration::from_secs(4 * 60)),
             observed_for: Some("i-0007".into()),
             session: PlanWindow {
                 label: Some("unified-5h".into()),
-                utilization: Some(0.68),
+                utilization: Some(if spent { 1.0 } else { 0.68 }),
                 window: Window {
                     reset: Some(now + std::time::Duration::from_secs(80 * 60)),
                     ..Default::default()
                 },
-                status: Some("allowed".into()),
+                status: Some(if spent { "rejected" } else { "allowed" }.into()),
                 read_at: Some(now - std::time::Duration::from_secs(4 * 60)),
             },
             weekly: PlanWindow {
@@ -4531,6 +4534,7 @@ impl Console {
                 remaining: Some(1_610_000),
                 reset: Some(now + std::time::Duration::from_secs(38)),
             },
+            extra_usage: spent,
             ..Default::default()
         });
         self.refresh_pool();

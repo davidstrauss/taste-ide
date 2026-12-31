@@ -187,8 +187,7 @@ fn answer_or_send(
 /// exhausted: nothing new runs until the user says so.
 fn exhausted(reopens: &str) -> String {
     format!(
-        "the account's session allowance is exhausted and the API is refusing turns \
-         (it reopens {reopens}). The IDE starts nothing new on its own until the user \
+        "the account's plan allowance is used up (it reopens {reopens}). The IDE starts nothing new on its own until the user \
          resumes — tell them, and stop here."
     )
 }

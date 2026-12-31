@@ -63,9 +63,12 @@
 //! `fallback-percentage` is left in `other`, because a name is not a
 //! meaning and we do not have its meaning.
 //!
-//! Utilizations are read as shares of one (`0.03` is 3%). A value above
-//! one is taken as a percentage instead, which costs nothing and covers
-//! the other spelling if it ever turns up.
+//! Utilizations are shares of one (`0.03` is 3%), and go past it: an
+//! account with extra usage turned on is served beyond its limit, its
+//! session at `1.01`, `unified-5h-status: rejected`, and
+//! `unified-overage-in-use: true` on a 200 (2026-12-31). A number above
+//! one was once taken for a percentage, in case that spelling ever turned
+//! up, and read a session just past its limit as 1% used.
 //!
 //! # The one authoritative signal
 //!
@@ -215,7 +218,11 @@ fn absorb(
     if let Some(family) = rest.strip_suffix("-status") {
         return plan_field(snapshot, family, Field::Status, value, now, unnamed);
     }
-    for suffix in ["-utilization", "-used", "-percent", "-usage"] {
+    if rest == "unified-overage-in-use" {
+        snapshot.extra_usage = value.eq_ignore_ascii_case("true");
+        return true;
+    }
+    for suffix in ["-utilization", "-used", "-usage"] {
         if let Some(family) = rest.strip_suffix(suffix) {
             return plan_field(snapshot, family, Field::Utilization, value, now, unnamed);
         }
@@ -404,16 +411,19 @@ fn plan_field(
     }
 }
 
-/// A utilization as a share of one, from either "0.42" or "42".
-///
-/// Ambiguous only at exactly 1, which both spellings agree means the
-/// window is full either way.
+/// A utilization as a share of one: "0.42", or "42%" with its sign. A bare
+/// number is never a percentage, since a share goes past one ("1.01") and
+/// the two cannot be told apart.
 fn parse_fraction(value: &str) -> Option<f64> {
-    let value: f64 = value.trim_end_matches('%').trim().parse().ok()?;
-    if !value.is_finite() || value < 0.0 {
+    let (number, whole) = match value.strip_suffix('%') {
+        Some(number) => (number, 100.0),
+        None => (value, 1.0),
+    };
+    let number: f64 = number.trim().parse().ok()?;
+    if !number.is_finite() || number < 0.0 {
         return None;
     }
-    let fraction = if value > 1.0 { value / 100.0 } else { value };
+    let fraction = number / whole;
     Some(fraction.clamp(0.0, 1.0))
 }
 
@@ -655,13 +665,45 @@ mod tests {
         assert_eq!(snapshot.session.used(), Some(0.97));
     }
 
+    /// The headers an account past its session limit was served with on
+    /// extra usage, as the log had them (2026-12-31): a full session,
+    /// closed until its reset, though the response was a 200.
+    #[test]
+    fn a_session_past_its_limit_is_full_and_closed() {
+        let headers = headers(&[
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            ("anthropic-ratelimit-unified-5h-status", "rejected"),
+            ("anthropic-ratelimit-unified-5h-utilization", "1.01"),
+            ("anthropic-ratelimit-unified-5h-reset", "1798709400"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.28"),
+            ("anthropic-ratelimit-unified-7d-reset", "1799042400"),
+            ("anthropic-ratelimit-unified-overage-status", "allowed"),
+            ("anthropic-ratelimit-unified-overage-utilization", "0.56"),
+            ("anthropic-ratelimit-unified-overage-in-use", "true"),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "five_hour",
+            ),
+        ]);
+        let now = epoch(1_798_706_208);
+        let mut standing = QuotaSnapshot::default();
+        standing.observe(harvest(StatusCode::OK, &headers, now, "primary"), true);
+
+        let headline = standing.headline(now).unwrap();
+        assert_eq!(headline.meter, taste_core::quota::Meter::Session);
+        assert_eq!(headline.used, 1.0);
+        assert_eq!(standing.spent(now), Some(Some(epoch(1_798_709_400))));
+        assert!(standing.extra_usage);
+    }
+
     #[test]
     fn a_unified_family_becomes_the_plan_windows() {
         // Shape-recognised, not documented: whatever an OAuth subscription
         // sends, a name that says `unified` and `7d` is the weekly window.
         let headers = headers(&[
             ("anthropic-ratelimit-unified-status", "allowed_warning"),
-            ("anthropic-ratelimit-unified-5h-utilization", "38"),
+            ("anthropic-ratelimit-unified-5h-utilization", "0.38"),
             ("anthropic-ratelimit-unified-5h-reset", "1756731600"),
             ("anthropic-ratelimit-unified-7d-utilization", "0.62"),
         ]);
@@ -915,10 +957,10 @@ mod tests {
 
     #[test]
     fn a_utilization_reads_as_a_share_either_way() {
-        assert_eq!(parse_fraction("42"), Some(0.42));
+        assert_eq!(parse_fraction("1.01"), Some(1.0), "past the limit, not 1%");
         assert_eq!(parse_fraction("0.42"), Some(0.42));
         assert_eq!(parse_fraction("42%"), Some(0.42));
-        assert_eq!(parse_fraction("140"), Some(1.0));
+        assert_eq!(parse_fraction("140%"), Some(1.0));
         assert_eq!(parse_fraction("-1"), None);
         assert_eq!(parse_fraction("many"), None);
     }

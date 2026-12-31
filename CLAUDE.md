@@ -564,6 +564,9 @@ it is orthogonal to `TASTE_PROBE_VIEW`, because what it changes is the
 header every view has; `=models` also opens the Model row's chooser on a
 hosted provider's list (pair it with `TASTE_PROBE_CHAT=controls` so the
 shade is open under it);
+`TASTE_PROBE_PLAN=spent` poses the plan with its session window past the
+limit and turns served on extra usage, the Plan gauge full and red (pair it
+with `TASTE_PROBE_VIEW=utilization` for the rows that say so);
 `TASTE_PROBE_CREDENTIAL=work` poses this project as provisioned with a
 credential the user named, which is the third thing that slot carries —
 the name REPLACES "Plan", because the slot holds one

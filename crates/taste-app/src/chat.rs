@@ -7540,10 +7540,7 @@ impl ChatPane {
             let now = std::time::SystemTime::now();
             let pool = self.pool.borrow();
             pool.quota.headline(now).map(|headline| {
-                crate::gauge::Severity::of(
-                    headline.used,
-                    pool.quota.current_exhaustion(now).is_some(),
-                )
+                crate::gauge::Severity::of(headline.used, pool.quota.spent(now).is_some())
             })
         };
         let (glyph, tooltip) = match severity {
@@ -7717,7 +7714,7 @@ impl ChatPane {
             return;
         }
         let now = std::time::SystemTime::now();
-        let (used, spent, stale, observed_at) = {
+        let (used, spent, stale, observed_at, resets) = {
             let pool = self.pool.borrow();
             let snapshot = &pool.quota;
             let Some(headline) = snapshot.headline(now) else {
@@ -7726,9 +7723,10 @@ impl ChatPane {
             };
             (
                 headline.used,
-                snapshot.current_exhaustion(now).is_some(),
+                snapshot.spent(now).is_some(),
                 snapshot.is_stale(now),
                 snapshot.observed_at,
+                snapshot.next_reset(now),
             )
         };
         crate::gauge::set(&self.quota_bar, used, spent, stale);
@@ -7751,7 +7749,7 @@ impl ChatPane {
             }
         }
         self.quota_box.set_visible(true);
-        self.schedule_quota_fade(stale, observed_at, now);
+        self.schedule_quota_redraw(stale, observed_at, resets, now);
     }
 
     /// What the user calls the credential this project is provisioned with
@@ -7769,28 +7767,25 @@ impl ChatPane {
 
     /// Arm the single wakeup the gauge needs: the moment this reading
     /// crosses [`taste_core::quota::STALE_AFTER`], where it stops being a
-    /// statement about now and the bar fades to say so. One timer, replaced
-    /// rather than stacked, and none at all once the fade has happened —
-    /// the next turn is what un-fades it.
-    fn schedule_quota_fade(
+    /// statement about now and the bar fades to say so, or the moment a
+    /// window resets (`resets` away), where its share stops being about the
+    /// one that is open. Whichever is sooner; the redraw arms the next. One
+    /// timer, replaced rather than stacked.
+    fn schedule_quota_redraw(
         self: &Rc<Self>,
         stale: bool,
         observed_at: Option<std::time::SystemTime>,
+        resets: Option<std::time::Duration>,
         now: std::time::SystemTime,
     ) {
         if let Some(pending) = self.quota_fade.borrow_mut().take() {
             pending.remove();
         }
-        if stale {
-            return;
-        }
-        let Some(observed_at) = observed_at else {
-            return;
-        };
-        let Ok(age) = now.duration_since(observed_at) else {
-            return;
-        };
-        let Some(left) = taste_core::quota::STALE_AFTER.checked_sub(age) else {
+        let fades = observed_at
+            .filter(|_| !stale)
+            .and_then(|at| now.duration_since(at).ok())
+            .and_then(|age| taste_core::quota::STALE_AFTER.checked_sub(age));
+        let Some(left) = fades.into_iter().chain(resets).min() else {
             return;
         };
         let weak = Rc::downgrade(self);
@@ -7977,6 +7972,8 @@ impl ChatPane {
                 "Out of quota",
                 &format!("The API is refusing turns until it reopens {reopens}.{message}"),
             );
+        } else if let Some(line) = past_the_plan(snapshot, now) {
+            row("Plan used up", &line);
         }
 
         let mut said_something = false;
@@ -7986,6 +7983,10 @@ impl ChatPane {
         ] {
             let Some(used) = plan.used() else { continue };
             said_something = true;
+            if plan.has_reopened(now) {
+                row(title, "Reset since the last agent turn");
+                continue;
+            }
             let resets = plan
                 .resets_in(now)
                 .map(|left| format!(" · resets {}", describe_countdown(left)))
@@ -19694,6 +19695,29 @@ fn token_count(n: u64) -> String {
     }
 }
 
+/// What a plan used up and still being served comes to, in a sentence: on
+/// extra usage, where the API says so, and until when. `None` while the
+/// plan is open, or refusing, which is said as a refusal.
+fn past_the_plan(
+    snapshot: &taste_core::quota::QuotaSnapshot,
+    now: std::time::SystemTime,
+) -> Option<String> {
+    if snapshot.current_exhaustion(now).is_some() {
+        return None;
+    }
+    let reopens = snapshot
+        .spent(now)?
+        .and_then(|until| until.duration_since(now).ok())
+        .map(|left| format!(" It resets {}.", describe_countdown(left)))
+        .unwrap_or_default();
+    let served = if snapshot.extra_usage {
+        "Turns are running on extra usage."
+    } else {
+        "The limit has been reached."
+    };
+    Some(format!("{served}{reopens}"))
+}
+
 /// The whole subscription picture, for the header gauge's hover: the
 /// refusal in force if there is one, each plan window and when it reopens,
 /// how old the reading is, and whose pool it is.
@@ -19718,6 +19742,8 @@ fn quota_tooltip(
         if let Some(message) = refusal.message.as_deref() {
             lines.push(message.to_string());
         }
+    } else if let Some(line) = past_the_plan(snapshot, now) {
+        lines.push(format!("Plan used up. {line}"));
     }
 
     // A window not spoken of since the snapshot's own reading says how old
@@ -19725,6 +19751,10 @@ fn quota_tooltip(
     let read = snapshot.age(now).map(describe_age);
     for (name, plan) in [("Session", &snapshot.session), ("Weekly", &snapshot.weekly)] {
         let Some(used) = plan.used() else { continue };
+        if plan.has_reopened(now) {
+            lines.push(format!("{name} window reset since the last agent turn"));
+            continue;
+        }
         let resets = plan
             .resets_in(now)
             .map(|left| format!(", resets {}", describe_countdown(left)))

@@ -120,6 +120,19 @@ impl PlanWindow {
         now.duration_since(self.read_at?).ok()
     }
 
+    /// The API's own word that this allowance is used up, until it resets.
+    /// That is not the same as refusing: an account with extra usage turned
+    /// on is served past its limit, on extra usage.
+    pub fn is_closed(&self, now: SystemTime) -> bool {
+        self.status.as_deref() == Some("rejected") && !self.has_reopened(now)
+    }
+
+    /// The reset it named has passed, so its numbers are about a window
+    /// that is over, and nothing has been said about the one since.
+    pub fn has_reopened(&self, now: SystemTime) -> bool {
+        self.window.reset.is_some_and(|reset| reset <= now)
+    }
+
     fn is_silent(&self) -> bool {
         self.label.is_none()
             && self.utilization.is_none()
@@ -221,6 +234,10 @@ pub struct QuotaSnapshot {
     pub output_tokens: Window,
     /// A quota refusal, while one stands.
     pub exhausted: Option<Exhaustion>,
+    /// The account is past its plan and being served on extra usage
+    /// (`unified-overage-in-use`).
+    #[serde(default)]
+    pub extra_usage: bool,
     /// Rate-limit headers that arrived and are not modelled above, name
     /// and value as received.
     ///
@@ -252,6 +269,31 @@ impl QuotaSnapshot {
         self.exhausted.as_ref().filter(|e| e.is_current(now))
     }
 
+    /// Whether the plan's allowance is used up as of `now` — refused, or
+    /// past its limit and served on extra usage — and when it reopens,
+    /// where the API said. What the gauge calls spent, and what the IDE
+    /// starts no work of its own over.
+    pub fn spent(&self, now: SystemTime) -> Option<Option<SystemTime>> {
+        if let Some(refusal) = self.current_exhaustion(now) {
+            return Some(refusal.until);
+        }
+        // Both closed, it is shut until the later of them.
+        [&self.session, &self.weekly]
+            .into_iter()
+            .filter(|plan| plan.is_closed(now))
+            .map(|plan| plan.window.reset)
+            .max()
+    }
+
+    /// The next moment after `now` at which a window's numbers stop being
+    /// about the present.
+    pub fn next_reset(&self, now: SystemTime) -> Option<Duration> {
+        [&self.session, &self.weekly]
+            .into_iter()
+            .filter_map(|plan| plan.resets_in(now))
+            .min()
+    }
+
     /// The single reading a compact gauge should show.
     ///
     /// Subscription windows outrank per-minute limits: a subscriber's
@@ -261,7 +303,8 @@ impl QuotaSnapshot {
     /// will stop the work first. On a tie, the session window: it is the
     /// one that closes soonest, and on a fresh account both windows sit
     /// at the same low number, where naming the weekly one would be
-    /// technically true and quietly alarming.
+    /// technically true and quietly alarming. A window whose reset has
+    /// passed is left out: its share was the last window's.
     pub fn headline(&self, now: SystemTime) -> Option<Headline> {
         // Weekly first, so `max_by` — which keeps the last of equals —
         // settles a tie on the session window.
@@ -271,6 +314,7 @@ impl QuotaSnapshot {
         ];
         let plan = plans
             .into_iter()
+            .filter(|(_, plan)| !plan.has_reopened(now))
             .filter_map(|(meter, plan)| {
                 plan.used().map(|used| Headline {
                     meter,
@@ -324,6 +368,9 @@ impl QuotaSnapshot {
         };
         self.observed_at = fresh.observed_at;
         self.observed_for = fresh.observed_for;
+        if !fresh.session.is_silent() || !fresh.weekly.is_silent() {
+            self.extra_usage = fresh.extra_usage;
+        }
         if !fresh.session.is_silent() {
             self.session = fresh.session;
             self.session.read_at = fresh.observed_at;
@@ -478,6 +525,39 @@ mod tests {
         // window is the one that closes first, so it is the one named.
         snapshot.weekly.utilization = Some(0.4);
         assert_eq!(snapshot.headline(at(1_000)).unwrap().meter, Meter::Session);
+    }
+
+    /// A window past its limit is spent though the API goes on serving,
+    /// until it resets; and once it has, its share is no longer shown.
+    #[test]
+    fn a_closed_window_is_spent_until_it_reopens() {
+        let mut snapshot = QuotaSnapshot {
+            observed_at: Some(at(1_000)),
+            ..Default::default()
+        };
+        snapshot.session.utilization = Some(1.0);
+        snapshot.session.status = Some("rejected".into());
+        snapshot.session.window.reset = Some(at(2_000));
+        snapshot.weekly.utilization = Some(0.28);
+        snapshot.weekly.status = Some("allowed".into());
+        snapshot.weekly.window.reset = Some(at(9_000));
+
+        assert!(snapshot.current_exhaustion(at(1_500)).is_none());
+        assert_eq!(snapshot.spent(at(1_500)), Some(Some(at(2_000))));
+        let headline = snapshot.headline(at(1_500)).unwrap();
+        assert_eq!((headline.meter, headline.used), (Meter::Session, 1.0));
+        assert_eq!(
+            snapshot.next_reset(at(1_500)),
+            Some(Duration::from_secs(500))
+        );
+
+        assert_eq!(snapshot.spent(at(2_000)), None);
+        let headline = snapshot.headline(at(2_000)).unwrap();
+        assert_eq!((headline.meter, headline.used), (Meter::Weekly, 0.28));
+
+        // Open, however full, is not spent.
+        snapshot.session.status = Some("allowed_warning".into());
+        assert_eq!(snapshot.spent(at(1_500)), None);
     }
 
     #[test]

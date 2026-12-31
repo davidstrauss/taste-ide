@@ -2734,8 +2734,9 @@ The same note-in-the-chat is written when the user starts a new session
 from the chat's settings, marking where the agent's memory now begins.
 
 **An exhausted allowance stops what the IDE would start by itself.** The
-credential proxy sees every refusal the account issues
-(`QuotaSnapshot::exhausted`), and while one stands the IDE starts nothing
+credential proxy sees every refusal the account issues, and the API's word
+that a plan window is used up on turns it goes on serving, on extra usage
+(`QuotaSnapshot::spent`), and while either stands the IDE starts nothing
 new on its own: either wake-up becomes a toast with the wake as a
 button, and `environment_create` and `chat_send` are refused on the strip side
 with a message telling the agent to stop and tell the user
