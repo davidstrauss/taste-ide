@@ -12,7 +12,8 @@
 //! the host contacting a URL a project chose is a host-side request on
 //! project-controlled input, which is the line ENVIRONMENTS.md draws, so
 //! it is drawn as a link the reader can open on purpose. A document with
-//! no base to resolve against (a chat message) keeps the alt text.
+//! no base to resolve against keeps the alt text. An image in a table's
+//! cell is that cell's, picture or words.
 
 use adw::prelude::*;
 use gtk::glib;
@@ -213,6 +214,8 @@ fn layout(text: &str, images: Option<&DocumentBase>) -> Vec<Item> {
     let mut quote_depth: usize = 0;
     // Tables: the column alignments and the rows, the first row the head,
     // rendered as a grid of labels (`table_card`).
+    // The pictures of the table being read, each with its cell.
+    let mut table_pictures: Vec<CellPicture> = Vec::new();
     let mut table: Option<(Vec<pulldown_cmark::Alignment>, Vec<Vec<String>>)> = None;
     // Inside a markdown link the text is the link's, and a link made of
     // a code span there would nest one <a> in another.
@@ -444,8 +447,37 @@ fn layout(text: &str, images: Option<&DocumentBase>) -> Vec<Item> {
                 TagEnd::Image => {
                     if let Some((source, alt)) = image.take() {
                         let file = images.and_then(|base| base.resolve(&source));
+                        // In a table, its cell's: put in the document as it
+                        // was read, a table's pictures stood loose above it
+                        // over an empty row (2026-12-31).
+                        if let Some((_, rows)) = table.as_mut() {
+                            let row = rows.len().saturating_sub(1);
+                            let Some(cells) = rows.last_mut() else {
+                                continue;
+                            };
+                            let column = cells.len().saturating_sub(1);
+                            match (file, cells.last_mut()) {
+                                (Some(path), Some(_)) => table_pictures.push(CellPicture {
+                                    cell: (row, column),
+                                    path,
+                                    alt,
+                                }),
+                                (None, Some(text)) => text.push_str(&format!(
+                                    "<i>[image: {}]</i>",
+                                    glib::markup_escape_text(if alt.is_empty() {
+                                        &source
+                                    } else {
+                                        &alt
+                                    })
+                                )),
+                                _ => {}
+                            }
+                            continue;
+                        }
                         match file {
-                            Some(path) => {
+                            // Not in a link, whose words these are: a block
+                            // of its own would end the run inside the `<a>`.
+                            Some(path) if !in_link => {
                                 flush(&mut markup, &mut spans, &mut heading, quote_depth);
                                 items.borrow_mut().push(Item::Picture { path, alt });
                             }
@@ -476,7 +508,11 @@ fn layout(text: &str, images: Option<&DocumentBase>) -> Vec<Item> {
                 }
                 TagEnd::Table => {
                     if let Some((alignments, rows)) = table.take() {
-                        items.borrow_mut().push(Item::Table { alignments, rows });
+                        items.borrow_mut().push(Item::Table {
+                            alignments,
+                            rows,
+                            pictures: std::mem::take(&mut table_pictures),
+                        });
                     }
                 }
                 _ => {}
@@ -606,6 +642,7 @@ enum Item {
     Table {
         alignments: Vec<pulldown_cmark::Alignment>,
         rows: Vec<Vec<String>>,
+        pictures: Vec<CellPicture>,
     },
     /// A picture of the document's own checkout.
     Picture {
@@ -615,11 +652,67 @@ enum Item {
     Rule,
 }
 
+/// A picture in a table: its cell's row and column, and what it is.
+#[derive(Debug, Clone, PartialEq)]
+struct CellPicture {
+    cell: (usize, usize),
+    path: PathBuf,
+    alt: String,
+}
+
+/// The most a picture is tall in a chat answer, where a full page's
+/// screenshot would push the words around it off the screen; a click opens
+/// it whole.
+const PICTURE_TALLEST: i32 = 480;
+
 /// What a document's links answer to, for building its items.
 #[derive(Clone)]
 struct Context {
     on_link: Rc<dyn Fn(&str)>,
     images: Option<DocumentBase>,
+    /// The most a picture is tall, when there is a most.
+    tallest: Option<i32>,
+}
+
+impl Context {
+    /// A picture of the document's: the one already drawn of the same file
+    /// when `spare` has it, else a new one. A table is built again at every
+    /// row that streams into it, and its pictures would be read and decoded
+    /// again each time.
+    fn picture(
+        &self,
+        path: &std::path::Path,
+        alt: &str,
+        readiness: Option<&Readiness>,
+        spare: &mut Vec<(PathBuf, gtk::Widget)>,
+    ) -> gtk::Widget {
+        if let Some(at) = spare.iter().position(|(had, _)| had == path) {
+            return spare.remove(at).1;
+        }
+        let Some(base) = self.images.as_ref() else {
+            return gtk::Label::new(Some(alt)).upcast();
+        };
+        let picture = picture_that(
+            base,
+            path.to_path_buf(),
+            alt,
+            readiness.map(Readiness::hold),
+            true,
+        );
+        crate::steady::Steady::new(&picture, self.tallest).upcast()
+    }
+}
+
+/// Take `widget` out of what holds it, so it can stand somewhere else.
+fn take_out(widget: &gtk::Widget) {
+    let Some(parent) = widget.parent() else {
+        return;
+    };
+    if parent.is::<crate::steady::Steady>() {
+        widget.unparent();
+    } else if let Some(holder) = parent.downcast_ref::<gtk::Box>() {
+        holder.remove(widget);
+    }
 }
 
 /// An item's widget, and for a run its label and its code spans, which a
@@ -628,10 +721,20 @@ struct Built {
     item: Item,
     widget: gtk::Widget,
     run: Option<(gtk::Label, Rc<RefCell<Vec<String>>>)>,
+    /// The pictures in it, by their files.
+    pictures: Vec<(PathBuf, gtk::Widget)>,
 }
 
-fn build(item: &Item, context: &Context, readiness: Option<&Readiness>) -> Built {
+/// `item`'s widget, with the pictures it can use of `spare`, the ones a
+/// drawing it replaces had.
+fn build(
+    item: &Item,
+    context: &Context,
+    readiness: Option<&Readiness>,
+    spare: &mut Vec<(PathBuf, gtk::Widget)>,
+) -> Built {
     let mut run = None;
+    let mut pictures = Vec::new();
     let widget: gtk::Widget = match item {
         Item::Run {
             markup,
@@ -696,22 +799,37 @@ fn build(item: &Item, context: &Context, readiness: Option<&Readiness>) -> Built
             if !*open && crate::mermaid::is_mermaid(info) {
                 // The block as code stays the fallback: a diagram that does
                 // not parse is shown as written, with the reason under it.
-                crate::mermaid::diagram(code, card, readiness.map(Readiness::hold))
+                let diagram = crate::mermaid::diagram(code, card, readiness.map(Readiness::hold));
+                crate::steady::Steady::new(&diagram, None).upcast()
             } else {
                 card
             }
         }
-        Item::Table { alignments, rows } => table_card(alignments, rows),
-        Item::Picture { path, alt } => match context.images.as_ref() {
-            Some(base) => picture(base, path.clone(), alt, readiness.map(Readiness::hold)),
-            None => gtk::Label::new(Some(alt)).upcast(),
-        },
+        Item::Table {
+            alignments,
+            rows,
+            pictures: cells,
+        } => {
+            let mut placed = Vec::new();
+            for CellPicture { cell, path, alt } in cells {
+                let picture = context.picture(path, alt, readiness, spare);
+                pictures.push((path.clone(), picture.clone()));
+                placed.push((*cell, picture));
+            }
+            table_card(alignments, rows, placed)
+        }
+        Item::Picture { path, alt } => {
+            let picture = context.picture(path, alt, readiness, spare);
+            pictures.push((path.clone(), picture.clone()));
+            picture
+        }
         Item::Rule => gtk::Separator::new(gtk::Orientation::Horizontal).upcast(),
     };
     Built {
         item: item.clone(),
         widget,
         run,
+        pictures,
     }
 }
 
@@ -734,9 +852,13 @@ fn render_full(
     readiness: Option<&Readiness>,
 ) -> gtk::Widget {
     let root = document_box();
-    let context = Context { on_link, images };
+    let context = Context {
+        on_link,
+        images,
+        tallest: None,
+    };
     for item in layout(text, context.images.as_ref()) {
-        root.append(&build(&item, &context, readiness).widget);
+        root.append(&build(&item, &context, readiness, &mut Vec::new()).widget);
     }
     root.upcast()
 }
@@ -765,7 +887,11 @@ impl Incremental {
     pub fn new(on_link: Rc<dyn Fn(&str)>, images: Option<DocumentBase>) -> Self {
         Self {
             root: document_box(),
-            context: Context { on_link, images },
+            context: Context {
+                on_link,
+                images,
+                tallest: Some(PICTURE_TALLEST),
+            },
             built: RefCell::new(Vec::new()),
             starts_cut: std::cell::Cell::new(false),
         }
@@ -831,11 +957,16 @@ impl Incremental {
                 }
             }
         }
+        let mut spare = Vec::new();
         for gone in built.drain(kept..) {
             self.root.remove(&gone.widget);
+            for (path, picture) in gone.pictures {
+                take_out(&picture);
+                spare.push((path, picture));
+            }
         }
         for item in &items[kept..] {
-            let made = build(item, &self.context, None);
+            let made = build(item, &self.context, None, &mut spare);
             self.root.append(&made.widget);
             built.push(made);
         }
@@ -1023,6 +1154,26 @@ pub(crate) fn picture(
     alt: &str,
     hold: Option<Hold>,
 ) -> gtk::Widget {
+    picture_that(base, path, alt, hold, false)
+}
+
+thread_local! {
+    /// Each picture's size when it was last decoded, by its file: one built
+    /// again — its row scrolled back to — stands at its height from the
+    /// start, rather than growing the row under the reader as it lands.
+    static SIZES: RefCell<std::collections::HashMap<PathBuf, (i32, i32)>> = RefCell::default();
+}
+
+/// [`picture`], and whether a click `opens` its file: in a chat it is drawn
+/// at a column's width, or half of one, which is no size to read a
+/// screenshot at.
+fn picture_that(
+    base: &DocumentBase,
+    path: PathBuf,
+    alt: &str,
+    hold: Option<Hold>,
+    opens: bool,
+) -> gtk::Widget {
     // The picture fills the column and scales down to it, never up: a
     // 1440px screenshot in a 600px column is the column wide and keeps
     // its aspect. Its minimum height is zero (it can shrink), so the
@@ -1036,15 +1187,44 @@ pub(crate) fn picture(
         .hexpand(true)
         .halign(gtk::Align::Fill)
         .build();
+    if let Some((width, height)) = SIZES.with(|sizes| sizes.borrow().get(&path).copied()) {
+        picture.set_paintable(Some(&gtk::gdk::Paintable::new_empty(width, height)));
+    }
     if !alt.is_empty() {
-        picture.set_tooltip_text(Some(alt));
+        // One that opens is named by its button.
+        picture.set_tooltip_text((!opens).then_some(alt));
         picture.update_property(&[gtk::accessible::Property::Label(alt)]);
     }
-    holder.append(&picture);
+    let shown: gtk::Widget = if opens {
+        let name = path
+            .strip_prefix(&base.root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let button = gtk::Button::builder()
+            .child(&picture)
+            .tooltip_text(format!("Open {name}"))
+            .css_classes(["flat", "markdown-picture"])
+            .halign(gtk::Align::Start)
+            .build();
+        if !alt.is_empty() {
+            button.update_property(&[gtk::accessible::Property::Label(&format!("Open {alt}"))]);
+        }
+        button.set_cursor_from_name(Some("pointer"));
+        let open_file = base.open_file.clone();
+        let opened = path.clone();
+        button.connect_clicked(move |_| open_file(opened.clone(), None));
+        button.upcast()
+    } else {
+        picture.clone().upcast()
+    };
+    holder.append(&shown);
+    let name = path.strip_prefix(&base.root).unwrap_or(&path).to_path_buf();
     let files = base.files.clone();
     let alt = alt.to_string();
     let weak = holder.downgrade();
     let picture_weak = picture.downgrade();
+    let shown_weak = shown.downgrade();
     glib::spawn_future_local(async move {
         // Outstanding until this task ends, whichever way it ends.
         let _hold = hold;
@@ -1073,20 +1253,29 @@ pub(crate) fn picture(
                     texture.width(),
                     texture.height()
                 );
+                SIZES.with(|sizes| {
+                    sizes
+                        .borrow_mut()
+                        .insert(path.clone(), (texture.width(), texture.height()))
+                });
                 picture.set_paintable(Some(&texture));
             }
             Err(why) => {
                 tracing::info!("markdown image {} {why}", path.display());
-                holder.remove(&picture);
+                SIZES.with(|sizes| sizes.borrow_mut().remove(&path));
+                if let Some(shown) = shown_weak.upgrade() {
+                    holder.remove(&shown);
+                }
                 holder.append(
                     &gtk::Label::builder()
                         .label(format!(
                             "[image: {}] — {} {why}",
                             if alt.is_empty() { "untitled" } else { &alt },
-                            path.display()
+                            name.display()
                         ))
                         .css_classes(["dim-label"])
                         .wrap(true)
+                        .wrap_mode(gtk::pango::WrapMode::WordChar)
                         .xalign(0.0)
                         .build(),
                 );
@@ -1158,6 +1347,9 @@ pub(crate) fn code_card(code: &str, copies: Result<String, String>, reflow: bool
     frame.upcast()
 }
 
+/// The most a picture in a table cell asks to be wide.
+const PICTURE_IN_TABLE: i32 = 480;
+
 /// Tables: a faithful monospace grid (native GtkGrid styling can come
 /// later; alignment correctness comes first).
 /// A table as a table: a grid of labels, the head row bold over a rule,
@@ -1170,20 +1362,11 @@ pub(crate) fn code_card(code: &str, copies: Result<String, String>, reflow: bool
 /// Laid out by [`crate::table::Table`], not a `GtkGrid`: the grid measured
 /// its height as though every column were a word wide, and a transcript row
 /// kept the difference as a page of empty space.
+///
+/// Pictures stand in its cells, each by its cell's row and column: over
+/// the cell's text, scaled down to the column's width, which the columns
+/// share by what each wants (`crate::table::column_widths`).
 pub(crate) fn table_card(
-    alignments: &[pulldown_cmark::Alignment],
-    rows: &[Vec<String>],
-) -> gtk::Widget {
-    table_card_pictured(alignments, rows, Vec::new())
-}
-
-/// The most a picture in a table cell asks to be wide.
-const PICTURE_IN_TABLE: i32 = 480;
-
-/// [`table_card`] with pictures in its cells, each by its cell's row and
-/// column: over the cell's text, scaled down to the column's width, which
-/// the columns share by what each wants (`crate::table::column_widths`).
-pub(crate) fn table_card_pictured(
     alignments: &[pulldown_cmark::Alignment],
     rows: &[Vec<String>],
     mut pictures: Vec<((usize, usize), gtk::Widget)>,
@@ -1240,12 +1423,7 @@ pub(crate) fn table_card_pictured(
             // screenshot's 1440px wanted all of the spare room, and the
             // column of words beside it wrapped a word a line.
             for picture in here {
-                let clamp = adw::Clamp::builder()
-                    .maximum_size(PICTURE_IN_TABLE)
-                    .tightening_threshold(PICTURE_IN_TABLE)
-                    .child(&picture)
-                    .build();
-                cell.append(&clamp);
+                cell.append(&crate::steady::Steady::no_wider(&picture, PICTURE_IN_TABLE));
             }
             if !text.is_empty() {
                 cell.append(&label);
@@ -1341,6 +1519,95 @@ mod tests {
                 "{cell:?} is not markup"
             );
         }
+    }
+
+    /// A picture in a table is its cell's, and one that is no file of the
+    /// checkout is its cell's words: neither stands above the table, over
+    /// an empty row, nor leaks into the prose after it (2026-12-31).
+    #[test]
+    fn a_tables_pictures_are_its_cells() {
+        let doc = "Before.\n\n| Before | After |\n|---|---|\n\
+                   | ![Old](shots/a.png) | ![New](shots/b.png) and words |\n\
+                   | ![Far](https://e.org/x.png) | |\n\nAfter.\n";
+        let items = super::layout(doc, Some(&base()));
+        let kinds: Vec<&str> = items
+            .iter()
+            .map(|item| match item {
+                super::Item::Run { .. } => "run",
+                super::Item::Table { .. } => "table",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["run", "table", "run"]);
+        let super::Item::Table { rows, pictures, .. } = &items[1] else {
+            panic!("a table");
+        };
+        let placed: Vec<_> = pictures
+            .iter()
+            .map(|p| (p.cell, p.path.to_str().unwrap(), p.alt.as_str()))
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                ((1, 0), "/checkout/docs/shots/a.png", "Old"),
+                ((1, 1), "/checkout/docs/shots/b.png", "New"),
+            ]
+        );
+        assert_eq!(rows[1], ["", " and words"]);
+        assert_eq!(rows[2], ["<i>[image: Far]</i>", ""]);
+        // With nowhere to read from, the words, in the cells.
+        let items = super::layout(doc, None);
+        let super::Item::Table { rows, pictures, .. } = &items[1] else {
+            panic!("a table");
+        };
+        assert!(pictures.is_empty());
+        assert_eq!(rows[1][0], "<i>[image: Old]</i>");
+    }
+
+    /// A picture of the checkout's inside a link keeps the link whole, and
+    /// is its words.
+    #[test]
+    fn a_linked_picture_does_not_cut_its_link() {
+        let items = super::layout("See [![Badge](b.png)](https://e.org) now.", Some(&base()));
+        let [super::Item::Run { markup, .. }] = items.as_slice() else {
+            panic!("one run: {items:?}");
+        };
+        assert!(gtk::pango::parse_markup(
+            &markup
+                .replace("<a href=\"https://e.org\">", "")
+                .replace("</a>", ""),
+            '\0'
+        )
+        .is_ok());
+        assert!(markup.contains("[image: Badge]</i></a>"), "{markup}");
+    }
+
+    /// A table's picture is one widget through every row that streams in
+    /// after it, not one read and decoded again for each.
+    #[test]
+    fn a_streaming_tables_pictures_are_kept() {
+        crate::gtk_test::on_gtk_thread("table pictures: no display — skipped", || {
+            fn drawn(widget: &gtk::Widget) -> Option<gtk::Widget> {
+                if widget.is::<gtk::Picture>() {
+                    return Some(widget.clone());
+                }
+                let mut child = widget.first_child();
+                while let Some(current) = child {
+                    if let Some(found) = drawn(&current) {
+                        return Some(found);
+                    }
+                    child = current.next_sibling();
+                }
+                None
+            }
+            let doc = Incremental::new(Rc::new(|_: &str| {}), Some(base()));
+            let head = "| a | b |\n|---|---|\n| ![x](x.png) | 1 |\n";
+            doc.set_text(head);
+            let first = drawn(doc.root.upcast_ref()).expect("a picture");
+            doc.set_text(&format!("{head}| c | d |\n"));
+            let second = drawn(doc.root.upcast_ref()).expect("a picture still");
+            assert_eq!(first, second);
+        });
     }
 
     /// A clipped answer's head that ends inside a code block copies the

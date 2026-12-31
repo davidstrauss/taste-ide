@@ -83,6 +83,7 @@ mod spinner;
 mod ssh_agent;
 mod stall;
 mod startup;
+mod steady;
 mod stripes;
 mod submodule_bar;
 mod submodule_diff;
@@ -635,6 +636,7 @@ fn main() -> glib::ExitCode {
                    border-radius: 6px; }\n\
                  .markdown-table-cell { padding: 5px 10px; }\n\
                  .markdown-table-head { font-weight: bold; }\n\
+                 .markdown-picture { padding: 0; border-radius: 6px; }\n\
                  .markdown-table-alt { background-color: alpha(currentColor, 0.04); }\n\
                  /* The pinned prompt floats OVER the transcript, so it \
                     needs a surface of its own: Adwaita's .card colour is \

@@ -14783,6 +14783,7 @@ impl ChatPane {
             }
             Ok("standing") => self.seed_standing_for_probe(),
             Ok("table") => self.seed_table_for_probe(),
+            Ok("pictures") => self.seed_pictures_for_probe(),
             Ok("ask") => self.seed_questions_for_probe(),
             // `ask-answered`: the same questions answered on the card — the
             // first with words of the user's own, both of the second's
@@ -16084,6 +16085,26 @@ impl ChatPane {
                  column, number {n}.\n"
             ));
         }
+        self.render_update(SessionUpdate::AgentMessageChunk(
+            agent_client_protocol::v1::schema::ContentChunk::new(ContentBlock::Text(
+                TextContent::new(text),
+            )),
+        ));
+        self.finalize_stream();
+    }
+
+    /// TASTE_PROBE_CHECK only: a finished answer with pictures — two side by
+    /// side in a table, one alone, a diagram, and one whose file is gone —
+    /// all of which a transcript's row once drew 0px tall (2026-12-31).
+    #[doc(hidden)]
+    fn seed_pictures_for_probe(self: &Rc<Self>) {
+        let text = "The page is finished.\n\n\
+             | Before | After |\n|---|---|\n\
+             | ![Before](docs/screenshots/hero.png) | ![After](docs/screenshots/review.png) |\n\n\
+             **On its own**\n\n![The search view](docs/screenshots/search.png)\n\n\
+             ```mermaid\ngraph LR; Read-->Decode-->Draw;\n```\n\n\
+             ![A shot since deleted](docs/screenshots/gone.png)\n\n\
+             That is all of them.";
         self.render_update(SessionUpdate::AgentMessageChunk(
             agent_client_protocol::v1::schema::ContentChunk::new(ContentBlock::Text(
                 TextContent::new(text),

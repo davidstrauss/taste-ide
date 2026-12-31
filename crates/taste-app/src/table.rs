@@ -118,6 +118,18 @@ mod imp {
                 .collect()
         }
 
+        /// The least height the rows come to at any width.
+        fn least_height(&self) -> i32 {
+            let rows = self.rows.borrow();
+            let least = rows.iter().map(|row| {
+                row.iter()
+                    .map(|cell| cell.measure(gtk::Orientation::Vertical, -1).0)
+                    .max()
+                    .unwrap_or(0)
+            });
+            least.sum::<i32>() + self.rule_height()
+        }
+
         fn rule_height(&self) -> i32 {
             self.rule
                 .borrow()
@@ -137,12 +149,18 @@ mod imp {
             match orientation {
                 gtk::Orientation::Horizontal => (mins.iter().sum(), nats.iter().sum(), -1, -1),
                 _ => {
-                    let widths = if for_size < 0 {
-                        nats
-                    } else {
-                        column_widths(&mins, &nats, for_size)
+                    let tall = |widths: &[i32]| {
+                        self.row_heights(widths).iter().sum::<i32>() + self.rule_height()
                     };
-                    let height = self.row_heights(&widths).iter().sum::<i32>() + self.rule_height();
+                    if for_size < 0 {
+                        // With no width given, the least it is at any
+                        // width, which a box around it takes as a floor:
+                        // text's is its height at its widest, a picture's
+                        // next to nothing (`crate::steady`).
+                        let height = tall(&nats);
+                        return (self.least_height().min(height), height, -1, -1);
+                    }
+                    let height = tall(&column_widths(&mins, &nats, for_size));
                     (height, height, -1, -1)
                 }
             }
@@ -212,7 +230,31 @@ impl Table {
 
 #[cfg(test)]
 mod tests {
-    use super::column_widths;
+    use super::*;
+
+    /// A table with a picture in a cell, in a horizontal box as an answer
+    /// is in its row, is as tall as it is drawn at the width it is given,
+    /// not as at the picture's full size.
+    #[test]
+    fn a_row_around_a_tables_picture_is_no_taller_than_it() {
+        crate::gtk_test::on_gtk_thread("table height: no display — skipped", || {
+            let picture = gtk::Picture::builder()
+                .paintable(&gtk::gdk::Paintable::new_empty(1280, 640))
+                .content_fit(gtk::ContentFit::ScaleDown)
+                .can_shrink(true)
+                .build();
+            let cell = crate::steady::Steady::no_wider(&picture, 480);
+            let head = gtk::Label::new(Some("After"));
+            let table = Table::new(vec![vec![head.upcast()], vec![cell.upcast()]]);
+            table.set_hexpand(true);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.append(&table);
+            let (drawn, _, _, _) = table.measure(gtk::Orientation::Vertical, 200);
+            let (min, _, _, _) = row.measure(gtk::Orientation::Vertical, 200);
+            assert!(drawn >= 100, "the picture is 100 tall at 200 wide: {drawn}");
+            assert_eq!(min, drawn);
+        });
+    }
 
     #[test]
     fn columns_take_their_minimum_then_share_by_want() {

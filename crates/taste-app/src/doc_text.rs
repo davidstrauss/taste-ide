@@ -2236,8 +2236,7 @@ impl<'a> Writer<'a> {
             TagEnd::Table => {
                 if let Some((alignments, rows)) = self.table.take() {
                     let pictures = std::mem::take(&mut self.table_pictures);
-                    let table =
-                        crate::markdown_view::table_card_pictured(&alignments, &rows, pictures);
+                    let table = crate::markdown_view::table_card(&alignments, &rows, pictures);
                     let tags = vec![self.tags.widget_line.clone()];
                     self.block_widget(&table, 0, tags);
                 }

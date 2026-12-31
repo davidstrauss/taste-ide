@@ -1043,6 +1043,13 @@ console,results,search}.rs`, for spacing, wording, and styles.
   through `ChatPane::append_control`.
 - Menu items and button rows are in header capitalization, as the HIG has
   them: "New File…", "Save and Test Connection".
+- **Pictures in a chat answer show (2026-12-31).** A list gives a row its
+  minimum height, and a picture's is nothing, so every one was drawn 0px
+  tall, and a table's stood loose above an empty row. What can shrink goes
+  in a transcript inside a `steady::Steady`; a widget of ours that measures
+  itself answers a height asked with no width with the least it is at any
+  width, since a horizontal box takes that answer as a floor. A table's
+  pictures are its `Item::Table`'s, placed by `table_card`.
 - No symbolic icon uses an SVG mask, which a light theme masks away whole;
   a test refuses one (data/icons/README.md).
 
