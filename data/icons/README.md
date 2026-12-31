@@ -1,13 +1,14 @@
 # Icons
 
 Everything here is the project's own work, drawn for this app, **except**
-one file:
+one hammer, which `taste-build-fill-N` and `taste-build-glide-N` (a build's
+tab, `editor.rs`) draw smaller over a line of their own:
 
 | File | Source | Licence |
 | --- | --- | --- |
 | `hicolor/scalable/status/taste-build-symbolic.svg` | [Bootstrap Icons](https://github.com/twbs/icons) `hammer` | MIT, Copyright (c) 2019-2024 The Bootstrap Authors |
 
-The MIT notice travels in that file's own comment, which is where it has
+The MIT notice travels in each file's own comment, which is where it has
 to stay if the file is ever copied out of here. MIT is compatible with the
 project's GPL-3.0; the notice is the whole of the obligation.
 

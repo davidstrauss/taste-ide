@@ -830,12 +830,12 @@ is down for the whole of a build is to be named here when found.
   is republished at each of a build beside's phases — a subscriber that
   acts on `Running` must be idempotent, as the hosting probe's republish
   already required.
-- A build's offered tab is the hammer at work rather than GTK's spinner:
-  six frames (`taste-hammering-N-symbolic`) swung on a 70 ms tick while
-  the image builds or the swap runs (`Editor::swing_hammer`,
-  `StartupPage::build_glyph`), the still hammer once built and waiting
-  (David, 2026-12-21: "Too subtle and generic"). A move getting ready
-  keeps the spinner.
+- A build's offered tab is a still hammer over a thin line rather than
+  GTK's spinner (`Editor::draw_build`, `StartupPage::build_glyph`): the
+  line fills against the last build's time, glides where nothing says how
+  far (a first build, one past its last time, the swap), and is full once
+  built and waiting. The hammer swung until 2026-12-31 (David: "a bit
+  cheesy"). A move getting ready keeps the spinner.
 
 ## One keeper, always wrapping the agents
 

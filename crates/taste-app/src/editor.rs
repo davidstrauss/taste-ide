@@ -259,23 +259,55 @@ pub enum Focused {
 
 /// The startup page's tab glyph and its key among the surfaces.
 const STARTUP_ICON: &str = "emblem-synchronizing-symbolic";
-/// A build's tab, built and waiting: the Environment Build log's hammer.
-const BUILD_ICON: &str = "taste-build-symbolic";
-/// A build's tab while it builds: the same hammer at work, a frame at a
-/// time, and how many ticks of [`HAMMER_TICK`] each frame is held — raised,
-/// a quick strike, sparks, and back up. A pinned tab is one 16 pixel
-/// glyph, and the spinner GTK draws there said only that something was
-/// loading (David, 2026-12-21: "Too subtle and generic. It should show
-/// some sort of build/construction icon and a sign it's working").
-const HAMMERING: [(&str, u32); 6] = [
-    ("taste-hammering-0-symbolic", 3),
-    ("taste-hammering-1-symbolic", 1),
-    ("taste-hammering-2-symbolic", 2),
-    ("taste-hammering-3-symbolic", 2),
-    ("taste-hammering-4-symbolic", 2),
-    ("taste-hammering-5-symbolic", 2),
-];
-const HAMMER_TICK: std::time::Duration = std::time::Duration::from_millis(70);
+/// A build's tab is the Environment Build log's hammer, standing still over
+/// a line along the bottom of its 16 pixels: a pinned tab has room for one
+/// glyph, and GTK's spinner there said only that something was loading
+/// (David, 2026-12-21: "Too subtle and generic. It should show some sort of
+/// build/construction icon and a sign it's working"). The hammer itself once
+/// swung, with sparks (David, 2026-12-31: "a bit cheesy"); the line is what
+/// moves now, and it says something. It fills a pixel at a time as the build
+/// nears the last one's time, `taste-build-fill-N-symbolic` for N of
+/// [`BUILD_FILL`], full once built; where nothing says how far, a short
+/// stretch of it glides across and back, `taste-build-glide-N-symbolic`.
+const BUILD_FILL: usize = 14;
+/// The glide's positions, a pixel apart.
+const BUILD_GLIDE: usize = 11;
+/// How often a build's tab is looked at, and so the glide's pace: across in
+/// a little over a second.
+const BUILD_TICK: std::time::Duration = std::time::Duration::from_millis(110);
+
+/// `widget` out of the tab it was last in, closed but not gone yet: a tab
+/// page keeps its child for as long as anything holds the page — its closing
+/// animation does — and a child that has a parent cannot be appended again,
+/// which was a crash where a start closed while busy failed at once.
+fn release_from_closed_tab(widget: &impl IsA<gtk::Widget>) {
+    if let Some(bin) = widget.as_ref().parent().and_downcast::<adw::Bin>() {
+        bin.set_child(gtk::Widget::NONE);
+    }
+}
+
+/// The icon a build's tab wears, `tick` counting [`BUILD_TICK`]s; held still
+/// where the desktop asks for no animation.
+fn build_icon(glyph: crate::startup::BuildGlyph, tick: usize, animate: bool) -> String {
+    use crate::startup::BuildGlyph;
+    match glyph {
+        // Never empty, and never full before it is built.
+        BuildGlyph::Timed(fraction) => {
+            let filled = (fraction * BUILD_FILL as f64) as usize;
+            format!(
+                "taste-build-fill-{}-symbolic",
+                filled.clamp(1, BUILD_FILL - 1)
+            )
+        }
+        BuildGlyph::Built => format!("taste-build-fill-{BUILD_FILL}-symbolic"),
+        BuildGlyph::Untimed => {
+            let last = BUILD_GLIDE - 1;
+            let at = if animate { tick % (2 * last) } else { last / 2 };
+            format!("taste-build-glide-{}-symbolic", at.min(2 * last - at))
+        }
+    }
+}
+
 /// One view mode of the selected tab, as the view bar offers it.
 struct ViewMode {
     label: String,
@@ -794,9 +826,10 @@ pub struct Editor {
     awaiting: RefCell<(Vec<PathBuf>, Option<PathBuf>)>,
     /// The tabs that are not files: logs and ports (see [`SurfaceEntry`]).
     surfaces: RefCell<HashMap<PathBuf, Rc<SurfaceEntry>>>,
-    /// The offered startup tabs whose hammer is swinging
-    /// ([`Self::swing_hammer`]), so a second offer does not start another.
-    hammering: RefCell<std::collections::HashSet<PathBuf>>,
+    /// The offered startup tabs whose build is being drawn
+    /// ([`Self::draw_build`]), so a second offer does not start another
+    /// timer.
+    drawn_builds: RefCell<std::collections::HashSet<PathBuf>>,
     /// Each open task tab's Prompt Agent, by the tab's key, for a run's
     /// state to show or hide (`set_task_failed`).
     task_prompts: RefCell<HashMap<PathBuf, gtk::Button>>,
@@ -1008,7 +1041,7 @@ impl Editor {
             restore_modes: RefCell::new(HashMap::new()),
             awaiting: RefCell::new((Vec::new(), None)),
             surfaces: RefCell::new(HashMap::new()),
-            hammering: RefCell::new(std::collections::HashSet::new()),
+            drawn_builds: RefCell::new(std::collections::HashSet::new()),
             task_prompts: RefCell::new(HashMap::new()),
             on_prompt_task: RefCell::new(None),
             on_prompt_agent: RefCell::new(None),
@@ -2786,6 +2819,7 @@ impl Editor {
                 tab
             }
             None => {
+                release_from_closed_tab(&page.widget);
                 let tab = self.tabs().append(&page.widget);
                 tab.set_title("Environment");
                 tab.set_icon(Some(&gtk::gio::ThemedIcon::new(STARTUP_ICON)));
@@ -2871,6 +2905,7 @@ impl Editor {
         let tab = match existing {
             Some(tab) => tab,
             None => {
+                release_from_closed_tab(&page.widget);
                 let tab = self.tabs().append(&page.widget);
                 self.tabs().reorder_page(&tab, self.tabs().n_pinned_pages());
                 tab.set_title("Environment");
@@ -2888,21 +2923,14 @@ impl Editor {
         };
         tab.set_tooltip(page.offer_tooltip());
         let busy = page.holds_tab();
-        // A build's tab is the hammer, at work while it builds; anything
-        // else offered — a move getting ready — keeps the spinner.
-        match page.build_glyph() {
-            Some(true) => {
-                tab.set_loading(false);
-                self.swing_hammer(&key, &tab, &page);
-            }
-            Some(false) => {
-                tab.set_loading(false);
-                tab.set_icon(Some(&gtk::gio::ThemedIcon::new(BUILD_ICON)));
-            }
-            None => {
-                tab.set_loading(busy);
-                tab.set_icon(Some(&gtk::gio::ThemedIcon::new(STARTUP_ICON)));
-            }
+        // A build's tab is the hammer over its progress; anything else
+        // offered — a move getting ready — keeps the spinner.
+        if page.build_glyph().is_some() {
+            tab.set_loading(false);
+            self.draw_build(&key, &tab, &page);
+        } else {
+            tab.set_loading(busy);
+            tab.set_icon(Some(&gtk::gio::ThemedIcon::new(STARTUP_ICON)));
         }
         if tab.is_pinned() != busy {
             if let Some(view) = self.view_of(&tab) {
@@ -2918,45 +2946,58 @@ impl Editor {
         }
     }
 
-    /// The hammer on `tab` swung a frame at a time for as long as `page`
-    /// builds; the next offer sets whatever glyph comes after. One timer
-    /// per tab, and none once the tab or the page is gone.
-    fn swing_hammer(
+    /// `page`'s build drawn on `tab` for as long as it is under way
+    /// ([`build_icon`]); the next offer sets whatever glyph comes after. One
+    /// timer per tab, and none once the tab or the page is gone. The icon is
+    /// set only when it changes, which a measured build's does every
+    /// fourteenth of its time.
+    fn draw_build(
         self: &Rc<Self>,
         key: &std::path::Path,
         tab: &adw::TabPage,
         page: &Rc<crate::startup::StartupPage>,
     ) {
-        if !self.hammering.borrow_mut().insert(key.to_path_buf()) {
+        let shown = RefCell::new(String::new());
+        let draw = move |tab: &adw::TabPage, glyph| {
+            // Off the clock, so a second offer carries the glide on.
+            let tick = glib::monotonic_time() / BUILD_TICK.as_micros() as i64;
+            let icon = build_icon(
+                glyph,
+                tick as usize,
+                adw::is_animations_enabled(&tab.child()),
+            );
+            if *shown.borrow() != icon {
+                tab.set_icon(Some(&gtk::gio::ThemedIcon::new(&icon)));
+                shown.replace(icon);
+            }
+        };
+        if let Some(glyph) = page.build_glyph() {
+            draw(tab, glyph);
+        }
+        if !self.drawn_builds.borrow_mut().insert(key.to_path_buf()) {
             return;
         }
-        tab.set_icon(Some(&gtk::gio::ThemedIcon::new(HAMMERING[0].0)));
         let editor = Rc::downgrade(self);
         let tab = tab.downgrade();
         let page = Rc::downgrade(page);
         let key = key.to_path_buf();
-        let (mut frame, mut held) = (0usize, 0u32);
-        glib::timeout_add_local(HAMMER_TICK, move || {
-            let (Some(editor), Some(tab), Some(page)) =
-                (editor.upgrade(), tab.upgrade(), page.upgrade())
-            else {
+        glib::timeout_add_local(BUILD_TICK, move || {
+            let Some(editor) = editor.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            let offered = editor
-                .surfaces
-                .borrow()
-                .get(&key)
-                .is_some_and(|s| s.tab == tab);
-            if !offered || page.build_glyph() != Some(true) {
-                editor.hammering.borrow_mut().remove(&key);
+            let at_work = tab.upgrade().zip(page.upgrade()).and_then(|(tab, page)| {
+                let offered = editor
+                    .surfaces
+                    .borrow()
+                    .get(&key)
+                    .is_some_and(|s| s.tab == tab);
+                Some((tab, page.build_glyph().filter(|_| offered)?))
+            });
+            let Some((tab, glyph)) = at_work else {
+                editor.drawn_builds.borrow_mut().remove(&key);
                 return glib::ControlFlow::Break;
-            }
-            held += 1;
-            if held >= HAMMERING[frame].1 {
-                held = 0;
-                frame = (frame + 1) % HAMMERING.len();
-                tab.set_icon(Some(&gtk::gio::ThemedIcon::new(HAMMERING[frame].0)));
-            }
+            };
+            draw(&tab, glyph);
             glib::ControlFlow::Continue
         });
     }
@@ -6818,6 +6859,37 @@ mod tests {
         });
     }
 
+    /// A build's tab fills as it nears the last build's time, never empty
+    /// and never full before it is built, and glides where nothing says how
+    /// far; and every icon it can name is one the app ships.
+    #[test]
+    fn a_builds_tab_says_how_far_it_is() {
+        use super::{build_icon, BUILD_FILL, BUILD_GLIDE};
+        use crate::startup::BuildGlyph::{Built, Timed, Untimed};
+        let icon = |glyph| build_icon(glyph, 0, true);
+        assert_eq!(icon(Timed(0.0)), "taste-build-fill-1-symbolic");
+        assert_eq!(icon(Timed(0.5)), "taste-build-fill-7-symbolic");
+        assert_eq!(icon(Timed(1.0)), "taste-build-fill-13-symbolic");
+        assert_eq!(icon(Built), "taste-build-fill-14-symbolic");
+        let glide: Vec<String> = (0..=2 * (BUILD_GLIDE - 1))
+            .map(|tick| build_icon(Untimed, tick, true))
+            .collect();
+        assert_eq!(glide.first(), glide.last(), "across, and back");
+        assert_eq!(glide[10], "taste-build-glide-10-symbolic");
+        assert_eq!(glide[11], "taste-build-glide-9-symbolic");
+        assert_eq!(
+            build_icon(Untimed, 0, false),
+            build_icon(Untimed, 7, false),
+            "still, where the desktop asks for no animation"
+        );
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/icons/hicolor/scalable/status");
+        let fills = (1..=BUILD_FILL).map(|n| format!("taste-build-fill-{n}-symbolic"));
+        for name in fills.chain(glide) {
+            assert!(dir.join(format!("{name}.svg")).is_file(), "{name}");
+        }
+    }
+
     /// A rebuild beside the running container is offered and pinned — no
     /// close button — from its build through the wait for the agent's turn
     /// and the swap, and closes once it ends, ready or failed; the file
@@ -6870,14 +6942,16 @@ mod tests {
                     .and_then(|i| gtk::prelude::Cast::downcast::<gtk::gio::ThemedIcon>(i).ok())
                     .map(|i| i.names()[0].to_string())
                     .unwrap_or_default();
-                let at_work = if phase.starts_with("built") {
-                    icon == super::BUILD_ICON
+                // Nothing timed this image before, so only the built one is
+                // a full line.
+                let drawn = if phase.starts_with("built") {
+                    icon == format!("taste-build-fill-{}-symbolic", super::BUILD_FILL)
                 } else {
-                    icon.starts_with("taste-hammering-")
+                    icon.starts_with("taste-build-glide-")
                 };
                 assert!(
-                    tab.is_pinned() && !tab.is_loading() && at_work,
-                    "{phase}: pinned, so it has no close button, and the hammer ({icon})"
+                    tab.is_pinned() && !tab.is_loading() && drawn,
+                    "{phase}: pinned, so it has no close button, and the build's glyph ({icon})"
                 );
                 assert!(
                     editor.startup_tab.borrow().is_none(),

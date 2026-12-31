@@ -167,6 +167,17 @@ impl Step {
     }
 }
 
+/// How a build under way draws on its tab ([`StartupPage::build_glyph`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BuildGlyph {
+    /// This far along, of 1.
+    Timed(f64),
+    /// At work, with nothing to say how far.
+    Untimed,
+    /// Built, waiting to be switched to.
+    Built,
+}
+
 /// Where a rebuild beside the running container is, as the page draws it
 /// ([`StartupPage::on_change`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1534,20 +1545,30 @@ impl StartupPage {
                 .any(|row| row.status.get() == Status::Failed)
     }
 
-    /// Whether the environment runs on while the page draws what is getting
-    /// ready for it — a move's download, or a rebuild's new image — so its
-    /// `Running` is not the page's end.
-    /// The glyph a build's offered tab wears: `Some(true)` the hammer at
-    /// work, while the image builds or the swap runs; `Some(false)` the
-    /// hammer still, built and waiting for the agent's turn; `None` for
-    /// anything that is not a build under way.
-    pub fn build_glyph(&self) -> Option<bool> {
+    /// What a build's offered tab wears: how far the image build is against
+    /// the last one; that nothing says how far, for a first build, one past
+    /// its last time, and the swap; or that it is built and waiting for the
+    /// agent's turn. `None` for anything that is not a build under way.
+    pub fn build_glyph(&self) -> Option<BuildGlyph> {
         if !self.underway.get() {
             return None;
         }
         match self.rebuild.get() {
-            Rebuild::Building | Rebuild::Swapping => Some(true),
-            Rebuild::Built => Some(false),
+            Rebuild::Building => {
+                let last = self
+                    .expected
+                    .borrow()
+                    .iter()
+                    .find(|(step, _, _)| *step == Step::Build)
+                    .map(|(_, last, _)| *last);
+                let measured = self.since.get().zip(last).and_then(|(since, last)| {
+                    let (fraction, left) = taste_core::eta::against_last(since.elapsed(), last);
+                    left.map(|_| fraction)
+                });
+                Some(measured.map_or(BuildGlyph::Untimed, BuildGlyph::Timed))
+            }
+            Rebuild::Swapping => Some(BuildGlyph::Untimed),
+            Rebuild::Built => Some(BuildGlyph::Built),
             Rebuild::None | Rebuild::Failed | Rebuild::Offline => None,
         }
     }
@@ -1557,6 +1578,9 @@ impl StartupPage {
         self.underway.get() && self.rebuild.get() == Rebuild::Building
     }
 
+    /// Whether the environment runs on while the page draws what is getting
+    /// ready for it — a move's download, or a rebuild's new image — so its
+    /// `Running` is not the page's end.
     pub fn runs_on(&self) -> bool {
         self.preparing_move()
             || (self.underway.get()
