@@ -391,6 +391,16 @@ code in `crates/taste-core/src/tasks.rs`, and the Subagents tab's model in
   Subagents tab, which lists every step and opens each in the editor.
   Pose `subagent-busy`; the roundtrip counts stray steps.
 
+- A subagent's end on v1 (2026-12-30): one that hands nothing back, a fork
+  say, was shown running until its turn ended, which a steered turn does
+  hours later. The session asks Claude Code's adapter for its
+  `task_started` and `task_notification` messages (`taste_acp`'s
+  `tasks.rs`), and each becomes a `tasteSubagent` update of the call that
+  began the run, with the duration, the tokens, and the tool uses. An
+  update that carries only that is no step (`Counter`, `Model::apply`). It
+  takes a newly started agent: one already running was not asked. No
+  adapter release does this unasked, 0.120.1 among them (checked live).
+
 **In flight:** nothing. Whether `TASTE_ACP_V2` goes on by default is
 David's call; what v2 still loses is in docs/spikes/acp-v2.md, "What is
 lost under v2, for now".

@@ -221,6 +221,45 @@ fn parts(n: usize) -> Vec<String> {
     (0..n).map(|i| format!("part {i} ")).collect()
 }
 
+/// What Claude Code says of a subagent, which its adapter passes on beside
+/// ACP, is an update of the launch, numbered as every update is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagents_beginning_and_end_are_updates_of_its_launch() {
+    if !node_here() {
+        println!("no node here — skipped");
+        return;
+    }
+    let env = fresh("subagent");
+    let dir = tempfile::tempdir().unwrap();
+    let client = spawn(
+        &env,
+        dir.path(),
+        Arc::new(Reattaching::new(env.clone())),
+        None,
+    );
+    client.prompt("/subagent").unwrap();
+    let mut told = Vec::new();
+    loop {
+        match next(&client).await {
+            SessionEvent::Update(SessionUpdate::ToolCallUpdate(update), numbered) => {
+                assert_eq!(update.tool_call_id.to_string(), "L1");
+                let facts = &update.meta.as_ref().unwrap()["tasteSubagent"];
+                told.push((numbered.expect("a number").seq, facts.clone()));
+            }
+            SessionEvent::TurnEnded { .. } => break,
+            SessionEvent::Closed(e) => panic!("the session closed: {e:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[0].0 < told[1].0);
+    assert_eq!(told[0].1["state"], "running");
+    assert_eq!(told[1].1["state"], "idle");
+    assert_eq!(told[1].1["durationMs"], 1500);
+    client.stop();
+    end_host(&env).await;
+}
+
 /// The attachment lost mid-turn under a live session: the session attaches
 /// again on its own, the turn goes on and ends where it began, nothing
 /// reaches the chat twice, and nothing is missing — the record of it is

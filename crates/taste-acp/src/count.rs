@@ -41,6 +41,14 @@ impl Counter {
                 let id = call.tool_call_id.to_string();
                 self.step(id, Some(&call.title), call.meta.as_ref());
             }
+            // What became of a subagent is no step, and ends no message
+            // being written when it comes in the middle of one.
+            SessionUpdate::ToolCallUpdate(update)
+                if update.fields.title.is_none()
+                    && update.fields.status.is_none()
+                    && update.meta.as_ref().is_some_and(|meta| {
+                        meta.contains_key(taste_core::agent_host::SUBAGENT_META)
+                    }) => {}
             SessionUpdate::ToolCallUpdate(update) => {
                 let id = update.tool_call_id.to_string();
                 self.step(id, update.fields.title.as_deref(), update.meta.as_ref());
@@ -118,6 +126,11 @@ mod tests {
             "toolCallId": "a",
             "status": "completed",
         }));
+        let subagent = update(serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "a",
+            "_meta": { "tasteSubagent": { "state": "idle" } },
+        }));
         let mut counter = Counter::default();
         // None is a turn's end.
         for (heard, count) in [
@@ -128,6 +141,7 @@ mod tests {
             (Some(done), 2),
             (Some(step("b", Some("a"))), 2),
             (Some(says("And")), 2),
+            (Some(subagent), 2),
             (Some(step("b", Some("a"))), 2),
             // A launch this conversation never had: the step is its own.
             (Some(step("c", Some("unseen"))), 4),

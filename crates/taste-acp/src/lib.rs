@@ -34,6 +34,7 @@ pub mod relocate;
 pub mod remote;
 pub mod sandbox;
 pub mod session;
+mod tasks;
 pub mod terminal;
 
 pub use aim::AgentAim;

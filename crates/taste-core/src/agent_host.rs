@@ -383,12 +383,15 @@ pub const TERMINAL_CANCEL_META: &str = "tasteTerminalCancel";
 /// "terminalId"}`: the bridge sends it on as v2's `terminal/cancel`.
 pub const TERMINAL_CANCEL: &str = "_taste/terminal_cancel";
 
-/// The `_meta` key, on a subagent's launching tool call, that carries what
-/// ACP v2 alone says of the subagent, which v2 runs as a session of its
-/// own: `{"session", "state" ("running", "idle", …), "stopReason"
-/// ("end_turn", "cancelled", "error"), "error", "model", "report" (what it
-/// handed back), "lastMessage" (its last words, once idle)}`, each field
-/// there only when known. The host's v2 bridge (`acp2.js`) sets it.
+/// The `_meta` key, on the tool call that began a subagent's run, that
+/// carries how the subagent stands: `{"session" (the agent's own id for
+/// it), "run", "state" ("running", "idle", …), "stopReason" ("end_turn",
+/// "cancelled", "error"), "error", "model", "background", "report" (what
+/// it handed back), "lastMessage" (its last words, once idle),
+/// "durationMs", "tokens", "toolUses"}`, each field there only when known.
+/// The IDE's ACP client sets it from what Claude Code says beside ACP
+/// (`taste_acp`'s `tasks.rs`), and under ACP v2, which runs a subagent as
+/// a session of its own, the host's bridge does (`acp2.js`).
 pub const SUBAGENT_META: &str = "tasteSubagent";
 
 #[cfg(test)]

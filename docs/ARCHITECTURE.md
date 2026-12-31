@@ -1550,15 +1550,21 @@ it, and carries its actions.
   `handbackReport`; for a background one `isAsync`, `agentId`,
   `resolvedModel`), absent from a `session/load` replay; and
   `_meta.claudeCode.nonExecutionKind` on a launch a cancel interrupted,
-  which reads as stopped. A background subagent's end is reported by
-  nothing but its `SubagentHandback` call (its `rawInput.message` the
-  report, its `toolResponse.success` the delivery): Claude Code's
-  `task_notification` frame reaches only a client of the adapter's native
-  subagent sessions, and the `<task-notification>` message is not sent —
-  one an older adapter's replay did send is still read. Since the adapter
-  holds a turn open until the subagents it started have ended, one still
-  unreported when its turn ends is listed as Ended, how unknown; one
-  running when the user stops the turn, as Stopped. No cost, and nothing to
+  which reads as stopped. When each run of a subagent begins, and how and
+  when it ends, with its duration, tokens, and tool uses, is what Claude
+  Code says in its SDK's `task_started` and `task_notification` messages,
+  which the session asks the adapter to pass on
+  (`_meta.claudeCode.emitRawSDKMessages`, `taste_acp`'s `tasks.rs`) and
+  which become an update of the call that began the run
+  (`_meta.tasteSubagent`). Without them a background subagent's end was
+  known only from the `SubagentHandback` call some make (its
+  `rawInput.message` the report, its `toolResponse.success` the delivery),
+  and one that made none was shown running until its turn ended, hours
+  later where messages are steered into it. An agent started before they
+  were asked for sends none; since the adapter holds a turn open until the
+  subagents it started have ended, one still unreported when its turn ends
+  is listed as Ended, how unknown, and one running when the user stops the
+  turn, as Stopped. No cost, and nothing to
   stop one subagent with: ACP has no such request, and Stop cancels the
   turn, which ends them.
 - **Utilization**: session-cumulative token usage (in/out/total/cached)

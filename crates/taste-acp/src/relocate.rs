@@ -236,7 +236,7 @@ pub fn hosted_agent_start(
 pub const ACP_PROTOCOL: &str = "CLAUDE_AGENT_ACP_PROTOCOL";
 
 /// Whether the IDE was started with `TASTE_ACP_V2=1`.
-fn acp_v2_asked() -> bool {
+pub(crate) fn acp_v2_asked() -> bool {
     std::env::var("TASTE_ACP_V2").is_ok_and(|v| v == "1")
 }
 
@@ -525,7 +525,7 @@ const PATH_PRELUDE: &str = r#"[ -n "$1" ] && PATH="$1:$PATH"; [ -n "$2" ] && PAT
 /// tools, which still work, so a failure there does not stop the start.
 const CLAUDE_PRELUDE: &str = r#"[ -n "$1" ] && PATH="$1:$PATH"; [ -n "$2" ] && PATH="$PATH:$2"; export PATH; node -e "$3" || true; shift 3; exec "$@""#;
 
-fn is_claude_code(spec: &AgentSpec) -> bool {
+pub(crate) fn is_claude_code(spec: &AgentSpec) -> bool {
     spec.id == crate::registry::CLAUDE_CODE || spec.id == crate::registry::CLAUDE_CODE_CUSTOM
 }
 

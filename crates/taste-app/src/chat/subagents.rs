@@ -29,37 +29,39 @@
 //! - a foreground subagent ends with its launch: completed, or failed — and
 //!   stopped when `_meta.claudeCode.nonExecutionKind` says the run was
 //!   `interrupted` or `cancelled`;
-//! - a background one's launch completes at once ("Async agent launched"),
-//!   and its end is reported by nothing but its report: the
-//!   `SubagentHandback` call it makes, whose `rawInput.message` is the
-//!   report and whose `toolResponse.success` says it was delivered. Claude
-//!   Code's own end-of-task frame (`task_notification`) reaches only a
-//!   client with the adapter's native-subagent extension, and the
-//!   `<task-notification>` message the model gets is not sent, live or
-//!   replayed. What is known instead is that the adapter holds a turn open
-//!   until every subagent it started has ended, so one still unreported
-//!   when its turn ends has ENDED, and how is not known. A message steered
-//!   into a held turn (`_session/steering`) is answered inside it, and the
-//!   hold is taken up again after; what settles a held turn early is a
-//!   cancel (Stop, so `Stopped`) or a new `session/prompt`, which this
-//!   client never sends while a turn runs;
+//! - a background one's launch completes at once ("Async agent launched").
+//!   Some hand their report back, in a `SubagentHandback` call whose
+//!   `rawInput.message` is the report and whose `toolResponse.success` says
+//!   it was delivered; a fork, among others, hands back nothing;
+//! - when each run of any of them begins, and how and when it ends, is
+//!   Claude Code's own to say, in the SDK messages the session asks the
+//!   adapter to pass on (`taste_acp`'s `tasks.rs`). They come as an update
+//!   of the call that began the run, with `_meta.tasteSubagent`
+//!   ([`taste_core::agent_host::SUBAGENT_META`]): its state, how it ended,
+//!   how long it ran, its tokens, its tool uses, and its last message. A
+//!   finished subagent the agent writes to runs again, and the call that
+//!   began THAT run is the `SendMessage`, so the subagent is found by its
+//!   own id (`session`, the launch's `agentId`);
+//! - an agent started before the session asked for them, a turn cut off, and
+//!   a replay say none of that. The adapter holds a turn open until every
+//!   subagent it started has ended, so one still unreported when its turn
+//!   ends has ENDED, and how is not known. That alone is not enough: a
+//!   turn that messages are steered into lasts hours, and a subagent that
+//!   took eleven minutes was shown running for two hours (2026-12-30);
 //! - an older adapter's replay did send the `<task-notification>` message,
 //!   which names the launch (`<tool-use-id>`) and how it ended, and it is
 //!   read here when it does.
 //!
-//! No usage or cost is reported for a background subagent, nor any
-//! duration; and ACP has no way for a client to stop one subagent — Stop
-//! cancels the turn (`session/cancel`), which Claude Code ends its
-//! subagents with.
+//! ACP has no way for a client to stop one subagent — Stop cancels the turn
+//! (`session/cancel`), which Claude Code ends its subagents with.
 //!
 //! **Under ACP v2** (`TASTE_ACP_V2`) Claude Code runs each subagent as a
 //! session of its own, and the agent host's bridge (`acp2.js`) turns that
 //! back into the shape above: the launch a tool call, the subagent's own
-//! calls stamped with it. What v2 alone says rides on the launch as
-//! `_meta.tasteSubagent` ([`taste_core::agent_host::SUBAGENT_META`]): the
-//! model, how the subagent ended — background ones included, which v1
-//! never said —, why it failed, what it handed back, and its last message,
-//! which is what its launcher was given and is kept as what it returned.
+//! calls stamped with it. What v2 says of it rides on the launch as the
+//! same `_meta.tasteSubagent`: the model, how the subagent ended, why it
+//! failed, what it handed back, and its last message, which is what its
+//! launcher was given and is kept as what it returned.
 //! v2 reports no tokens, duration, or tool-use count for a subagent, so
 //! under v2 the tab has none.
 
@@ -155,6 +157,9 @@ pub(super) struct Subagent {
     pub duration_ms: Option<u64>,
     pub tokens: Option<u64>,
     pub tool_uses: Option<u64>,
+    /// The run it was last reported on: ids sort in the order the runs
+    /// began, so a report of an earlier one is a late one.
+    pub run: Option<String>,
     pub steps: Vec<Child>,
 }
 
@@ -175,6 +180,7 @@ impl Subagent {
             duration_ms: None,
             tokens: None,
             tool_uses: None,
+            run: None,
             steps: Vec::new(),
         }
     }
@@ -216,6 +222,9 @@ pub(super) struct Seen<'a> {
 pub(super) struct Subagents {
     list: Vec<Subagent>,
     by_call: HashMap<String, usize>,
+    /// Each by the agent's own id for it, once said: what a report about
+    /// a run some other call began names it by.
+    by_session: HashMap<String, usize>,
     /// A subagent's own call: whose, and which of its steps.
     child_of: HashMap<String, (usize, usize)>,
     /// What a `SubagentHandback` call said, until it says it was delivered.
@@ -237,6 +246,15 @@ pub(super) struct Subagents {
 fn is_launch(tool: Option<&str>, input: Option<&Value>) -> bool {
     matches!(tool, Some("Agent" | "Task"))
         || input.is_some_and(|input| input.get("subagent_type").is_some())
+}
+
+/// What the agent says of a subagent itself, when an update carries it.
+fn facts_of(
+    meta: Option<&serde_json::Map<String, Value>>,
+) -> Option<&serde_json::Map<String, Value>> {
+    meta?
+        .get(taste_core::agent_host::SUBAGENT_META)?
+        .as_object()
 }
 
 fn text_of(value: Option<&Value>) -> Option<String> {
@@ -357,6 +375,16 @@ impl Subagents {
             self.launch(at, &seen, claude);
             return;
         }
+        // How a run stands, from a call that launched nothing here: the
+        // message that woke a finished subagent, or some other task's.
+        if let Some(facts) = facts_of(seen.meta) {
+            let session = facts.get("session").and_then(Value::as_str);
+            if let Some(&at) = session.and_then(|session| self.by_session.get(session)) {
+                self.facts(at, facts);
+                self.changed(at);
+                return;
+            }
+        }
         if is_launch(tool, seen.input) {
             let at = self.list.len();
             self.list.push(Subagent::new(seen.call));
@@ -465,6 +493,9 @@ impl Subagents {
             if let Some(model) = text_of(response.get("resolvedModel")) {
                 agent.model = Some(model);
             }
+            if let Some(id) = response.get("agentId").and_then(Value::as_str) {
+                self.by_session.insert(id.to_string(), at);
+            }
             let count = |key: &str| response.get(key).and_then(Value::as_u64);
             agent.duration_ms = count("totalDurationMs").or(agent.duration_ms);
             agent.tokens = count("totalTokens").or(agent.tokens);
@@ -477,20 +508,15 @@ impl Subagents {
                 agent.report = Some(report);
             }
         }
-        let facts = seen
-            .meta
-            .and_then(|meta| meta.get(taste_core::agent_host::SUBAGENT_META))
-            .and_then(Value::as_object);
-        let fact = |key: &str| {
-            facts
-                .and_then(|facts| facts.get(key))
-                .and_then(Value::as_str)
-        };
+        let facts = facts_of(seen.meta);
         let stopped = claude
             .and_then(|c| c.get("nonExecutionKind"))
             .and_then(Value::as_str)
             .is_some_and(|kind| matches!(kind, "interrupted" | "cancelled"))
-            || fact("stopReason") == Some("cancelled");
+            || facts
+                .and_then(|facts| facts.get("stopReason"))
+                .and_then(Value::as_str)
+                == Some("cancelled");
         let words = seen.content.and_then(content_words);
         match seen.status {
             // A background launch completes as it starts: the subagent
@@ -514,30 +540,62 @@ impl Subagents {
             }
             _ => {}
         }
-        // What the v2 bridge says, which outranks what a status implies:
-        // a background subagent's end among it.
+        // Which outranks what a status implies: a background subagent's end
+        // among it.
+        if let Some(facts) = facts {
+            self.facts(at, facts);
+        }
+        self.changed(at);
+    }
+
+    /// What the agent says of subagent `at` itself, whichever call it came
+    /// on.
+    fn facts(&mut self, at: usize, facts: &serde_json::Map<String, Value>) {
+        let fact = |key: &str| facts.get(key).and_then(Value::as_str);
+        if let Some(session) = fact("session") {
+            self.by_session.insert(session.to_string(), at);
+        }
+        let agent = &mut self.list[at];
+        if let Some(run) = fact("run") {
+            if agent.run.as_deref().is_some_and(|known| run < known) {
+                return;
+            }
+            agent.run = Some(run.to_string());
+        }
+        if facts.get("background").and_then(Value::as_bool) == Some(true) {
+            agent.background = true;
+        }
+        let count = |key: &str| facts.get(key).and_then(Value::as_u64);
+        agent.duration_ms = count("durationMs").or(agent.duration_ms);
+        agent.tokens = count("tokens").or(agent.tokens);
+        agent.tool_uses = count("toolUses").or(agent.tool_uses);
         if let Some(model) = fact("model").map(str::trim).filter(|m| !m.is_empty()) {
             agent.model = Some(model.to_string());
         }
-        if let Some(report) = text_of(facts.and_then(|facts| facts.get("report"))) {
+        if let Some(report) = text_of(facts.get("report")) {
             agent.report = Some(report);
         }
+        // At work again, its clock from now.
+        if fact("state") == Some("running") && agent.state != State::Running {
+            agent.state = State::Running;
+            agent.why = None;
+            self.seen.insert(at, Instant::now());
+        }
         if fact("state") == Some("idle") {
-            if let Some(last) = text_of(facts.and_then(|facts| facts.get("lastMessage"))) {
+            if let Some(last) = text_of(facts.get("lastMessage")) {
                 agent.result = Some(last);
             }
             match fact("stopReason") {
                 Some("cancelled") => agent.state = State::Stopped,
                 Some("error") => {
                     agent.state = State::Failed;
-                    if let Some(why) = text_of(facts.and_then(|facts| facts.get("error"))) {
+                    if let Some(why) = text_of(facts.get("error")) {
                         agent.why = Some(why);
                     }
                 }
                 _ => agent.state = State::Finished,
             }
         }
-        self.changed(at);
     }
 
     /// Every one still running has ended: its turn, its session, or the
@@ -920,6 +978,60 @@ mod tests {
             Some(&cancelled),
         ));
         assert_eq!(agents.list()[2].state, State::Stopped);
+    }
+
+    /// A background subagent that hands nothing back, a fork say, ends when
+    /// Claude Code says so, in a turn that goes on; the message that wakes
+    /// it is another call's, and its second run ends the same way.
+    #[test]
+    fn a_background_subagent_that_hands_nothing_back_ends_when_it_does() {
+        let mut agents = Subagents::default();
+        let input = serde_json::json!({ "description": "Build quota usage views",
+            "subagent_type": "fork", "prompt": "Build them." });
+        agents.tool(seen(
+            "L",
+            Some("Agent"),
+            Some(ToolCallStatus::Pending),
+            Some(&input),
+            None,
+        ));
+        let launched = meta(serde_json::json!({ "claudeCode": { "toolResponse": {
+            "isAsync": true, "agentId": "a41" }}}));
+        agents.tool(seen("L", None, None, None, Some(&launched)));
+        agents.tool(seen("L", None, Some(ToolCallStatus::Completed), None, None));
+        let mut say = |call: &str, facts: Value| {
+            let facts = meta(serde_json::json!({ "tasteSubagent": facts }));
+            agents.tool(seen(call, None, None, None, Some(&facts)));
+            assert_eq!(agents.list().len(), 1);
+            agents.list()[0].clone()
+        };
+        let agent = say(
+            "L",
+            serde_json::json!({ "session": "a41", "run": "r1", "state": "running" }),
+        );
+        assert_eq!(agent.state, State::Running);
+        let ended = serde_json::json!({ "session": "a41", "run": "r1", "state": "idle",
+            "stopReason": "end_turn", "lastMessage": "Committed.",
+            "durationMs": 660000, "tokens": 41000, "toolUses": 57 });
+        let agent = say("L", ended.clone());
+        assert_eq!(agent.state, State::Finished);
+        assert_eq!(agent.result.as_deref(), Some("Committed."));
+        assert_eq!(
+            (agent.duration_ms, agent.tokens, agent.tool_uses),
+            (Some(660000), Some(41000), Some(57))
+        );
+        // Written to: at work again, and a late word of its first run is not
+        // its second's.
+        let woken = serde_json::json!({ "session": "a41", "run": "r2", "state": "running" });
+        assert_eq!(say("message", woken).state, State::Running);
+        assert_eq!(say("L", ended).state, State::Running);
+        let stopped = serde_json::json!({ "session": "a41", "run": "r2", "state": "idle",
+            "stopReason": "cancelled" });
+        assert_eq!(say("message", stopped).state, State::Stopped);
+        // Some other task's end is nothing of a subagent's.
+        let shell = serde_json::json!({ "session": "b7", "state": "idle",
+            "stopReason": "error", "error": "exit 1" });
+        assert_eq!(say("bash", shell).state, State::Stopped);
     }
 
     #[test]

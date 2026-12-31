@@ -26,7 +26,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, Plan, PlanEntryStatus, SessionUpdate, ToolCallContent, ToolCallStatus, ToolKind,
+    ContentBlock, Plan, PlanEntryStatus, SessionUpdate, ToolCallContent, ToolCallStatus,
+    ToolCallUpdateFields, ToolKind,
 };
 
 use super::subagents::{Seen, State, Subagent, Subagents};
@@ -1228,6 +1229,18 @@ impl Model {
                     Some(&content),
                     call.meta.as_ref(),
                 );
+            }
+            // How a subagent stands, and nothing of the call it came on:
+            // that call may be some other task's, or one whose record was
+            // trimmed away, and gets no row for it.
+            SessionUpdate::ToolCallUpdate(update)
+                if update.fields == ToolCallUpdateFields::new()
+                    && update.meta.as_ref().is_some_and(|meta| {
+                        meta.len() == 1 && meta.contains_key(taste_core::agent_host::SUBAGENT_META)
+                    }) =>
+            {
+                let id = update.tool_call_id.to_string();
+                self.subagent_tool(&id, None, None, None, None, None, update.meta.as_ref());
             }
             SessionUpdate::ToolCallUpdate(mut update) => {
                 let id = update.tool_call_id.to_string();
@@ -3207,6 +3220,45 @@ mod tests {
         let mut model = Model::default();
         model.apply(SessionUpdate::AgentMessageChunk(text(LOST)), true);
         assert_eq!(answers(&model), 0);
+    }
+
+    /// How a subagent stands is its launch's to show: it breaks no answer
+    /// being written, and gives a call the conversation does not have — some
+    /// other task's, or one whose record was trimmed away — no row.
+    #[test]
+    fn a_word_of_how_a_subagent_stands_adds_nothing_to_the_transcript() {
+        let mut model = Model::default();
+        let mut launch = ToolCall::new("L", "Build quota usage views");
+        launch.name = Some("Agent".into());
+        launch.status = ToolCallStatus::Completed;
+        launch.raw_input = Some(serde_json::json!({ "run_in_background": true }));
+        model.apply(SessionUpdate::ToolCall(launch), false);
+        let said = |call: &str, facts: serde_json::Value| {
+            let mut meta = serde_json::Map::new();
+            meta.insert(taste_core::agent_host::SUBAGENT_META.into(), facts);
+            SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new(call.to_string(), ToolCallUpdateFields::new()).meta(meta),
+            )
+        };
+        let running = serde_json::json!({ "session": "a1", "state": "running" });
+        model.apply(said("L", running), false);
+        model.apply(SessionUpdate::AgentMessageChunk(text("Two are ")), false);
+        let rows = model.rows().len();
+        let idle = serde_json::json!({ "session": "a1", "state": "idle",
+            "stopReason": "end_turn", "durationMs": 660000 });
+        model.apply(said("L", idle), false);
+        let other = serde_json::json!({ "session": "b1", "state": "idle",
+            "stopReason": "error", "error": "exit 1" });
+        model.apply(said("unseen", other), false);
+        model.apply(
+            SessionUpdate::AgentMessageChunk(text("still running.")),
+            false,
+        );
+        assert_eq!(model.rows().len(), rows);
+        let agent = &model.subagents().list()[0];
+        assert_eq!(agent.state, State::Finished);
+        assert_eq!(agent.duration_ms, Some(660000));
+        assert_eq!(model.subagents().list().len(), 1);
     }
 
     /// A command the agent moved to the background is stoppable from when

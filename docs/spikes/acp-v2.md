@@ -234,7 +234,12 @@ on the launch as `_meta.tasteSubagent`
 (`taste_core::agent_host::SUBAGENT_META`): the model, the state and stop
 reason, the error, a handback, and the subagent's last message, which is
 what its launcher was given. `chat/subagents.rs` reads it: a background
-subagent's end, which v1 never said, now is. A replay (`session/resume`
+subagent's end, which v1's own updates never say, now is. (Since
+2026-12-30 v1 has it too, from the SDK messages the session asks for,
+`taste_acp`'s `tasks.rs`, in the same `tasteSubagent`. The pinned adapter
+sends those on v1 alone, so under v2 they are not asked for; its pull
+request 1917 would send them there, with the tokens and the duration v2
+lacks.) A replay (`session/resume`
 from the start) sends the same, so a loaded conversation draws its
 subagents and their calls, which v1's replay never did, though not which
 ran in the background. v2 reports no tokens, duration, or tool-use count

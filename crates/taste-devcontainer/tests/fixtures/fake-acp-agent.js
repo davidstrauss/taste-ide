@@ -10,6 +10,8 @@
 //                  "rm -rf build"), then a chunk with the outcome
 //   /question      a form elicitation, then a chunk with the answer
 //   /read PATH     fs/read_text_file, then a chunk with the result
+//   /subagent      a background subagent launched, then its beginning and
+//                  its end as Claude Code's adapter passes them on
 //   /model         a request to the model API at $ANTHROPIC_BASE_URL with
 //                  $ANTHROPIC_AUTH_TOKEN, then a chunk with what came back
 //   /mcp TOOL      a call of TOOL on the session's MCP server, then a chunk
@@ -106,6 +108,15 @@ const act = async (sid, text) => {
       chunk(sid, 'part ' + i + ' ');
       await sleep(ms);
     }
+  } else if (words[0] === '/subagent') {
+    const said = (message) => out({ method: '_claude/sdkMessage', params: { sessionId: sid,
+      message: Object.assign({ type: 'system', task_id: 'a1', run_id: 'r1', tool_use_id: 'L1' }, message) } });
+    update(sid, { sessionUpdate: 'tool_call', toolCallId: 'L1', name: 'Agent', title: 'Slow check',
+      kind: 'think', status: 'completed', rawInput: { description: 'Slow check', run_in_background: true } });
+    said({ subtype: 'task_started', task_type: 'local_agent', is_backgrounded: true });
+    said({ subtype: 'task_notification', status: 'completed', summary: 'Done.', summary_is_report: true,
+      usage: { duration_ms: 1500, total_tokens: 120, tool_uses: 2 } });
+    chunk(sid, 'launched');
   } else if (words[0] === '/ask') {
     const title = words.slice(1).join(' ') || 'rm -rf build';
     update(sid, { sessionUpdate: 'tool_call', toolCallId: 't1', title, kind: 'execute', status: 'pending' });

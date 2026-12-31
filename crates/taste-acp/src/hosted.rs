@@ -590,7 +590,10 @@ impl State {
             if self.prompt.as_ref().map(id_key) == Some(key) {
                 self.prompt = None;
             }
-        } else if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+        } else if matches!(
+            msg.get("method").and_then(Value::as_str),
+            Some("session/update" | crate::tasks::SDK_MESSAGE)
+        ) {
             if let (Some(seq), Some(params)) = (envelope.seq, msg.get_mut("params")) {
                 if let Some(params) = params.as_object_mut() {
                     let meta = params
@@ -967,6 +970,23 @@ mod tests {
         assert_eq!(given[0]["params"]["_meta"][EPOCH_META], "e1");
         assert_eq!(given[1]["params"]["update"]["content"]["text"], "b");
         assert_eq!(state.last, 4);
+    }
+
+    /// What Claude Code says of a subagent becomes an update of the chat's
+    /// (`crate::tasks`), and is numbered as one: a window that comes back
+    /// asks for what it missed by the highest number it holds.
+    #[test]
+    fn a_subagents_report_is_numbered_as_an_update_is() {
+        let (mut state, mut rx) = state();
+        let line = serde_json::json!({
+            "seq": 4,
+            "msg": {"jsonrpc": "2.0", "method": crate::tasks::SDK_MESSAGE, "params": {
+                "sessionId": "s", "message": {"subtype": "task_started"}}},
+        });
+        assert!(matches!(state.heard(&line.to_string()), Heard::Fine));
+        let given = drain(&mut rx);
+        assert_eq!(given[0]["params"]["_meta"][SEQ_META], 4);
+        assert_eq!(given[0]["params"]["_meta"][EPOCH_META], "e1");
     }
 
     /// A turn's end that the host sends as `ended` answers the prompt

@@ -19,7 +19,7 @@ use agent_client_protocol::v1::schema::{
     CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
     CreateTerminalResponse, ElicitationAction, ElicitationCapabilities,
     ElicitationFormCapabilities, InitializeRequest, InitializeResponse, KillTerminalRequest,
-    KillTerminalResponse, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
+    KillTerminalResponse, LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest,
     PermissionOption, PermissionOptionKind, PromptRequest, ReadTextFileRequest,
     ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
@@ -886,8 +886,13 @@ impl AgentClient {
             }
         };
         let exit_for_close = hosted_exit.clone();
+        // Under ACP v2 the host's bridge says it instead (`acp2.js`).
+        let session_meta = (crate::relocate::is_claude_code(&spec)
+            && !crate::relocate::acp_v2_asked())
+        .then(crate::tasks::asked_for);
 
         let events_for_notify = event_tx.clone();
+        let events_for_tasks = event_tx.clone();
         let live_for_notify = live.clone();
         // Weak, so the session still ends when the UI drops its client: a
         // turn the host began is followed through the command loop.
@@ -1018,15 +1023,7 @@ impl AgentClient {
                         }
                         // The agent host's number, which its line pump put
                         // in `_meta` on the way past (`crate::hosted`).
-                        let numbered = notification.meta.as_ref().and_then(|meta| {
-                            Some(taste_core::chatarchive::Numbered {
-                                seq: meta.get(taste_core::agent_host::SEQ_META)?.as_u64()?,
-                                epoch: meta
-                                    .get(taste_core::agent_host::EPOCH_META)?
-                                    .as_str()?
-                                    .to_string(),
-                            })
-                        });
+                        let numbered = numbered(notification.meta.as_ref());
                         // The user's message of a turn the host began itself
                         // (`crate::hosted`): followed to its end as a turn
                         // attached to mid-way is, once the message is shown.
@@ -1041,6 +1038,19 @@ impl AgentClient {
                             (began, commands_for_notify.upgrade())
                         {
                             let _ = commands.send(Command::FollowHostTurn { since }).await;
+                        }
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_notification(
+                    // What Claude Code says of its subagents, an update of
+                    // the conversation like any other from here on.
+                    async move |said: crate::tasks::SdkMessage, _cx| {
+                        if let Some(update) = said.update() {
+                            let _ = events_for_tasks
+                                .send(SessionEvent::Update(update, numbered(said.meta.as_ref())))
+                                .await;
                         }
                         Ok(())
                     },
@@ -1263,6 +1273,7 @@ impl AgentClient {
                         connection,
                         cwd,
                         mcp_bridge,
+                        session_meta,
                         resume_session,
                         command_rx,
                         event_tx,
@@ -1458,6 +1469,7 @@ async fn run_session(
     connection: ConnectionTo<Agent>,
     cwd: PathBuf,
     mcp_bridge: Option<(String, Vec<String>)>,
+    session_meta: Option<Meta>,
     resume_session: Option<Restore>,
     command_rx: async_channel::Receiver<Command>,
     event_tx: async_channel::Sender<SessionEvent>,
@@ -1485,7 +1497,7 @@ async fn run_session(
                     resume_session,
                     command_rx,
                     event_tx,
-                    (cwd, mcp_bridge),
+                    (cwd, mcp_bridge, session_meta),
                     &live,
                 )
                 .await;
@@ -1590,6 +1602,7 @@ async fn run_session(
     let revive = Revive {
         cwd: cwd.clone(),
         mcp_bridge: mcp_bridge.clone(),
+        session_meta: session_meta.clone(),
         can_resume,
         steers,
         live: live.clone(),
@@ -1604,6 +1617,7 @@ async fn run_session(
     if let (Some(previous), true) = (&resume_session, can_resume) {
         if previous.history_here {
             let mut request = ResumeSessionRequest::new(previous.session.clone(), cwd.clone());
+            request.meta = session_meta.clone();
             if let Some((command, args)) = &mcp_bridge {
                 request.mcp_servers.push(mcp_server_entry(command, args));
             }
@@ -1644,6 +1658,7 @@ async fn run_session(
     if let (Some(previous), true) = (&resume_session, can_load) {
         let previous = &previous.session;
         let mut request = LoadSessionRequest::new(previous.clone(), cwd.clone());
+        request.meta = session_meta.clone();
         if let Some((command, args)) = &mcp_bridge {
             request.mcp_servers.push(mcp_server_entry(command, args));
         }
@@ -1680,6 +1695,7 @@ async fn run_session(
     // session/new, with an authentication round-trip if the agent wants one.
     let session = loop {
         let mut request = NewSessionRequest::new(cwd.clone());
+        request.meta = session_meta.clone();
         if let Some((command, args)) = &mcp_bridge {
             request.mcp_servers.push(mcp_server_entry(command, args));
         }
@@ -1756,7 +1772,7 @@ async fn attach_session(
     resume_session: Option<Restore>,
     command_rx: async_channel::Receiver<Command>,
     event_tx: async_channel::Sender<SessionEvent>,
-    (cwd, mcp_bridge): (PathBuf, Option<(String, Vec<String>)>),
+    (cwd, mcp_bridge, session_meta): (PathBuf, Option<McpBridge>, Option<Meta>),
     live: &std::sync::Arc<Live>,
 ) -> Result<(), agent_client_protocol::Error> {
     let wanted = resume_session.map(|restore| restore.session);
@@ -1785,6 +1801,7 @@ async fn attach_session(
     let revive = Revive {
         cwd,
         mcp_bridge,
+        session_meta,
         can_resume: init.as_ref().is_some_and(|init| {
             init.agent_capabilities
                 .session_capabilities
@@ -2226,6 +2243,9 @@ async fn follow_host_turn(
     }
 }
 
+/// The command that reaches the IDE's MCP server, and its arguments.
+type McpBridge = (String, Vec<String>);
+
 /// What a session needs to be asked back on its own connection: where
 /// it runs, the IDE's MCP server, and whether the agent resumes one at all
 /// (without replaying it, which would draw the conversation twice).
@@ -2234,7 +2254,9 @@ async fn follow_host_turn(
 /// which is the other thing a turn's following needs to know of its agent.
 struct Revive {
     cwd: PathBuf,
-    mcp_bridge: Option<(String, Vec<String>)>,
+    mcp_bridge: Option<McpBridge>,
+    /// What a session asks of its agent as it opens (`crate::tasks`).
+    session_meta: Option<Meta>,
     can_resume: bool,
     steers: bool,
     live: std::sync::Arc<Live>,
@@ -2270,6 +2292,19 @@ fn session_lost(
     (error.code == agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND && named).then_some(false)
 }
 
+/// The agent host's number for a notification, which its line pump put in
+/// `_meta` on the way past (`crate::hosted`).
+fn numbered(meta: Option<&Meta>) -> Option<taste_core::chatarchive::Numbered> {
+    let meta = meta?;
+    Some(taste_core::chatarchive::Numbered {
+        seq: meta.get(taste_core::agent_host::SEQ_META)?.as_u64()?,
+        epoch: meta
+            .get(taste_core::agent_host::EPOCH_META)?
+            .as_str()?
+            .to_string(),
+    })
+}
+
 /// Ask the agent for `session` back, as the window that started it would
 /// resume it: its cwd and the IDE's MCP server, bounded so a wedged agent
 /// cannot hold the chat. `Err` with why when it will not.
@@ -2282,6 +2317,7 @@ async fn revive_session(
         return Err("the agent does not resume a conversation".into());
     }
     let mut request = ResumeSessionRequest::new(session.clone(), revive.cwd.clone());
+    request.meta = revive.session_meta.clone();
     if let Some((command, args)) = &revive.mcp_bridge {
         request.mcp_servers.push(mcp_server_entry(command, args));
     }
