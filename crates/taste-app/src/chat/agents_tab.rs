@@ -917,14 +917,18 @@ impl ChatPane {
         if let Some(kind) = &agent.kind {
             detail.props.append(&property("Type", kind));
         }
-        detail.props.append(&property(
-            "Runs",
-            if agent.background {
-                "In the background"
-            } else {
-                "While the agent waits on it"
-            },
-        ));
+        // Its launch says which, and one never seen (`Subagents::adopt`) has
+        // no row.
+        if agent.background || agent.row.is_some() {
+            detail.props.append(&property(
+                "Runs",
+                if agent.background {
+                    "In the background"
+                } else {
+                    "While the agent waits on it"
+                },
+            ));
+        }
         if let Some(model) = &agent.model {
             detail.props.append(&property("Model", model));
         }

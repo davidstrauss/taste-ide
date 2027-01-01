@@ -996,6 +996,17 @@ drawn once and counted, and a command by its description or less a `cd`
 into its own checkout (`Step::gist`, `without_checkout_cd`), which is how
 nearly every one of a subagent's 243 commands in power-manager began.
 
+**And (2026-12-31):** a subagent outlives the record of its launch. A stash
+past its cap is cut to its newest half, and the launch of a subagent still
+at work went with the old half, so a restored chat had its steps as rows of
+the user's own conversation (pet-store, some eleven hundred records). A
+trim keeps the launches of the steps that stay, above the cut
+(`chatarchive::launches_of`), and a step whose launch was never seen is a
+subagent's anyway (`Subagents::adopt`). And waits sent together on one set
+hold once: an agent told "wait again" past `wait`'s two-minute cap sent
+four in one message, which ran side by side (`WaitPlace`, `SENT_TOGETHER`
+in `taste-mcp/src/server.rs`).
+
 **And (2026-12-24):** a folder whose `.git` was made again in the other
 object format gives Personal its repository
 (`taste_devcontainer::replaced`, docs/SYNC.md → "A repository replaced"):

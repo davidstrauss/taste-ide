@@ -1180,6 +1180,9 @@ impl Model {
                 let key = call_key(call.name.as_deref(), &call.title).to_string();
                 // A subagent's own call is none of the turn's business: no
                 // row, no break in the answer, no line in the mirror.
+                let steps = &self.steps;
+                self.subagents
+                    .adopt(call.meta.as_ref(), |call| steps.contains_key(call));
                 let child = self.subagents.launch_of(&id, call.meta.as_ref()).is_some();
                 // A step of work: what was said before it is not the answer
                 // the replies, if any, will be about. Offering them is not
@@ -1271,6 +1274,9 @@ impl Model {
                     }
                 }
                 self.note_terminal(&id, update.meta.as_ref());
+                let steps = &self.steps;
+                self.subagents
+                    .adopt(update.meta.as_ref(), |call| steps.contains_key(call));
                 let child = self
                     .subagents
                     .launch_of(&id, update.meta.as_ref())
@@ -3259,6 +3265,48 @@ mod tests {
         assert_eq!(agent.state, State::Finished);
         assert_eq!(agent.duration_ms, Some(660000));
         assert_eq!(model.subagents().list().len(), 1);
+    }
+
+    /// A subagent whose launch this conversation never saw keeps its steps
+    /// out of the transcript: they are its own, in the Subagents tab, the
+    /// running ones with their lines. A call named by a step of the
+    /// transcript's own is one of the transcript's still.
+    #[test]
+    fn a_step_whose_launch_was_never_seen_is_still_a_subagents() {
+        let call = |id: &str, parent: Option<&str>| {
+            let mut call = ToolCall::new(id.to_string(), "taste-ide: wait");
+            call.name = Some("mcp__taste-ide__wait".into());
+            call.status = ToolCallStatus::InProgress;
+            call.raw_input = Some(serde_json::json!({ "tasks": ["b20fd9e16"] }));
+            let parent = serde_json::json!({ "parentToolUseId": parent });
+            call.meta = Some([("claudeCode".to_string(), parent)].into_iter().collect());
+            SessionUpdate::ToolCall(call)
+        };
+        let mut model = Model::default();
+        for id in ["w1", "w2", "w3"] {
+            model.apply(call(id, Some("gone")), false);
+        }
+        assert!(model.rows().is_empty(), "{:?}", model.rows());
+        let agents = model.subagents().list();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].state, State::Running);
+        let lines: Vec<&str> = agents[0].steps.iter().map(|s| s.line.as_str()).collect();
+        assert_eq!(lines, ["Wait for task b20fd9e16"; 3]);
+
+        model.apply(call("own", None), false);
+        model.apply(call("under-own", Some("own")), false);
+        assert_eq!(model.rows().len(), 2);
+        assert_eq!(model.subagents().list().len(), 1);
+
+        // The launch, should it come, is the same subagent's.
+        let mut launch = ToolCall::new("gone", "Set the purpose");
+        launch.name = Some("Agent".into());
+        launch.raw_input = Some(serde_json::json!({ "description": "Set the purpose" }));
+        model.apply(SessionUpdate::ToolCall(launch), false);
+        let agents = model.subagents().list();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].title(), "Set the purpose");
+        assert!(agents[0].row.is_some() && agents[0].steps.len() == 3);
     }
 
     /// A command the agent moved to the background is stoppable from when

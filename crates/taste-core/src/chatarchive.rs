@@ -349,7 +349,8 @@ impl ChatArchive {
     }
 
     /// Cut a stash down to its newest `keep` bytes, whole lines only,
-    /// written beside and renamed over.
+    /// written beside and renamed over. The launches of the subagents whose
+    /// steps stay are kept above the cut ([`launches_of`]).
     fn keep_newest(&self, path: &Path, keep: u64) -> Result<()> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -386,10 +387,16 @@ impl ChatArchive {
             }),
         };
         let trim = serde_json::to_string(&trim).context("serialising a trim's record")?;
-        let kept = match marker {
-            Some(marker) => format!("{marker}\n{trim}\n{}", &text[start..]),
-            None => format!("{trim}\n{}", &text[start..]),
-        };
+        let mut kept = String::new();
+        for line in marker
+            .into_iter()
+            .chain(launches_of(&text[start..], &text[..start]))
+            .chain([trim.as_str()])
+        {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        kept.push_str(&text[start..]);
         let staged = path.with_extension("jsonl.trim");
         std::fs::write(&staged, kept).with_context(|| format!("writing {}", staged.display()))?;
         std::fs::rename(&staged, path).with_context(|| format!("replacing {}", path.display()))
@@ -499,6 +506,48 @@ impl Loaded {
                 .collect(),
         )
     }
+}
+
+/// The call whose launch a subagent's own call names, in an update.
+fn launch_named(update: &serde_json::Value) -> Option<&str> {
+    update["_meta"]["claudeCode"]["parentToolUseId"]
+        .as_str()
+        .filter(|call| !call.is_empty())
+}
+
+/// The lines of `gone` that launched the subagents whose steps are in
+/// `kept`, oldest first: each launch's call and every update of it, and the
+/// launch of whatever launched that. A subagent at work for an hour outlives
+/// the records around its launch, and its steps with no launch to belong to
+/// are nobody's: a restored chat had eleven hundred of them in the user's
+/// own conversation (pet-store, 2026-12-31).
+fn launches_of<'a>(kept: &str, gone: &'a str) -> Vec<&'a str> {
+    let named = "\"parentToolUseId\"";
+    let mut wanted = std::collections::BTreeSet::new();
+    for line in kept.lines().filter(|line| line.contains(named)) {
+        if let Ok(record) = serde_json::from_str::<ArchivedUpdate>(line) {
+            wanted.extend(launch_named(&record.update).map(str::to_string));
+        }
+    }
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut launches = Vec::new();
+    for line in gone.lines().rev() {
+        if !wanted.iter().any(|call| line.contains(call.as_str())) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<ArchivedUpdate>(line) else {
+            continue;
+        };
+        let call = record.update["toolCallId"].as_str();
+        if call.is_some_and(|call| wanted.contains(call)) {
+            wanted.extend(launch_named(&record.update).map(str::to_string));
+            launches.push(line);
+        }
+    }
+    launches.reverse();
+    launches
 }
 
 fn now_secs() -> u64 {
@@ -687,6 +736,52 @@ mod tests {
         );
         assert_eq!(kept[1].update["sessionUpdate"], "agent_message_chunk");
         assert_eq!(kept.last().unwrap().update["n"], 19);
+    }
+
+    /// A trim keeps the launch of every subagent whose steps stay, with
+    /// what was said of it since and the launch above it, over the cut; one
+    /// with no step left goes with the rest. So does the next trim.
+    #[test]
+    fn a_trim_keeps_the_launches_of_the_steps_that_stay() {
+        let (_dir, archive) = archive();
+        let env = env("review");
+        let call = |id: &str, parent: Option<&str>| {
+            json!({ "sessionUpdate": "tool_call", "toolCallId": id,
+                "_meta": { "claudeCode": { "parentToolUseId": parent } } })
+        };
+        let said = |id: &str| json!({ "sessionUpdate": "tool_call_update", "toolCallId": id });
+        archive.mark_session(&env, "s1").unwrap();
+        let mut updates = vec![
+            call("launch-over", None),
+            call("step-over", Some("launch-over")),
+            call("launch-top", None),
+            call("launch-nested", Some("launch-top")),
+            said("launch-nested"),
+        ];
+        updates.extend((0..40).map(|n| json!({ "sessionUpdate": "agent_message_chunk", "n": n })));
+        updates.extend((0..3).map(|n| call(&format!("step-{n}"), Some("launch-nested"))));
+        archive.append_all(&env, updates).unwrap();
+        let path = archive.path_for(&env);
+        for keep in [1200, 700] {
+            archive.keep_newest(&path, keep).unwrap();
+            let loaded = archive.load(&env);
+            let kept = loaded.session("s1").expect("the session's marker stays");
+            let calls: Vec<&str> = kept
+                .iter()
+                .filter_map(|record| record.update["toolCallId"].as_str())
+                .collect();
+            assert_eq!(
+                calls[..3],
+                ["launch-top", "launch-nested", "launch-nested"],
+                "{calls:?}"
+            );
+            assert!(calls[3..].iter().all(|call| call.starts_with("step-")));
+            assert!(!calls.contains(&"launch-over") && !calls.contains(&"step-over"));
+            assert!(
+                kept[3].update.get(TRIM_MARKER).is_some(),
+                "the cut is marked under them, where it was"
+            );
+        }
     }
 
     fn archive() -> (tempfile::TempDir, ChatArchive) {

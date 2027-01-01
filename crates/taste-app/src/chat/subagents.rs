@@ -339,8 +339,7 @@ impl Subagents {
 
     /// The subagent call `call` is one of the own calls of: one it already
     /// is, or one whose update names a launch this conversation has seen.
-    /// A call naming a launch never seen — its record trimmed away — is
-    /// nobody's, and stands in the transcript as any other.
+    /// A launch never seen is taken in first ([`Subagents::adopt`]).
     pub fn launch_of(
         &self,
         call: &str,
@@ -354,6 +353,36 @@ impl Subagents {
             .and_then(Value::as_str)
             .and_then(|parent| self.by_call.get(parent))
             .copied()
+    }
+
+    /// Take in the subagent `meta` names the launch of, when this
+    /// conversation never saw the launch: its record was trimmed away, or
+    /// the chat joined after it. Its steps are still a subagent's, and as
+    /// nobody's they were rows of the transcript, hundreds of them in the
+    /// user's own conversation. `step` says whether a call is a step of the
+    /// transcript's own, which launched nothing. Should the launch come
+    /// after all, it says the rest ([`Subagents::tool`]).
+    pub fn adopt(
+        &mut self,
+        meta: Option<&serde_json::Map<String, Value>>,
+        step: impl Fn(&str) -> bool,
+    ) {
+        let parent = meta
+            .and_then(|meta| meta.get("claudeCode"))
+            .and_then(|claude| claude.get("parentToolUseId"))
+            .and_then(Value::as_str);
+        let Some(parent) = parent.filter(|parent| !parent.is_empty()) else {
+            return;
+        };
+        let known = self.by_call.contains_key(parent) || self.child_of.contains_key(parent);
+        if known || step(parent) {
+            return;
+        }
+        let at = self.list.len();
+        self.list.push(Subagent::new(parent));
+        self.by_call.insert(parent.to_string(), at);
+        self.seen.insert(at, Instant::now());
+        self.changed(at);
     }
 
     /// A tool call's update: a launch, a subagent's own call, or neither.

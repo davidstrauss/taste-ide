@@ -254,13 +254,14 @@ pub struct McpServer {
     tasks: Tasks,
     /// How long a call may take and may queue ([`CallBounds`]).
     bounds: Mutex<CallBounds>,
-    /// The waits running in the background, by environment and what each
-    /// watches (`wait_tool`). A second wait on the same set while one runs
-    /// answers at once rather than becoming a second task: every task that
-    /// ends wakes the agent, and an agent that waited again at the end of
-    /// each turn had a dozen stacked, each a turn of its own when it ended
-    /// (hetchy, 2026-11-24).
-    background_waits: Mutex<std::collections::BTreeSet<(EnvironmentId, String)>>,
+    /// The waits under way, by environment and what each watches
+    /// (`wait_tool`). A second wait on the same set while one runs in the
+    /// background answers at once rather than becoming a second task: every
+    /// task that ends wakes the agent, and an agent that waited again at the
+    /// end of each turn had a dozen stacked, each a turn of its own when it
+    /// ended (hetchy, 2026-11-24). One that holds the agent does the same
+    /// when the first was sent beside it ([`SENT_TOGETHER`]).
+    waits: Waits,
     /// Set when the server runs with no IDE attached, in the headless
     /// keeper ([`McpServer::set_detached`]).
     detached: Mutex<Option<Arc<Detached>>>,
@@ -380,7 +381,7 @@ impl McpServer {
             git_fetcher: Mutex::new(None),
             tasks: Tasks::default(),
             bounds: Mutex::default(),
-            background_waits: Mutex::default(),
+            waits: Mutex::default(),
             detached: Mutex::new(None),
             calls_in_flight: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -1951,27 +1952,39 @@ impl McpServer {
                 }
             }
         }
-        // One background wait per set (`background_waits`). A timer, which
-        // watches nothing, is not one: what it was asked for is the time.
-        let _watching = if tasks::as_task() && !(tasks.is_empty() && commands.is_empty()) {
+        // One background wait per set, and one of those a message holds
+        // several of (`WaitPlace`). A timer, which watches nothing, is not
+        // one: what it was asked for is the time.
+        let _watching = if tasks.is_empty() && commands.is_empty() {
+            None
+        } else {
             let mut set: Vec<String> = tasks.clone();
             set.sort();
             let mut handles = commands.clone();
             handles.sort_unstable();
-            let key = (env.clone(), format!("tasks={set:?} commands={handles:?}"));
-            match BackgroundWait::start(&self.background_waits, key) {
-                Some(guard) => Some(guard),
+            let held = !tasks::as_task();
+            let key = (
+                env.clone(),
+                format!("held={held} tasks={set:?} commands={handles:?}"),
+            );
+            match WaitPlace::take(&self.waits, key, held.then_some(SENT_TOGETHER)) {
+                Some(place) => Some(place),
                 None => {
                     return Ok(json!({
                         "woke": "already_waiting",
-                        "next": "a wait on this same set is already running in the background, \
-                                 and its result comes to you when it ends: end your turn now, \
-                                 and do not wait again on this set",
+                        "next": if held {
+                            "another wait on this same set started just before this one and \
+                             is the one to read. Waits in one message run at the same time, \
+                             not in turn, so a second adds no time: send one, and when it \
+                             returns with the work still running, send one more"
+                        } else {
+                            "a wait on this same set is already running in the background, \
+                             and its result comes to you when it ends: end your turn now, \
+                             and do not wait again on this set"
+                        },
                     }));
                 }
             }
-        } else {
-            None
         };
         let started = std::time::Instant::now();
         let woke = self
@@ -2049,7 +2062,9 @@ impl McpServer {
                     .to_string()
             }
             Woke::Time =>
-                "nothing finished: wait again with the same set to keep watching".to_string(),
+                "nothing finished: to keep watching, call wait once more with the same set, \
+                 one call in a message"
+                    .to_string(),
         });
         Ok(out)
     }
@@ -2742,7 +2757,8 @@ impl McpServer {
              from the user, which ends a wait you are held in at once. Returns which it \
              was and where each task and command stands. Use it instead of sleep. A wait \
              that runs in the background reports when it ends; do not start another on \
-             the same set meanwhile. A task_id is the one ide_exec or task_monitor \
+             the same set meanwhile. Send one wait in a message: several run at the same \
+             time, not in turn, and wait no longer than one. A task_id is the one ide_exec or task_monitor \
              returned: call wait after that answer arrives, never beside the call in the \
              same turn. With neither tasks nor commands it is only a timer: your own \
              subagents and background shells finishing do not end it. To wait for \
@@ -6103,30 +6119,60 @@ enum Woke {
     Time,
 }
 
-/// A wait's place in [`McpServer::background_waits`], given up when the
-/// wait ends however it ends, a cancel's abort included.
-struct BackgroundWait<'a> {
-    set: &'a Mutex<std::collections::BTreeSet<(EnvironmentId, String)>>,
+/// The waits under way, by environment and what each watches, with when
+/// it started.
+type Waits = Mutex<BTreeMap<(EnvironmentId, String), std::time::Instant>>;
+
+/// How close together two waits on one set start when one message sent
+/// both. An agent told "wait again" past the two-minute cap sent four at
+/// once to wait eight minutes (pet-store, 2026-12-31): they ran side by
+/// side, four of the connection's `MAX_IN_FLIGHT` taken and four steps
+/// spinning, for the two minutes one would have had. The last of a message
+/// of them came seven seconds after the first. Past this, a wait on a set
+/// already watched is another agent's (a subagent's, on the same
+/// connection), and holds as its own.
+const SENT_TOGETHER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A wait's place in [`McpServer::waits`], given up when the wait ends
+/// however it ends, a cancel's abort included.
+struct WaitPlace<'a> {
+    waits: &'a Waits,
     key: (EnvironmentId, String),
+    started: std::time::Instant,
 }
 
-impl<'a> BackgroundWait<'a> {
-    /// The place, or `None` when a wait on the same set holds it.
-    fn start(
-        set: &'a Mutex<std::collections::BTreeSet<(EnvironmentId, String)>>,
+impl<'a> WaitPlace<'a> {
+    /// The place, or `None` when a wait on the same set has it: one that
+    /// started less than `within` ago, or at any time with no `within`.
+    fn take(
+        waits: &'a Waits,
         key: (EnvironmentId, String),
+        within: Option<std::time::Duration>,
     ) -> Option<Self> {
-        let mut waits = set.lock().unwrap_or_else(|e| e.into_inner());
-        waits.insert(key.clone()).then(|| Self { set, key })
+        let started = std::time::Instant::now();
+        let mut under_way = waits.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(first) = under_way.get(&key) {
+            if within.is_none_or(|within| started.duration_since(*first) < within) {
+                return None;
+            }
+        }
+        under_way.insert(key.clone(), started);
+        drop(under_way);
+        Some(Self {
+            waits,
+            key,
+            started,
+        })
     }
 }
 
-impl Drop for BackgroundWait<'_> {
+impl Drop for WaitPlace<'_> {
     fn drop(&mut self) {
-        self.set
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+        let mut under_way = self.waits.lock().unwrap_or_else(|e| e.into_inner());
+        // A later wait on the set may have the place by now.
+        if under_way.get(&self.key) == Some(&self.started) {
+            under_way.remove(&self.key);
+        }
     }
 }
 
@@ -8675,16 +8721,66 @@ mod tests {
         workspace.nudges.withdraw(&env);
 
         let key = (env.clone(), "tasks=[] commands=[7]".to_string());
-        let first = BackgroundWait::start(&server.background_waits, key.clone());
+        let first = WaitPlace::take(&server.waits, key.clone(), None);
         assert!(first.is_some());
         assert!(
-            BackgroundWait::start(&server.background_waits, key.clone()).is_none(),
+            WaitPlace::take(&server.waits, key.clone(), None).is_none(),
             "a second wait on the same set is not started"
         );
         drop(first);
         assert!(
-            BackgroundWait::start(&server.background_waits, key).is_some(),
+            WaitPlace::take(&server.waits, key, None).is_some(),
             "and the set is free once the first ends"
+        );
+    }
+
+    /// Waits on one set that a message sends together do not run side by
+    /// side: the first holds, and the rest answer at once, saying one is
+    /// enough. Once that one ends the set is free, a different set never
+    /// was held up, and a wait long after the first holds as its own, since
+    /// it is another agent's.
+    #[tokio::test]
+    async fn waits_sent_together_on_one_set_hold_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _workspace, _environments) = build_test_server(dir.path());
+        let env = EnvironmentId::primary();
+        let sleep = || {
+            let spec = taste_core::CommandSpec::plain("sleep", vec!["600".into()]);
+            let jobs = &server.services(&env).unwrap().jobs;
+            jobs.spawn(spec, "sleep 600", None, true).unwrap()
+        };
+        let (one, other) = (sleep(), sleep());
+        let wait = |handle: u64| json!({ "commands": [handle], "seconds": 1 });
+        let (one, other) = (wait(one), wait(other));
+        let (first, second, third, apart) = tokio::join!(
+            server.wait_tool(&env, &one),
+            server.wait_tool(&env, &one),
+            server.wait_tool(&env, &one),
+            server.wait_tool(&env, &other),
+        );
+        assert_eq!(first.unwrap()["woke"], "time");
+        for repeat in [second.unwrap(), third.unwrap()] {
+            assert_eq!(repeat["woke"], "already_waiting", "{repeat}");
+            assert!(
+                repeat["next"].as_str().unwrap().contains("send one"),
+                "{repeat}"
+            );
+        }
+        assert_eq!(apart.unwrap()["woke"], "time");
+        let again = server.wait_tool(&env, &one).await.unwrap();
+        assert_eq!(again["woke"], "time", "{again}");
+
+        let key = (env, "one set".to_string());
+        let soon = std::time::Duration::from_millis(50);
+        let first = WaitPlace::take(&server.waits, key.clone(), Some(soon));
+        assert!(first.is_some());
+        tokio::time::sleep(soon * 2).await;
+        let later = WaitPlace::take(&server.waits, key.clone(), Some(soon));
+        assert!(later.is_some(), "another agent's wait holds as its own");
+        drop(first);
+        assert!(
+            WaitPlace::take(&server.waits, key, None).is_none(),
+            "and the first ending leaves the later one its place"
         );
     }
 

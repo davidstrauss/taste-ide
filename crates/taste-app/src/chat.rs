@@ -14979,6 +14979,11 @@ impl ChatPane {
             if std::env::var("TASTE_PROBE_HISTORY_AT").as_deref() == Ok("end") {
                 return;
             }
+            // `agents`: the Subagents tab over it, the newest one's page open.
+            if std::env::var("TASTE_PROBE_HISTORY_AT").as_deref() == Ok("agents") {
+                pane.open_agents_for_probe(Some(0));
+                return;
+            }
             // `prompt`: at the last prompt's card, as a click on the pinned
             // copy goes there, for a shot of the newest turn's steps.
             if std::env::var("TASTE_PROBE_HISTORY_AT").as_deref() == Ok("prompt") {
