@@ -1007,6 +1007,15 @@ hold once: an agent told "wait again" past `wait`'s two-minute cap sent
 four in one message, which ran side by side (`WaitPlace`, `SENT_TOGETHER`
 in `taste-mcp/src/server.rs`).
 
+**And (2027-01-01):** two of the agent's messages with nothing drawn between
+them are two answers. A background task's news starts a second message with
+no step before it, and its words ran on from the first's ("the test
+store.Removing a key works"), some 230 times across the kept chats. The
+agent names each message (`messageId`), and a piece of another one starts a
+row of its own (`another`, `chat/model.rs`), counted as one by
+`taste_acp`'s `count.rs` too. And the port browser reaches a forwarded port
+by any name under `.localhost` (`network_guard_rules`), which it refused.
+
 **And (2026-12-24):** a folder whose `.git` was made again in the other
 object format gives Personal its repository
 (`taste_devcontainer::replaced`, docs/SYNC.md → "A repository replaced"):

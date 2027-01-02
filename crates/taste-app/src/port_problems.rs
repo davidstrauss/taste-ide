@@ -671,7 +671,10 @@ fn why(url: &str, forwarded: &[u16]) -> Option<String> {
                 .into(),
         );
     }
-    let loopback = host == "localhost" || host == "[::1]" || host.starts_with("127.");
+    let loopback = host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "[::1]"
+        || host.starts_with("127.");
     if loopback {
         return (!forwarded.contains(&port)).then(|| {
             format!("Port {port} is not forwarded from this environment, so this browser does not reach it")
@@ -685,7 +688,7 @@ fn why(url: &str, forwarded: &[u16]) -> Option<String> {
         _ => false,
     };
     let local_name = !host.contains('.')
-        || [".local", ".lan", ".internal", ".home.arpa", ".localhost"]
+        || [".local", ".lan", ".internal", ".home.arpa"]
             .iter()
             .any(|suffix| host.ends_with(suffix));
     (private || local_name || host.starts_with('[')).then(|| {
@@ -745,6 +748,10 @@ mod tests {
             .contains("Port 80 "));
         assert_eq!(why("http://localhost:5173/@vite/client", &forwarded), None);
         assert_eq!(why("http://[::1]:8000/app.js", &forwarded), None);
+        assert_eq!(why("http://keys.localhost:8000/", &forwarded), None);
+        assert!(why("http://keys.localhost:6000/", &forwarded)
+            .unwrap()
+            .contains("Port 6000 is not forwarded"));
         for blocked in [
             "http://192.168.1.4/x.js",
             "https://printer/x.js",

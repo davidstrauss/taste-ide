@@ -1546,9 +1546,12 @@ impl PortPage {
 /// through it drew unstyled while the user's own browser drew it whole
 /// (2026-10-24). And on every name a page uses for this machine's
 /// loopback — `localhost`, which is how the tab names it (`PortSpec::url`),
-/// 127.0.0.1, `[::1]`, and 0.0.0.0, which is what Vite writes into
-/// Laravel's `public/hot` when its server is bound to it — since each one
-/// reaches the same forward and nothing else. A port forwarded from the
+/// 127.0.0.1, `[::1]`, 0.0.0.0, which is what Vite writes into
+/// Laravel's `public/hot` when its server is bound to it, and any name
+/// under `.localhost`, by which one server tells its sites apart
+/// (`keys.localhost:8080`) and which GLib resolves to the loopback without
+/// asking a name server — since each one reaches the same forward and
+/// nothing else. A port forwarded from the
 /// environment is the environment's, so this reaches nothing of the
 /// host's that the page could not reach already.
 /// Public addresses are left alone: egress is a project's already
@@ -1592,7 +1595,13 @@ fn network_guard_rules(ports: &[u16]) -> String {
         })
         .collect();
     for port in ports {
-        for host in [r"localhost", r"127\.0\.0\.1", r"\[::1\]", r"0\.0\.0\.0"] {
+        for host in [
+            r"localhost",
+            r"[a-z0-9.-]*\.localhost",
+            r"127\.0\.0\.1",
+            r"\[::1\]",
+            r"0\.0\.0\.0",
+        ] {
             rules.push(serde_json::json!({
                 "trigger": { "url-filter": format!(r"^[a-z]+://{host}:{port}/") },
                 "action": { "type": "ignore-previous-rules" },
@@ -2045,10 +2054,12 @@ mod tests {
             allowed,
             [
                 r"^[a-z]+://localhost:5173/",
+                r"^[a-z]+://[a-z0-9.-]*\.localhost:5173/",
                 r"^[a-z]+://127\.0\.0\.1:5173/",
                 r"^[a-z]+://\[::1\]:5173/",
                 r"^[a-z]+://0\.0\.0\.0:5173/",
                 r"^[a-z]+://localhost:8000/",
+                r"^[a-z]+://[a-z0-9.-]*\.localhost:8000/",
                 r"^[a-z]+://127\.0\.0\.1:8000/",
                 r"^[a-z]+://\[::1\]:8000/",
                 r"^[a-z]+://0\.0\.0\.0:8000/",

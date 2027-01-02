@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, Plan, PlanEntryStatus, SessionUpdate, ToolCallContent, ToolCallStatus,
+    ContentBlock, MessageId, Plan, PlanEntryStatus, SessionUpdate, ToolCallContent, ToolCallStatus,
     ToolCallUpdateFields, ToolKind,
 };
 
@@ -700,6 +700,12 @@ pub(super) struct Model {
     lines: Vec<(&'static str, String)>,
     answer: Option<RowId>,
     thought: Option<(RowId, Option<Instant>)>,
+    /// The message each of those is, as the agent names it: a piece of
+    /// another one starts a row of its own, since nothing else need come
+    /// between two messages (a background task's news starts a second with
+    /// no step drawn).
+    answer_message: Option<MessageId>,
+    thought_message: Option<MessageId>,
     steps: HashMap<String, RowId>,
     ide_edits: HashMap<String, String>,
     terminals: HashMap<String, String>,
@@ -1046,6 +1052,12 @@ impl Model {
         }
     }
 
+    /// Whether a piece of `message` begins another than the answer being
+    /// streamed, or than the last one there was.
+    pub fn begins_another(&self, message: &Option<MessageId>) -> bool {
+        another(&self.answer_message, message)
+    }
+
     /// The thought being streamed, as far as it has come.
     pub fn thinking(&self) -> Option<&str> {
         let (id, _) = self.thought?;
@@ -1106,6 +1118,12 @@ impl Model {
             }
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let Some(text) = content_text(&chunk.content) {
+                    if self.answer.is_some() && another(&self.answer_message, &chunk.message_id) {
+                        self.close_stream();
+                    }
+                    if chunk.message_id.is_some() {
+                        self.answer_message = chunk.message_id;
+                    }
                     let id = match self.answer {
                         Some(id) => id,
                         None => {
@@ -1135,6 +1153,12 @@ impl Model {
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 if let Some(text) = content_text(&chunk.content) {
+                    if another(&self.thought_message, &chunk.message_id) {
+                        self.close_thought();
+                    }
+                    if chunk.message_id.is_some() {
+                        self.thought_message = chunk.message_id;
+                    }
                     let id = match self.thought {
                         Some((id, _)) => id,
                         None => {
@@ -2015,6 +2039,10 @@ impl Model {
             self.turn_answers.push(id);
             self.changed(id);
         }
+        self.close_thought();
+    }
+
+    fn close_thought(&mut self) {
         if let Some((id, since)) = self.thought.take() {
             if let Some(Row {
                 kind: Kind::Thought(thought),
@@ -2559,6 +2587,12 @@ impl Record {
     }
 }
 
+/// Whether a piece of message `next` is of another one than `current`: only
+/// where both are named, since an agent need not name its messages.
+fn another(current: &Option<MessageId>, next: &Option<MessageId>) -> bool {
+    matches!((current, next), (Some(current), Some(next)) if current != next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2688,6 +2722,51 @@ mod tests {
             now: None,
         };
         assert_eq!(card.answered_then(), "cancelled");
+    }
+
+    /// Two messages with nothing drawn between them are two answers, lived
+    /// or read back, and the count a queued message's note is made from
+    /// takes them as two; a thought inside one message does not split it.
+    #[test]
+    fn a_message_of_its_own_id_is_an_answer_of_its_own() {
+        let said = |id: &str, words: &str| {
+            SessionUpdate::AgentMessageChunk(text(words).message_id(MessageId::new(id)))
+        };
+        let thinks = |id: &str, words: &str| {
+            SessionUpdate::AgentThoughtChunk(text(words).message_id(MessageId::new(id)))
+        };
+        let mut model = Model::default();
+        for update in [
+            thinks("a", "First."),
+            said("a", "It only affects "),
+            thinks("a", "Is that all?"),
+            said("a", "the test store."),
+            said("b", "Removing a key works now."),
+            thinks("c", "One."),
+            thinks("d", "Another."),
+        ] {
+            model.apply(update, false);
+        }
+        model.finalize();
+        let drawn = |thoughts: bool| -> Vec<String> {
+            model
+                .rows()
+                .iter()
+                .filter_map(|row| match &row.kind {
+                    Kind::Answer(answer) if !thoughts && answer.done => Some(answer.text.clone()),
+                    Kind::Thought(thought) if thoughts => Some(thought.text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            drawn(false),
+            [
+                "It only affects the test store.",
+                "Removing a key works now."
+            ]
+        );
+        assert!(drawn(true).ends_with(&["One.".to_string(), "Another.".to_string()]));
     }
 
     /// A record trimmed through an answer draws the answer that runs on
@@ -3168,7 +3247,7 @@ mod tests {
 
     fn said(prompt: &str, words: &str) -> Record {
         Record::update(SessionUpdate::UserMessageChunk(
-            text(words).message_id(agent_client_protocol::v1::schema::MessageId::new(prompt)),
+            text(words).message_id(MessageId::new(prompt)),
         ))
     }
 

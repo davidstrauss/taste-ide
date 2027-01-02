@@ -13269,16 +13269,26 @@ impl ChatPane {
     fn render_rows(self: &Rc<Self>, update: SessionUpdate) {
         if let SessionUpdate::AgentMessageChunk(chunk) = &update {
             if let Some(text) = content_text(&chunk.content) {
+                // Two messages are two paragraphs to whoever reads them
+                // as one text.
+                let another = self.model.borrow().begins_another(&chunk.message_id);
+                let apart = |said: &mut String| {
+                    if another && !said.is_empty() {
+                        said.push_str("\n\n");
+                    }
+                };
                 if let Some((captured, _)) = self
                     .capture
                     .borrow_mut()
                     .as_mut()
                     .filter(|_| !self.drawing_history.get())
                 {
+                    apart(captured);
                     captured.push_str(&text);
                 }
                 if !self.drawing_history.get() && !self.restoring() {
                     let mut said = self.turn_text.borrow_mut();
+                    apart(&mut said);
                     said.push_str(&text);
                     if said.len() > 8192 {
                         let mut cut = said.len() - 4096;

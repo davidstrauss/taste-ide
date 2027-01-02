@@ -9,18 +9,20 @@
 
 use std::collections::HashSet;
 
-use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
+use agent_client_protocol::v1::schema::{ContentBlock, MessageId, SessionUpdate};
 use taste_core::queued::Progress;
 
 /// The agent's messages and steps, counted as the chat counts them: a step
 /// when it first has a title, and a message once something ends it — a
-/// step, the user's words, or the turn. A thought does not end a message,
+/// step, another message, the user's words, or the turn. A thought does not end a message,
 /// and a subagent's own steps are its launch's, not the conversation's.
 #[derive(Default)]
 pub(crate) struct Counter {
     progress: Progress,
     /// A message is being written, and whether it has a word in it yet.
     writing: Option<bool>,
+    /// Which message that is, as the agent names it.
+    message: Option<MessageId>,
     steps: HashSet<String>,
     subagents: HashSet<String>,
 }
@@ -34,6 +36,12 @@ impl Counter {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let ContentBlock::Text(text) = &chunk.content {
+                    if chunk.message_id.is_some() {
+                        if self.message.is_some() && self.message != chunk.message_id {
+                            self.message_over();
+                        }
+                        self.message = chunk.message_id.clone();
+                    }
                     *self.writing.get_or_insert(false) |= !text.text.trim().is_empty();
                 }
             }
@@ -105,6 +113,14 @@ mod tests {
         }))
     }
 
+    fn says_in(message: &str, text: &str) -> SessionUpdate {
+        update(serde_json::json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": message,
+            "content": { "type": "text", "text": text },
+        }))
+    }
+
     fn step(id: &str, launch: Option<&str>) -> SessionUpdate {
         update(serde_json::json!({
             "sessionUpdate": "tool_call",
@@ -149,6 +165,11 @@ mod tests {
             (None, 4),
             (Some(says("Done.")), 4),
             (None, 5),
+            // Two messages with nothing between them are two.
+            (Some(says_in("m", "It only affects")), 5),
+            (Some(says_in("m", " the test store.")), 5),
+            (Some(says_in("n", "Removing works.")), 6),
+            (None, 7),
         ] {
             match &heard {
                 Some(update) => counter.hear(update),
