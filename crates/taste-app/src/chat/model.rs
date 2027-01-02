@@ -309,8 +309,8 @@ pub(super) struct Offered {
 }
 
 /// How a step's questions went: each as answered, or the whole passed on
-/// with Skip. A step whose suggested replies a later prompt went past
-/// unanswered has them all here with nothing chosen.
+/// with Skip. A step whose suggested replies a later prompt went past has
+/// none of this: the user moved on, and the log does not ask again.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Answered {
@@ -2001,7 +2001,6 @@ impl Model {
             self.turn_answers.clear();
             self.end_steps();
         }
-        self.pass_offer();
         self.lines.push(("you", text.clone()));
         let id = self.push(
             Kind::User(User {
@@ -2149,47 +2148,13 @@ impl Model {
         self.changed(id);
     }
 
-    /// A prompt went out past the last suggested replies without
-    /// answering them — typed into Dispatch, or a new turn begun: the step
-    /// shows what they offered, nothing chosen, so the log still says what
-    /// was on the table. Replies the IDE's server refused offered nothing.
-    fn pass_offer(&mut self) {
-        let Some(id) = self
-            .last_offer
-            .as_ref()
-            .and_then(|call| self.steps.get(call))
-            .copied()
-        else {
-            return;
-        };
-        let Some(Row {
-            kind: Kind::Step(step),
-            ..
-        }) = self.row_mut(id)
-        else {
-            return;
-        };
-        if step.answered.is_some() || step.status == Some(ToolCallStatus::Failed) {
-            return;
-        }
-        let Some(input) = step.input.as_ref() else {
-            return;
-        };
-        let offered = taste_core::Reply::offered(input);
-        if offered.is_empty() {
-            return;
-        }
-        let several = input["several"].as_bool() == Some(true);
-        step.answered = Some(Answered {
-            questions: vec![Asked::replies(&offered, several)],
-            skipped: false,
-        });
-        self.changed(id);
-    }
-
     /// The turn's answers shown whole: its suggested replies are offered.
+    /// The one still being written as well, since they can be offered
+    /// before the turn is over.
     pub fn unclip_turn(&mut self) {
-        for id in std::mem::take(&mut self.turn_answers) {
+        let mut answers = std::mem::take(&mut self.turn_answers);
+        answers.extend(self.answer);
+        for id in answers {
             if let Some(Row {
                 kind: Kind::Answer(answer),
                 ..
@@ -3916,11 +3881,11 @@ mod tests {
         assert!(restored.prompt_row(&prompt).is_some());
     }
 
-    /// Suggested replies a later prompt went past unanswered show what they
-    /// offered, nothing marked; ones still waiting for an answer, and ones
-    /// the server refused, show nothing yet.
+    /// Suggested replies a later prompt went past say nothing in the log:
+    /// drawn there, they came up just as the user had moved on from the
+    /// question (David, 2027-01-01). Their step still opens onto them.
     #[test]
-    fn replies_passed_by_show_what_was_offered() {
+    fn replies_passed_by_are_not_asked_again() {
         let labels = ["Yes", "No"];
         let passed = Model::of_record(
             0,
@@ -3929,20 +3894,7 @@ mod tests {
                 said(&format!("{PROMPT_PREFIX}1"), "Something else entirely."),
             ],
         );
-        assert_eq!(
-            shown_answer(&passed, "o1"),
-            Some(vec!["Yes".into(), "No".into()])
-        );
-        let waiting = Model::of_record(0, vec![offer("o1", &labels, ToolCallStatus::Completed)]);
-        assert_eq!(shown_answer(&waiting, "o1"), None);
-        let refused = Model::of_record(
-            0,
-            vec![
-                offer("o1", &labels, ToolCallStatus::Failed),
-                said(&format!("{PROMPT_PREFIX}1"), "Hm."),
-            ],
-        );
-        assert_eq!(shown_answer(&refused, "o1"), None);
+        assert_eq!(shown_answer(&passed, "o1"), None);
         // Answered on the card after a prompt went past them: the answer.
         let late = Model::of_record(
             0,

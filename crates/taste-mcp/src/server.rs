@@ -3173,7 +3173,7 @@ impl McpServer {
                 // go ahead?" (2026-10-02). The answer still comes first.
                 Ok(json!({
                     "shown": shown,
-                    "next": "The choices appear under your last message when your turn ends. \
+                    "next": "The choices appear under your last message once you stop writing. \
                              If your answer or the question is not written yet, write it now; \
                              then end your turn. The user's pick, or whatever they type \
                              instead, arrives as their next message.",

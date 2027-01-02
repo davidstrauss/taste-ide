@@ -1016,6 +1016,16 @@ row of its own (`another`, `chat/model.rs`), counted as one by
 `taste_acp`'s `count.rs` too. And the port browser reaches a forwarded port
 by any name under `.localhost` (`network_guard_rules`), which it refused.
 
+**And (2027-01-01):** suggested replies come up once the agent has written
+nothing for two seconds, and go when any message is sent
+(`ChatPane::show_replies_once_said`, `show_prompt`). They waited for the
+turn's end, which a background subagent puts off for as long as it works,
+so "answer that below" had nothing below it; a message sent into the turn
+left them pending, to come up at its end; and the step that offered them
+unfolded them in the log once passed by, which it does no more (an answer
+given on the card still shows there). A window opened on a turn still
+running keeps the question too.
+
 **And (2026-12-24):** a folder whose `.git` was made again in the other
 object format gives Personal its repository
 (`taste_devcontainer::replaced`, docs/SYNC.md → "A repository replaced"):

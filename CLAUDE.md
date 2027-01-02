@@ -163,7 +163,7 @@ each answer sent as a prompt —,
 agent: the one-line note saying so (`chat::CONTAINER_STOPPED_NOTE`), and
 the line above the composer saying the environment is stopped and that a
 send starts it — nothing respawns the agent (`chat::parked_by_stop`) —, `replies` — the turn over on a question, the agent's suggested replies
-under it as the question card's radios and Send (`TASTE_PROBE_REPLIES=several`: replies that combine, as checkboxes) —, `restored` — the same conversation as a restore
+under it as the question card's radios and Send (`TASTE_PROBE_REPLIES=several`: replies that combine, as checkboxes; `=open`: the turn still open, as a background subagent keeps it, the card up once the agent has written nothing for two seconds; `=passed`: that, and a message sent past the question, which takes the card down and leaves the step folded) —, `restored` — the same conversation as a restore
 replays it, the buttons read back from the `suggest_replies` call's input
 because the IDE's own event is not part of any replay —, `answered` — the
 same turn with the second reply picked on the card and sent, the step that

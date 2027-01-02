@@ -627,6 +627,11 @@ const RAIL_GAP: i32 = 8;
 const RAIL_LINE: i32 = 22;
 /// The spinner that stands in for a running call's dot.
 const RAIL_SPINNER: i32 = 12;
+
+/// How long an agent that has offered replies writes nothing before its
+/// question is taken as asked: longer than it takes to go on from the call
+/// to the line that asks it.
+const SAID_ITS_PIECE: std::time::Duration = std::time::Duration::from_secs(2);
 /// The air between the spinner's ring and the rail's line where the line
 /// breaks for it, above and below.
 const RAIL_HOLE_PAD: i32 = 2;
@@ -1222,13 +1227,18 @@ pub struct ChatPane {
     auth_box: gtk::Box,
     permission_bar: gtk::Revealer,
     /// The agent's suggested replies (`suggest_replies`), as buttons under
-    /// the conversation: shown when its turn ends, gone when the next one
-    /// begins. A click sends that reply as the user's message.
+    /// the conversation: shown once the agent has said its piece, gone as
+    /// soon as any message is sent. A click sends that reply as the user's
+    /// message.
     replies_bar: gtk::Revealer,
     replies_box: gtk::Box,
-    /// Offered during the turn, shown when it ends: a question is answered
-    /// once it has been asked, not while the agent is still writing it.
+    /// Offered during the turn, shown when the agent stops writing or the
+    /// turn ends: a question is answered once it has been asked, not while
+    /// the agent is still writing it.
     pending_replies: RefCell<Vec<taste_core::Reply>>,
+    /// Runs out when the agent has written nothing for [`SAID_ITS_PIECE`]
+    /// since it offered them ([`Self::show_replies_once_said`]).
+    replies_wait: RefCell<Option<glib::SourceId>>,
     /// A rebuild's outcome kept for the user's answer to the question the
     /// agent's turn ended on, and put ahead of it ([`Self::with_briefing`])
     /// rather than sent as a prompt of its own, which started a turn that
@@ -4277,6 +4287,7 @@ impl ChatPane {
             replies_bar,
             replies_box,
             pending_replies: RefCell::new(Vec::new()),
+            replies_wait: RefCell::new(None),
             held_rebuild_report: RefCell::new(None),
             replies_several: Cell::new(false),
             revive_bar,
@@ -8724,6 +8735,8 @@ impl ChatPane {
         attachments: &[(String, ContentBlock)],
         delivery: model::Delivery,
     ) {
+        // Whatever the agent had asked, this is what the user says now.
+        self.clear_replies();
         self.update_model(|model| {
             model.prompt_sent(
                 prompt,
@@ -9850,13 +9863,37 @@ impl ChatPane {
     }
 
     /// The agent offered replies to its question (`suggest_replies`):
-    /// held until its turn ends, then drawn as buttons (`show_replies`).
+    /// held until it has asked it, then drawn as buttons (`show_replies`).
     pub fn offer_replies(self: &Rc<Self>, replies: Vec<taste_core::Reply>, several: bool) {
+        self.clear_replies();
         *self.pending_replies.borrow_mut() = replies;
         self.replies_several.set(several);
-        if !self.busy.get() {
+        if self.busy.get() {
+            self.show_replies_once_said();
+        } else {
             self.show_replies();
         }
+    }
+
+    /// The pending replies, shown once the agent has written nothing for
+    /// [`SAID_ITS_PIECE`], counted again from now. Not at the turn's end
+    /// alone: a turn stays open for as long as a background subagent of its
+    /// works, so a question asked and left standing had "answer that below"
+    /// with nothing below it (David, 2027-01-01, whose message then brought
+    /// the choices up in the log instead: "I've superseded the question").
+    fn show_replies_once_said(&self) {
+        if let Some(wait) = self.replies_wait.borrow_mut().take() {
+            wait.remove();
+        }
+        let weak = self.weak_self.borrow().clone();
+        let wait = glib::timeout_add_local_once(SAID_ITS_PIECE, move || {
+            let Some(pane) = weak.upgrade() else { return };
+            pane.replies_wait.borrow_mut().take();
+            if !pane.pending_replies.borrow().is_empty() && !pane.replies_bar.reveals_child() {
+                pane.show_replies();
+            }
+        });
+        *self.replies_wait.borrow_mut() = Some(wait);
     }
 
     /// The pending replies as buttons, the likeliest first and filled: a
@@ -10029,8 +10066,12 @@ impl ChatPane {
         self.update_model(|model| model.answer(call, answered));
     }
 
-    /// Take the replies down: a turn began, or one was chosen.
+    /// Take the replies down: one was chosen, or a message went out, into
+    /// the turn or after it, that goes past the question.
     fn clear_replies(&self) {
+        if let Some(wait) = self.replies_wait.borrow_mut().take() {
+            wait.remove();
+        }
         self.pending_replies.borrow_mut().clear();
         self.replies_bar.set_reveal_child(false);
     }
@@ -10040,9 +10081,11 @@ impl ChatPane {
     /// the agent kept no conversation to answer.
     fn settle_replayed_replies(self: &Rc<Self>, restored: bool) {
         let answered = !self.pending_prompts.borrow().is_empty();
-        if !restored || answered {
+        if !restored || answered || self.pending_replies.borrow().is_empty() {
             self.clear_replies();
-        } else if !self.busy.get() && !self.pending_replies.borrow().is_empty() {
+        } else if self.busy.get() {
+            self.show_replies_once_said();
+        } else {
             self.show_replies();
         }
     }
@@ -10066,11 +10109,6 @@ impl ChatPane {
             }
         }
         if busy {
-            // A new turn answers whatever the last one asked: its replies
-            // go. Offered DURING this one, they are kept for its end.
-            if self.replies_bar.reveals_child() {
-                self.clear_replies();
-            }
             // The silence clock starts with the turn, not with its first
             // word: a model whose machine is asleep never sends one, and
             // that is exactly the case the clock is for.
@@ -11097,6 +11135,10 @@ impl ChatPane {
                 // message queued behind the turn.
                 if more_queued {
                     self.clear_replies();
+                } else if self.replies_bar.reveals_child() {
+                    // Up already, perhaps half answered: left as it is,
+                    // but for what the agent wrote since.
+                    self.update_model(|model| model.unclip_turn());
                 } else if !self.pending_replies.borrow().is_empty() {
                     self.show_replies();
                 }
@@ -13311,6 +13353,10 @@ impl ChatPane {
             _ => (None, None),
         };
         let thought = matches!(update, SessionUpdate::AgentThoughtChunk(_));
+        let writes = thought || matches!(update, SessionUpdate::AgentMessageChunk(_));
+        if writes && self.replies_wait.borrow().is_some() {
+            self.show_replies_once_said();
+        }
         let in_transition = self.environment_in_transition();
         self.update_model(|model| model.apply(update, in_transition));
         if self.restoring() {
@@ -14690,8 +14736,8 @@ impl ChatPane {
                     TextContent::new(
                         serde_json::json!({
                             "shown": 3,
-                            "next": "The choices appear under your last message when your \
-                                     turn ends. If your answer or the question is not \
+                            "next": "The choices appear under your last message once you \
+                                     stop writing. If your answer or the question is not \
                                      written yet, write it now; then end your turn. The \
                                      user's pick, or whatever they type instead, arrives as \
                                      their next message."
@@ -14743,8 +14789,30 @@ impl ChatPane {
                 } else {
                     // `TASTE_PROBE_REPLIES=several`: replies that combine,
                     // as checkboxes.
-                    let several = std::env::var("TASTE_PROBE_REPLIES").as_deref() == Ok("several");
-                    self.offer_replies(offers, several);
+                    // `=open`: the turn still open, as a background
+                    // subagent keeps it, the agent having said its piece.
+                    // `=passed`: that, and a message sent into the turn
+                    // past the question.
+                    let posed = std::env::var("TASTE_PROBE_REPLIES").unwrap_or_default();
+                    if posed == "open" || posed == "passed" {
+                        self.set_busy(true);
+                    }
+                    self.offer_replies(offers, posed == "several");
+                    if posed == "passed" {
+                        let weak = Rc::downgrade(self);
+                        glib::timeout_add_local_once(SAID_ITS_PIECE * 2, move || {
+                            let Some(pane) = weak.upgrade() else { return };
+                            println!(
+                                "probe replies: up before the message: {}",
+                                pane.replies_bar.reveals_child()
+                            );
+                            pane.send_for_probe("And move the footer too, please.");
+                            println!(
+                                "probe replies: up after it: {}",
+                                pane.replies_bar.reveals_child()
+                            );
+                        });
+                    }
                 }
             }
             // `away`: the conversation compacted while the user was away —
